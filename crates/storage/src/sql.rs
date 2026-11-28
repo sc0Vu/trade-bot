@@ -47,14 +47,11 @@ impl SqlStore {
 
     /// A fresh, migrated database in memory, gone when the store is
     /// dropped: the read-only API's books for a run whose broker keeps the
-    /// real ones (a local paper run), filled by the caller. One connection:
-    /// each SQLite connection to `:memory:` is a separate database.
+    /// real ones (a local paper run), filled by the caller. One connection
+    /// for the store's whole life, never recycled for idling or age: each SQLite
+    /// connection to `:memory:` is a separate database.
     pub async fn in_memory() -> Result<Self, StorageError> {
-        let mut opts = sea_orm::ConnectOptions::new("sqlite::memory:");
-        opts.max_connections(1)
-            .min_connections(1)
-            .sqlx_logging(false);
-        let db = Database::connect(opts)
+        let db = Database::connect(memory_options())
             .await
             .map_err(StorageError::backend)?;
         Migrator::up(&db, None)
@@ -615,10 +612,36 @@ impl OrderJournal for SqlStore {
     }
 }
 
+/// Pool options of [`SqlStore::in_memory`]: exactly one connection, never
+/// closed for idling or age. The pool's defaults (idle 10 min, lifetime
+/// 30 min) replace it with a new connection, which for `:memory:` is a new
+/// empty database: a paper run idle overnight lost every table (2026-11-28,
+/// "no such table: trades").
+fn memory_options() -> sea_orm::ConnectOptions {
+    let mut opts = sea_orm::ConnectOptions::new("sqlite::memory:");
+    opts.max_connections(1)
+        .min_connections(1)
+        .idle_timeout(None::<std::time::Duration>)
+        .max_lifetime(None::<std::time::Duration>)
+        .sqlx_logging(false);
+    opts
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use migration::{Migrator, MigratorTrait};
+
+    /// The in-memory store's one connection is never recycled: a new one
+    /// would be an empty database.
+    #[test]
+    fn the_in_memory_connection_is_never_recycled() {
+        let o = memory_options();
+        assert_eq!(o.get_idle_timeout(), Some(None));
+        assert_eq!(o.get_max_lifetime(), Some(None));
+        assert_eq!(o.get_min_connections(), Some(1));
+        assert_eq!(o.get_max_connections(), Some(1));
+    }
     use rust_decimal_macros::dec;
     use sea_orm::{ConnectOptions, ConnectionTrait};
 
