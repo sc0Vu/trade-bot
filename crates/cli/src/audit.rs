@@ -368,4 +368,132 @@ mod tests {
         );
         assert_eq!(read_only("mysql://u@h/db"), "mysql://u@h/db");
     }
+
+    /// The whole command against a fake Binance spot demo on loopback:
+    /// books hold 0.5 BTC from trade 7 of order 11; Binance lists that
+    /// trade and an account with 0.5 BTC → no errors. The holding edited
+    /// to 0.6 → the replay and the balance both disagree → error exit.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn audits_a_spot_database_end_to_end() {
+        use axum::Router;
+        use axum::routing::get;
+        use bot_core::{
+            Fee, Fill, FillSpec, Liquidity, Notional, OrderId, Position, Price, Qty, Side,
+            Timestamp,
+        };
+        use rust_decimal_macros::dec;
+        use std::os::unix::fs::PermissionsExt;
+        use storage::{Ledger, OrderJournal};
+
+        const INFO: &str = r#"{"symbols":[{"symbol":"BTCUSDT","status":"TRADING",
+          "baseAsset":"BTC","quoteAsset":"USDT","filters":[
+            {"filterType":"PRICE_FILTER","minPrice":"0.01","maxPrice":"1000000","tickSize":"0.01"},
+            {"filterType":"LOT_SIZE","minQty":"0.00001","maxQty":"9000","stepSize":"0.00001"},
+            {"filterType":"NOTIONAL","minNotional":"5","applyMinToMarket":true}]}]}"#;
+        let json = |body: String| ([("content-type", "application/json")], body);
+        let app = Router::new()
+            .route("/api/v3/exchangeInfo", get(move || async move { json(INFO.into()) }))
+            .route(
+                "/api/v3/time",
+                get(move || async move { json(format!(r#"{{"serverTime":{}}}"#, crate::now().as_millis())) }),
+            )
+            .route(
+                "/api/v3/account",
+                get(move || async move {
+                    json(r#"{"balances":[{"asset":"BTC","free":"0.5","locked":"0"}]}"#.into())
+                }),
+            )
+            .route(
+                "/api/v3/myTrades",
+                get(move || async move {
+                    json(r#"[{"id":7,"orderId":11,"price":"100","qty":"0.5","commission":"0","commissionAsset":"USDT","time":1,"isBuyer":true,"isMaker":false}]"#.into())
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await });
+
+        let dir = std::env::temp_dir().join(format!("trade-bot-audit-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_url = format!("sqlite://{}/books.db?mode=rwc", dir.display());
+        let store = SqlStore::open(&db_url).await.unwrap();
+        store.bind_network("demo").await.unwrap();
+        let btc = PublicClient::with_timeout(format!("http://{addr}"), Duration::from_secs(5))
+            .instrument(&"BTCUSDT".parse().unwrap())
+            .await
+            .unwrap();
+        store
+            .insert_pending("tb1-o-1", &btc.id, Side::Buy, Timestamp::from_millis(0))
+            .await
+            .unwrap();
+        store.mark_open("tb1-o-1", 11).await.unwrap();
+        store
+            .record_venue_fill(
+                &Fill::new(FillSpec {
+                    order_id: OrderId::new("o-1").unwrap(),
+                    instrument: btc.id.clone(),
+                    side: Side::Buy,
+                    qty: Qty::new(dec!(0.5)),
+                    price: Price::new(dec!(100)),
+                    fee: Fee::Quote(Notional::ZERO),
+                    liquidity: Liquidity::Taker,
+                    ts: Timestamp::from_millis(1),
+                })
+                .unwrap(),
+                &btc,
+                "7",
+                "tb1-o-1",
+            )
+            .await
+            .unwrap();
+        store.mark_closed("tb1-o-1").await.unwrap();
+
+        let config = dir.join("audit.toml");
+        std::fs::write(
+            &config,
+            format!(
+                r#"whitelist = ["binance:BTCUSDT"]
+[exchange]
+network = "demo"
+rest_url = "http://{addr}"
+[strategy]
+name = "buy_and_hold"
+params = {{ coin = "binance:BTCUSDT", quote_amount = "100", fee = "0.001", slippage_bps = "5" }}
+[db]
+url = "{db_url}"
+"#
+            ),
+        )
+        .unwrap();
+        let env_file = dir.join("keys.env");
+        std::fs::write(&env_file, "BINANCE_API_KEY=k\nBINANCE_API_SECRET=s\n").unwrap();
+        std::fs::set_permissions(&env_file, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let args = || AuditArgs {
+            config: Some(config.clone()),
+            db: None,
+            books_only: false,
+            migrate: false,
+            env_file: Some(env_file.clone()),
+        };
+
+        run(args()).await.unwrap();
+
+        use storage::HoldingRepository;
+        store
+            .upsert_holding(
+                &Position::from_parts(
+                    btc.id.clone(),
+                    Qty::new(dec!(0.6)),
+                    Notional::new(dec!(50)),
+                    Notional::ZERO,
+                )
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+        let err = run(args()).await.unwrap_err().to_string();
+        assert_eq!(err, "audit found 2 error(s), 0 note(s)");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
