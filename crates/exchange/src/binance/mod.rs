@@ -3,6 +3,7 @@
 //! used for account endpoints; [`ws`] streams closed klines;
 //! [`user_stream`] says which of the account's orders changed.
 
+pub mod audit;
 mod broker;
 pub mod delist;
 pub mod earn;

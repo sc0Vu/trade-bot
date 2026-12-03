@@ -202,7 +202,10 @@ fn order_id_of(t: &Value) -> Result<i64, ExchangeError> {
 
 /// The venue's signed position (`positionAmt`) on `inst`; flat when it
 /// lists none.
-async fn venue_qty(client: &SignedClient, inst: &Instrument) -> Result<Decimal, ExchangeError> {
+pub(crate) async fn venue_qty(
+    client: &SignedClient,
+    inst: &Instrument,
+) -> Result<Decimal, ExchangeError> {
     let v = client
         .signed(
             Method::Get,
