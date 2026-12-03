@@ -755,7 +755,9 @@ by signed `GET /api/v3/account` + `canTrade`, bad key = error before first candl
    per position id (Σ open − Σ close of `open|close-<order>-<pos>`) =
    account's real 1x positions; positions closed whole in the books → in
    `trade[/demo]/history?minDate=` (day before oldest close) with same
-   units (rows by `positionId` or `parentPositionId`), price differs = note.
+   units (rows by `positionId` or `parentPositionId`), price differs = note;
+   close fees uncheckable (history `fees` 0, `netProfit` = price gain only,
+   20 demo closes 2026-12-03) → closes booked with fee 0 = note.
    Any error → exit 1. Checked on demo 2026-12-03 (5 spot dbs, eToro, USDⓈ-M after an 8-min
    sma_long_short run: position, trade, income ok). `OrderJournal` (`orders` table): row written
    `pending` *before* submit, `open` + venue id on ack, `closed` after last

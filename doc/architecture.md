@@ -646,7 +646,10 @@ stamped. Only GETs are sent. Keys come from the environment or, with
   positions. Positions opened or closed outside the bot are errors. Each
   position the books closed whole must be in eToro's trade history with
   the same units (a partial close's rows by `parentPositionId`); a
-  differing close price is a note.
+  differing close price is a note. Close fees can't be checked: eToro's
+  history shows `fees` 0 and a `netProfit` without them (20 demo closes,
+  2026-12-03), so closes the books booked with fee 0 (feed down) are
+  listed as a note.
 
 Findings are `ok` / `note` / `ERROR`; any error → exit 1. Instruments are
 fetched from the venue (asset-class math lives in `Instrument`), so even

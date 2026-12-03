@@ -760,7 +760,8 @@ trade-bot audit --config my.toml --env-file ~/.trade-bot.env  # keys from the se
   the books.
 - **eToro.** Each open position in the account is matched with the books'
   units for that position, one by one. Each position the books closed must
-  be in eToro's trade history with the same units.
+  be in eToro's trade history with the same units. Close fees can't be
+  checked (eToro's history has none); closes booked with fee 0 are listed.
 
 Exit status 1 on any error. Notes (orders in flight, other people's trades
 on the account) don't fail it. An old database is refused until

@@ -16,12 +16,18 @@
 //! rows matched by `parentPositionId` too); a close price that differs is a
 //! note (the books keep the stream's average price when they saw it). One
 //! read of the portfolio, one of the history; nothing written.
+//!
+//! Close fees can't be checked: only the private feed reports one. The
+//! trade history's `fees` is 0 and its `netProfit` is the price gain
+//! alone, rounded to the cent (20 demo closes, 2026-12-03). A close the
+//! books booked with fee 0 (the feed was down; the broker warned) is a
+//! note, so the understated cost is visible.
 
 use super::broker::{EtoroApi, parse_positions};
 use super::client::Pool;
 use crate::ExchangeError;
 use crate::audit::Finding;
-use bot_core::{Instrument, Position, Side};
+use bot_core::{Fee, Instrument, Position, Side};
 use rust_decimal::Decimal;
 use std::collections::BTreeMap;
 use storage::LoggedTrade;
@@ -212,6 +218,24 @@ pub async fn positions(
                     ));
                 }
             }
+        }
+        let unpriced: Vec<String> = closes
+            .iter()
+            .flat_map(|(pid, fills)| fills.iter().map(move |t| (pid, t)))
+            .filter(|(_, t)| matches!(t.fill.fee, Fee::Quote(f) if f.get().is_zero()))
+            .map(|(pid, _)| pid.to_string())
+            .collect();
+        if !unpriced.is_empty() {
+            out.push(Finding::note(
+                id,
+                format!(
+                    "{} close(s) booked with fee 0 (position {}): the private feed missed \
+                     them and eToro's records don't give a close fee; realized P&L is \
+                     overstated by that fee",
+                    unpriced.len(),
+                    unpriced.join(", ")
+                ),
+            ));
         }
         if closed_ok > 0 {
             out.push(Finding::ok(
@@ -434,7 +458,11 @@ mod tests {
             ),
             "{lines:#?}"
         );
-        assert_eq!(found.len(), 5, "{lines:#?}");
+        assert!(
+            has(Level::Note, "2 close(s) booked with fee 0 (position 1, 2)"),
+            "{lines:#?}"
+        );
+        assert_eq!(found.len(), 6, "{lines:#?}");
     }
 
     /// Books still hold position 7; the account closed it. And the stored
@@ -540,7 +568,14 @@ mod tests {
             "{lines:#?}"
         );
         assert!(has(Level::Ok, "1 closed position(s) match"), "{lines:#?}");
-        assert_eq!(found.len(), 3, "{lines:#?}");
+        assert!(
+            has(
+                Level::Note,
+                "3 close(s) booked with fee 0 (position 8, 8, 9)"
+            ),
+            "{lines:#?}"
+        );
+        assert_eq!(found.len(), 4, "{lines:#?}");
     }
 
     #[test]
