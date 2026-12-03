@@ -8,6 +8,7 @@
 //! [`paper::FillModel`], so backtest and live differ only by which fill
 //! model is plugged in; live's "model" is the real exchange.
 
+pub mod audit;
 pub mod binance;
 mod error;
 pub mod etoro;
