@@ -21,6 +21,7 @@ that pins it is named.
 - [Books: journal, ledger, holdings](#books-journal-ledger-holdings)
 - [Restarts](#restarts)
 - [Reconcile](#reconcile)
+- [Audit](#audit)
 - [Shutdown](#shutdown)
 - [Observability](#observability)
 - [The live gate](#the-live-gate)
@@ -610,6 +611,36 @@ At startup only, it also:
   `-2010` (a non-fatal rejection).
 - Refuses books that hold more of a coin than the account does (free plus
   locked). Less is fine: the account may hold coins the bot never bought.
+
+## Audit
+
+Reconcile checks only what the next trade depends on (open orders, totals).
+`trade-bot audit` (`cli::audit`) checks the whole record, read-only: SQLite
+opened with `mode=ro`, never migrated unless `--migrate` is passed, never
+stamped. Only GETs are sent.
+
+- `exchange::audit::check_books` (offline). Through `storage::AuditLog`, it
+  replays every trade in insert order (the order the ledger folded them in;
+  average cost depends on order) and adds each funding credit. The result is
+  compared exactly with each stored holding. It also reports journal rows not
+  closed, trades whose order has no journal row, and adopted `venue-…` trades.
+- `binance::audit::spot` / `usdm`. Spot compares books with balance
+  (free + locked; less is fine). USDⓈ-M compares books with `positionRisk`
+  (must be equal). Then trade history from the oldest stored trade id
+  (`fromId`, ≤ 50 pages of 1000). Every stored trade must be there and be the
+  same; a third-asset fee is compared by asset and amount, not the books'
+  valuation. Every trade of a journaled or adopted order must be stored.
+  Others are only counted.
+- `etoro::audit::positions`. Books units per position (Σ `open-…-<pos>` −
+  Σ `close-…-<pos>`) are compared one by one with the account's real 1x
+  positions. Positions opened or closed outside the bot are errors.
+
+Findings are `ok` / `note` / `ERROR`; any error → exit 1. Instruments are
+fetched from the venue (asset-class math lives in `Instrument`), so even
+`--books-only` needs the network. Checked on the demo accounts 2026-12-03:
+four Binance spot databases (stored trades matched Binance's history, books ≤
+balance) and the eToro demo books (positions matched one by one). Edited
+copies were reported as errors.
 
 ## Shutdown
 

@@ -135,6 +135,29 @@ pub fn route(cfg: &Config, live: bool, i_understand: bool) -> anyhow::Result<Rou
     })
 }
 
+/// The books a config's runs keep, for a read-only check (`audit`): the
+/// configured venue and network, with no gate (nothing is sent; a live
+/// account is only read). Refused for the local paper runs, whose books
+/// are in memory and gone with the process.
+pub fn books_route(cfg: &Config) -> anyhow::Result<Route> {
+    let network = cfg.exchange.network;
+    Ok(match cfg.exchange.venue {
+        Venue::Binance => Route::Spot(network),
+        Venue::Etoro => Route::Etoro(network),
+        Venue::BinanceUsdm
+            if cfg
+                .perp
+                .as_ref()
+                .is_some_and(|p| p.fills == PerpFills::Venue) =>
+        {
+            Route::UsdmOrders(network)
+        }
+        Venue::BinanceUsdm | Venue::Max => {
+            anyhow::bail!("a local paper run keeps its books in memory: nothing on disk to audit")
+        }
+    })
+}
+
 /// Where a tripped kill switch is remembered for this venue, network and
 /// bot (`data/kill-switch/<venue>-<network>-<name>.txt`; the strategy's
 /// name when the config names no bot).
@@ -241,6 +264,47 @@ mod tests {
             route(&usdm("venue"), false, false).unwrap(),
             Route::UsdmOrders(Network::Testnet)
         );
+    }
+
+    /// The audit's books: each venue's own, on the configured network even
+    /// when it is live (no gate: nothing is sent); none for a local paper
+    /// run.
+    #[test]
+    fn books_route_needs_no_gate() {
+        let live = cfg(
+            "mode = \"live\"",
+            "binance:BTCUSDT",
+            "[exchange]\nnetwork = \"live\"",
+        );
+        assert_eq!(books_route(&live).unwrap(), Route::Spot(Network::Live));
+        let etoro = cfg(
+            "",
+            "etoro:AAPL",
+            "[exchange]\nvenue = \"etoro\"\nnetwork = \"demo\"\ninterval = \"1d\"",
+        );
+        assert_eq!(books_route(&etoro).unwrap(), Route::Etoro(Network::Demo));
+        let usdm = |fills: &str| {
+            cfg(
+                "",
+                "binance-usdm:BTCUSDT",
+                &format!(
+                    "[exchange]\nvenue = \"binance-usdm\"\ninterval = \"1m\"\n{PAPER}\n\
+                     [perp]\nleverage = 2\nmargin = \"isolated\"\nfills = \"{fills}\""
+                ),
+            )
+        };
+        assert_eq!(
+            books_route(&usdm("venue")).unwrap(),
+            Route::UsdmOrders(Network::Testnet)
+        );
+        let err = books_route(&usdm("local")).unwrap_err().to_string();
+        assert!(err.contains("nothing on disk"), "{err}");
+        let max = cfg(
+            "",
+            "max:BTCUSDT",
+            &format!("[exchange]\nvenue = \"max\"\n{PAPER}"),
+        );
+        assert!(books_route(&max).is_err());
     }
 
     /// funding_carry is backtest only; a fake-money spot run pointed at a

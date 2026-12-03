@@ -1,8 +1,9 @@
-//! Bot binary: `run | backtest | sweep | fetch-data | config | console | service`.
+//! Bot binary: `run | backtest | sweep | fetch-data | config | console | service | audit`.
 //!
 //! Safe by default: paper against testnet. Live trading requires
 //! `mode = "live"`, `exchange.network = "live"`, and `--i-understand`.
 
+mod audit;
 mod config;
 mod configure;
 mod console;
@@ -79,6 +80,10 @@ enum Command {
         #[command(subcommand)]
         cmd: service::ServiceCommand,
     },
+    /// Check a run's books, read-only: replay every stored trade against
+    /// the stored holdings, then compare with the account (balances,
+    /// positions, trade history). Exit 1 on any disagreement.
+    Audit(audit::AuditArgs),
 }
 
 #[derive(Args)]
@@ -1312,6 +1317,10 @@ async fn real_main() -> anyhow::Result<()> {
         Command::Service { cmd } => {
             init_logging(&config::log_filter(rust_log, None, "warn"));
             service::run(cmd)
+        }
+        Command::Audit(a) => {
+            init_logging(&config::log_filter(rust_log, None, "warn"));
+            audit::run(a).await
         }
         Command::Config { cmd } => {
             init_logging(&config::log_filter(rust_log, None, "warn"));

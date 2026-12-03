@@ -726,6 +726,39 @@ slippage_bps = "20"
 
 `mode = "live"` or `--live` with MAX is refused.
 
+### Auditing the books
+
+`trade-bot audit` checks a run's books after the fact (or while it runs),
+read-only: it sends GETs and nothing else, and never writes to the
+database.
+
+```bash
+trade-bot audit --config config/my.local.toml        # the config's books, its keys
+trade-bot audit --config my.toml --db sqlite://old.db  # another database
+trade-bot audit --config my.toml --books-only          # don't read the account
+```
+
+- **Books against themselves.** Every stored trade and funding payment is
+  replayed from flat; the result must equal each stored holding exactly.
+  A difference means a holding was written outside the ledger or a row
+  was edited.
+- **Binance spot.** Each holding is compared with the account's balance
+  (free + locked). The books may hold less, since the account can hold coins the
+  bot didn't buy, but never more. Every stored trade must be in Binance's
+  trade history with the same side, quantity, price, fee and time. Every
+  Binance trade of the bot's own orders must be in the books.
+- **Binance USDⓈ-M.** The same trade check. The position must equal
+  Binance's exactly.
+- **eToro.** Each open position in the account is matched with the books'
+  units for that position, one by one.
+
+Exit status 1 on any error. Notes (orders in flight, other people's trades
+on the account) don't fail it. An old database is refused until
+`--migrate` brings its schema up to date (schema only, as `run` would). Trade
+history is read from the oldest stored trade, up to 50,000 trades per
+instrument. Funding payments are replayed but not matched against Binance's
+income history. eToro closes aren't matched against its trade history.
+
 ## Running as a service
 
 To start a run at boot (or login) and restart it after a failure, install
@@ -845,6 +878,8 @@ Render's settings. It's never in the image (invariant 7).
 | `make console` | The local web console (script editor and backtests) on <http://127.0.0.1:9186/> |
 
 `run` also applies pending migrations to its own database on start.
+`trade-bot audit` checks a run's books against themselves and the venue
+([Auditing the books](#auditing-the-books)).
 
 ## Project layout
 

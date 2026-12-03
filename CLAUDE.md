@@ -731,7 +731,22 @@ by signed `GET /api/v3/account` + `canTrade`, bad key = error before first candl
    (migration 5) = journal's run-tagged id (`Fill.order_id` restarts `o-1`
    each run; reconcile-recorded fills carry client id there instead); NULL
    for paper and pre-migration rows (no exact link → not guessed).
-   `recent_trades` → `StoredTrade { id, fill, client_order_id }`. `OrderJournal` (`orders` table): row written
+   `recent_trades` → `StoredTrade { id, fill, client_order_id }`.
+   `AuditLog` (read-only): `all_trades` (insert order = fold order, with
+   venue + journal ids), `all_funding`, `all_orders`; `SqlStore::network`,
+   `pending_migrations` read without writing. Audit (`trade-bot audit`,
+   `cli::audit`): db `mode=ro` (old schema refused unless `--migrate`),
+   `exchange::audit::check_books` replays trades + funding from flat → must
+   equal each holding exactly; open journal rows, trades without journal
+   row, adopted `venue-…` = notes. Unless `--books-only`, account read
+   (GETs only): `binance::audit::spot` (holding ≤ free+locked) / `usdm`
+   (= positionRisk), both trade history from oldest stored id (`fromId`,
+   ≤ `MAX_PAGES` 50×1000): stored ↔ venue same (third-asset fee by
+   asset+amount), trades of journaled/adopted orders must be stored, others
+   counted; `etoro::audit::positions`: units per position id (Σ open −
+   Σ close of `open|close-<order>-<pos>`) = account's real 1x positions.
+   Any error → exit 1. Not matched: funding vs income, eToro closes vs
+   history. Checked on demo 2026-12-03 (4 spot dbs, eToro). `OrderJournal` (`orders` table): row written
    `pending` *before* submit, `open` + venue id on ack, `closed` after last
    fill recorded → crash leaves row to check. `SqlStore::open` applies pending
    migrations; `bind_network` stamps db with network (testnet/demo/live),
@@ -1254,7 +1269,7 @@ crates/
   storage/     SeaORM entities + repositories
   api/         read-only HTTP API (axum): /status /positions /open-orders /orders /trades;
                no write route ever (orders only from strategy via risk)
-  cli/         binary: run | backtest | sweep | fetch-data | config | migrate | console
+  cli/         binary: run | backtest | sweep | fetch-data | config | migrate | console | audit
                (`config list|init|check`, `configure.rs`: examples embedded
                (`EXAMPLES`, test = dir = registry); `check` = `preflight::route`
                (gate, overrides, funding_carry; shared with `run`) + loader +
