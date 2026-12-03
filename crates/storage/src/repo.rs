@@ -57,6 +57,47 @@ pub struct StoredTrade {
     pub client_order_id: Option<String>,
 }
 
+/// A stored trade with every id it was recorded under: what an audit needs
+/// to match it against the venue's own record.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LoggedTrade {
+    pub id: TradeId,
+    pub fill: Fill,
+    /// The venue's trade id (`Ledger::record_venue_fill`); `None` for a
+    /// paper fill.
+    pub venue_trade_id: Option<String>,
+    /// As [`StoredTrade::client_order_id`].
+    pub client_order_id: Option<String>,
+}
+
+/// A funding payment as stored by [`Ledger::record_funding`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FundingEntry {
+    pub instrument: InstrumentId,
+    /// The venue's id for the payment (Binance `tranId`).
+    pub venue_id: String,
+    /// Positive: received.
+    pub amount: Notional,
+    pub ts: Timestamp,
+}
+
+/// The whole record, read back for an audit: every trade, funding payment
+/// and journaled order, so the holdings can be rebuilt from scratch and
+/// compared with what is stored and with the venue. Read-only.
+#[async_trait]
+pub trait AuditLog: Send + Sync {
+    /// Every trade in insert order: the order [`Ledger`] folded them into
+    /// the holdings, so replaying them in this order must reproduce the
+    /// stored holdings exactly (average cost is order-dependent).
+    async fn all_trades(&self) -> Result<Vec<LoggedTrade>, StorageError>;
+
+    /// Every funding payment, in insert order.
+    async fn all_funding(&self) -> Result<Vec<FundingEntry>, StorageError>;
+
+    /// Every journaled order in any status, oldest first.
+    async fn all_orders(&self) -> Result<Vec<JournalOrder>, StorageError>;
+}
+
 /// Current position per instrument, one row each. A cache of the trade log
 /// so startup needn't replay every fill.
 #[async_trait]

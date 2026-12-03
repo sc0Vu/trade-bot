@@ -1,8 +1,9 @@
 use crate::decimal::DbDecimal;
 use crate::entity::{funding, holding, meta, order, strategy_state, trade};
 use crate::{
-    HoldingRepository, JournalOrder, Ledger, OrderJournal, OrderStatus, SavedState, StorageError,
-    StoredTrade, StrategyStateRepository, TradeId, TradeRepository,
+    AuditLog, FundingEntry, HoldingRepository, JournalOrder, Ledger, LoggedTrade, OrderJournal,
+    OrderStatus, SavedState, StorageError, StoredTrade, StrategyStateRepository, TradeId,
+    TradeRepository,
 };
 use async_trait::async_trait;
 use bot_core::{
@@ -86,6 +87,18 @@ impl SqlStore {
                 Ok(())
             }
         }
+    }
+}
+
+impl SqlStore {
+    /// The network this database is stamped with ([`bind_network`](Self::bind_network)),
+    /// `None` if never stamped. Reads only: for a check that must not write.
+    pub async fn network(&self) -> Result<Option<String>, StorageError> {
+        Ok(meta::Entity::find_by_id(NETWORK_KEY)
+            .one(&self.db)
+            .await
+            .map_err(StorageError::backend)?
+            .map(|row| row.value))
     }
 }
 
@@ -603,6 +616,62 @@ impl OrderJournal for SqlStore {
             .order_by_desc(order::Column::CreatedAt)
             .order_by_desc(order::Column::ClientOrderId)
             .limit(limit)
+            .all(&self.db)
+            .await
+            .map_err(StorageError::backend)?
+            .into_iter()
+            .map(from_order_row)
+            .collect()
+    }
+}
+
+#[async_trait]
+impl AuditLog for SqlStore {
+    async fn all_trades(&self) -> Result<Vec<LoggedTrade>, StorageError> {
+        trade::Entity::find()
+            .order_by_asc(trade::Column::Id)
+            .all(&self.db)
+            .await
+            .map_err(StorageError::backend)?
+            .into_iter()
+            .map(|m| {
+                let venue_trade_id = m.venue_trade_id.clone();
+                let client_order_id = m.client_order_id.clone();
+                from_trade_row(m).map(|(id, fill)| LoggedTrade {
+                    id,
+                    fill,
+                    venue_trade_id,
+                    client_order_id,
+                })
+            })
+            .collect()
+    }
+
+    async fn all_funding(&self) -> Result<Vec<FundingEntry>, StorageError> {
+        funding::Entity::find()
+            .order_by_asc(funding::Column::Id)
+            .all(&self.db)
+            .await
+            .map_err(StorageError::backend)?
+            .into_iter()
+            .map(|m| {
+                Ok(FundingEntry {
+                    instrument: m
+                        .instrument
+                        .parse()
+                        .map_err(|e| StorageError::corrupt("funding", e))?,
+                    venue_id: m.venue_id,
+                    amount: Notional::new(m.amount.0),
+                    ts: Timestamp::from_millis(m.ts),
+                })
+            })
+            .collect()
+    }
+
+    async fn all_orders(&self) -> Result<Vec<JournalOrder>, StorageError> {
+        order::Entity::find()
+            .order_by_asc(order::Column::CreatedAt)
+            .order_by_asc(order::Column::ClientOrderId)
             .all(&self.db)
             .await
             .map_err(StorageError::backend)?
@@ -1493,5 +1562,77 @@ mod tests {
             .unwrap();
         assert!(p.is_flat());
         assert_eq!(p.realized_pnl(), Notional::new(dec!(-0.5)));
+    }
+
+    /// The audit log reads back exactly what was written: trades in insert
+    /// order (not time order) with their venue and journal ids, funding,
+    /// and every journal row whatever its status; the network stamp too.
+    #[tokio::test]
+    async fn audit_log_reads_back_everything_in_insert_order() {
+        let s = store().await;
+        assert_eq!(s.network().await.unwrap(), None);
+        s.bind_network("demo").await.unwrap();
+        assert_eq!(s.network().await.unwrap().as_deref(), Some("demo"));
+        let inst = btcusdt();
+        let late = fill(
+            Side::Buy,
+            Qty::new(dec!(1)),
+            Price::new(dec!(10)),
+            quote_fee(dec!(0.1)),
+            9,
+        );
+        let early = fill(
+            Side::Sell,
+            Qty::new(dec!(0.5)),
+            Price::new(dec!(12)),
+            quote_fee(dec!(0.06)),
+            3,
+        );
+        s.record_venue_fill(&late, &inst, "71", "tb1-o-1")
+            .await
+            .unwrap();
+        s.record_fill(&early, &inst).await.unwrap();
+        let trades = s.all_trades().await.unwrap();
+        assert_eq!(trades.len(), 2);
+        assert_eq!(trades[0].fill, late);
+        assert_eq!(trades[0].venue_trade_id.as_deref(), Some("71"));
+        assert_eq!(trades[0].client_order_id.as_deref(), Some("tb1-o-1"));
+        assert_eq!(trades[1].fill, early);
+        assert_eq!(trades[1].venue_trade_id, None);
+        assert!(trades[0].id < trades[1].id);
+
+        let perp: InstrumentId = "binance-usdm:BTCUSDT".parse().unwrap();
+        s.record_funding(
+            &perp,
+            "88",
+            Notional::new(dec!(-0.25)),
+            Timestamp::from_millis(4),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            s.all_funding().await.unwrap(),
+            vec![FundingEntry {
+                instrument: perp,
+                venue_id: "88".into(),
+                amount: Notional::new(dec!(-0.25)),
+                ts: Timestamp::from_millis(4),
+            }]
+        );
+
+        s.insert_pending("tb1-o-2", &btc(), Side::Sell, Timestamp::from_millis(2))
+            .await
+            .unwrap();
+        s.insert_pending("tb1-o-1", &btc(), Side::Buy, Timestamp::from_millis(1))
+            .await
+            .unwrap();
+        s.mark_open("tb1-o-1", 5).await.unwrap();
+        s.mark_closed("tb1-o-1").await.unwrap();
+        let orders = s.all_orders().await.unwrap();
+        let ids: Vec<_> = orders.iter().map(|o| o.client_order_id.as_str()).collect();
+        assert_eq!(ids, ["tb1-o-1", "tb1-o-2"]);
+        assert_eq!(orders[0].status, OrderStatus::Closed);
+        assert_eq!(orders[0].venue_order_id, Some(5));
+        assert_eq!(orders[1].status, OrderStatus::Pending);
     }
 }
