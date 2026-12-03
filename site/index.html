@@ -563,7 +563,8 @@ params = { coins = ["QQQ", "MSFT", "META"], k = 1, lookback = 60, … }
 <span class="p">$ </span>trade-bot audit --config my.toml --env-file ~/.trade-bot.env  <span class="c"># the service's keys</span>
 <span class="p">$ </span>trade-bot audit --config my.toml --db sqlite://data/old.db --migrate
 <span class="c"># Binance: balances / futures positions, every stored trade vs Binance's history</span>
-<span class="c"># eToro: account positions matched one by one; exit 1 on any error</span></pre></div>
+<span class="c"># Binance futures: funding vs income history too</span>
+<span class="c"># eToro: open positions one by one, closes vs trade history; exit 1 on any error</span></pre></div>
     </div>
     <div style="margin-top:18px; display:flex; flex-wrap:wrap; gap:10px">
       <a class="btn" href="https://render.com/deploy?repo=https://github.com/sc0Vu/trade-bot">Deploy to Render</a>
