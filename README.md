@@ -829,6 +829,7 @@ docker logs -f tb
 | Graceful stop | `docker stop -t 120 tb` | Close-out log, open orders cancelled on testnet |
 | Books survive | `docker start tb` | `resuming saved strategy state`, the same positions |
 | Crash | `docker kill tb`, then `docker start tb` | Startup reconcile picks up orders and fills from the downtime |
+| Books add up | `docker exec tb trade-bot audit` (read-only, safe while it runs; the container's keys and config) | `audit: no errors`; exit 1 otherwise |
 
 A fresh volume with orders still open on the account makes the bot refuse
 to start (an unknown `tb…` order). That's the guard working: reuse the
@@ -842,6 +843,8 @@ top (or *New > Blueprint* with this repo) reads `render.yaml`. Then, in the dash
 - Repeat the checks: **Logs** for startup, then **Manual Deploy** for the
   graceful stop and restart. After a redeploy you should see
   `resuming saved strategy state`: proof the disk kept the books.
+- Check the books from the service's **Shell** tab: `trade-bot audit`
+  (read-only; uses the service's keys and `BOT_CONFIG`).
 
 What the blueprint settles, and why:
 - **Background worker, not a web service.** The bot needs no inbound port,
