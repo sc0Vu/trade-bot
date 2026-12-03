@@ -341,8 +341,9 @@ footer .wrap { display: flex; justify-content: space-between; gap: 16px; flex-wr
           closes everything once equity falls a set share from its peak. A tripped switch refuses restarts until
           cleared.</p></div>
       <div class="card"><h3><span class="ico">?</span>Data checked, not trusted</h3>
-        <p>Backtests warn about bars that jump over 30% (unadjusted splits, bad prints). On eToro the run compares
-          its books with the account every bar and stops if a split or a manual trade changed them.</p></div>
+        <p>Backtests warn about bars that jump over 30% (unadjusted splits, bad prints). Live runs compare their
+          books with the account (eToro and Binance futures every bar, Binance spot once a minute while idle) and stop
+          if a split or a manual trade changed them.</p></div>
       <div class="card"><h3><span class="ico">⌂</span>A console that can't trade</h3>
         <p><code>trade-bot console</code> edits script strategies, checks them for lookahead and for surviving a
           restart, and backtests them against buy-and-hold in your browser. Loopback only, no keys, no orders.</p></div>
