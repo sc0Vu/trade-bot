@@ -10,21 +10,38 @@
 //! someone else (manual, another bot on the account) and are only counted.
 //! A third-asset fee (BNB) is compared by asset and amount: its quote value
 //! is the books' own estimate.
+//!
+//! Journaled orders older than the oldest stored trade (or all, when none
+//! is stored) with no stored trade are looked up one by one (`orderId`, at
+//! most [`MAX_ORDER_LOOKUPS`]): a fill there would be outside the scan
+//! above. USDⓈ-M funding: from the first stored trade on, every stored
+//! payment must be in `/fapi/v1/income` (`FUNDING_FEE`) with the same
+//! amount, and every payment there must be stored (the bot holds its
+//! symbols alone, so all funding on them is its own). Binance serves about
+//! three months of income: older stored payments are a note.
 
 use super::broker::trade_id;
 use super::signed::{Method, SignedClient};
 use crate::ExchangeError;
 use crate::audit::Finding;
-use bot_core::{Fee, Fill, Instrument, InstrumentId, OrderId, Position, Side};
+use bot_core::{Fee, Fill, Instrument, InstrumentId, OrderId, Position, Side, Timestamp};
 use rust_decimal::Decimal;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::str::FromStr;
-use storage::{JournalOrder, LoggedTrade};
+use storage::{FundingEntry, JournalOrder, LoggedTrade};
 
 /// Most pages of trade history read per instrument (1000 trades each),
 /// bounding the request weight of one audit.
 pub const MAX_PAGES: usize = 50;
+
+/// Most journaled orders looked up one by one per instrument (weight 5
+/// each).
+pub const MAX_ORDER_LOOKUPS: usize = 200;
+
+/// How far back Binance serves income history (about three months; a
+/// stored payment older than this can't be checked).
+const INCOME_KEPT_MS: i64 = 90 * 86_400_000;
 
 /// Spot: each instrument the books hold against the account's base asset
 /// (free + locked; the books may hold less: coins the bot didn't buy),
@@ -104,18 +121,22 @@ pub async fn spot(
             )
             .await?,
         );
+        out.extend(older_orders(client, inst, trades, orders, "/api/v3/myTrades").await?);
     }
     Ok(out)
 }
 
 /// USDⓈ-M: each instrument's signed position on Binance against the books
-/// (equal: the bot needs its symbols to itself), then trade history.
+/// (equal: the bot needs its symbols to itself), then trade history and
+/// funding (`now` dates the income history's horizon).
 pub async fn usdm(
     client: &SignedClient,
     instruments: &[Instrument],
     trades: &[LoggedTrade],
     holdings: &[Position],
     orders: &[JournalOrder],
+    funding: &[FundingEntry],
+    now: Timestamp,
 ) -> Result<Vec<Finding>, ExchangeError> {
     let mut out = Vec::new();
     for inst in instruments {
@@ -146,7 +167,207 @@ pub async fn usdm(
             )
             .await?,
         );
+        out.extend(older_orders(client, inst, trades, orders, "/fapi/v1/userTrades").await?);
+        out.extend(income(client, inst, trades, funding, now).await?);
     }
+    Ok(out)
+}
+
+/// Journaled orders the trade scan can't reach (module docs), looked up by
+/// `orderId` at `path`: any trade found is missing from the books.
+async fn older_orders(
+    client: &SignedClient,
+    inst: &Instrument,
+    trades: &[LoggedTrade],
+    orders: &[JournalOrder],
+    path: &str,
+) -> Result<Vec<Finding>, ExchangeError> {
+    let id = Some(&inst.id);
+    let mine: Vec<&LoggedTrade> = trades
+        .iter()
+        .filter(|t| t.fill.instrument == inst.id && t.venue_trade_id.is_some())
+        .collect();
+    let first = mine.iter().map(|t| t.fill.ts).min();
+    let with_trades: HashSet<&str> = mine
+        .iter()
+        .filter_map(|t| t.client_order_id.as_deref())
+        .collect();
+    let candidates: Vec<(&JournalOrder, i64)> = orders
+        .iter()
+        .filter(|o| o.instrument == inst.id)
+        .filter(|o| !with_trades.contains(o.client_order_id.as_str()))
+        .filter(|o| first.is_none_or(|f| o.created_at <= f))
+        .filter_map(|o| o.venue_order_id.map(|v| (o, v)))
+        .collect();
+    let mut out = Vec::new();
+    if candidates.is_empty() {
+        return Ok(out);
+    }
+    let mut missing = Vec::new();
+    for (o, venue_id) in candidates.iter().take(MAX_ORDER_LOOKUPS) {
+        let rows = client
+            .signed(
+                Method::Get,
+                path,
+                &[
+                    ("symbol", inst.id.symbol().to_string()),
+                    ("orderId", venue_id.to_string()),
+                ],
+            )
+            .await?;
+        let n = rows
+            .as_array()
+            .ok_or_else(|| ExchangeError::Decode(format!("{path} reply")))?
+            .len();
+        if n > 0 {
+            missing.push(format!("{} ({n})", o.client_order_id));
+        }
+    }
+    let looked = candidates.len().min(MAX_ORDER_LOOKUPS);
+    if missing.is_empty() {
+        out.push(Finding::ok(
+            id,
+            format!("{looked} older journaled order(s) without stored trades have none on Binance"),
+        ));
+    } else {
+        out.push(Finding::error(
+            id,
+            format!(
+                "journaled order(s) with trades on Binance the books lack: {}",
+                missing.join(", ")
+            ),
+        ));
+    }
+    if candidates.len() > MAX_ORDER_LOOKUPS {
+        out.push(Finding::note(
+            id,
+            format!(
+                "{} more older journaled order(s) not looked up",
+                candidates.len() - MAX_ORDER_LOOKUPS
+            ),
+        ));
+    }
+    Ok(out)
+}
+
+/// Stored funding of `inst` against Binance's income history (module
+/// docs).
+async fn income(
+    client: &SignedClient,
+    inst: &Instrument,
+    trades: &[LoggedTrade],
+    funding: &[FundingEntry],
+    now: Timestamp,
+) -> Result<Vec<Finding>, ExchangeError> {
+    let id = Some(&inst.id);
+    let stored: Vec<&FundingEntry> = funding.iter().filter(|f| f.instrument == inst.id).collect();
+    let first_trade = trades
+        .iter()
+        .filter(|t| t.fill.instrument == inst.id)
+        .map(|t| t.fill.ts)
+        .min();
+    let first = stored.iter().map(|f| f.ts).chain(first_trade).min();
+    let Some(first) = first else {
+        return Ok(Vec::new()); // never traded, never funded: nothing ours
+    };
+    let horizon = now.as_millis() - INCOME_KEPT_MS;
+    let mut venue: HashMap<String, (Decimal, i64)> = HashMap::new();
+    let mut start = first.as_millis().max(horizon);
+    let mut out = Vec::new();
+    for page in 1..=MAX_PAGES {
+        let rows = client
+            .signed(
+                Method::Get,
+                "/fapi/v1/income",
+                &[
+                    ("symbol", inst.id.symbol().to_string()),
+                    ("incomeType", "FUNDING_FEE".to_owned()),
+                    ("startTime", start.to_string()),
+                    ("limit", "1000".to_owned()),
+                ],
+            )
+            .await?;
+        let rows = rows
+            .as_array()
+            .ok_or_else(|| ExchangeError::Decode("income".into()))?;
+        for r in rows {
+            let tran = r["tranId"]
+                .as_i64()
+                .ok_or_else(|| ExchangeError::Decode("income tranId".into()))?;
+            let time = r["time"]
+                .as_i64()
+                .ok_or_else(|| ExchangeError::Decode("income time".into()))?;
+            venue.insert(
+                tran.to_string(),
+                (dec(&r["income"], "income amount")?, time),
+            );
+            start = start.max(time + 1);
+        }
+        if rows.len() < 1000 {
+            break;
+        }
+        if page == MAX_PAGES {
+            out.push(Finding::note(
+                id,
+                format!("stopped reading funding after {} payments", venue.len()),
+            ));
+        }
+    }
+    let mut matched = 0;
+    let mut too_old = 0;
+    for f in &stored {
+        match venue.get(&f.venue_id) {
+            Some((amount, _)) if *amount == f.amount.get() => matched += 1,
+            Some((amount, _)) => out.push(Finding::error(
+                id,
+                format!(
+                    "funding {}: books {}, Binance {}",
+                    f.venue_id,
+                    f.amount.get().normalize(),
+                    amount.normalize()
+                ),
+            )),
+            None if f.ts.as_millis() < horizon => too_old += 1,
+            None if f.ts.as_millis() < start => out.push(Finding::error(
+                id,
+                format!(
+                    "funding {} ({}) stored but not in Binance's income history",
+                    f.venue_id,
+                    f.amount.get().normalize()
+                ),
+            )),
+            None => {} // past what was read (stopped at MAX_PAGES)
+        }
+    }
+    let stored_ids: HashSet<&str> = stored.iter().map(|f| f.venue_id.as_str()).collect();
+    let mut unrecorded: Vec<(i64, Decimal)> = venue
+        .iter()
+        .filter(|(tran, _)| !stored_ids.contains(tran.as_str()))
+        .map(|(_, (amount, time))| (*time, *amount))
+        .collect();
+    unrecorded.sort_unstable();
+    if !unrecorded.is_empty() {
+        let total: Decimal = unrecorded.iter().map(|(_, a)| *a).sum();
+        out.push(Finding::error(
+            id,
+            format!(
+                "{} funding payment(s) on Binance missing from the books (total {}): the bot \
+                 was down longer than its 7-day look-back, or another position on this symbol",
+                unrecorded.len(),
+                total.normalize()
+            ),
+        ));
+    }
+    if too_old > 0 {
+        out.push(Finding::note(
+            id,
+            format!("{too_old} stored funding payment(s) older than Binance's income history"),
+        ));
+    }
+    out.push(Finding::ok(
+        id,
+        format!("{matched} stored funding payment(s) match Binance's income history"),
+    ));
     Ok(out)
 }
 
@@ -579,17 +800,20 @@ mod tests {
             200,
             r#"[{"id":5,"orderId":3,"side":"SELL","price":"100","qty":"2","commission":"0.08","commissionAsset":"USDT","time":1,"maker":false,"buyer":false}]"#,
         );
+        t.reply(200, "[]"); // income: no funding yet
         let found = usdm(
             &client(&t),
             std::slice::from_ref(&perp),
             &s.all_trades().await.unwrap(),
             &s.list_holdings().await.unwrap(),
             &s.all_orders().await.unwrap(),
+            &[],
+            Timestamp::from_millis(1000),
         )
         .await
         .unwrap();
         let lines: Vec<String> = found.iter().map(|f| f.to_string()).collect();
-        assert_eq!(found.len(), 2, "{lines:#?}");
+        assert_eq!(found.len(), 3, "{lines:#?}");
         assert!(found.iter().all(|f| f.level == Level::Ok), "{lines:#?}");
         assert!(
             lines[0].contains("Binance position -2, as the books"),
@@ -603,15 +827,158 @@ mod tests {
             r#"[{"symbol":"BTCUSDT","positionAmt":"-1","positionSide":"BOTH"}]"#,
         );
         t.reply(200, "[]");
+        t.reply(200, "[]");
         let found = usdm(
             &client(&t),
             &[perp],
             &s.all_trades().await.unwrap(),
             &s.list_holdings().await.unwrap(),
             &s.all_orders().await.unwrap(),
+            &[],
+            Timestamp::from_millis(1000),
         )
         .await
         .unwrap();
         assert_eq!(found[0].level, Level::Error, "{found:?}");
+    }
+
+    /// Journal: o-1 (Binance 11, created 0) and o-3 (13, created 5) have no
+    /// stored trade; o-2 (12) has trade 7 at ts 1. The scan from trade 7
+    /// can't see o-1's trades (older), so o-1 is looked up by orderId and
+    /// has one → error; o-3 is newer than trade 7, the scan covers it, no
+    /// lookup.
+    #[tokio::test]
+    async fn orders_older_than_the_scan_are_looked_up() {
+        let db = TempDb::new().await;
+        let s = &db.store;
+        let btc = spot_inst("BTCUSDT", "BTC");
+        for (cid, venue_id, at) in [("tb1-o-1", 11, 0), ("tb1-o-2", 12, 0), ("tb1-o-3", 13, 5)] {
+            s.insert_pending(cid, &btc.id, Side::Buy, Timestamp::from_millis(at))
+                .await
+                .unwrap();
+            s.mark_open(cid, venue_id).await.unwrap();
+            s.mark_closed(cid).await.unwrap();
+        }
+        s.record_venue_fill(
+            &fill(&btc, Side::Buy, dec!(1), dec!(100), dec!(0.1)),
+            &btc,
+            "7",
+            "tb1-o-2",
+        )
+        .await
+        .unwrap();
+        let t = FakeTransport::default();
+        t.reply(
+            200,
+            r#"{"balances":[{"asset":"BTC","free":"1","locked":"0"}]}"#,
+        );
+        t.reply(
+            200,
+            &format!("[{}]", mytrade(7, 12, true, "1", "100", "0.1")),
+        );
+        t.reply(
+            200,
+            &format!("[{}]", mytrade(3, 11, true, "0.5", "90", "0")),
+        );
+        let found = spot(
+            &client(&t),
+            std::slice::from_ref(&btc),
+            &s.all_trades().await.unwrap(),
+            &s.list_holdings().await.unwrap(),
+            &s.all_orders().await.unwrap(),
+        )
+        .await
+        .unwrap();
+        let lines: Vec<String> = found.iter().map(|f| f.to_string()).collect();
+        assert!(
+            found.iter().any(|f| f.level == Level::Error
+                && f.text
+                    .contains("trades on Binance the books lack: tb1-o-1 (1)")),
+            "{lines:#?}"
+        );
+        let sent = t.sent();
+        assert_eq!(sent.len(), 3, "o-3 not looked up");
+        assert_eq!(param(&sent[2].query, "orderId"), Some("11"));
+    }
+
+    /// Income history from the horizon (now − 90 days = 864,000,000 ms;
+    /// the first trade is older): stored 501 (+6.1) matches, stored 502
+    /// (−1) differs from Binance's −2, Binance's 503 (+0.5) isn't stored,
+    /// stored 400 is older than the horizon (note).
+    #[tokio::test]
+    async fn funding_against_income() {
+        let perp = Instrument::new(bot_core::InstrumentSpec {
+            id: "binance-usdm:BTCUSDT".parse().unwrap(),
+            class: bot_core::AssetClass::Perpetual,
+            ..(*spot_inst("BTCUSDT", "BTC")).clone()
+        })
+        .unwrap();
+        let db = TempDb::new().await;
+        db.store
+            .record_venue_fill(
+                &fill(&perp, Side::Sell, dec!(1), dec!(100), dec!(0)),
+                &perp,
+                "5",
+                "venue-3",
+            )
+            .await
+            .unwrap();
+        let trades = db.store.all_trades().await.unwrap();
+        let paid = |tran: &str, amount, ts| FundingEntry {
+            instrument: perp.id.clone(),
+            venue_id: tran.into(),
+            amount: bot_core::Notional::new(amount),
+            ts: Timestamp::from_millis(ts),
+        };
+        let funding = [
+            paid("400", dec!(0.3), 1000),
+            paid("501", dec!(6.1), 900_000_000),
+            paid("502", dec!(-1), 900_000_100),
+        ];
+        let t = FakeTransport::default();
+        t.reply(
+            200,
+            r#"[{"symbol":"BTCUSDT","incomeType":"FUNDING_FEE","income":"6.10000000","asset":"USDT","time":900000000,"tranId":501},
+                {"symbol":"BTCUSDT","incomeType":"FUNDING_FEE","income":"-2","asset":"USDT","time":900000100,"tranId":502},
+                {"symbol":"BTCUSDT","incomeType":"FUNDING_FEE","income":"0.5","asset":"USDT","time":900000200,"tranId":503}]"#,
+        );
+        let found = income(
+            &client(&t),
+            &perp,
+            &trades,
+            &funding,
+            Timestamp::from_millis(100 * 86_400_000),
+        )
+        .await
+        .unwrap();
+        let lines: Vec<String> = found.iter().map(|f| f.to_string()).collect();
+        let has = |level: Level, text: &str| {
+            found
+                .iter()
+                .any(|f| f.level == level && f.text.contains(text))
+        };
+        assert!(
+            has(Level::Error, "funding 502: books -1, Binance -2"),
+            "{lines:#?}"
+        );
+        assert!(
+            has(
+                Level::Error,
+                "1 funding payment(s) on Binance missing from the books (total 0.5)"
+            ),
+            "{lines:#?}"
+        );
+        assert!(
+            has(Level::Note, "1 stored funding payment(s) older than"),
+            "{lines:#?}"
+        );
+        assert!(
+            has(Level::Ok, "1 stored funding payment(s) match"),
+            "{lines:#?}"
+        );
+        assert_eq!(found.len(), 4, "{lines:#?}");
+        let q = &t.sent()[0].query;
+        assert_eq!(param(q, "startTime"), Some("864000000"));
+        assert_eq!(param(q, "incomeType"), Some("FUNDING_FEE"));
     }
 }

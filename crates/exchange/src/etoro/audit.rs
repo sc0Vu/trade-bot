@@ -8,7 +8,14 @@
 //! positions (`.../pnl`, real 1x only, as the broker reads them). A
 //! position in the books but not in the account was closed outside the
 //! bot; one in the account but not in the books was opened outside it (or
-//! a split changed its units). One read of the portfolio; nothing written.
+//! a split changed its units).
+//!
+//! Closes: each position the books closed whole must be in eToro's trade
+//! history (`.../trade[/demo]/history?minDate=`, from the day before the
+//! oldest stored close) with the units the books closed (a partial close's
+//! rows matched by `parentPositionId` too); a close price that differs is a
+//! note (the books keep the stream's average price when they saw it). One
+//! read of the portfolio, one of the history; nothing written.
 
 use super::broker::{EtoroApi, parse_positions};
 use super::client::Pool;
@@ -37,10 +44,34 @@ pub async fn positions(
         )
         .await?;
     let account = parse_positions(&body)?;
+    let ours: Vec<&LoggedTrade> = trades
+        .iter()
+        .filter(|t| instruments.iter().any(|(i, _)| i.id == t.fill.instrument))
+        .collect();
+    let history = match ours
+        .iter()
+        .filter(|t| t.fill.side == Side::Sell && t.venue_trade_id.is_some())
+        .map(|t| t.fill.ts.as_millis())
+        .min()
+    {
+        Some(oldest) => {
+            let day = super::market::iso((oldest - 86_400_000).max(0));
+            let path = api.account().path(
+                &format!("/api/v1/trading/info/trade/history?minDate={}", &day[..10]),
+                &format!(
+                    "/api/v1/trading/info/trade/demo/history?minDate={}",
+                    &day[..10]
+                ),
+            );
+            parse_history(&api.get(Pool::Info, &path).await?)?
+        }
+        None => Vec::new(),
+    };
     let mut out = Vec::new();
     for (inst, etoro_id) in instruments {
         let id = Some(&inst.id);
         let mut books: BTreeMap<i64, Decimal> = BTreeMap::new();
+        let mut closes: BTreeMap<i64, Vec<&LoggedTrade>> = BTreeMap::new();
         for t in trades.iter().filter(|t| t.fill.instrument == inst.id) {
             let Some(v) = &t.venue_trade_id else {
                 continue; // a paper fill
@@ -55,7 +86,10 @@ pub async fn positions(
             let units = books.entry(position).or_default();
             match t.fill.side {
                 Side::Buy => *units += t.fill.qty.get(),
-                Side::Sell => *units -= t.fill.qty.get(),
+                Side::Sell => {
+                    *units -= t.fill.qty.get();
+                    closes.entry(position).or_default().push(t);
+                }
             }
         }
         let venue: BTreeMap<i64, Decimal> = account
@@ -134,8 +168,94 @@ pub async fn positions(
                 total.normalize()
             ),
         ));
+
+        let mut closed_ok = 0;
+        for (pid, fills) in &closes {
+            if !books.get(pid).is_some_and(Decimal::is_zero) {
+                continue; // partly closed, still open: the portfolio check covers it
+            }
+            let rows: Vec<&HistoryRow> = history
+                .iter()
+                .filter(|r| r.position_id == *pid || r.parent_position_id == *pid)
+                .collect();
+            let books_units: Decimal = fills.iter().map(|t| t.fill.qty.get()).sum();
+            let their_units: Decimal = rows.iter().map(|r| r.units).sum();
+            if rows.is_empty() {
+                out.push(Finding::error(
+                    id,
+                    format!(
+                        "position {pid}: closed in the books ({}), not in eToro's trade history",
+                        books_units.normalize()
+                    ),
+                ));
+            } else if their_units != books_units {
+                out.push(Finding::error(
+                    id,
+                    format!(
+                        "position {pid}: the books closed {}, eToro's history {}",
+                        books_units.normalize(),
+                        their_units.normalize()
+                    ),
+                ));
+            } else {
+                closed_ok += 1;
+                if let ([t], [r]) = (fills.as_slice(), rows.as_slice())
+                    && t.fill.price.get() != r.close_rate
+                {
+                    out.push(Finding::note(
+                        id,
+                        format!(
+                            "position {pid}: close price in the books {}, eToro's history {}",
+                            t.fill.price.get().normalize(),
+                            r.close_rate.normalize()
+                        ),
+                    ));
+                }
+            }
+        }
+        if closed_ok > 0 {
+            out.push(Finding::ok(
+                id,
+                format!("{closed_ok} closed position(s) match eToro's trade history"),
+            ));
+        }
     }
     Ok(out)
+}
+
+/// One closed position in eToro's trade history.
+struct HistoryRow {
+    position_id: i64,
+    parent_position_id: i64,
+    units: Decimal,
+    close_rate: Decimal,
+}
+
+/// The trade history's rows (numbers read exactly, never through `f64`).
+fn parse_history(body: &str) -> Result<Vec<HistoryRow>, ExchangeError> {
+    #[derive(serde::Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Row<'a> {
+        position_id: i64,
+        #[serde(default)]
+        parent_position_id: i64,
+        #[serde(borrow)]
+        units: &'a serde_json::value::RawValue,
+        #[serde(borrow)]
+        close_rate: &'a serde_json::value::RawValue,
+    }
+    let rows: Vec<Row> = serde_json::from_str(body)
+        .map_err(|e| ExchangeError::Decode(format!("trade history: {e}")))?;
+    rows.into_iter()
+        .map(|r| {
+            Ok(HistoryRow {
+                position_id: r.position_id,
+                parent_position_id: r.parent_position_id,
+                units: crate::max::public::raw_decimal(r.units, "units")?,
+                close_rate: crate::max::public::raw_decimal(r.close_rate, "closeRate")?,
+            })
+        })
+        .collect()
 }
 
 /// The position a stored eToro fill belongs to: the last `-` field of
@@ -161,7 +281,8 @@ mod tests {
     use rust_decimal_macros::dec;
     use storage::{AuditLog, HoldingRepository, Ledger};
 
-    struct Pnl(String);
+    /// The portfolio, and the trade history (`None`: must not be asked).
+    struct Pnl(String, Option<String>);
 
     #[async_trait::async_trait]
     impl EtoroApi for Pnl {
@@ -169,6 +290,9 @@ mod tests {
             Account::Demo
         }
         async fn get(&self, _: Pool, path: &str) -> Result<String, ExchangeError> {
+            if path.starts_with("/api/v1/trading/info/trade/demo/history?minDate=") {
+                return Ok(self.1.clone().expect("history not expected"));
+            }
             assert_eq!(path, "/api/v1/trading/info/demo/pnl");
             Ok(self.0.clone())
         }
@@ -259,7 +383,10 @@ mod tests {
             r#"{"positionID":5,"openDateTime":"2026-11-17T18:18:57.373Z","instrumentID":100000,"leverage":2,"units":1,"settlementTypeID":0}"#
         );
         let found = positions(
-            &Pnl(pnl),
+            &Pnl(
+                pnl,
+                Some(r#"[{"positionId":1,"parentPositionId":0,"units":0.0003,"closeRate":60000.5,"closeTimestamp":"2026-11-18T12:28:33.1Z"}]"#.into()),
+            ),
             &[(inst, 100000)],
             &s.all_trades().await.unwrap(),
             &s.list_holdings().await.unwrap(),
@@ -293,7 +420,21 @@ mod tests {
             ),
             "{lines:#?}"
         );
-        assert_eq!(found.len(), 3, "{lines:#?}");
+        assert!(
+            has(
+                Level::Ok,
+                "1 closed position(s) match eToro's trade history"
+            ),
+            "{lines:#?}"
+        );
+        assert!(
+            has(
+                Level::Note,
+                "position 1: close price in the books 60000, eToro's history 60000.5"
+            ),
+            "{lines:#?}"
+        );
+        assert_eq!(found.len(), 5, "{lines:#?}");
     }
 
     /// Books still hold position 7; the account closed it. And the stored
@@ -318,7 +459,10 @@ mod tests {
         .await
         .unwrap();
         let found = positions(
-            &Pnl(r#"{"clientPortfolio":{"positions":[],"credit":1}}"#.into()),
+            &Pnl(
+                r#"{"clientPortfolio":{"positions":[],"credit":1}}"#.into(),
+                None,
+            ),
             &[(inst, 100000)],
             &s.all_trades().await.unwrap(),
             &s.list_holdings().await.unwrap(),
@@ -345,6 +489,58 @@ mod tests {
             ),
             "{lines:#?}"
         );
+    }
+
+    /// Position 8: opened 0.0004, closed in two fills (0.0001 + 0.0003);
+    /// eToro lists the partial close as child 99 (`parentPositionId` 8,
+    /// 0.0001) and the rest under 8 (0.0003): match. Position 9 (0.0002)
+    /// closed in the books but missing from the history: error. Real
+    /// demo row shape (2026-12-03), trimmed.
+    #[tokio::test]
+    async fn closes_against_trade_history() {
+        let db = TempDb::new().await;
+        let s = &db.store;
+        let inst = btc();
+        for (side, qty, venue) in [
+            (Side::Buy, dec!(0.0004), "open-10-8"),
+            (Side::Sell, dec!(0.0001), "close-20-8"),
+            (Side::Sell, dec!(0.0003), "close-21-8"),
+            (Side::Buy, dec!(0.0002), "open-11-9"),
+            (Side::Sell, dec!(0.0002), "close-22-9"),
+        ] {
+            s.record_venue_fill(&fill(side, qty), &inst, venue, "tb1-o-1")
+                .await
+                .unwrap();
+        }
+        let history = r#"[
+            {"netProfit":-0.2,"closeRate":60000,"closeTimestamp":"2026-11-24T10:14:53.847Z","positionId":99,"instrumentId":100000,"isBuy":true,"leverage":1,"orderId":1,"parentPositionId":8,"fees":0.0,"units":0.0001},
+            {"netProfit":-0.2,"closeRate":60000,"closeTimestamp":"2026-11-24T10:15:53.847Z","positionId":8,"instrumentId":100000,"isBuy":true,"leverage":1,"orderId":1,"parentPositionId":0,"fees":0.0,"units":0.0003}]"#;
+        let found = positions(
+            &Pnl(
+                r#"{"clientPortfolio":{"positions":[],"credit":1}}"#.into(),
+                Some(history.into()),
+            ),
+            &[(inst, 100000)],
+            &s.all_trades().await.unwrap(),
+            &s.list_holdings().await.unwrap(),
+        )
+        .await
+        .unwrap();
+        let lines: Vec<String> = found.iter().map(|f| f.to_string()).collect();
+        let has = |level: Level, text: &str| {
+            found
+                .iter()
+                .any(|f| f.level == level && f.text.contains(text))
+        };
+        assert!(
+            has(
+                Level::Error,
+                "position 9: closed in the books (0.0002), not in eToro's trade history"
+            ),
+            "{lines:#?}"
+        );
+        assert!(has(Level::Ok, "1 closed position(s) match"), "{lines:#?}");
+        assert_eq!(found.len(), 3, "{lines:#?}");
     }
 
     #[test]

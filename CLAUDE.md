@@ -744,10 +744,16 @@ by signed `GET /api/v3/account` + `canTrade`, bad key = error before first candl
    (= positionRisk), both trade history from oldest stored id (`fromId`,
    ≤ `MAX_PAGES` 50×1000): stored ↔ venue same (third-asset fee by
    asset+amount), trades of journaled/adopted orders must be stored, others
-   counted; `etoro::audit::positions`: units per position id (Σ open −
-   Σ close of `open|close-<order>-<pos>`) = account's real 1x positions.
-   Any error → exit 1. Not matched: funding vs income, eToro closes vs
-   history. Checked on demo 2026-12-03 (4 spot dbs, eToro). `OrderJournal` (`orders` table): row written
+   counted; journaled orders without stored trades created ≤ oldest stored
+   trade (all if none) looked up by `orderId` (≤ `MAX_ORDER_LOOKUPS` 200);
+   usdm funding vs `/fapi/v1/income` FUNDING_FEE from first trade/funding
+   (horizon now − 90 d → older stored = note): amounts equal, venue
+   payments all stored (bot owns symbol); `etoro::audit::positions`: units
+   per position id (Σ open − Σ close of `open|close-<order>-<pos>`) =
+   account's real 1x positions; positions closed whole in the books → in
+   `trade[/demo]/history?minDate=` (day before oldest close) with same
+   units (rows by `positionId` or `parentPositionId`), price differs = note.
+   Any error → exit 1. Checked on demo 2026-12-03 (4 spot dbs, eToro). `OrderJournal` (`orders` table): row written
    `pending` *before* submit, `open` + venue id on ack, `closed` after last
    fill recorded → crash leaves row to check. `SqlStore::open` applies pending
    migrations; `bind_network` stamps db with network (testnet/demo/live),

@@ -212,8 +212,16 @@ pub async fn run(a: AuditArgs) -> anyhow::Result<()> {
                 );
                 client.sync_time_at("/fapi/v1/time").await?;
                 findings.extend(
-                    exchange::binance::audit::usdm(&client, &resolved, &trades, &holdings, &orders)
-                        .await?,
+                    exchange::binance::audit::usdm(
+                        &client,
+                        &resolved,
+                        &trades,
+                        &holdings,
+                        &orders,
+                        &funding,
+                        crate::now(),
+                    )
+                    .await?,
                 );
             }
         }

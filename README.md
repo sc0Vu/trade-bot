@@ -747,18 +747,22 @@ trade-bot audit --config my.toml --env-file ~/.trade-bot.env  # keys from the se
   (free + locked). The books may hold less, since the account can hold coins the
   bot didn't buy, but never more. Every stored trade must be in Binance's
   trade history with the same side, quantity, price, fee and time. Every
-  Binance trade of the bot's own orders must be in the books.
+  Binance trade of the bot's own orders must be in the books. Orders older
+  than the oldest stored trade are looked up one by one (up to 200).
 - **Binance USDⓈ-M.** The same trade check. The position must equal
-  Binance's exactly.
+  Binance's exactly. Every stored funding payment must be in Binance's
+  income history with the same amount, and every payment there must be in
+  the books.
 - **eToro.** Each open position in the account is matched with the books'
-  units for that position, one by one.
+  units for that position, one by one. Each position the books closed must
+  be in eToro's trade history with the same units.
 
 Exit status 1 on any error. Notes (orders in flight, other people's trades
 on the account) don't fail it. An old database is refused until
 `--migrate` brings its schema up to date (schema only, as `run` would). Trade
 history is read from the oldest stored trade, up to 50,000 trades per
-instrument. Funding payments are replayed but not matched against Binance's
-income history. eToro closes aren't matched against its trade history.
+instrument. Binance keeps about three months of income history: older
+funding payments are a note.
 
 ## Running as a service
 

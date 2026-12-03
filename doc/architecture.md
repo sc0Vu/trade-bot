@@ -631,10 +631,18 @@ stamped. Only GETs are sent. Keys come from the environment or, with
   (`fromId`, ≤ 50 pages of 1000). Every stored trade must be there and be the
   same; a third-asset fee is compared by asset and amount, not the books'
   valuation. Every trade of a journaled or adopted order must be stored.
-  Others are only counted.
+  Others are only counted. Journaled orders older than the oldest stored
+  trade (the scan can't reach their trades) without stored trades are
+  looked up by `orderId`, at most 200. USDⓈ-M funding is compared with
+  `/fapi/v1/income` (`FUNDING_FEE`) from the first trade: same amounts,
+  nothing on Binance missing from the books (the bot holds its symbols
+  alone). Binance keeps about 90 days; older stored payments are a note.
 - `etoro::audit::positions`. Books units per position (Σ `open-…-<pos>` −
   Σ `close-…-<pos>`) are compared one by one with the account's real 1x
-  positions. Positions opened or closed outside the bot are errors.
+  positions. Positions opened or closed outside the bot are errors. Each
+  position the books closed whole must be in eToro's trade history with
+  the same units (a partial close's rows by `parentPositionId`); a
+  differing close price is a note.
 
 Findings are `ok` / `note` / `ERROR`; any error → exit 1. Instruments are
 fetched from the venue (asset-class math lives in `Instrument`), so even
