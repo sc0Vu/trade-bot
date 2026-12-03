@@ -768,7 +768,16 @@ on the account) don't fail it. An old database is refused until
 `--migrate` brings its schema up to date (schema only, as `run` would). Trade
 history is read from the oldest stored trade, up to 50,000 trades per
 instrument. Binance keeps about three months of income history: older
-funding payments are a note.
+funding payments are a note. Cash (USDT, USD) isn't audited: the books
+count coins and positions, not the account's cash, which deposits,
+withdrawals, Earn and other bots move too.
+
+To run it on a schedule, add a cron line (here hourly, logging only
+failures to syslog):
+
+```sh
+0 * * * * cd ~/bot && trade-bot audit --config config/config.toml --env-file ~/.trade-bot.env > data/audit.log 2>&1 || logger -t trade-bot "audit failed: see ~/bot/data/audit.log"
+```
 
 ## Running as a service
 

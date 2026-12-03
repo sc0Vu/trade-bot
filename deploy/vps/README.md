@@ -168,6 +168,7 @@ with a close-out (open orders cancelled) on
 | Update the bot | `curl -fsSL https://sc0vu.github.io/trade-bot/install.sh \| sh`, then `systemctl --user restart trade-bot-config` |
 | Stop it | `trade-bot service remove trade-bot-config` (cancels its open orders; positions stay) |
 | Check the books | `trade-bot audit --config config/config.toml --env-file ~/.trade-bot.env` (read-only; also safe while it runs: replays every trade against the holdings, then matches them with the account; exit 1 on any disagreement) |
+| Check them hourly | `crontab -e`, add `0 * * * * cd ~/bot && trade-bot audit --config config/config.toml --env-file ~/.trade-bot.env > data/audit.log 2>&1 \|\| logger -t trade-bot "audit failed"` (failures in `journalctl -t trade-bot`) |
 
 **Back up `~/bot/data/`.** It holds the books: which orders and fills are
 the bot's. Lose it while orders are open and the next start refuses (an
