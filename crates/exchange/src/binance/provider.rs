@@ -310,7 +310,8 @@ impl Provider for BinanceSpotProvider {
             self.books.clone(),
         )
         .await?
-        .with_recovered(r.fills);
+        .with_recovered(r.fills)
+        .with_account_check(super::broker::ACCOUNT_CHECK_EVERY);
         let broker = match (self.config.earn, quote) {
             (Some(cfg), Some(asset)) => broker.with_earn(super::earn::EarnSweep::new(cfg, asset)),
             _ => broker,

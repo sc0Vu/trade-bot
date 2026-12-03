@@ -73,6 +73,11 @@ These rules are invariants in the code, not just conventions:
   kill_drawdown` set, the engine closes every position and stops the run
   once equity falls that far from its peak, and refuses to start again
   until someone runs it with `--clear-kill-switch`.
+- **Books checked against the account while running.** A run that sends
+  orders stops when its books and the account disagree: eToro at each bar,
+  Binance futures at each bar, Binance spot once a minute while idle (the
+  books may hold less of a coin than the account, never more).
+  `trade-bot audit` checks the whole record on demand.
 
 ## Quick start
 

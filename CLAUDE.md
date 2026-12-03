@@ -497,7 +497,10 @@ by signed `GET /api/v3/account` + `canTrade`, bad key = error before first candl
    `Orphans::Refuse` default, `run --cancel-orphans` = `Orphans::Cancel`:
    cancel them + start, never adopted (partial history), their fills stay
    outside books; venue can't tell lost db from second live instance) and
-   books holding > account free+locked. Others' open orders (manual, other
+   books holding > account free+locked; same rule during the run
+   (`BinanceBroker::with_account_check`, on in the provider): candle, nothing
+   working, no fill this settle, ≤ every `ACCOUNT_CHECK_EVERY` 60 s →
+   `/api/v3/account` (weight 20), more in books → run stops. Others' open orders (manual, other
    software) only warned: books count own fills only; worst case bot order
    gets `-2010` (non-fatal rejection).
    `run --paper` = testnet or demo only; `run --live` needs `mode = "live"` +

@@ -611,6 +611,10 @@ At startup only, it also:
   `-2010` (a non-fatal rejection).
 - Refuses books that hold more of a coin than the account does (free plus
   locked). Less is fine: the account may hold coins the bot never bought.
+  The run applies the same rule while it trades: at a candle with nothing
+  of ours working and no fill, at most once a minute
+  (`ACCOUNT_CHECK_EVERY`, weight 20), it reads the account and stops if
+  coins left it outside the bot, instead of finding out at the next sell.
 
 ## Audit
 

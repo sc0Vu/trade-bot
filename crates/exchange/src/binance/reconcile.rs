@@ -313,8 +313,9 @@ async fn cancel_orphan(
 
 /// The books may hold less than the account (coins the bot never bought),
 /// never more: more means fills the books counted didn't happen, or the
-/// balance moved outside the bot (a withdrawal, a testnet reset).
-async fn check_balances(
+/// balance moved outside the bot (a withdrawal, a testnet reset). At
+/// startup and, with `BinanceBroker::with_account_check`, during a run.
+pub(crate) async fn check_balances(
     client: &SignedClient,
     instruments: &[Instrument],
     books: &dyn Books,
@@ -345,8 +346,9 @@ async fn check_balances(
             .unwrap_or_default();
         if held.qty().get() > have {
             return Err(ExchangeError::Decode(format!(
-                "the books hold more {} than the account does; if the network was \
-                 reset or coins were moved, start from a fresh db.url",
+                "the books hold more {} than the account does: coins left the account \
+                 outside the bot (sold or withdrawn by hand, a network reset); if the \
+                 network was reset, start from a fresh db.url",
                 inst.base
             )));
         }

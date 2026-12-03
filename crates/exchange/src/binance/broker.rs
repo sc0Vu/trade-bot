@@ -102,7 +102,15 @@ pub struct BinanceBroker {
     full_poll_every: std::time::Duration,
     /// Keeps a share of the quote cash in Simple Earn (`[earn]`).
     earn: Option<super::earn::EarnSweep>,
+    /// Compare holdings with the account while idle, at most this often
+    /// (`with_account_check`), and when it was last done.
+    account_check: Option<(std::time::Duration, Option<std::time::Instant>)>,
 }
+
+/// How often a run compares its holdings with the account
+/// ([`BinanceBroker::with_account_check`]): `/api/v3/account` is weight
+/// 20, so once a minute is 20 of the 4800 a minute budgeted.
+pub const ACCOUNT_CHECK_EVERY: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// What one poll found.
 enum Polled {
@@ -147,7 +155,19 @@ impl BinanceBroker {
             last_full_poll: None,
             full_poll_every: FULL_POLL_EVERY,
             earn: None,
+            account_check: None,
         })
+    }
+
+    /// At a candle with nothing of ours working and no fill this settle,
+    /// at most every `every`, reads the account and stops the run (error)
+    /// when the books hold more of a coin than the account (free +
+    /// locked) does: coins sold or withdrawn outside the bot, which the
+    /// next sell would otherwise discover as a `-2010`. Less is fine (coins
+    /// the bot didn't buy). Startup applies the same rule.
+    pub fn with_account_check(mut self, every: std::time::Duration) -> Self {
+        self.account_check = Some((every, None));
+        self
     }
 
     /// Polls only the orders `stream` reports changed, between full polls
@@ -515,7 +535,7 @@ impl Broker for BinanceBroker {
         Ok(())
     }
 
-    async fn settle(&mut self, _event: &MarketEvent) -> Result<Vec<Fill>, ExchangeError> {
+    async fn settle(&mut self, event: &MarketEvent) -> Result<Vec<Fill>, ExchangeError> {
         let wanted = self.take_poll_set();
         let mut fills = Vec::new();
         let mut idx = 0;
@@ -539,6 +559,17 @@ impl Broker for BinanceBroker {
             }
         }
         fills.sort_by_key(|f| f.ts);
+        if let Some((every, last)) = self.account_check.as_mut()
+            && matches!(event, MarketEvent::Candle(_))
+            && self.open.is_empty()
+            && fills.is_empty()
+            && last.is_none_or(|t| t.elapsed() >= *every)
+        {
+            *last = Some(std::time::Instant::now());
+            let instruments: Vec<Instrument> = self.instruments.values().cloned().collect();
+            super::reconcile::check_balances(&self.client, &instruments, self.books.as_ref())
+                .await?;
+        }
         // The Earn sweep moves quote cash: never while a buy of ours could
         // be spending it. A failure is a warning: the cash is safe either
         // way, and the next sweep reads everything afresh.
@@ -1362,5 +1393,84 @@ mod tests {
                 .iter()
                 .all(|r| !r.path.contains("simple-earn") && r.path != "/api/v3/account")
         );
+    }
+
+    /// A closed BTCUSDT bar (only its kind matters to the account check).
+    fn closed_bar() -> MarketEvent {
+        MarketEvent::Candle(
+            bot_core::Candle::new(bot_core::CandleSpec {
+                instrument: btcusdt().id.clone(),
+                interval: bot_core::Interval::M1,
+                open_time: Timestamp::from_millis(0),
+                close_time: Timestamp::from_millis(59_999),
+                open: Price::new(dec!(100)),
+                high: Price::new(dec!(100)),
+                low: Price::new(dec!(100)),
+                close: Price::new(dec!(100)),
+                volume: Qty::new(dec!(1)),
+                quote_volume: Notional::new(dec!(100)),
+            })
+            .unwrap(),
+        )
+    }
+
+    /// Books hold 1 BTC. Idle at a candle: the account is read (0.5 free +
+    /// 0.5 locked = 1 → fine). Not at a non-candle event, not again before
+    /// `every` has passed. Then the account holds 0.4: the run stops.
+    #[tokio::test]
+    async fn the_account_check_stops_when_coins_left_outside_the_bot() {
+        let t = FakeTransport::default();
+        let db = TempDb::new().await;
+        let btc = btcusdt();
+        db.store
+            .record_venue_fill(
+                &Fill::new(FillSpec {
+                    order_id: OrderId::new("o-1").unwrap(),
+                    instrument: btc.id.clone(),
+                    side: Side::Buy,
+                    qty: Qty::new(dec!(1)),
+                    price: Price::new(dec!(100)),
+                    fee: Fee::Quote(Notional::ZERO),
+                    liquidity: Liquidity::Taker,
+                    ts: Timestamp::from_millis(0),
+                })
+                .unwrap(),
+                &btc,
+                "1",
+                "tbold-o-1",
+            )
+            .await
+            .unwrap();
+        let mut b = broker_with(&t, &db)
+            .await
+            .with_account_check(std::time::Duration::ZERO);
+        let account = |free: &str| {
+            format!(r#"{{"balances":[{{"asset":"BTC","free":"{free}","locked":"0.5"}}]}}"#)
+        };
+        t.reply(200, &account("0.5"));
+        b.settle(&closed_bar()).await.unwrap();
+        b.settle(&any_event()).await.unwrap();
+        let reads = |t: &FakeTransport| {
+            t.sent()
+                .iter()
+                .filter(|r| r.path == "/api/v3/account")
+                .count()
+        };
+        assert_eq!(reads(&t), 1, "a non-candle event doesn't read");
+        t.reply(200, &account("0"));
+        let err = b.settle(&closed_bar()).await.unwrap_err().to_string();
+        assert!(
+            err.contains("coins left the account outside the bot"),
+            "{err}"
+        );
+        assert_eq!(reads(&t), 2);
+
+        let mut b = broker_with(&t, &db)
+            .await
+            .with_account_check(std::time::Duration::from_secs(3600));
+        t.reply(200, &account("0.5"));
+        b.settle(&closed_bar()).await.unwrap();
+        b.settle(&closed_bar()).await.unwrap();
+        assert_eq!(reads(&t), 3, "once per interval");
     }
 }
