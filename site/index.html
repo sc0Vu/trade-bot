@@ -334,7 +334,8 @@ footer .wrap { display: flex; justify-content: space-between; gap: 16px; flex-wr
           "live"</code> and <code>--i-understand</code> typed on the command line.</p></div>
       <div class="card"><h3><span class="ico">⟲</span>Books survive restarts</h3>
         <p>Every order is journaled before it is sent and every fill recorded once by the venue's id. Start and exit
-          reconcile with the venue, which is always the source of truth.</p></div>
+          reconcile with the venue, which is always the source of truth. <code>trade-bot audit</code> replays
+          every stored trade against the holdings and matches them with the account, read-only.</p></div>
       <div class="card"><h3><span class="ico">⏻</span>Exits the engine enforces</h3>
         <p>Whatever the strategy does, the engine closes a coin before its delisting, and an optional kill switch
           closes everything once equity falls a set share from its peak. A tripped switch refuses restarts until
@@ -485,6 +486,7 @@ footer .wrap { display: flex; justify-content: space-between; gap: 16px; flex-wr
       <button class="tab" role="tab" aria-selected="false" aria-controls="p-co" id="t-co">console</button>
       <button class="tab" role="tab" aria-selected="false" aria-controls="p-sv" id="t-sv">service</button>
       <button class="tab" role="tab" aria-selected="false" aria-controls="p-vp" id="t-vp">vps</button>
+      <button class="tab" role="tab" aria-selected="false" aria-controls="p-au" id="t-au">audit</button>
     </div>
     <div class="term">
       <div class="term-bar" aria-hidden="true"><i></i><i></i><i></i><span>~/trade-bot</span></div>
@@ -555,6 +557,13 @@ params = { coins = ["QQQ", "MSFT", "META"], k = 1, lookback = 60, … }
 <span class="p">$ </span>cd ~/bot &amp;&amp; trade-bot config init
 <span class="p">$ </span>trade-bot config check --env-file ~/.trade-bot.env
 <span class="p">$ </span>trade-bot service install --config config/config.toml --env-file ~/.trade-bot.env</pre></div>
+<div class="panel" role="tabpanel" id="p-au" aria-labelledby="t-au" hidden><pre><span class="c"># check a run's books, read-only (GETs only; the database opened read-only)</span>
+<span class="p">$ </span>trade-bot audit --config my.toml               <span class="c"># replay trades vs holdings, then vs the account</span>
+<span class="p">$ </span>trade-bot audit --config my.toml --books-only  <span class="c"># don't read the account</span>
+<span class="p">$ </span>trade-bot audit --config my.toml --env-file ~/.trade-bot.env  <span class="c"># the service's keys</span>
+<span class="p">$ </span>trade-bot audit --config my.toml --db sqlite://data/old.db --migrate
+<span class="c"># Binance: balances / futures positions, every stored trade vs Binance's history</span>
+<span class="c"># eToro: account positions matched one by one; exit 1 on any error</span></pre></div>
     </div>
     <div style="margin-top:18px; display:flex; flex-wrap:wrap; gap:10px">
       <a class="btn" href="https://render.com/deploy?repo=https://github.com/sc0Vu/trade-bot">Deploy to Render</a>
