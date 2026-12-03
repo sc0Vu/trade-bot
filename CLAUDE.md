@@ -753,7 +753,8 @@ by signed `GET /api/v3/account` + `canTrade`, bad key = error before first candl
    account's real 1x positions; positions closed whole in the books → in
    `trade[/demo]/history?minDate=` (day before oldest close) with same
    units (rows by `positionId` or `parentPositionId`), price differs = note.
-   Any error → exit 1. Checked on demo 2026-12-03 (4 spot dbs, eToro). `OrderJournal` (`orders` table): row written
+   Any error → exit 1. Checked on demo 2026-12-03 (5 spot dbs, eToro, USDⓈ-M after an 8-min
+   sma_long_short run: position, trade, income ok). `OrderJournal` (`orders` table): row written
    `pending` *before* submit, `open` + venue id on ack, `closed` after last
    fill recorded → crash leaves row to check. `SqlStore::open` applies pending
    migrations; `bind_network` stamps db with network (testnet/demo/live),

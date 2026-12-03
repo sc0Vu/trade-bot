@@ -647,8 +647,9 @@ stamped. Only GETs are sent. Keys come from the environment or, with
 Findings are `ok` / `note` / `ERROR`; any error → exit 1. Instruments are
 fetched from the venue (asset-class math lives in `Instrument`), so even
 `--books-only` needs the network. Checked on the demo accounts 2026-12-03:
-four Binance spot databases (stored trades matched Binance's history, books ≤
-balance) and the eToro demo books (positions matched one by one). Edited
+five Binance spot databases (stored trades matched Binance's history, books ≤
+balance), the eToro demo books (positions matched one by one) and a
+USDⓈ-M demo run (position, trade and funding history matched). Edited
 copies were reported as errors.
 
 ## Shutdown
