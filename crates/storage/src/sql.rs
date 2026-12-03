@@ -91,6 +91,17 @@ impl SqlStore {
 }
 
 impl SqlStore {
+    /// Names of the migrations this database still lacks, oldest first;
+    /// empty when current. Reads only (a check must not change the schema).
+    pub async fn pending_migrations(&self) -> Result<Vec<String>, StorageError> {
+        Ok(Migrator::get_pending_migrations(&self.db)
+            .await
+            .map_err(StorageError::backend)?
+            .iter()
+            .map(|m| m.name().to_owned())
+            .collect())
+    }
+
     /// The network this database is stamped with ([`bind_network`](Self::bind_network)),
     /// `None` if never stamped. Reads only: for a check that must not write.
     pub async fn network(&self) -> Result<Option<String>, StorageError> {
@@ -1634,5 +1645,19 @@ mod tests {
         assert_eq!(orders[0].status, OrderStatus::Closed);
         assert_eq!(orders[0].venue_order_id, Some(5));
         assert_eq!(orders[1].status, OrderStatus::Pending);
+    }
+
+    /// A fresh database lacks every migration; a migrated one none.
+    #[tokio::test]
+    async fn pending_migrations_are_listed() {
+        let mut opts = ConnectOptions::new("sqlite::memory:");
+        opts.max_connections(1).min_connections(1);
+        let bare = SqlStore {
+            db: Database::connect(opts).await.unwrap(),
+        };
+        let pending = bare.pending_migrations().await.unwrap();
+        assert_eq!(pending.len(), Migrator::migrations().len());
+        assert_eq!(pending[0], "m20261022_000001_create_trades_and_holdings");
+        assert!(store().await.pending_migrations().await.unwrap().is_empty());
     }
 }
