@@ -736,6 +736,7 @@ by signed `GET /api/v3/account` + `canTrade`, bad key = error before first candl
    venue + journal ids), `all_funding`, `all_orders`; `SqlStore::network`,
    `pending_migrations` read without writing. Audit (`trade-bot audit`,
    `cli::audit`): db `mode=ro` (old schema refused unless `--migrate`),
+   keys from env or `--env-file` (as `config check`; never put in env),
    `exchange::audit::check_books` replays trades + funding from flat → must
    equal each holding exactly; open journal rows, trades without journal
    row, adopted `venue-…` = notes. Unless `--books-only`, account read

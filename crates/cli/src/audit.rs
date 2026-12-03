@@ -45,12 +45,62 @@ pub struct AuditArgs {
     /// refused: the audit itself never writes.
     #[arg(long)]
     migrate: bool,
+    /// Read the keys from this file (`KEY=value` lines, chmod 600; the one
+    /// `service install --env-file` gets) instead of the shell's
+    /// environment.
+    #[arg(long)]
+    env_file: Option<PathBuf>,
+}
+
+/// Where keys come from: the shell's environment, or an env file's
+/// variables (never put into the process environment).
+struct Keys(Option<HashMap<String, String>>);
+
+impl Keys {
+    fn load(env_file: Option<&std::path::Path>) -> anyhow::Result<Self> {
+        let Some(path) = env_file else {
+            return Ok(Self(None));
+        };
+        crate::service::check_env_file(path)?;
+        let text =
+            std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
+        let vars = crate::configure::read_env_file(&text)
+            .with_context(|| format!("env file {}", path.display()))?;
+        Ok(Self(Some(vars)))
+    }
+
+    /// `name`'s value; missing or blank is an error naming it (never a value).
+    fn need(&self, name: &str) -> anyhow::Result<String> {
+        let v = match &self.0 {
+            Some(vars) => vars.get(name).cloned(),
+            None => std::env::var(name).ok(),
+        };
+        v.filter(|v| !v.trim().is_empty())
+            .with_context(|| format!("{name} is not set"))
+    }
+
+    fn binance(&self) -> anyhow::Result<Credentials> {
+        use exchange::binance::signed::{API_KEY_VAR, API_SECRET_VAR};
+        Ok(Credentials::new(
+            self.need(API_KEY_VAR)?,
+            self.need(API_SECRET_VAR)?,
+        ))
+    }
+
+    fn etoro(&self) -> anyhow::Result<exchange::etoro::EtoroKeys> {
+        use exchange::etoro::client::{API_KEY_VAR, USER_KEY_VAR};
+        Ok(exchange::etoro::EtoroKeys::new(
+            self.need(API_KEY_VAR)?,
+            self.need(USER_KEY_VAR)?,
+        ))
+    }
 }
 
 /// Runs the audit and prints every finding. Errors (non-zero exit) when
 /// any finding is an error.
 pub async fn run(a: AuditArgs) -> anyhow::Result<()> {
     let cfg = Config::load(a.config.as_deref())?;
+    let keys = Keys::load(a.env_file.as_deref())?;
     let route = preflight::books_route(&cfg)?;
     let network = match route {
         Route::Spot(n) | Route::UsdmOrders(n) | Route::Etoro(n) => n,
@@ -128,7 +178,7 @@ pub async fn run(a: AuditArgs) -> anyhow::Result<()> {
                 let mut client = SignedClient::new(
                     rest,
                     Box::new(ReqwestTransport::new(timeout)?),
-                    Credentials::from_env()?,
+                    keys.binance()?,
                     Box::new(SystemClock),
                 );
                 client.sync_time().await?;
@@ -157,7 +207,7 @@ pub async fn run(a: AuditArgs) -> anyhow::Result<()> {
                 let mut client = SignedClient::new(
                     host,
                     Box::new(ReqwestTransport::new(timeout)?),
-                    Credentials::from_env()?,
+                    keys.binance()?,
                     Box::new(SystemClock),
                 );
                 client.sync_time_at("/fapi/v1/time").await?;
@@ -168,13 +218,13 @@ pub async fn run(a: AuditArgs) -> anyhow::Result<()> {
             }
         }
         Route::Etoro(n) => {
-            use exchange::etoro::{Account, EtoroClient, EtoroKeys, REST_URL};
+            use exchange::etoro::{Account, EtoroClient, REST_URL};
             let account = if n == Network::Live {
                 Account::Real
             } else {
                 Account::Demo
             };
-            let client = EtoroClient::new(REST_URL, EtoroKeys::from_env()?, account, timeout);
+            let client = EtoroClient::new(REST_URL, keys.etoro()?, account, timeout);
             let mut resolved = Vec::new();
             for id in &ids {
                 match client.instrument(id.symbol()).await {
@@ -279,6 +329,19 @@ fn read_only(url: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Keys from an env file win over the shell's; a blank one is missing.
+    #[test]
+    fn keys_from_an_env_file() {
+        let keys = Keys(Some(HashMap::from([
+            ("BINANCE_API_KEY".to_owned(), "k".to_owned()),
+            ("BINANCE_API_SECRET".to_owned(), " ".to_owned()),
+        ])));
+        assert_eq!(keys.need("BINANCE_API_KEY").unwrap(), "k");
+        let err = keys.binance().unwrap_err().to_string();
+        assert_eq!(err, "BINANCE_API_SECRET is not set");
+        assert!(keys.etoro().is_err());
+    }
 
     #[test]
     fn sqlite_urls_open_read_only() {

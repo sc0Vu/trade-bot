@@ -166,7 +166,9 @@ pub fn run(cmd: ConfigCommand) -> anyhow::Result<()> {
 /// The subset both service runners read alike (systemd `EnvironmentFile`,
 /// and `sh`'s `.` under launchd); anything else is refused rather than
 /// read differently from how the service will.
-fn read_env_file(text: &str) -> anyhow::Result<std::collections::HashMap<String, String>> {
+pub(crate) fn read_env_file(
+    text: &str,
+) -> anyhow::Result<std::collections::HashMap<String, String>> {
     let mut vars = std::collections::HashMap::new();
     for (n, line) in text.lines().enumerate() {
         let line = line.trim();

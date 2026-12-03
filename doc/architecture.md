@@ -617,7 +617,8 @@ At startup only, it also:
 Reconcile checks only what the next trade depends on (open orders, totals).
 `trade-bot audit` (`cli::audit`) checks the whole record, read-only: SQLite
 opened with `mode=ro`, never migrated unless `--migrate` is passed, never
-stamped. Only GETs are sent.
+stamped. Only GETs are sent. Keys come from the environment or, with
+`--env-file`, from the service's key file (same rules as `config check`).
 
 - `exchange::audit::check_books` (offline). Through `storage::AuditLog`, it
   replays every trade in insert order (the order the ledger folded them in;

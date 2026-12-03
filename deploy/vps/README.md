@@ -167,6 +167,7 @@ with a close-out (open orders cancelled) on
 | Rotate a key | create the new key on the exchange, edit `~/.trade-bot.env`, `systemctl --user restart trade-bot-config`, delete the old key on the exchange |
 | Update the bot | `curl -fsSL https://sc0vu.github.io/trade-bot/install.sh \| sh`, then `systemctl --user restart trade-bot-config` |
 | Stop it | `trade-bot service remove trade-bot-config` (cancels its open orders; positions stay) |
+| Check the books | `trade-bot audit --config config/config.toml --env-file ~/.trade-bot.env` (read-only; also safe while it runs: replays every trade against the holdings, then matches them with the account; exit 1 on any disagreement) |
 
 **Back up `~/bot/data/`.** It holds the books: which orders and fills are
 the bot's. Lose it while orders are open and the next start refuses (an

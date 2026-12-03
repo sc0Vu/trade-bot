@@ -736,6 +736,7 @@ database.
 trade-bot audit --config config/my.local.toml        # the config's books, its keys
 trade-bot audit --config my.toml --db sqlite://old.db  # another database
 trade-bot audit --config my.toml --books-only          # don't read the account
+trade-bot audit --config my.toml --env-file ~/.trade-bot.env  # keys from the service's file
 ```
 
 - **Books against themselves.** Every stored trade and funding payment is
@@ -893,7 +894,7 @@ crates/
   backtest/   kline cache, BacktestProvider, report
   storage/    SeaORM repositories: trades, holdings, order journal
   api/        read-only HTTP API: status, positions, orders, trades
-  cli/        the `cli` binary (`trade-bot`): fetch-data, backtest, sweep, run, config, console, service
+  cli/        the `cli` binary (`trade-bot`): fetch-data, backtest, sweep, run, config, console, service, audit
 migration/    SeaORM schema migrations
 strategies/   script strategies (Rhai), e.g. sma_trend.rhai
 config/       config.example.toml, examples/ (one per strategy; etoro/ for stocks),
