@@ -113,6 +113,12 @@ jobs:
     permissions:
       contents: write
     steps:
+      # The tagged commit (`chore: release X`) carries the notes: its body
+      # says what the release brings. Pushes to main have no PRs for
+      # --generate-notes to list, so without it the page is a bare link.
+      - uses: actions/checkout@v5
+      - name: Release notes
+        run: git log -1 --format=%b HEAD | sed '/^Co-Authored-By:/d' > "${RUNNER_TEMP}/notes.md"
       - uses: actions/download-artifact@v5
         with:
           path: dist
@@ -128,4 +134,4 @@ jobs:
           [[ "${GITHUB_REF_NAME}" == *-* ]] && pre="--prerelease"
           gh release create "${GITHUB_REF_NAME}" dist/* \
             --repo "${GITHUB_REPOSITORY}" --title "${GITHUB_REF_NAME}" \
-            --generate-notes --verify-tag $pre
+            --notes-file "${RUNNER_TEMP}/notes.md" --generate-notes --verify-tag $pre
