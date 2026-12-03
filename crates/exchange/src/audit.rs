@@ -141,7 +141,7 @@ pub fn check_books(
             ),
         ));
     }
-    let mut unjournaled: BTreeMap<String, (InstrumentId, usize)> = BTreeMap::new();
+    let mut unjournaled: BTreeMap<String, (InstrumentId, Vec<String>)> = BTreeMap::new();
     let mut adopted: BTreeMap<String, (InstrumentId, usize)> = BTreeMap::new();
     for t in trades {
         let Some(c) = &t.client_order_id else {
@@ -150,14 +150,21 @@ pub fn check_books(
         if journal.contains(c.as_str()) {
             continue;
         }
-        let map = if c.starts_with("venue-") {
-            &mut adopted
+        let key = t.fill.instrument.to_string();
+        if c.starts_with("venue-") {
+            adopted
+                .entry(key)
+                .or_insert_with(|| (t.fill.instrument.clone(), 0))
+                .1 += 1;
         } else {
-            &mut unjournaled
-        };
-        map.entry(t.fill.instrument.to_string())
-            .or_insert_with(|| (t.fill.instrument.clone(), 0))
-            .1 += 1;
+            let orders = &mut unjournaled
+                .entry(key)
+                .or_insert_with(|| (t.fill.instrument.clone(), Vec::new()))
+                .1;
+            if !orders.contains(c) {
+                orders.push(c.clone());
+            }
+        }
     }
     for (id, n) in adopted.values() {
         out.push(Finding::note(
@@ -168,10 +175,16 @@ pub fn check_books(
             ),
         ));
     }
-    for (id, n) in unjournaled.values() {
-        out.push(Finding::error(
+    // The trade itself is in the replay (and, with the account read, in
+    // the venue's history): what's missing is the order's row, so the
+    // trail from fill to order breaks, not the amounts.
+    for (id, orders) in unjournaled.values() {
+        out.push(Finding::note(
             Some(id),
-            format!("{n} trade(s) name an order that isn't in the journal"),
+            format!(
+                "trades of order(s) the journal has no row for: {}",
+                orders.join(", ")
+            ),
         ));
     }
     out
@@ -358,9 +371,10 @@ pub(crate) mod tests {
         );
     }
 
-    /// A holding with no trades behind it, an unresolved instrument, an
-    /// order still open, a trade naming an unknown order and an adopted
-    /// venue trade are each reported.
+    /// A holding with no trades behind it (error), an unresolved
+    /// instrument (error), an order still open, a trade naming an order
+    /// the journal lacks and an adopted venue trade (notes) are each
+    /// reported.
     #[tokio::test]
     async fn every_kind_of_finding() {
         let db = TempDb::new().await;
@@ -438,9 +452,9 @@ pub(crate) mod tests {
         );
         assert!(
             has(
-                Level::Error,
+                Level::Note,
                 &btc,
-                "1 trade(s) name an order that isn't in the journal"
+                "trades of order(s) the journal has no row for: tb9-o-1"
             ),
             "{lines:#?}"
         );
