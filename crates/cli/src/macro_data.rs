@@ -1,0 +1,681 @@
+//! Market-wide indicators for display: VIX (Cboe), the S&P 500 against
+//! its 200-day average (FRED `SP500`) and the US high-yield credit spread
+//! (FRED `BAMLH0A0HYM2`, ICE BofA option-adjusted spread). Public and
+//! keyless: no venue, account or running bot involved, so a Binance-only
+//! user gets them the same way (`trade-bot fetch-macro`, or the console's
+//! refresh).
+//!
+//! Display only: nothing here reaches a strategy, the risk check or the
+//! books. Each value is stamped with the day it describes, not when it was
+//! published (FRED posts the next day), so a strategy reading it "as of"
+//! that day would look ahead (invariant 2); feeding these to strategies
+//! needs an engine event stamped with publication time first.
+//!
+//! History (checked 2026-12-06): Cboe serves VIX from 1990-01-02; FRED
+//! serves `SP500` for the last 10 years and the ICE spread for the last 3
+//! (their licenses). The cache keeps every row it has seen, so it grows
+//! past those windows from the first fetch on. CNN's Fear & Greed index is
+//! deliberately absent: its endpoint refuses non-browser clients, and
+//! getting past that would mean posing as a browser.
+
+use anyhow::{Context, bail};
+use bot_core::Decimal;
+use serde::Serialize;
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::str::FromStr;
+use std::time::{Duration, UNIX_EPOCH};
+
+/// Observations per indicator sent to the page (about a year of trading
+/// days; display only).
+pub(crate) const HISTORY_POINTS: usize = 260;
+/// Trading days in the S&P 500's moving average.
+pub(crate) const SMA_DAYS: usize = 200;
+/// Bound on one download (the VIX file is ~400 KB).
+const HTTP_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// One of the indicators the cache holds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Indicator {
+    /// CBOE Volatility Index, daily close (index points).
+    Vix,
+    /// S&P 500 daily close; shown as % above or below its 200-day average.
+    Sp500,
+    /// ICE BofA US High Yield option-adjusted spread, in percent.
+    HyOas,
+}
+
+impl Indicator {
+    pub(crate) const ALL: [Indicator; 3] = [Indicator::Vix, Indicator::Sp500, Indicator::HyOas];
+
+    /// Cache file stem and the page's key.
+    pub(crate) fn key(self) -> &'static str {
+        match self {
+            Indicator::Vix => "vix",
+            Indicator::Sp500 => "sp500",
+            Indicator::HyOas => "hy_oas",
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Indicator::Vix => "VIX",
+            Indicator::Sp500 => "S&P 500 vs 200-day average",
+            Indicator::HyOas => "US high-yield spread",
+        }
+    }
+
+    /// What the shown value is measured in.
+    fn unit(self) -> &'static str {
+        match self {
+            Indicator::Vix => "points",
+            Indicator::Sp500 => "% vs average",
+            Indicator::HyOas => "%",
+        }
+    }
+
+    fn source(self) -> &'static str {
+        match self {
+            Indicator::Vix => "Cboe VIX_History.csv",
+            Indicator::Sp500 => "FRED SP500",
+            Indicator::HyOas => "FRED BAMLH0A0HYM2 (ICE BofA)",
+        }
+    }
+
+    fn url(self, s: &Sources) -> String {
+        match self {
+            Indicator::Vix => format!(
+                "{}/api/global/us_indices/daily_prices/VIX_History.csv",
+                s.cboe
+            ),
+            Indicator::Sp500 => format!("{}/graph/fredgraph.csv?id=SP500", s.fred),
+            Indicator::HyOas => format!("{}/graph/fredgraph.csv?id=BAMLH0A0HYM2", s.fred),
+        }
+    }
+
+    /// The downloaded file's rows as (YYYY-MM-DD, value). A header that
+    /// isn't the expected one is an error: a changed format must not be
+    /// read as numbers from the wrong column.
+    fn parse(self, body: &str) -> anyhow::Result<Vec<(String, Decimal)>> {
+        match self {
+            Indicator::Vix => parse_cboe(body),
+            Indicator::Sp500 => parse_fred(body, "SP500"),
+            Indicator::HyOas => parse_fred(body, "BAMLH0A0HYM2"),
+        }
+    }
+}
+
+/// Base URLs (tests point them at a local server).
+#[derive(Clone, Debug)]
+pub(crate) struct Sources {
+    pub(crate) cboe: String,
+    pub(crate) fred: String,
+}
+
+impl Default for Sources {
+    fn default() -> Self {
+        Self {
+            cboe: "https://cdn.cboe.com".into(),
+            fred: "https://fred.stlouisfed.org".into(),
+        }
+    }
+}
+
+/// A checked `YYYY-MM-DD` (the cache's and FRED's form).
+fn day(s: &str) -> anyhow::Result<String> {
+    if s.len() != 10 {
+        bail!("date {s:?}: want YYYY-MM-DD");
+    }
+    crate::date::parse(s)?;
+    Ok(s.to_owned())
+}
+
+/// An exact decimal from text (never through a float: invariant 1 style,
+/// though these are not money).
+fn number(s: &str) -> anyhow::Result<Decimal> {
+    Decimal::from_str(s.trim())
+        .map(|d| d.normalize())
+        .map_err(|e| anyhow::anyhow!("value {s:?}: {e}"))
+}
+
+/// Cboe: `DATE,OPEN,HIGH,LOW,CLOSE`, dates `MM/DD/YYYY`; the close is kept.
+fn parse_cboe(body: &str) -> anyhow::Result<Vec<(String, Decimal)>> {
+    let mut lines = body.lines();
+    let header = lines.next().unwrap_or_default().trim();
+    if header != "DATE,OPEN,HIGH,LOW,CLOSE" {
+        bail!("unexpected Cboe header {header:?}");
+    }
+    let mut out = Vec::new();
+    for (i, line) in lines.enumerate() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let row = || format!("Cboe row {}: {line:?}", i + 2);
+        let cols: Vec<&str> = line.split(',').collect();
+        let [date, _, _, _, close] = cols.as_slice() else {
+            bail!("{}: want 5 columns", row());
+        };
+        let parts: Vec<&str> = date.split('/').collect();
+        let [m, d, y] = parts.as_slice() else {
+            bail!("{}: want MM/DD/YYYY", row());
+        };
+        let date = day(&format!("{y}-{m}-{d}")).with_context(row)?;
+        out.push((date, number(close).with_context(row)?));
+    }
+    Ok(out)
+}
+
+/// FRED `fredgraph.csv`: `observation_date,<ID>`; a holiday's value is
+/// `.` or empty and is skipped (no observation that day).
+fn parse_fred(body: &str, id: &str) -> anyhow::Result<Vec<(String, Decimal)>> {
+    let mut lines = body.lines();
+    let header = lines.next().unwrap_or_default().trim();
+    let want = format!("observation_date,{id}");
+    // Older FRED files said DATE.
+    if header != want && header != format!("DATE,{id}") {
+        bail!("unexpected FRED header {header:?} (want {want:?})");
+    }
+    let mut out = Vec::new();
+    for (i, line) in lines.enumerate() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let row = || format!("FRED {id} row {}: {line:?}", i + 2);
+        let Some((date, value)) = line.split_once(',') else {
+            bail!("{}: want 2 columns", row());
+        };
+        let value = value.trim();
+        if value.is_empty() || value == "." {
+            continue;
+        }
+        out.push((
+            day(date).with_context(row)?,
+            number(value).with_context(row)?,
+        ));
+    }
+    Ok(out)
+}
+
+/// `<data_dir>/macro/<key>.csv`.
+pub(crate) fn cache_path(data_dir: &Path, ind: Indicator) -> PathBuf {
+    data_dir.join("macro").join(format!("{}.csv", ind.key()))
+}
+
+/// Every cached row, by date. Nothing cached = empty; a row that doesn't
+/// read back (hand edit, truncation) is an error, never skipped.
+pub(crate) fn read_cache(
+    data_dir: &Path,
+    ind: Indicator,
+) -> anyhow::Result<BTreeMap<String, Decimal>> {
+    let path = cache_path(data_dir, ind);
+    let text = match std::fs::read_to_string(&path) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(BTreeMap::new()),
+        Err(e) => return Err(e).with_context(|| path.display().to_string()),
+    };
+    let mut lines = text.lines();
+    if lines.next() != Some("date,value") {
+        bail!("{}: unexpected header", path.display());
+    }
+    let mut out = BTreeMap::new();
+    for (i, line) in lines.enumerate() {
+        let at = || format!("{}:{}", path.display(), i + 2);
+        let Some((d, v)) = line.split_once(',') else {
+            bail!("{}: want date,value", at());
+        };
+        out.insert(day(d).with_context(at)?, number(v).with_context(at)?);
+    }
+    Ok(out)
+}
+
+/// Writes the whole series (temp file, then rename: a crash leaves the old
+/// file, not half of a new one).
+fn write_cache(
+    data_dir: &Path,
+    ind: Indicator,
+    rows: &BTreeMap<String, Decimal>,
+) -> anyhow::Result<()> {
+    let path = cache_path(data_dir, ind);
+    let dir = path.parent().unwrap_or(data_dir);
+    std::fs::create_dir_all(dir).with_context(|| dir.display().to_string())?;
+    let mut text = String::from("date,value\n");
+    for (d, v) in rows {
+        text.push_str(&format!("{d},{v}\n"));
+    }
+    let tmp = path.with_extension("csv.tmp");
+    std::fs::write(&tmp, text).with_context(|| tmp.display().to_string())?;
+    std::fs::rename(&tmp, &path).with_context(|| path.display().to_string())?;
+    Ok(())
+}
+
+/// What one fetch did to the cache.
+#[derive(Debug, PartialEq)]
+pub(crate) struct Update {
+    /// Rows downloaded that were new or changed (revised) values.
+    pub(crate) changed: usize,
+    /// Rows in the cache now.
+    pub(crate) total: usize,
+    /// Newest row.
+    pub(crate) latest: Option<(String, Decimal)>,
+}
+
+/// Folds downloaded rows into the cache: the download wins on a date both
+/// have (sources revise), rows only the cache has are kept (FRED's window
+/// rolls; the cache shouldn't lose what has rolled out of it).
+pub(crate) fn merge(
+    data_dir: &Path,
+    ind: Indicator,
+    rows: Vec<(String, Decimal)>,
+) -> anyhow::Result<Update> {
+    let mut cache = read_cache(data_dir, ind)?;
+    let mut changed = 0;
+    for (d, v) in rows {
+        if cache.get(&d) != Some(&v) {
+            changed += 1;
+            cache.insert(d, v);
+        }
+    }
+    if changed > 0 {
+        write_cache(data_dir, ind, &cache)?;
+    }
+    Ok(Update {
+        changed,
+        total: cache.len(),
+        latest: cache.iter().next_back().map(|(d, v)| (d.clone(), *v)),
+    })
+}
+
+/// An HTTP client for the sources: bounded, with a plain product name as
+/// User-Agent (nothing about the user).
+pub(crate) fn client() -> anyhow::Result<reqwest::Client> {
+    Ok(reqwest::Client::builder()
+        .timeout(HTTP_TIMEOUT)
+        .user_agent(concat!("trade-bot/", env!("CARGO_PKG_VERSION")))
+        .build()?)
+}
+
+/// Downloads one indicator and merges it into the cache.
+pub(crate) async fn fetch(
+    http: &reqwest::Client,
+    sources: &Sources,
+    data_dir: &Path,
+    ind: Indicator,
+) -> anyhow::Result<Update> {
+    let url = ind.url(sources);
+    let res = http.get(&url).send().await.with_context(|| url.clone())?;
+    let status = res.status();
+    if !status.is_success() {
+        bail!("{url}: HTTP {status}");
+    }
+    let body = res.text().await.with_context(|| url.clone())?;
+    let rows = ind.parse(&body)?;
+    if rows.is_empty() {
+        bail!("{url}: no observations");
+    }
+    merge(data_dir, ind, rows)
+}
+
+/// Every indicator, each on its own: one failing source leaves the others
+/// updated.
+pub(crate) async fn fetch_all(
+    sources: &Sources,
+    data_dir: &Path,
+) -> Vec<(Indicator, anyhow::Result<Update>)> {
+    let http = match client() {
+        Ok(h) => h,
+        Err(e) => {
+            let msg = format!("{e:#}");
+            return Indicator::ALL
+                .iter()
+                .map(|i| (*i, Err(anyhow::anyhow!(msg.clone()))))
+                .collect();
+        }
+    };
+    let mut out = Vec::new();
+    for ind in Indicator::ALL {
+        out.push((ind, fetch(&http, sources, data_dir, ind).await));
+    }
+    out
+}
+
+/// One indicator as the page shows it. Values are decimal strings; the
+/// page compares them with its thresholds for colour only.
+#[derive(Serialize, Debug)]
+pub(crate) struct Reading {
+    pub(crate) key: &'static str,
+    pub(crate) name: &'static str,
+    pub(crate) unit: &'static str,
+    pub(crate) source: &'static str,
+    /// Day of the newest value (the day it describes, not publication).
+    pub(crate) date: Option<String>,
+    /// The newest value of the shown measure.
+    pub(crate) value: Option<String>,
+    /// Extra context (S&P: the close and the average).
+    pub(crate) detail: Option<String>,
+    /// The measure over the newest [`HISTORY_POINTS`] days, oldest first.
+    pub(crate) history: Vec<(String, String)>,
+    /// When the cache file was last written (ms since epoch).
+    pub(crate) fetched_at: Option<i64>,
+    /// Why the cache couldn't be read, or the last refresh failed.
+    pub(crate) error: Option<String>,
+}
+
+/// Each indicator's reading from the cache (no network).
+pub(crate) fn readings(data_dir: &Path) -> Vec<Reading> {
+    Indicator::ALL
+        .iter()
+        .map(|ind| reading(data_dir, *ind))
+        .collect()
+}
+
+fn reading(data_dir: &Path, ind: Indicator) -> Reading {
+    let mut r = Reading {
+        key: ind.key(),
+        name: ind.name(),
+        unit: ind.unit(),
+        source: ind.source(),
+        date: None,
+        value: None,
+        detail: None,
+        history: Vec::new(),
+        fetched_at: std::fs::metadata(cache_path(data_dir, ind))
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .and_then(|d| i64::try_from(d.as_millis()).ok()),
+        error: None,
+    };
+    let rows = match read_cache(data_dir, ind) {
+        Ok(rows) => rows,
+        Err(e) => {
+            r.error = Some(format!("{e:#}"));
+            return r;
+        }
+    };
+    let rows: Vec<(String, Decimal)> = rows.into_iter().collect();
+    let series: Vec<(String, Decimal)> = match ind {
+        Indicator::Sp500 => {
+            let s = vs_average(&rows, SMA_DAYS, HISTORY_POINTS);
+            if let (Some((_, close)), Some(avg)) = (rows.last(), average(&rows, SMA_DAYS)) {
+                r.detail = Some(format!(
+                    "close {}, {SMA_DAYS}-day average {}",
+                    close,
+                    avg.round_dp(2)
+                ));
+            } else if !rows.is_empty() {
+                r.detail = Some(format!(
+                    "{} days cached; the average needs {SMA_DAYS}",
+                    rows.len()
+                ));
+            }
+            s
+        }
+        _ => rows[rows.len().saturating_sub(HISTORY_POINTS)..].to_vec(),
+    };
+    if let Some((d, v)) = series.last() {
+        r.date = Some(d.clone());
+        r.value = Some(v.to_string());
+    }
+    r.history = series
+        .into_iter()
+        .map(|(d, v)| (d, v.to_string()))
+        .collect();
+    r
+}
+
+/// Mean of the newest `n` values; `None` with fewer.
+fn average(rows: &[(String, Decimal)], n: usize) -> Option<Decimal> {
+    if n == 0 || rows.len() < n {
+        return None;
+    }
+    let sum: Decimal = rows[rows.len() - n..].iter().map(|(_, v)| *v).sum();
+    Some(sum / Decimal::from(n))
+}
+
+/// (close / mean of the `n` closes ending that day − 1) · 100, to 2 dp,
+/// for the newest `points` days that have `n` closes behind them.
+/// Rolling sum, exact decimals.
+fn vs_average(rows: &[(String, Decimal)], n: usize, points: usize) -> Vec<(String, Decimal)> {
+    if n == 0 || rows.len() < n {
+        return Vec::new();
+    }
+    let first = (n - 1).max(rows.len().saturating_sub(points));
+    let mut sum: Decimal = rows[first + 1 - n..=first].iter().map(|(_, v)| *v).sum();
+    let mut out = Vec::with_capacity(rows.len() - first);
+    for i in first..rows.len() {
+        if i > first {
+            sum += rows[i].1 - rows[i - n].1;
+        }
+        let avg = sum / Decimal::from(n);
+        if avg.is_zero() {
+            continue;
+        }
+        let pct = ((rows[i].1 / avg - Decimal::ONE) * Decimal::ONE_HUNDRED).round_dp(2);
+        out.push((rows[i].0.clone(), pct));
+    }
+    out
+}
+
+/// `trade-bot fetch-macro`.
+#[derive(clap::Args)]
+pub(crate) struct FetchMacroArgs {
+    /// Cache root; indicators go under `<data-dir>/macro/`.
+    #[arg(long, default_value = "data")]
+    data_dir: PathBuf,
+}
+
+/// Downloads every indicator; prints one line each with the value the
+/// console shows; fails if any failed (after trying them all).
+pub(crate) async fn fetch_command(a: FetchMacroArgs) -> anyhow::Result<()> {
+    let mut failed = 0;
+    let fetched = fetch_all(&Sources::default(), &a.data_dir).await;
+    let shown = readings(&a.data_dir);
+    for ((ind, res), r) in fetched.into_iter().zip(shown) {
+        match res {
+            Ok(u) => {
+                let value = match (&r.value, &r.date) {
+                    (Some(v), Some(d)) => format!("{v} {} on {d}", r.unit),
+                    _ => "no value yet".into(),
+                };
+                let detail = r.detail.map(|d| format!(" [{d}]")).unwrap_or_default();
+                println!(
+                    "{}: {value}{detail} ({} rows cached, {} new or revised)",
+                    r.name, u.total, u.changed
+                );
+            }
+            Err(e) => {
+                failed += 1;
+                eprintln!("{}: {e:#}", ind.key());
+            }
+        }
+    }
+    if failed > 0 {
+        bail!("{failed} of {} indicators failed", Indicator::ALL.len());
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use rust_decimal_macros::dec;
+
+    pub(crate) fn temp(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("macro-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    /// The first and newest rows of the real file (2026-12-06).
+    pub(crate) const CBOE: &str = "DATE,OPEN,HIGH,LOW,CLOSE\n\
+        01/02/1990,17.240000,17.240000,17.240000,17.240000\n\
+        12/04/2026,21.490000,22.420000,18.980000,21.670000\n";
+
+    pub(crate) const FRED_HY: &str =
+        "observation_date,BAMLH0A0HYM2\n2023-12-05,3.80\n2023-12-06,.\n2026-12-03,3.48\n";
+
+    #[test]
+    fn cboe_keeps_the_close_as_an_exact_decimal() {
+        assert_eq!(
+            parse_cboe(CBOE).unwrap(),
+            vec![
+                ("1990-01-02".into(), dec!(17.24)),
+                ("2026-12-04".into(), dec!(21.67))
+            ]
+        );
+        assert!(parse_cboe("Date,Close\n").is_err());
+        assert!(parse_cboe("DATE,OPEN,HIGH,LOW,CLOSE\n13/01/2026,1,1,1,1\n").is_err());
+        assert!(parse_cboe("DATE,OPEN,HIGH,LOW,CLOSE\n01/02/2026,1,1,1,x\n").is_err());
+    }
+
+    /// A holiday (`.`) is no observation, not zero; another series' file
+    /// is refused by its header.
+    #[test]
+    fn fred_skips_holidays_and_checks_the_series() {
+        assert_eq!(
+            parse_fred(FRED_HY, "BAMLH0A0HYM2").unwrap(),
+            vec![
+                ("2023-12-05".into(), dec!(3.8)),
+                ("2026-12-03".into(), dec!(3.48))
+            ]
+        );
+        assert!(parse_fred(FRED_HY, "SP500").is_err());
+        assert!(parse_fred("DATE,SP500\n2026-02-30,1\n", "SP500").is_err());
+    }
+
+    /// The download wins on a shared date (revision); a row only the cache
+    /// has (rolled out of FRED's window) stays; nothing new = no write.
+    #[test]
+    fn merge_keeps_old_rows_and_takes_revisions() {
+        let d = temp("merge");
+        let rows = |r: &[(&str, Decimal)]| r.iter().map(|(a, b)| ((*a).to_owned(), *b)).collect();
+        let u = merge(
+            &d,
+            Indicator::HyOas,
+            rows(&[("2023-12-05", dec!(3.8)), ("2023-12-07", dec!(3.7))]),
+        )
+        .unwrap();
+        assert_eq!((u.changed, u.total), (2, 2));
+        let u = merge(
+            &d,
+            Indicator::HyOas,
+            rows(&[("2023-12-07", dec!(3.71)), ("2023-12-08", dec!(3.6))]),
+        )
+        .unwrap();
+        assert_eq!(
+            u,
+            Update {
+                changed: 2,
+                total: 3,
+                latest: Some(("2023-12-08".into(), dec!(3.6)))
+            }
+        );
+        let cache = read_cache(&d, Indicator::HyOas).unwrap();
+        assert_eq!(cache["2023-12-05"], dec!(3.8));
+        assert_eq!(cache["2023-12-07"], dec!(3.71));
+        let same = merge(&d, Indicator::HyOas, rows(&[("2023-12-08", dec!(3.6))])).unwrap();
+        assert_eq!(same.changed, 0);
+    }
+
+    #[test]
+    fn a_corrupt_cache_is_an_error_not_a_gap() {
+        let d = temp("corrupt");
+        let p = cache_path(&d, Indicator::Vix);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(&p, "date,value\n2026-01-02,1.5\n2026-01-03,oops\n").unwrap();
+        assert!(read_cache(&d, Indicator::Vix).is_err());
+        assert!(readings(&d)[0].error.is_some());
+        assert!(read_cache(&d, Indicator::Sp500).unwrap().is_empty());
+    }
+
+    /// Closes 1..=200: mean 100.5; the last close 200 is 200 / 100.5 − 1 =
+    /// 99.004975…% above it → 99.00. With 201 closes (2..=201 in the last
+    /// window): mean 101.5, 201 / 101.5 − 1 = 98.03% (98.0295…). Fewer than
+    /// 200 closes: nothing.
+    #[test]
+    fn sp500_is_shown_against_its_200_day_average() {
+        let rows: Vec<(String, Decimal)> = (1..=201)
+            .map(|i| (format!("d{i:03}"), Decimal::from(i)))
+            .collect();
+        assert_eq!(
+            vs_average(&rows[..200], 200, 260),
+            vec![("d200".into(), dec!(99.00))]
+        );
+        assert_eq!(
+            vs_average(&rows, 200, 260),
+            vec![("d200".into(), dec!(99.00)), ("d201".into(), dec!(98.03))]
+        );
+        assert_eq!(
+            vs_average(&rows, 200, 1),
+            vec![("d201".into(), dec!(98.03))]
+        );
+        assert!(vs_average(&rows[..199], 200, 260).is_empty());
+        assert_eq!(average(&rows[..200], 200), Some(dec!(100.5)));
+    }
+
+    #[test]
+    fn readings_show_the_newest_value_and_a_year_of_history() {
+        let d = temp("readings");
+        merge(&d, Indicator::Vix, parse_cboe(CBOE).unwrap()).unwrap();
+        let r = readings(&d);
+        assert_eq!(r[0].key, "vix");
+        assert_eq!(
+            (r[0].date.as_deref(), r[0].value.as_deref()),
+            (Some("2026-12-04"), Some("21.67"))
+        );
+        assert_eq!(r[0].history.len(), 2);
+        assert!(r[0].fetched_at.is_some());
+        // Nothing cached: empty, no error.
+        assert!(r[1].value.is_none() && r[1].error.is_none() && r[1].fetched_at.is_none());
+    }
+
+    /// The fetch against a local stand-in for Cboe and FRED: VIX and the
+    /// spread land in the cache; a source answering 404 fails alone.
+    #[tokio::test]
+    async fn fetch_all_updates_each_source_on_its_own() {
+        use axum::Router;
+        use axum::extract::Query;
+        use axum::http::StatusCode;
+        use axum::routing::get;
+        let app = Router::new()
+            .route(
+                "/api/global/us_indices/daily_prices/VIX_History.csv",
+                get(|| async { CBOE }),
+            )
+            .route(
+                "/graph/fredgraph.csv",
+                get(
+                    |Query(q): Query<std::collections::HashMap<String, String>>| async move {
+                        match q.get("id").map(String::as_str) {
+                            Some("BAMLH0A0HYM2") => Ok(FRED_HY),
+                            _ => Err(StatusCode::NOT_FOUND),
+                        }
+                    },
+                ),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        let base = format!("http://{addr}");
+        let d = temp("fetch");
+        let out = fetch_all(
+            &Sources {
+                cboe: base.clone(),
+                fred: base,
+            },
+            &d,
+        )
+        .await;
+        let keys: Vec<_> = out.iter().map(|(i, r)| (i.key(), r.is_ok())).collect();
+        assert_eq!(
+            keys,
+            vec![("vix", true), ("sp500", false), ("hy_oas", true)]
+        );
+        assert!(format!("{:#}", out[1].1.as_ref().unwrap_err()).contains("404"));
+        assert_eq!(read_cache(&d, Indicator::Vix).unwrap().len(), 2);
+        assert_eq!(read_cache(&d, Indicator::HyOas).unwrap().len(), 2);
+    }
+}

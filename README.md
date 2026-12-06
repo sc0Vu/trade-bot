@@ -34,6 +34,7 @@ only once you upload your config as a Secret File (see
 - [Strategies](#strategies)
 - [Backtesting](#backtesting)
 - [Console (web)](#console-web)
+- [Market indicators (display only)](#market-indicators-display-only)
 - [Paper and live trading](#paper-and-live-trading)
 - [Running as a service](#running-as-a-service)
 - [Containers and Render](#containers-and-render)
@@ -567,6 +568,28 @@ cargo run -p cli --features rhai -- console   # release binaries: trade-bot cons
 
 Not yet: starting and watching paper runs from the page.
 
+## Market indicators (display only)
+
+Three market-wide readings, from public sources with no key and no venue
+account (a Binance-only setup gets them the same way):
+
+| Indicator | Source | Shown as | History served |
+|---|---|---|---|
+| VIX | Cboe `VIX_History.csv` | daily close, points | from 1990 |
+| S&P 500 vs its 200-day average | FRED `SP500` | (close / mean of last 200 closes − 1) · 100 | last 10 years (FRED's license) |
+| US high-yield spread | FRED `BAMLH0A0HYM2` (ICE BofA OAS) | percent | last 3 years (ICE's license) |
+
+```sh
+cargo run -p cli -- fetch-macro      # cache under data/macro/, print the latest values
+```
+
+The cache keeps every row it has seen, so history grows past the sources'
+windows from the first fetch on; a revised value replaces the old one.
+These numbers reach no strategy: each is stamped with the day it
+describes, not when it was published (FRED posts the next day), so a
+backtest reading them would look ahead. CNN's Fear & Greed index is not
+included: its endpoint refuses non-browser clients.
+
 ## Paper and live trading
 
 Paper trading uses fake balances on one of two Binance environments. Keys
@@ -916,7 +939,7 @@ crates/
   backtest/   kline cache, BacktestProvider, report
   storage/    SeaORM repositories: trades, holdings, order journal
   api/        read-only HTTP API: status, positions, orders, trades
-  cli/        the `cli` binary (`trade-bot`): fetch-data, backtest, sweep, run, config, console, service, audit
+  cli/        the `cli` binary (`trade-bot`): fetch-data, fetch-macro, backtest, sweep, run, config, console, service, audit
 migration/    SeaORM schema migrations
 strategies/   script strategies (Rhai), e.g. sma_trend.rhai
 config/       config.example.toml, examples/ (one per strategy; etoro/ for stocks),

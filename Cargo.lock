@@ -704,6 +704,7 @@ dependencies = [
  "metrics-exporter-prometheus",
  "metrics-process",
  "migration",
+ "reqwest",
  "rust_decimal",
  "rust_decimal_macros",
  "serde",

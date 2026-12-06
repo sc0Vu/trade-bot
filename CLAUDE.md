@@ -1282,7 +1282,12 @@ crates/
   storage/     SeaORM entities + repositories
   api/         read-only HTTP API (axum): /status /positions /open-orders /orders /trades;
                no write route ever (orders only from strategy via risk)
-  cli/         binary: run | backtest | sweep | fetch-data | config | migrate | console | audit
+  cli/         binary: run | backtest | sweep | fetch-data | fetch-macro | config | migrate | console | audit
+               (`macro_data`: VIX (Cboe CSV), S&P 500 vs 200-day mean (FRED SP500, 10 y
+               served), HY OAS (FRED BAMLH0A0HYM2, 3 y served); keyless, display only —
+               stamped by described day, not publication → never to strategies (would
+               look ahead); cache `data/macro/<key>.csv` keeps rolled-out rows, download
+               wins per date; header checked; CNN Fear & Greed refused (blocks non-browsers))
                (`config list|init|check`, `configure.rs`: examples embedded
                (`EXAMPLES`, test = dir = registry); `check` = `preflight::route`
                (gate, overrides, funding_carry; shared with `run`) + loader +

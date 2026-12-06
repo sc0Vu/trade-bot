@@ -10,6 +10,7 @@ mod console;
 mod date;
 mod gate;
 mod logging;
+mod macro_data;
 mod paper_books;
 mod preflight;
 mod service;
@@ -57,6 +58,10 @@ struct Cli {
 enum Command {
     /// Download public Binance klines and instrument filters into the cache.
     FetchData(FetchArgs),
+    /// Download market indicators (VIX, S&P 500 vs its 200-day average,
+    /// US high-yield spread) from Cboe and FRED for the console. Keyless,
+    /// display only.
+    FetchMacro(macro_data::FetchMacroArgs),
     /// Replay cached klines through the engine with a paper broker.
     Backtest(Box<BacktestArgs>),
     /// Walk-forward test of a parameter grid: pick the best combination on
@@ -1369,6 +1374,10 @@ async fn real_main() -> anyhow::Result<()> {
         Command::FetchData(a) => {
             init_logging(&config::log_filter(rust_log, None, "warn"));
             fetch_data(a).await
+        }
+        Command::FetchMacro(a) => {
+            init_logging(&config::log_filter(rust_log, None, "warn"));
+            macro_data::fetch_command(a).await
         }
         Command::Backtest(a) => {
             init_logging(&config::log_filter(rust_log, None, "warn"));

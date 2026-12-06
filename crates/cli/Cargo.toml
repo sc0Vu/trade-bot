@@ -23,6 +23,7 @@ toml_edit.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 url.workspace = true
+reqwest.workspace = true
 bot-core.workspace = true
 strategy.workspace = true
 exchange.workspace = true
