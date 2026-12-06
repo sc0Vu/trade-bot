@@ -1231,9 +1231,11 @@ mod tests {
         assert_eq!(covered, all, "one example per registered strategy");
     }
 
-    /// Venue examples (`config/examples/<venue>/`): every run config loads
-    /// and its strategy builds; every `params/<strategy>-<what>.toml`
-    /// builds the strategy its name starts with. Not part of the
+    /// Venue and topic examples (`config/examples/<dir>/`: `etoro`,
+    /// `macro`): every run config loads and its strategy builds; every
+    /// `params/<strategy>-<what>.toml` builds the strategy its name starts
+    /// with (a `script` path taken from the repo root; a strategy behind a
+    /// feature this build lacks skipped, as above). Not part of the
     /// one-per-strategy set above.
     #[test]
     fn venue_examples_load() {
@@ -1267,9 +1269,17 @@ mod tests {
                     let path = entry.unwrap().path();
                     let stem = path.file_stem().unwrap().to_str().unwrap().to_owned();
                     let name = stem.split('-').next().unwrap();
-                    let text = std::fs::read_to_string(&path).unwrap();
-                    let p = strategy::Params::from_toml(&text)
+                    if !strategy::names().contains(&name) {
+                        continue;
+                    }
+                    let mut table: toml::Table = std::fs::read_to_string(&path)
+                        .unwrap()
+                        .parse()
                         .unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+                    if let Some(toml::Value::String(script)) = table.get_mut("script") {
+                        *script = root.join("../..").join(&*script).display().to_string();
+                    }
+                    let p = strategy::Params::new(table);
                     strategy::build(name, &p).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
                     seen += 1;
                 }

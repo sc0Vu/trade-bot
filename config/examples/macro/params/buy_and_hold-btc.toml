@@ -1,0 +1,5 @@
+# The benchmark: buy 1000 of BTC once and hold.
+coin = "binance:BTCUSDT"
+quote_amount = "1000"
+fee = "0.001"
+slippage_bps = "5"

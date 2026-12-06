@@ -1,0 +1,8 @@
+# The same trend rule without the regime gate: what the gate is measured
+# against.
+coin = "binance:BTCUSDT"
+sma_period = 50
+band_pct = "0"
+quote_amount = "1000"
+fee = "0.001"
+slippage_bps = "5"

@@ -649,6 +649,19 @@ Each series goes to the strategy as its raw value (an index level, a
 percent), not as the console's "vs average": the strategy computes what
 it needs. Live runs don't receive them yet.
 
+To verify locally, `config/examples/macro/` holds a gated strategy, the
+same rule without the gate, and buy-and-hold, with their measured results:
+
+```sh
+make macro-data       # fetch-macro + BTC 4h klines since 2017-09-07
+make macro-backtest   # the three, 2018-01-01 to 2026-12-01 (MACRO_FROM, MACRO_TO)
+```
+
+Measured 2026-12-07 (BTC 4h, 1000 per entry of 3000 cash, fee 0.1%, 5 bps):
+the VIX + S&P gate returned +27.2% (drawdown 20.1%) against +49.1% (24.7%)
+for the same trend rule ungated and +114.3% (55.3%) for holding. It cost
+22 points of return for 4.5 points of drawdown: no edge on these params.
+
 **When a value counts as known in a backtest.** Neither Cboe nor FRED
 records when each historical value was published, so a backtest has to
 assume a delay. The value of day D is taken as known at **D + 2 days,
@@ -995,6 +1008,7 @@ Render's settings. It's never in the image (invariant 7).
 | `make etoro-stocks-backtest` | Backtest the eToro stock examples against buy-and-hold SPY (`FROM`, `TO`) |
 | `make run-paper` | Paper trade on the configured fake-money network |
 | `make migrate-up` / `-down` / `-status` / `-fresh` | Database migrations (`DATABASE_URL`) |
+| `make macro-data` / `make macro-backtest` | Market indicators + BTC 4h, then the VIX/S&P-gated trend vs the plain trend vs holding (`MACRO_FROM`, `MACRO_TO`) |
 | `make console` | The local web console (script editor and backtests) on <http://127.0.0.1:9186/> |
 
 `run` also applies pending migrations to its own database on start.

@@ -1,0 +1,14 @@
+# sma_trend on BTC 4h, gated by US market regime: no buys (and the holding
+# sold) while VIX is above 25 or the S&P 500 is below the mean of its last
+# 200 daily closes; missing or stale data counts as risk-off. Needs
+# `--indicators vix,sp500` (cached by `trade-bot fetch-macro`) and a build
+# with the `rhai` feature. Edge: none measured (see README.md here).
+script = "strategies/regime_trend.rhai"   # relative to the repo root
+coin = "binance:BTCUSDT"
+sma_period = 50
+quote_amount = "1000"   # fixed per entry, out of 3000 cash: losses never block a buy
+vix_max = "25"
+sp500_days = 200        # needs history_len >= 200 (backtest default 500)
+max_age_days = 6        # a long weekend leaves the newest value ~5 days old
+fee = "0.001"
+slippage_bps = "5"

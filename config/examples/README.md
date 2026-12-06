@@ -35,9 +35,10 @@ One complete, runnable config per built-in strategy:
 | `risk_parity.toml` | several coins weighted by inverse volatility |
 | `rhai.toml` | a Rhai script strategy (`strategies/sma_trend.rhai`); needs the `rhai` feature |
 
-Venue-specific examples live in subdirectories: `etoro/` (US stocks and
-ETFs on eToro: demo-account configs, backtest params, and `make
-etoro-stocks-backtest`).
+Venue- and topic-specific examples live in subdirectories: `etoro/` (US
+stocks and ETFs on eToro: demo-account configs, backtest params, and `make
+etoro-stocks-backtest`) and `macro/` (backtest params for strategies gated
+by VIX and the S&P 500: `make macro-data && make macro-backtest`).
 
 Run one on paper (testnet by default; set `exchange.network = "demo"` for
 Demo Trading):

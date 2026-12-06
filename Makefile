@@ -22,6 +22,9 @@ INITIAL_CASH ?=
 HISTORY_LEN  ?=
 # eToro stock examples (config/examples/etoro/params): daily bars.
 ETORO_STOCKS ?= SPY.RTH,QQQ.RTH,AAPL.RTH,MSFT.RTH,AMZN.RTH
+# Market-indicator examples (config/examples/macro): BTC 4h window.
+MACRO_FROM   ?= 2018-01-01
+MACRO_TO     ?= 2026-12-01
 
 CLI := cargo run -p cli --
 # Optional features `check` also covers, so code behind them can't rot.
@@ -30,7 +33,8 @@ FEATURES := --features strategy/rhai,backtest/rhai,cli/rhai
 .DEFAULT_GOAL := help
 .PHONY: help build test lint fmt fmt-check doc check \
         migrate-up migrate-down migrate-status migrate-fresh \
-        fetch-data backtest etoro-stocks-data etoro-stocks-backtest console run-paper clean
+        fetch-data backtest etoro-stocks-data etoro-stocks-backtest macro-data macro-backtest \
+        console run-paper clean
 
 help: ## List targets
 	@grep -E '^[a-z-]+:.*## ' $(MAKEFILE_LIST) | \
@@ -97,6 +101,21 @@ etoro-stocks-backtest: ## Backtest the eToro stock examples vs buy-and-hold SPY 
 		$(CLI) backtest --venue etoro --strategy $$1 --symbol $$2 --interval 1d \
 			--from $(FROM) --to $(TO) --slippage-bps 5 --fee 0.0002 --initial-cash 10000 \
 			--history-len 100 --params config/examples/etoro/params/$$3.toml || exit 1; \
+	done
+
+macro-data: ## Cache market indicators (Cboe, FRED) and BTC 4h klines for the macro examples
+	$(CLI) fetch-macro
+	$(CLI) fetch-data --symbol BTCUSDT --interval 4h --from 2017-09-07 --to $(MACRO_TO)
+
+# regime_trend (rhai script, VIX + S&P gate) vs the same trend rule and
+# buy-and-hold: same dates, $3,000, 1000 per entry, fee 0.1%, 5 bps.
+macro-backtest: ## Backtest the macro examples: regime-gated trend vs plain trend vs hold (MACRO_FROM, MACRO_TO)
+	@for ex in "rhai rhai-regime_trend --indicators=vix,sp500" "sma_trend sma_trend-btc4h" \
+	           "buy_and_hold buy_and_hold-btc"; do \
+		set -- $$ex; echo "== $$2 ($(MACRO_FROM) to $(MACRO_TO))"; \
+		cargo run -q --release -p cli --features rhai -- backtest --strategy $$1 --symbol BTCUSDT \
+			--interval 4h --from $(MACRO_FROM) --to $(MACRO_TO) --initial-cash 3000 \
+			--fee 0.001 --slippage-bps 5 --params config/examples/macro/params/$$2.toml $$3 || exit 1; \
 	done
 
 console: ## Local web console: script editor + backtests vs buy-and-hold (http://127.0.0.1:9186/)

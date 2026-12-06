@@ -147,7 +147,11 @@ below the mean of its last `sp500_days` values, or either is missing or
 older than `max_age_days`. Tests require it to fill exactly like
 `sma_trend` while calm, never buy without data, stay out while risk-off,
 and pass the lookahead check with its series rewritten after each cut.
-Edge unverified.
+
+Measured 2026-12-07 (`make macro-backtest`, params in
+`config/examples/macro/`): BTC 4h 2018–2026, the gate returned +27.2%
+against +49.1% for `sma_trend` ungated and +114.3% for holding, with a
+drawdown of 20.1% against 24.7% and 55.3%. No edge on these params.
 
 ## Signals
 

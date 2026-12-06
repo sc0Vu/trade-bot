@@ -429,7 +429,13 @@ Any script error → `Strategy::fault` → run stops. Shared boundary in
 `strategies/regime_trend.rhai` (sma_trend band 0 gated: VIX ≤ vix_max and
 S&P ≥ mean of sp500_days values; missing / older than max_age_days =
 risk-off → no buys, sell): tests = sma_trend fills while calm, none without
-data, out while risk-off/stale, lookahead with events.
+data, out while risk-off/stale, lookahead with events. Examples
+`config/examples/macro/params/` (`venue_examples_load` covers them: script
+path from repo root, rhai skipped without feature), `make macro-data` /
+`macro-backtest`. Measured 2026-12-07 BTC 4h 2018–Dec 2026, 1000/entry of
+3000, fee 0.1%, 5 bps: gated +27.2% (dd 20.1%) vs sma_trend +49.1% (24.7%)
+vs hold +114.3% (55.3%): no edge. Binance 4h bar 2017-09-06 16:00 has
+close = open time → fetch-data refuses it (fetch from 2017-09-07).
 Reference port `strategies/sma_trend.rhai` = built-in's fills exactly
 (`backtest/tests/rhai_script.rs`, 2000-bar walk, 3 param sets) + restart
 case. `make check` runs `FEATURES` (`strategy/rhai,backtest/rhai,cli/rhai`);
@@ -1379,7 +1385,7 @@ README.md      user-facing overview, quick start, config, limitations
 
 ## Commands
 `make` lists targets (`etoro-stocks-data` / `etoro-stocks-backtest`: eToro stock examples
-vs buy-and-hold SPY; `HISTORY_LEN` optional; `check` = fmt-check + lint + doc + test, run before commit;
+vs buy-and-hold SPY; `macro-data` / `macro-backtest`: VIX/S&P-gated trend vs plain vs hold; `HISTORY_LEN` optional; `check` = fmt-check + lint + doc + test, run before commit;
 `migrate-*`, `fetch-data`, `backtest`, `run-paper`; vars `DATABASE_URL`,
 `VENUE` (binance|max), `SYMBOL`, `FROM`, `FEE`, `INITIAL_CASH`, …). No live target on purpose: `--i-understand` must be
 typed per run (invariant 7). Raw equivalents:
