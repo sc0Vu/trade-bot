@@ -142,6 +142,18 @@ impl Context {
             .map(|v| &**v)
     }
 
+    /// The newest known value of every series that has one, ordered by
+    /// series id: what a status page shows (the engine's snapshot).
+    pub fn latest_indicators(&self) -> Vec<&IndicatorValue> {
+        let mut out: Vec<&IndicatorValue> = self
+            .indicators
+            .values()
+            .filter_map(|h| h.back().map(|v| &**v))
+            .collect();
+        out.sort_by(|a, b| a.series.cmp(&b.series));
+        out
+    }
+
     /// Known values of a series, oldest day first, ending with
     /// [`indicator`](Self::indicator); at most `history_len` of them. A
     /// revised value replaces the one of its day in place.

@@ -108,6 +108,10 @@ pub struct Snapshot {
     pub last_candles: Vec<Candle>,
     /// The strategy's [`Strategy::save_state`] after this event.
     pub strategy_state: Option<serde_json::Value>,
+    /// Newest value the strategy knows of each market-wide series
+    /// (`MarketEvent::Indicator`), ordered by series id; empty when the
+    /// run receives none.
+    pub indicators: Vec<bot_core::IndicatorValue>,
     /// Fills settled at this event, in settle order: for an observer that
     /// keeps its own record (a paper run's API books). Not serialized:
     /// `fills` counts them all.
@@ -352,6 +356,7 @@ async fn run_inner<P: Provider + ?Sized>(
                     .filter_map(|id| ctx.last_candle(id).cloned())
                     .collect(),
                 strategy_state: strategy.save_state(),
+                indicators: ctx.latest_indicators().into_iter().cloned().collect(),
                 new_fills: run.report.fills[first_fill..].to_vec(),
             });
         }
@@ -1740,6 +1745,47 @@ mod tests {
             .unwrap();
         assert!(r.fills.is_empty());
         assert_eq!(s.0, vec![None, Some(dec!(21.67)), Some(dec!(21.67))]);
+    }
+
+    /// The snapshot shows the newest value of each series the strategy
+    /// knows, ordered by series: none before the first, then the revised
+    /// one once vix's later day arrives.
+    #[tokio::test]
+    async fn snapshots_carry_the_newest_indicators() {
+        let value = |series: &str, day: i64, v: Decimal, known: i64| {
+            MarketEvent::Indicator(
+                bot_core::IndicatorValue::new(bot_core::IndicatorSpec {
+                    series: series.parse().unwrap(),
+                    day: Timestamp::from_millis(day * 86_400_000),
+                    value: v,
+                    known_at: Timestamp::from_millis(known),
+                })
+                .unwrap(),
+            )
+        };
+        let mut events = flat_bars(0, 1);
+        events.push(value("vix", -3, dec!(20), HOUR + 1));
+        events.push(value("sp500", -3, dec!(7400), HOUR + 2));
+        events.push(value("vix", -2, dec!(22.5), HOUR + 3));
+        events.extend(flat_bars(1, 2));
+        let provider = TestProvider::new(events, dec!(0), dec!(0));
+        let mut keep = Keep(Vec::new());
+        let (mut s, params) = buy_and_hold("1000");
+        run_observed(&provider, s.as_mut(), params, &config(), &mut keep, None)
+            .await
+            .unwrap();
+        let shown = |s: &Snapshot| -> Vec<(String, Decimal)> {
+            s.indicators
+                .iter()
+                .map(|v| (v.series.to_string(), v.value))
+                .collect()
+        };
+        assert_eq!(shown(&keep.0[0]), vec![]);
+        assert_eq!(shown(&keep.0[1]), vec![("vix".into(), dec!(20))]);
+        assert_eq!(
+            shown(keep.0.last().unwrap()),
+            vec![("sp500".into(), dec!(7400)), ("vix".into(), dec!(22.5))]
+        );
     }
 
     /// A market closed for the session isn't a halt: buy_and_hold's buy

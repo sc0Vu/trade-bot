@@ -389,7 +389,7 @@ refuse state contradicting books; refused → fresh + warning.
 `Broker::take_recovered_fills` (startup reconcile) → engine delivers to
 `on_fill` with first non-Backfill event (history warm).
 `run_observed(.., &mut dyn Observer)` = same loop + `Snapshot` (positions,
-open orders, last candles, counts) after each event; `run` = no observer, no
+open orders, last candles, newest indicator per series, counts) after each event; `run` = no observer, no
 snapshot cost. Observer can't change run, must return fast. Rejected signal (risk, or venue refusing that one order:
 `ExchangeError::is_order_rejection`) → `RunReport`, not fatal; other broker
 errors (auth `-2015`, transport, clock, rate limit) stop run. `Strategy::fault() -> Option<String>`
