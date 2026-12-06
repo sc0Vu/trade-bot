@@ -1,7 +1,9 @@
 //! `trade-bot console`: a local web page for writing script strategies,
 //! backtesting any strategy against buy-and-hold, and writing a run config
 //! by `config init`'s questions (`/api/config/step`, [`crate::wizard::step`]:
-//! nothing written, no key asked).
+//! nothing written, no key asked). It also shows the market indicators of
+//! [`crate::macro_data`] (`/api/macro`, refreshed from their public sources
+//! by `/api/macro/refresh`); thresholds and colours live in the browser.
 //!
 //! Self-hosted and single-user: it listens on loopback only (reach it from
 //! elsewhere through an SSH tunnel), reads no secret and places no order.
@@ -64,6 +66,11 @@ pub(crate) struct Console {
     hosts: Arc<Vec<String>>,
     /// One backtest at a time: they are CPU-bound.
     busy: Arc<Mutex<()>>,
+    /// Where market indicators are downloaded from.
+    macro_sources: Arc<crate::macro_data::Sources>,
+    /// One indicator refresh at a time (a second waits, then reads the
+    /// cache the first wrote).
+    refreshing: Arc<Mutex<()>>,
 }
 
 /// Serves the console until the process ends.
@@ -93,6 +100,8 @@ impl Console {
                 format!("[::1]:{port}"),
             ]),
             busy: Arc::new(Mutex::new(())),
+            macro_sources: Arc::new(crate::macro_data::Sources::default()),
+            refreshing: Arc::new(Mutex::new(())),
         }
     }
 }
@@ -108,6 +117,8 @@ fn router(console: Console) -> Router {
         .route("/api/lookahead", post(lookahead))
         .route("/api/restart", post(restart))
         .route("/api/config/step", post(config_step))
+        .route("/api/macro", get(macro_readings))
+        .route("/api/macro/refresh", post(macro_refresh))
         .layer(middleware::from_fn_with_state(console.clone(), guard))
         .with_state(console)
 }
@@ -768,6 +779,25 @@ async fn config_step(Json(r): Json<StepRequest>) -> Result<Json<crate::wizard::S
     Ok(Json(step))
 }
 
+/// The market indicators as cached (no network).
+async fn macro_readings(State(c): State<Console>) -> Json<Vec<crate::macro_data::Reading>> {
+    Json(crate::macro_data::readings(&c.data_dir))
+}
+
+/// Downloads every indicator, then answers like `/api/macro`; a source
+/// that failed keeps its cached values and carries the error.
+async fn macro_refresh(State(c): State<Console>) -> Json<Vec<crate::macro_data::Reading>> {
+    let _one = c.refreshing.lock().await;
+    let fetched = crate::macro_data::fetch_all(&c.macro_sources, &c.data_dir).await;
+    let mut out = crate::macro_data::readings(&c.data_dir);
+    for ((_, res), r) in fetched.into_iter().zip(out.iter_mut()) {
+        if let Err(e) = res {
+            r.error = Some(format!("refresh failed: {e:#}"));
+        }
+    }
+    Json(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -954,6 +984,42 @@ mod tests {
         assert_eq!(o.curve.len(), 1668);
         assert_eq!(o.curve.first().unwrap().0, 0);
         assert_eq!(o.curve.last().unwrap().0, 4999);
+    }
+
+    /// The page's two indicator routes: the cache as is, and a refresh
+    /// that fills it (here from a stand-in that serves only VIX: the other
+    /// two carry their error, VIX its value).
+    #[tokio::test]
+    async fn the_page_reads_and_refreshes_market_indicators() {
+        use crate::macro_data::tests::CBOE;
+        let app = Router::new().route(
+            "/api/global/us_indices/daily_prices/VIX_History.csv",
+            get(|| async { CBOE }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        let d = temp("macro");
+        let mut c = console(&d);
+        let base = format!("http://{addr}");
+        c.macro_sources = Arc::new(crate::macro_data::Sources {
+            cboe: base.clone(),
+            fred: base,
+        });
+
+        let Json(before) = macro_readings(State(c.clone())).await;
+        assert!(
+            before
+                .iter()
+                .all(|r| r.value.is_none() && r.error.is_none())
+        );
+        let Json(after) = macro_refresh(State(c.clone())).await;
+        assert_eq!(after[0].value.as_deref(), Some("21.67"));
+        assert!(after[0].error.is_none());
+        assert!(after[1].error.as_deref().unwrap().contains("404"));
+        assert!(after[2].error.as_deref().unwrap().contains("404"));
+        let Json(cached) = macro_readings(State(c)).await;
+        assert_eq!(cached[0].date.as_deref(), Some("2026-12-04"));
     }
 
     async fn step(answers: &[&str]) -> serde_json::Value {

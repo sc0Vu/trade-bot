@@ -529,14 +529,23 @@ plain symbols (`AAPL`, `SPY`) go back to 2018 daily.
 
 ## Console (web)
 
-A local web page for writing script strategies, backtesting any
-strategy against buy-and-hold, and writing a run config:
+A local web page for watching market indicators, writing script
+strategies, backtesting any strategy against buy-and-hold, and writing a
+run config:
 
 ```sh
 cargo run -p cli --features rhai -- console   # release binaries: trade-bot console
 # open http://127.0.0.1:9186/
 ```
 
+- **Market**: VIX, the S&P 500 against its 200-day average and the US
+  high-yield spread ([Market indicators](#market-indicators-display-only)),
+  each with its last year as a sparkline. Set a warning and an alert level
+  per indicator and which side is bad: the tile turns amber or red past
+  them (defaults VIX 20 / 30, S&P 0% / −5% below its average, spread
+  4.5% / 6%; rules of thumb, not calibrated). Levels are kept in the
+  browser. The page refreshes from Cboe and FRED when the cache is over
+  12 hours old, and on *Refresh*.
 - **Strategies**: pick a built-in (its params start from
   `config/examples/<name>.toml`) or a Rhai script in `strategies/`; edit the
   script and its params, *Check* builds it as a run would (a script's
@@ -564,7 +573,8 @@ cargo run -p cli --features rhai -- console   # release binaries: trade-bot cons
 - **Safety**: loopback only (an SSH tunnel to reach it from elsewhere),
   reads no keys, places no orders. It refuses requests from other web pages
   (wrong `Host` or `Origin`, or a write that isn't JSON), and writes only
-  `strategies/*.rhai`. One backtest runs at a time.
+  `strategies/*.rhai` (and the indicator cache, `data/macro/`). One
+  backtest runs at a time.
 
 Not yet: starting and watching paper runs from the page.
 
@@ -582,6 +592,9 @@ account (a Binance-only setup gets them the same way):
 ```sh
 cargo run -p cli -- fetch-macro      # cache under data/macro/, print the latest values
 ```
+
+The [console](#console-web) shows them with thresholds you set and fetches
+them itself when its cache is stale.
 
 The cache keeps every row it has seen, so history grows past the sources'
 windows from the first fetch on; a revised value replaces the old one.

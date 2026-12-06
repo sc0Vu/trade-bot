@@ -8,14 +8,14 @@
   :root {
     --bg: #f6f7f9; --panel: #ffffff; --ink: #1b1f24; --muted: #5b6573; --line: #dde1e6;
     --accent: #2563eb; --accent-ink: #ffffff; --good: #15803d; --bad: #b91c1c;
-    --series-a: #2563eb; --series-b: #9aa3ad; --code: #f1f3f5;
+    --series-a: #2563eb; --series-b: #9aa3ad; --code: #f1f3f5; --warn: #b45309;
     --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
   }
   @media (prefers-color-scheme: dark) {
     :root {
       --bg: #0f1216; --panel: #171b21; --ink: #e6e9ed; --muted: #98a2ae; --line: #2a3038;
       --accent: #60a5fa; --accent-ink: #0b1220; --good: #4ade80; --bad: #f87171;
-      --series-a: #60a5fa; --series-b: #6b7480; --code: #11151a;
+      --series-a: #60a5fa; --series-b: #6b7480; --code: #11151a; --warn: #fbbf24;
     }
   }
   * { box-sizing: border-box; }
@@ -70,14 +70,40 @@
   ul.findings li { padding: 2px 0; }
   ul.findings .ok { color: var(--good); } ul.findings .fail { color: var(--bad); }
   ul.findings .note { color: var(--muted); }
+  .tiles { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 12px; }
+  .tile { border: 1px solid var(--line); border-left: 4px solid var(--line); border-radius: 6px;
+          padding: 10px 12px; min-width: 0; }
+  .tile.ok { border-left-color: var(--good); } .tile.warn { border-left-color: var(--warn); }
+  .tile.alert { border-left-color: var(--bad); }
+  .tile .name { font-size: 12px; color: var(--muted); }
+  .tile .value { font-size: 24px; font-weight: 600; font-variant-numeric: tabular-nums; }
+  .tile .unit { font-size: 12px; color: var(--muted); font-weight: normal; margin-left: 4px; }
+  .tile .level { font-size: 12px; font-weight: 600; margin-left: 8px; }
+  .tile.ok .level { color: var(--good); } .tile.warn .level { color: var(--warn); }
+  .tile.alert .level { color: var(--bad); }
+  .tile .meta { font-size: 12px; color: var(--muted); }
+  .tile .err { font-size: 12px; color: var(--bad); word-break: break-word; }
+  .tile svg { width: 100%; height: 60px; display: block; margin-top: 6px; }
+  .tile .limits { display: grid; grid-template-columns: 1.4fr 1fr 1fr; gap: 6px; margin-top: 6px; }
+  .tile .limits label { margin: 0 0 2px; }
+  .tile .limits input, .tile .limits select { padding: 3px 6px; font-size: 12.5px; }
 </style>
 </head>
 <body>
 <header>
   <h1>trade-bot console</h1>
-  <span>local only · backtests, script editing and run configs · places no orders · never asks for keys</span>
+  <span>local only · market indicators, backtests, script editing and run configs · places no orders · never asks for keys</span>
 </header>
 <main>
+  <section class="wide" id="macro">
+    <h2>Market</h2>
+    <div class="tiles" id="tiles"></div>
+    <div class="bar"><button id="macrorefresh">Refresh</button><span id="macrostatus" class="status"></span></div>
+    <p class="fine">Display only: these reach no strategy. Each value is the day it describes (FRED posts
+      the next day). Thresholds are yours, kept in this browser; the defaults are common rules of thumb,
+      not calibrated. Sources: Cboe, FRED (S&amp;P 500 10 years, high-yield spread 3 years served).</p>
+  </section>
+
   <section>
     <h2>Strategy</h2>
     <label for="pick">Strategy</label>
@@ -428,6 +454,104 @@ function chart(a, b) {
     <text x="${W - R}" y="${H - 6}" font-size="11" text-anchor="end" fill="var(--muted)">${day(x1)}</text>
     ${line(b, "var(--series-b)")}${line(a, "var(--series-a)")}</svg>`;
 }
+
+// --- Market indicators: values from the server, thresholds and colours in this browser.
+const MACRO_DEFAULTS = {
+  vix: { bad: "above", warn: "20", alert: "30" },
+  sp500: { bad: "below", warn: "0", alert: "-5" },
+  hy_oas: { bad: "above", warn: "4.5", alert: "6" },
+};
+const STALE_MS = 12 * 3600 * 1000;
+let macroData = [];
+let macroLimits = {};
+try { macroLimits = JSON.parse(localStorageGet("macro:thresholds") || "{}"); } catch { macroLimits = {}; }
+const limitsOf = (key) => ({ ...(MACRO_DEFAULTS[key] || { bad: "above", warn: "", alert: "" }), ...(macroLimits[key] || {}) });
+
+// "alert" past the alert level, else "warn" past the warning level, else "ok"
+// (comparison for colour only; the values stay decimal strings everywhere else).
+function macroLevel(value, lim) {
+  if (value == null) return "";
+  const v = Number(value);
+  const past = (t) => t !== "" && !isNaN(Number(t)) && (lim.bad === "above" ? v >= Number(t) : v <= Number(t));
+  return past(lim.alert) ? "alert" : past(lim.warn) ? "warn" : "ok";
+}
+
+function sparkline(hist, lim) {
+  if (hist.length < 2) return "";
+  const W = 300, H = 60, P = 3;
+  const ys = hist.map((p) => Number(p[1]));
+  const lines = [lim.warn, lim.alert].filter((t) => t !== "" && !isNaN(Number(t))).map(Number);
+  const y0 = Math.min(...ys, ...lines), y1 = Math.max(...ys, ...lines);
+  const sx = (i) => P + i / (hist.length - 1) * (W - 2 * P);
+  const sy = (y) => y1 === y0 ? H / 2 : P + (1 - (y - y0) / (y1 - y0)) * (H - 2 * P);
+  const rule = (t, color) => t === "" || isNaN(Number(t)) ? "" :
+    `<line x1="0" x2="${W}" y1="${sy(Number(t)).toFixed(1)}" y2="${sy(Number(t)).toFixed(1)}" stroke="${color}" stroke-dasharray="4 3"/>`;
+  return `<svg viewBox="0 0 ${W} ${H}" preserveAspectRatio="none" role="img" aria-label="last ${hist.length} days">
+    ${rule(lim.warn, "var(--warn)")}${rule(lim.alert, "var(--bad)")}
+    <polyline fill="none" stroke="var(--series-a)" stroke-width="1.4" vector-effect="non-scaling-stroke"
+      points="${hist.map((p, i) => sx(i).toFixed(1) + "," + sy(Number(p[1])).toFixed(1)).join(" ")}"/></svg>`;
+}
+
+function renderMacro() {
+  const box = $("tiles");
+  box.innerHTML = "";
+  for (const r of macroData) {
+    const lim = limitsOf(r.key);
+    const level = macroLevel(r.value, lim);
+    const tile = document.createElement("div");
+    tile.className = "tile " + level;
+    const esc = (t) => String(t ?? "").replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[c]);
+    const shown = r.value == null ? "—" : esc(r.value);
+    tile.innerHTML = `<div class="name">${esc(r.name)}</div>
+      <div><span class="value">${shown}</span><span class="unit">${esc(r.unit)}</span>
+        <span class="level">${{ ok: "OK", warn: "Warning", alert: "Alert" }[level] || ""}</span></div>
+      <div class="meta">${r.date ? "as of " + esc(r.date) : "nothing cached yet"}${r.detail ? " · " + esc(r.detail) : ""}</div>
+      ${r.error ? `<div class="err">${esc(r.error)}</div>` : ""}
+      ${sparkline(r.history, lim)}
+      <div class="limits">
+        <div><label>Bad when</label><select data-k="bad"><option value="above">above</option><option value="below">below</option></select></div>
+        <div><label>Warning</label><input data-k="warn" inputmode="decimal"></div>
+        <div><label>Alert</label><input data-k="alert" inputmode="decimal"></div>
+      </div>
+      <div class="meta">${esc(r.source)}</div>`;
+    for (const el of tile.querySelectorAll("[data-k]")) {
+      el.value = lim[el.dataset.k];
+      el.addEventListener("change", () => {
+        macroLimits[r.key] = { ...limitsOf(r.key), [el.dataset.k]: el.value.trim() };
+        localStorageSet("macro:thresholds", JSON.stringify(macroLimits));
+        renderMacro();
+      });
+    }
+    box.appendChild(tile);
+  }
+}
+
+async function macroLoad() {
+  try {
+    macroData = await api("/api/macro");
+    renderMacro();
+    const stale = macroData.some((r) => r.fetched_at == null || Date.now() - r.fetched_at > STALE_MS);
+    if (stale) await macroRefresh();
+  } catch (e) { setStatus($("macrostatus"), e.message, "err"); }
+}
+
+async function macroRefresh() {
+  $("macrorefresh").disabled = true;
+  setStatus($("macrostatus"), "downloading from Cboe and FRED…");
+  try {
+    macroData = await api("/api/macro/refresh", { method: "POST", body: {} });
+    renderMacro();
+    const failed = macroData.filter((r) => r.error).length;
+    setStatus($("macrostatus"), failed ? `${failed} source(s) failed; cached values kept` : "updated " + new Date().toLocaleString(), failed ? "err" : "ok");
+  } catch (e) { setStatus($("macrostatus"), e.message, "err"); }
+  finally { $("macrorefresh").disabled = false; }
+}
+
+$("macrorefresh").addEventListener("click", macroRefresh);
+macroLoad();
+setInterval(() => {
+  if (macroData.some((r) => r.fetched_at == null || Date.now() - r.fetched_at > STALE_MS)) macroRefresh();
+}, 30 * 60 * 1000);
 
 // --- Run config: the server replays every answer so far and says what's next.
 let cfgAnswers = [];

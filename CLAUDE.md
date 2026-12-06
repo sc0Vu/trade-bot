@@ -1314,7 +1314,11 @@ crates/
                replays answers through `wizard::build` (shared with `config init`;
                `Prompt` records question, options/labels, notes, refused answers)
                → next question | done {toml, findings, backtest hint} | stopped;
-               writes nothing, keys asked never (key FAIL shown as a note))
+               writes nothing, keys asked never (key FAIL shown as a note);
+               market panel: GET `/api/macro` (cache) + POST `/api/macro/refresh`
+               (one at a time, failed source keeps cache + error); thresholds
+               (warn/alert, bad above|below) in localStorage, colour only;
+               page refreshes when cache > 12 h old)
 migration/     SeaORM migrations
 strategies/    script strategies (`sma_trend.rhai`: reference port, tested vs built-in)
 config/        config.example.toml (committed); *.local.toml (gitignored). Env (BOT_*) overrides file.

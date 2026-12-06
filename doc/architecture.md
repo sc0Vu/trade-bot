@@ -828,6 +828,14 @@ preflight that is never granted. Running paper strategies from the page,
 and multi-user hosting (which would mean holding other people's keys),
 are not built.
 
+The page's market panel (VIX, S&P 500 vs its 200-day average, US
+high-yield spread) reads the `fetch-macro` cache and refreshes it from Cboe
+and FRED, keyless. Warning and alert levels are the user's, kept in the
+browser, and only colour the tiles: these series reach no strategy. They
+are stamped with the day they describe, not when they were published, so
+using them in decisions would need a publication-time event first
+(invariant 2).
+
 ## Where the design is headed
 
 The scope ladder is **v1:** crypto spot, then US equities. **v2:** options
