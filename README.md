@@ -587,7 +587,7 @@ Not yet: starting and watching paper runs from the page.
 
 ## Market indicators (display only)
 
-Three market-wide readings, from public sources with no key and no venue
+Market-wide readings, from public sources with no key and no venue
 account (a Binance-only setup gets them the same way):
 
 | Indicator | Source | Shown as | History served |
@@ -595,6 +595,9 @@ account (a Binance-only setup gets them the same way):
 | VIX | Cboe `VIX_History.csv` | daily close, points | from 1990 |
 | S&P 500 vs its 200-day average | FRED `SP500` | (close / mean of last 200 closes − 1) · 100 | last 10 years (FRED's license) |
 | US high-yield spread | FRED `BAMLH0A0HYM2` (ICE BofA OAS) | percent | last 3 years (ICE's license) |
+| Nasdaq Composite vs its 200-day average | FRED `NASDAQCOM` | as the S&P 500 | from 1971 |
+| Baa corporate spread over the 10-year Treasury | FRED `BAA10Y` | percent | from 1986 |
+| St. Louis Fed Financial Stress Index | FRED `STLFSI4` (weekly) | index, 0 = normal | from 1993 |
 
 ```sh
 cargo run -p cli -- fetch-macro      # cache under data/macro/, print the latest values
@@ -605,6 +608,28 @@ them itself when its cache is stale.
 
 The cache keeps every row it has seen, so history grows past the sources'
 windows from the first fetch on; a revised value replaces the old one.
+
+**Why the last three are there.** FRED may serve the S&P 500 for only 10
+years and ICE's high-yield spread for only 3 (their data licenses). Three
+years hold no crisis, so a filter on the spread can't be tested on them,
+and ten years leave out 2008. The three FRED series without that limit
+stand in for backtests:
+
+- **Nasdaq Composite** for the S&P 500: more tech, but on the same side of
+  its 200-day average most of the time; they part most in 2000–2002.
+- **Baa spread** (Moody's) for high yield: an investment-grade spread, so
+  smaller (about 1.5–2.5% in calm years against 3–5%), but it widens in
+  the same stresses (2008, 2020).
+- **Financial Stress Index**: one weekly reading built from 18 rates and
+  spreads, credit spreads among them; 0 is normal stress.
+
+They are substitutes, not the same series: a backtest on them answers
+"does a regime filter like this help", not "does this exact one". Your own
+data can go in too: the cache is plain `date,value` CSV at
+`data/macro/<key>.csv`, and a fetch keeps rows already there (a licensed
+S&P or ICE file, for example). Stooq's long S&P history is not used: its
+downloads now sit behind a JavaScript browser check, which, like CNN's,
+is a bot block this tool doesn't work around.
 These numbers reach no strategy: each is stamped with the day it
 describes, not when it was published (FRED posts the next day), so a
 backtest reading them would look ahead. CNN's Fear & Greed index is not

@@ -16,7 +16,19 @@
 //! (their licenses). The cache keeps every row it has seen, so it grows
 //! past those windows from the first fetch on. CNN's Fear & Greed index is
 //! deliberately absent: its endpoint refuses non-browser clients, and
-//! getting past that would mean posing as a browser.
+//! getting past that would mean posing as a browser. Stooq's long S&P
+//! history is absent for the same reason (a JavaScript browser check).
+//!
+//! Because those two windows are too short to test a filter across a
+//! crisis, three FRED series without the licence limit stand in for
+//! backtests: the Nasdaq Composite (`NASDAQCOM`, from 1971; tech-heavier
+//! than the S&P 500, but on the same side of its 200-day average most of
+//! the time), Moody's Baa yield over the 10-year Treasury (`BAA10Y`, from
+//! 1986; an investment-grade credit spread, smaller than high yield but
+//! widening in the same stresses: 2008, 2020) and the St. Louis Fed
+//! Financial Stress Index (`STLFSI4`, weekly from 1993; 0 = normal, credit
+//! spreads among its inputs). Substitutes, not the same series: a result
+//! on them is labelled as such.
 
 use anyhow::{Context, bail};
 use bot_core::Decimal;
@@ -43,10 +55,43 @@ pub(crate) enum Indicator {
     Sp500,
     /// ICE BofA US High Yield option-adjusted spread, in percent.
     HyOas,
+    /// Nasdaq Composite daily close; shown like the S&P 500 (long-history
+    /// stand-in for it).
+    Nasdaq,
+    /// Moody's Baa corporate yield minus the 10-year Treasury, in percent
+    /// (long-history stand-in for the high-yield spread).
+    Baa10y,
+    /// St. Louis Fed Financial Stress Index, weekly (0 = normal).
+    Stlfsi,
 }
 
 impl Indicator {
-    pub(crate) const ALL: [Indicator; 3] = [Indicator::Vix, Indicator::Sp500, Indicator::HyOas];
+    pub(crate) const ALL: [Indicator; 6] = [
+        Indicator::Vix,
+        Indicator::Sp500,
+        Indicator::HyOas,
+        Indicator::Nasdaq,
+        Indicator::Baa10y,
+        Indicator::Stlfsi,
+    ];
+
+    /// FRED's id for the series, if it comes from FRED.
+    fn fred_id(self) -> Option<&'static str> {
+        match self {
+            Indicator::Vix => None,
+            Indicator::Sp500 => Some("SP500"),
+            Indicator::HyOas => Some("BAMLH0A0HYM2"),
+            Indicator::Nasdaq => Some("NASDAQCOM"),
+            Indicator::Baa10y => Some("BAA10Y"),
+            Indicator::Stlfsi => Some("STLFSI4"),
+        }
+    }
+
+    /// Shown as % above or below its own 200-day average (an index level
+    /// means little on its own).
+    fn vs_average(self) -> bool {
+        matches!(self, Indicator::Sp500 | Indicator::Nasdaq)
+    }
 
     /// Cache file stem and the page's key.
     pub(crate) fn key(self) -> &'static str {
@@ -54,6 +99,9 @@ impl Indicator {
             Indicator::Vix => "vix",
             Indicator::Sp500 => "sp500",
             Indicator::HyOas => "hy_oas",
+            Indicator::Nasdaq => "nasdaq",
+            Indicator::Baa10y => "baa10y",
+            Indicator::Stlfsi => "stlfsi",
         }
     }
 
@@ -62,6 +110,9 @@ impl Indicator {
             Indicator::Vix => "VIX",
             Indicator::Sp500 => "S&P 500 vs 200-day average",
             Indicator::HyOas => "US high-yield spread",
+            Indicator::Nasdaq => "Nasdaq Composite vs 200-day average",
+            Indicator::Baa10y => "Baa corporate spread over 10-year Treasury",
+            Indicator::Stlfsi => "St. Louis Fed Financial Stress Index",
         }
     }
 
@@ -69,8 +120,9 @@ impl Indicator {
     fn unit(self) -> &'static str {
         match self {
             Indicator::Vix => "points",
-            Indicator::Sp500 => "% vs average",
-            Indicator::HyOas => "%",
+            Indicator::Sp500 | Indicator::Nasdaq => "% vs average",
+            Indicator::HyOas | Indicator::Baa10y => "%",
+            Indicator::Stlfsi => "index (0 = normal)",
         }
     }
 
@@ -79,6 +131,9 @@ impl Indicator {
             Indicator::Vix => "Cboe VIX_History.csv",
             Indicator::Sp500 => "FRED SP500",
             Indicator::HyOas => "FRED BAMLH0A0HYM2 (ICE BofA)",
+            Indicator::Nasdaq => "FRED NASDAQCOM (stands in for the S&P 500 before 2016)",
+            Indicator::Baa10y => "FRED BAA10Y (stands in for the high-yield spread before 2023)",
+            Indicator::Stlfsi => "FRED STLFSI4 (weekly)",
         }
     }
 
@@ -88,8 +143,11 @@ impl Indicator {
                 "{}/api/global/us_indices/daily_prices/VIX_History.csv",
                 s.cboe
             ),
-            Indicator::Sp500 => format!("{}/graph/fredgraph.csv?id=SP500", s.fred),
-            Indicator::HyOas => format!("{}/graph/fredgraph.csv?id=BAMLH0A0HYM2", s.fred),
+            _ => format!(
+                "{}/graph/fredgraph.csv?id={}",
+                s.fred,
+                self.fred_id().unwrap_or_default()
+            ),
         }
     }
 
@@ -99,8 +157,7 @@ impl Indicator {
     fn parse(self, body: &str) -> anyhow::Result<Vec<(String, Decimal)>> {
         match self {
             Indicator::Vix => parse_cboe(body),
-            Indicator::Sp500 => parse_fred(body, "SP500"),
-            Indicator::HyOas => parse_fred(body, "BAMLH0A0HYM2"),
+            _ => parse_fred(body, self.fred_id().unwrap_or_default()),
         }
     }
 }
@@ -396,7 +453,7 @@ fn reading(data_dir: &Path, ind: Indicator) -> Reading {
     };
     let rows: Vec<(String, Decimal)> = rows.into_iter().collect();
     let series: Vec<(String, Decimal)> = match ind {
-        Indicator::Sp500 => {
+        _ if ind.vs_average() => {
             let s = vs_average(&rows, SMA_DAYS, HISTORY_POINTS);
             if let (Some((_, close)), Some(avg)) = (rows.last(), average(&rows, SMA_DAYS)) {
                 r.detail = Some(format!(
@@ -672,7 +729,18 @@ pub(crate) mod tests {
         let keys: Vec<_> = out.iter().map(|(i, r)| (i.key(), r.is_ok())).collect();
         assert_eq!(
             keys,
-            vec![("vix", true), ("sp500", false), ("hy_oas", true)]
+            vec![
+                ("vix", true),
+                ("sp500", false),
+                ("hy_oas", true),
+                ("nasdaq", false),
+                ("baa10y", false),
+                ("stlfsi", false)
+            ]
+        );
+        assert_eq!(
+            Indicator::Stlfsi.url(&Sources::default()),
+            "https://fred.stlouisfed.org/graph/fredgraph.csv?id=STLFSI4"
         );
         assert!(format!("{:#}", out[1].1.as_ref().unwrap_err()).contains("404"));
         assert_eq!(read_cache(&d, Indicator::Vix).unwrap().len(), 2);

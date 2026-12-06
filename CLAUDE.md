@@ -1298,7 +1298,10 @@ crates/
                no write route ever (orders only from strategy via risk)
   cli/         binary: run | backtest | sweep | fetch-data | fetch-macro | config | migrate | console | audit
                (`macro_data`: VIX (Cboe CSV), S&P 500 vs 200-day mean (FRED SP500, 10 y
-               served), HY OAS (FRED BAMLH0A0HYM2, 3 y served); keyless, display only —
+               served), HY OAS (FRED BAMLH0A0HYM2, 3 y served); long stand-ins (licence
+               cuts leave no crisis to test on): nasdaq (NASDAQCOM 1971, shown vs 200-day
+               mean), baa10y (BAA10Y 1986), stlfsi (STLFSI4 weekly 1993); Stooq refused
+               (JS bot check); keyless, display only —
                stamped by described day, not publication → never to strategies (would
                look ahead); cache `data/macro/<key>.csv` keeps rolled-out rows, download
                wins per date; header checked; CNN Fear & Greed refused (blocks non-browsers))

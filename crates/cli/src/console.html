@@ -101,7 +101,8 @@
     <div class="bar"><button id="macrorefresh">Refresh</button><span id="macrostatus" class="status"></span></div>
     <p class="fine">Display only: these reach no strategy. Each value is the day it describes (FRED posts
       the next day). Thresholds are yours, kept in this browser; the defaults are common rules of thumb,
-      not calibrated. Sources: Cboe, FRED (S&amp;P 500 10 years, high-yield spread 3 years served).</p>
+      not calibrated. Sources: Cboe, FRED (S&amp;P 500 10 years, high-yield spread 3 years served:
+      their licences; Nasdaq, Baa spread and the stress index are longer stand-ins for backtests).</p>
   </section>
 
   <section>
@@ -460,6 +461,9 @@ const MACRO_DEFAULTS = {
   vix: { bad: "above", warn: "20", alert: "30" },
   sp500: { bad: "below", warn: "0", alert: "-5" },
   hy_oas: { bad: "above", warn: "4.5", alert: "6" },
+  nasdaq: { bad: "below", warn: "0", alert: "-5" },
+  baa10y: { bad: "above", warn: "3", alert: "4" },
+  stlfsi: { bad: "above", warn: "0", alert: "1" },
 };
 const STALE_MS = 12 * 3600 * 1000;
 let macroData = [];
