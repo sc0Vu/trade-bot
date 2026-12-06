@@ -328,7 +328,7 @@ trait Strategy: Send {
 // as backtest merge), late/revised → before the next event stamped with the
 // previous event's ts; per release only the newest history_len days per series;
 // unchanged re-download dropped. Parity test: same cache, backtest vs wrapper →
-// same ctx view at every bar.
+// same ctx view at every bar. `Snapshot.indicators` → `[api] dashboard` panel.
 
 #[async_trait] trait MarketData { async fn next(&mut self) -> Result<Option<MarketEvent>>; } // feed error stops run
 #[async_trait] trait Broker {

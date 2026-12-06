@@ -117,6 +117,16 @@
     </section>
   </div>
 
+  <section id="ind-section" hidden>
+    <h2>Market indicators</h2>
+    <div class="scroll"><table>
+      <thead><tr><th class="l">Series</th><th>Day (UTC)</th><th>Value</th><th>Known since (UTC)</th><th>Age</th></tr></thead>
+      <tbody id="indicators"></tbody>
+    </table></div>
+    <p class="fine">The newest value of each series the strategy has (<code>[indicators]</code>):
+      day D counts as known from D + 2 days, as in a backtest. Raw values (an index level, a percent).</p>
+  </section>
+
   <section>
     <h2>Recent trades</h2>
     <div class="scroll"><table>
@@ -241,6 +251,10 @@ function render(status) {
      size(o.size), utc(o.created_at)], "No working orders.");
   rows($("bars"), bars, (c) => [c.instrument, utc(c.close_time + 1), raw(c.open), raw(c.high), raw(c.low), raw(c.close)],
     "No bar yet.");
+  const inds = live && live.indicators ? live.indicators : [];
+  $("ind-section").hidden = !inds.length;
+  rows($("indicators"), inds, (v) => [left(v.series), utc(v.day).slice(0, 10), raw(v.value), utc(v.known_at),
+    since(v.day)], "No value yet.");
   const key = live ? `${live.fills}|${live.rejections}|${live.open_orders.map((o) => o.id).join(",")}` : "";
   if (key !== booksKey) {
     booksKey = key;

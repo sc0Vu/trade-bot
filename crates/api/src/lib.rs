@@ -12,8 +12,8 @@
 //! | `/events` | server-sent events: the `/status` body now, then again after every engine snapshot (event `status`); a slow reader skips to the latest; ends with the run |
 //!
 //! With [`ApiState::dashboard`], `/` serves a page (the run, positions with
-//! value and P&L at the last close, open orders, latest bars, recent trades
-//! and orders) that reads these routes every 5 s. The page itself holds no
+//! value and P&L at the last close, open orders, latest bars, the newest
+//! market indicators the strategy has, recent trades and orders) that reads these routes every 5 s. The page itself holds no
 //! data, so it loads without the token; it asks for the token when the API
 //! answers 401 and keeps it for that browser tab only. The page follows
 //! `/events` (read with `fetch`, so the token travels in the header, never
@@ -377,6 +377,27 @@ mod tests {
         }));
         let (_, body) = get(&format!("{base}/status")).await;
         assert_eq!(body["live"]["events"], 2);
+        assert_eq!(body["live"]["indicators"], serde_json::json!([]));
+
+        // The dashboard's indicator panel reads these: value an exact
+        // decimal string, times in ms.
+        tx.send_replace(Some(Snapshot {
+            indicators: vec![
+                bot_core::IndicatorValue::new(bot_core::IndicatorSpec {
+                    series: "vix".parse().unwrap(),
+                    day: Timestamp::from_millis(0),
+                    value: dec!(21.67),
+                    known_at: Timestamp::from_millis(172_800_000),
+                })
+                .unwrap(),
+            ],
+            ..Snapshot::default()
+        }));
+        let (_, body) = get(&format!("{base}/status")).await;
+        assert_eq!(
+            body["live"]["indicators"],
+            serde_json::json!([{ "series": "vix", "day": 0, "value": "21.67", "known_at": 172_800_000 }])
+        );
     }
 
     /// Money comes back as exact decimal strings, never JSON numbers.
