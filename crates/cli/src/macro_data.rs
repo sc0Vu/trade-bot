@@ -5,11 +5,16 @@
 //! user gets them the same way (`trade-bot fetch-macro`, or the console's
 //! refresh).
 //!
-//! Display only: nothing here reaches a strategy, the risk check or the
-//! books. Each value is stamped with the day it describes, not when it was
-//! published (FRED posts the next day), so a strategy reading it "as of"
-//! that day would look ahead (invariant 2); feeding these to strategies
-//! needs an engine event stamped with publication time first.
+//! The cache stamps each value with the day it describes, not when it was
+//! published (FRED posts the next day; neither source records when). A
+//! backtest asked for them (`--indicators`, [`events`]) therefore assumes a
+//! delay: the value of day D is taken as known at D + [`KNOWN_AFTER_DAYS`]
+//! days, 00:00 UTC, and only then reaches the strategy (invariant 2).
+//! Two days, not one: Cboe posts the day's VIX that evening and FRED the
+//! next morning US time, so "known at D + 1, 00:00 UTC" would hand a
+//! strategy values before they were out. Erring late costs a strategy up
+//! to a day of timeliness; erring early would make the backtest better
+//! than any live run could be. Live runs don't receive them yet.
 //!
 //! History (checked 2026-12-06): Cboe serves VIX from 1990-01-02; FRED
 //! serves `SP500` for the last 10 years and the ICE spread for the last 3
@@ -43,6 +48,14 @@ use std::time::{Duration, UNIX_EPOCH};
 pub(crate) const HISTORY_POINTS: usize = 260;
 /// Trading days in the S&P 500's moving average.
 pub(crate) const SMA_DAYS: usize = 200;
+/// Days after the day it describes at which a value is taken as known in
+/// a backtest (module docs: why 2).
+pub(crate) const KNOWN_AFTER_DAYS: i64 = 2;
+const DAY_MS: i64 = 86_400_000;
+/// A series whose newest value is older than this at `--to` is noted:
+/// late bars decide on a stale reading.
+const STALE_AFTER_DAYS: i64 = 10;
+
 /// Bound on one download (the VIX file is ~400 KB).
 const HTTP_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -74,6 +87,11 @@ impl Indicator {
         Indicator::Baa10y,
         Indicator::Stlfsi,
     ];
+
+    /// The indicator named `key` (the cache stem: `vix`, `sp500`, …).
+    pub(crate) fn from_key(key: &str) -> Option<Indicator> {
+        Self::ALL.into_iter().find(|i| i.key() == key)
+    }
 
     /// FRED's id for the series, if it comes from FRED.
     fn fred_id(self) -> Option<&'static str> {
@@ -515,6 +533,86 @@ fn vs_average(rows: &[(String, Decimal)], n: usize, points: usize) -> Vec<(Strin
     out
 }
 
+/// The cached series named by `keys` as `MarketEvent::Indicator`s for a
+/// backtest ending before `to`: raw values (an index level, not its
+/// distance from an average: the strategy computes what it needs), each
+/// known at its day + [`KNOWN_AFTER_DAYS`] (module docs), those known
+/// before `to` only. Earlier ones are all delivered: the context keeps
+/// the newest `history_len`, so the first decisions see a full history.
+/// Plus a note per series (the assumed delay; a stand-in; a series ending
+/// well before `to`). Unknown key or nothing cached: an error.
+pub(crate) fn events(
+    data_dir: &Path,
+    keys: &[String],
+    to: bot_core::Timestamp,
+) -> anyhow::Result<(Vec<bot_core::MarketEvent>, Vec<String>)> {
+    let mut out = Vec::new();
+    let mut notes = Vec::new();
+    for key in keys {
+        let ind = Indicator::from_key(key).with_context(|| {
+            let known: Vec<&str> = Indicator::ALL.iter().map(|i| i.key()).collect();
+            format!("unknown indicator {key:?}; one of {}", known.join(", "))
+        })?;
+        let rows = read_cache(data_dir, ind)?;
+        if rows.is_empty() {
+            bail!(
+                "no {key} cached at {}; run `trade-bot fetch-macro` first",
+                cache_path(data_dir, ind).display()
+            );
+        }
+        let series = bot_core::SeriesId::new(key.as_str())?;
+        let mut last_day = None;
+        let mut n = 0;
+        for (d, value) in rows {
+            let day = crate::date::parse(&d)?;
+            let known_at =
+                bot_core::Timestamp::from_millis(day.as_millis() + KNOWN_AFTER_DAYS * DAY_MS);
+            if known_at >= to {
+                break;
+            }
+            out.push(bot_core::MarketEvent::Indicator(
+                bot_core::IndicatorValue::new(bot_core::IndicatorSpec {
+                    series: series.clone(),
+                    day,
+                    value,
+                    known_at,
+                })?,
+            ));
+            last_day = Some(day);
+            n += 1;
+        }
+        notes.push(format!(
+            "note: {key}: {n} values replayed, each taken as known {KNOWN_AFTER_DAYS} days after \
+             the day it describes, 00:00 UTC (an assumed publication delay)"
+        ));
+        if matches!(ind, Indicator::Nasdaq | Indicator::Baa10y) {
+            notes.push(format!(
+                "note: {key} stands in for {}: a different series, same direction in stress",
+                if ind == Indicator::Nasdaq {
+                    "the S&P 500"
+                } else {
+                    "the high-yield spread"
+                }
+            ));
+        }
+        match last_day {
+            Some(d) if to.as_millis() - d.as_millis() > STALE_AFTER_DAYS * DAY_MS => {
+                notes.push(format!(
+                    "warning: {key}: newest value replayed describes {}; later bars see it \
+                     unchanged (fetch-macro again, or the source's history ends there)",
+                    crate::date::format(d)
+                ));
+            }
+            None => notes.push(format!(
+                "warning: {key}: no value known before --to; the strategy never sees one"
+            )),
+            _ => {}
+        }
+    }
+    out.sort_by_key(bot_core::MarketEvent::ts);
+    Ok((out, notes))
+}
+
 /// `trade-bot fetch-macro`.
 #[derive(clap::Args)]
 pub(crate) struct FetchMacroArgs {
@@ -689,6 +787,47 @@ pub(crate) mod tests {
         assert!(r[1].value.is_none() && r[1].error.is_none() && r[1].fetched_at.is_none());
     }
 
+    /// VIX days 2026-12-01..03 → known 12-03, 12-04, 12-05 00:00 UTC;
+    /// `to` = 12-05 keeps the first two. A wrong key or an empty cache is
+    /// an error; a series ending long before `to` is warned about.
+    #[test]
+    fn backtest_events_are_known_two_days_after_their_day() {
+        let d = temp("events");
+        let rows = |r: &[(&str, Decimal)]| r.iter().map(|(a, b)| ((*a).to_owned(), *b)).collect();
+        merge(
+            &d,
+            Indicator::Vix,
+            rows(&[
+                ("2026-12-01", dec!(20)),
+                ("2026-12-02", dec!(21)),
+                ("2026-12-03", dec!(22)),
+            ]),
+        )
+        .unwrap();
+        let ts = |s: &str| crate::date::parse(s).unwrap();
+        let (ev, notes) = events(&d, &["vix".into()], ts("2026-12-05")).unwrap();
+        let got: Vec<_> = ev
+            .iter()
+            .map(|e| match e {
+                bot_core::MarketEvent::Indicator(v) => (v.day, v.known_at, v.value),
+                _ => unreachable!(),
+            })
+            .collect();
+        assert_eq!(
+            got,
+            vec![
+                (ts("2026-12-01"), ts("2026-12-03"), dec!(20)),
+                (ts("2026-12-02"), ts("2026-12-04"), dec!(21)),
+            ]
+        );
+        assert!(notes[0].contains("2 values replayed"), "{notes:?}");
+        assert_eq!(notes.len(), 1);
+        let (_, late) = events(&d, &["vix".into()], ts("2027-01-01")).unwrap();
+        assert!(late.iter().any(|n| n.contains("2026-12-03")), "{late:?}");
+        assert!(events(&d, &["VIX".into()], ts("2027-01-01")).is_err());
+        assert!(events(&d, &["sp500".into()], ts("2027-01-01")).is_err());
+    }
+
     /// The fetch against a local stand-in for Cboe and FRED: VIX and the
     /// spread land in the cache; a source answering 404 fails alone.
     #[tokio::test]
@@ -738,6 +877,8 @@ pub(crate) mod tests {
                 ("stlfsi", false)
             ]
         );
+        assert_eq!(Indicator::from_key("baa10y"), Some(Indicator::Baa10y));
+        assert_eq!(Indicator::from_key("VIX"), None);
         assert_eq!(
             Indicator::Stlfsi.url(&Sources::default()),
             "https://fred.stlouisfed.org/graph/fredgraph.csv?id=STLFSI4"

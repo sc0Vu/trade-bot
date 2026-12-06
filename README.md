@@ -34,7 +34,7 @@ only once you upload your config as a Secret File (see
 - [Strategies](#strategies)
 - [Backtesting](#backtesting)
 - [Console (web)](#console-web)
-- [Market indicators (display only)](#market-indicators-display-only)
+- [Market indicators](#market-indicators)
 - [Paper and live trading](#paper-and-live-trading)
 - [Running as a service](#running-as-a-service)
 - [Containers and Render](#containers-and-render)
@@ -320,9 +320,11 @@ history. That is fine for candle intervals, but don't expect native speed.
 Scripts can also read market-wide series (VIX, the S&P 500, the
 high-yield spread) with `ctx.indicator("vix")`, each visible only from
 when it was published. `strategies/regime_trend.rhai` gates `sma_trend`
-on them. Nothing feeds these series to a backtest or a run yet, so such a
-script treats them as missing and doesn't buy
-([doc/scripting.md](doc/scripting.md#market-wide-series)).
+on them. `backtest --indicators vix,sp500` replays them, each known 2 days
+after the day it describes
+([Market indicators](#market-indicators)); live runs don't
+receive them yet, so there such a script treats them as missing and
+doesn't buy ([doc/scripting.md](doc/scripting.md#market-wide-series)).
 The full API is documented in `crates/strategy/src/script/rhai.rs`.
 
 ## Backtesting
@@ -545,8 +547,12 @@ cargo run -p cli --features rhai -- console   # release binaries: trade-bot cons
 # open http://127.0.0.1:9186/
 ```
 
+- **Backtest indicators**: the form's *Indicators* field (e.g.
+  `vix,nasdaq`) replays those cached series, as `--indicators` does, in
+  the backtest and in *Check lookahead* (values known after each cut are
+  rewritten too).
 - **Market**: VIX, the S&P 500 against its 200-day average and the US
-  high-yield spread ([Market indicators](#market-indicators-display-only)),
+  high-yield spread ([Market indicators](#market-indicators)),
   each with its last year as a sparkline. Set a warning and an alert level
   per indicator and which side is bad: the tile turns amber or red past
   them (defaults VIX 20 / 30, S&P 0% / −5% below its average, spread
@@ -585,7 +591,7 @@ cargo run -p cli --features rhai -- console   # release binaries: trade-bot cons
 
 Not yet: starting and watching paper runs from the page.
 
-## Market indicators (display only)
+## Market indicators
 
 Market-wide readings, from public sources with no key and no venue
 account (a Binance-only setup gets them the same way):
@@ -630,10 +636,33 @@ data can go in too: the cache is plain `date,value` CSV at
 S&P or ICE file, for example). Stooq's long S&P history is not used: its
 downloads now sit behind a JavaScript browser check, which, like CNN's,
 is a bot block this tool doesn't work around.
-These numbers reach no strategy: each is stamped with the day it
-describes, not when it was published (FRED posts the next day), so a
-backtest reading them would look ahead. CNN's Fear & Greed index is not
-included: its endpoint refuses non-browser clients.
+Backtests replay them for strategies that read `ctx.indicator` (Rhai:
+`ctx.indicator("vix")`):
+
+```sh
+cargo run -p cli --features rhai -- backtest --strategy rhai --params regime.toml \
+  --symbol BTCUSDT --interval 4h --from 2018-01-01 --to 2026-12-01 \
+  --slippage-bps 5 --indicators vix,nasdaq,baa10y
+```
+
+Each series goes to the strategy as its raw value (an index level, a
+percent), not as the console's "vs average": the strategy computes what
+it needs. Live runs don't receive them yet.
+
+**When a value counts as known in a backtest.** Neither Cboe nor FRED
+records when each historical value was published, so a backtest has to
+assume a delay. The value of day D is taken as known at **D + 2 days,
+00:00 UTC**, and only from then does a strategy see it. Why 2 days:
+Cboe posts a day's VIX that evening and FRED posts the next morning, US
+time. "D + 1, 00:00 UTC" would hand a strategy values before they were
+out. The two ways to be wrong are not equal: stamping too early lets the
+backtest trade on news no live run had yet, which makes it look better
+than it can be; stamping too late only delays a reaction by up to a day,
+which costs a little. So the rule errs late. A backtest prints this as a
+note for every series it replays.
+
+CNN's Fear & Greed index is not included: its endpoint refuses
+non-browser clients.
 
 ## Paper and live trading
 

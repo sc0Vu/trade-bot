@@ -132,10 +132,14 @@ earlier. Two rules for using them:
 - **Treat missing data as risk-off.** No value yet, or a value whose
   `day` is old (`ctx.now - v.day` above a few days: the source stopped),
   should block entries, not wave them through.
-- **Nothing delivers them yet.** The engine and scripts accept them, but
-  neither `backtest` nor `run` feeds them so far (the `fetch-macro` cache
-  has no publication times yet). A script that requires them never buys
-  until a source exists.
+- **Backtests only, so far.** `backtest --indicators vix,sp500` (and the
+  console's *Indicators* field) replays what `fetch-macro` cached, each
+  value known 2 days after the day it describes: the sources don't record
+  publication times, and erring late only delays a reaction, where erring
+  early would let the backtest trade on news it couldn't have had. `run`
+  doesn't deliver them yet, so a script that requires them never buys
+  live. Series: `vix sp500 hy_oas nasdaq baa10y stlfsi` (raw values: an
+  index level, a percent).
 
 `strategies/regime_trend.rhai` is the worked example: `sma_trend`, but no
 buys and the holding sold while VIX is above `vix_max` or the S&P 500 is

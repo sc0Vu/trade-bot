@@ -807,6 +807,12 @@ struct BacktestArgs {
     /// taker).
     #[arg(long, default_value = "0.0005", value_parser = parse_decimal)]
     perp_fee: Decimal,
+    /// Market-wide series to replay (`vix,sp500,hy_oas,nasdaq,baa10y,stlfsi`,
+    /// cached by `fetch-macro`), read by strategies through
+    /// `ctx.indicator`. Each value is taken as known 2 days after the day
+    /// it describes (an assumed publication delay; see the notes printed).
+    #[arg(long, value_delimiter = ',')]
+    indicators: Vec<String>,
     /// Candles of history kept per instrument for the strategy. As many
     /// cached bars before `--from` are replayed first as warm-up (history,
     /// no decisions), as `run` does before trading.
@@ -994,6 +1000,11 @@ async fn backtest_report(
         );
         anyhow::ensure!(apr >= Decimal::ZERO, "--earn-apr must be >= 0");
         provider = provider.with_earn(backtest::EarnModel { ratio, apr });
+    }
+    if !a.indicators.is_empty() {
+        let (events, n) = macro_data::events(&a.data_dir, &a.indicators, a.to)?;
+        provider = provider.with_events(events);
+        notes.extend(n);
     }
     for e in provider.events() {
         if let MarketEvent::Delisting {
@@ -1405,6 +1416,174 @@ fn init_logging(filter: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `backtest --indicators` end to end, through the same function as the
+    /// CLI and the console: `strategies/regime_trend.rhai` on a triangle
+    /// wave, VIX 40 on days −10..=4 and 15 from day 5, S&P rising. Day 5's
+    /// 15 is known at day 7 00:00 UTC (2 days later), so nothing is bought
+    /// before day 7; with VIX 15 throughout it buys days earlier (the
+    /// series decided). Without `--indicators` it never buys.
+    #[cfg(feature = "rhai")]
+    #[tokio::test]
+    async fn backtests_replay_indicators_two_days_after_their_day() {
+        use bot_core::{
+            Asset, AssetClass, Candle, CandleSpec, Instrument, InstrumentSpec, Price, Qty,
+        };
+        use rust_decimal_macros::dec;
+        const DAY: i64 = 86_400_000;
+        const HOUR: i64 = 3_600_000;
+        let dir = std::env::temp_dir().join(format!("bt-macro-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let data = DataDir::new(dir.clone());
+        let id: InstrumentId = "binance:BTCUSDT".parse().unwrap();
+        data.write_instrument(
+            &Instrument::new(InstrumentSpec {
+                id: id.clone(),
+                class: AssetClass::Spot,
+                base: Asset::new("BTC").unwrap(),
+                quote: Asset::new("USDT").unwrap(),
+                tick_size: Price::new(dec!(0.01)),
+                lot_size: Qty::new(dec!(0.00001)),
+                min_qty: Qty::new(dec!(0.00001)),
+                min_notional: Notional::new(dec!(5)),
+                max_open_orders: None,
+                max_open_stops: None,
+                price_band: None,
+            })
+            .unwrap(),
+        )
+        .unwrap();
+        let closes: Vec<Decimal> = (0..=264)
+            .map(|i: i64| {
+                let k = i % 40;
+                dec!(80) + Decimal::from(if k < 20 { k * 2 } else { (40 - k) * 2 })
+            })
+            .collect();
+        let bars: Vec<Candle> = (1..closes.len())
+            .map(|i| {
+                let (o, c) = (closes[i - 1], closes[i]);
+                Candle::new(CandleSpec {
+                    instrument: id.clone(),
+                    interval: Interval::H1,
+                    open_time: Timestamp::from_millis(i as i64 * HOUR),
+                    close_time: Timestamp::from_millis(i as i64 * HOUR + HOUR - 1),
+                    open: Price::new(o),
+                    high: Price::new(o.max(c) + dec!(0.5)),
+                    low: Price::new(o.min(c) - dec!(0.5)),
+                    close: Price::new(c),
+                    volume: Qty::new(dec!(1)),
+                    quote_volume: Notional::new(c),
+                })
+                .unwrap()
+            })
+            .collect();
+        data.write_klines(&id, Interval::H1, &bars).unwrap();
+        let day = |d: i64| {
+            let t = date::format(Timestamp::from_millis(d * DAY));
+            t[..10].to_owned()
+        };
+        let cache = |key: &str, rows: Vec<(i64, Decimal)>| {
+            let mut text = String::from("date,value\n");
+            for (d, v) in rows {
+                text.push_str(&format!("{},{v}\n", day(d)));
+            }
+            let p = dir.join("macro").join(format!("{key}.csv"));
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, text).unwrap();
+        };
+        cache(
+            "sp500",
+            (-10..12).map(|d| (d, Decimal::from(4000 + d))).collect(),
+        );
+        let params = dir.join("regime.toml");
+        std::fs::write(
+            &params,
+            format!(
+                "script = {:?}\ncoin = \"BTCUSDT\"\nsma_period = 5\nquote_amount = \"100\"\n\
+                 vix_max = \"25\"\nsp500_days = 3\nmax_age_days = 5\nfee = \"0.001\"\n\
+                 slippage_bps = \"0\"",
+                concat!(
+                    env!("CARGO_MANIFEST_DIR"),
+                    "/../../strategies/regime_trend.rhai"
+                )
+            ),
+        )
+        .unwrap();
+        let args = |indicators: &str| {
+            let mut v = vec![
+                "cli".to_owned(),
+                "backtest".into(),
+                "--strategy".into(),
+                "rhai".into(),
+                "--symbol".into(),
+                "BTCUSDT".into(),
+                "--interval".into(),
+                "1h".into(),
+                "--from".into(),
+                day(1),
+                "--to".into(),
+                day(11),
+                "--initial-cash".into(),
+                "1000".into(),
+                "--slippage-bps".into(),
+                "0".into(),
+                "--history-len".into(),
+                "20".into(),
+                "--params".into(),
+                params.display().to_string(),
+                "--data-dir".into(),
+                dir.display().to_string(),
+            ];
+            if !indicators.is_empty() {
+                v.extend(["--indicators".into(), indicators.into()]);
+            }
+            let Command::Backtest(a) = Cli::parse_from(v).command else {
+                panic!("not backtest");
+            };
+            a
+        };
+        // The first close time at which equity left the starting cash: the
+        // first buy's fill (its fee moves equity).
+        let p = || Params::from_toml(&std::fs::read_to_string(&params).unwrap()).unwrap();
+        let first_trade = |r: &backtest::Report| {
+            r.equity_curve
+                .iter()
+                .find(|(_, e)| e.get() != dec!(1000))
+                .map(|(t, _)| t.as_millis())
+        };
+
+        let (none, _) = backtest_report(&args(""), p()).await.unwrap();
+        assert_eq!(none.fills, 0, "no series: no buy");
+
+        cache(
+            "vix",
+            (-10..12)
+                .map(|d| (d, if d <= 4 { dec!(40) } else { dec!(15) }))
+                .collect(),
+        );
+        let (gated, notes) = backtest_report(&args("vix,sp500"), p()).await.unwrap();
+        assert!(
+            notes
+                .iter()
+                .any(|n| n.contains("vix: ") && n.contains("2 days after")),
+            "{notes:?}"
+        );
+        let t = first_trade(&gated).expect("bought once calm");
+        assert!(t >= 7 * DAY, "bought at {t}, before day 5's VIX was known");
+
+        cache("vix", (-10..12).map(|d| (d, dec!(15))).collect());
+        let (calm, _) = backtest_report(&args("vix,sp500"), p()).await.unwrap();
+        assert!(
+            first_trade(&calm).unwrap() < 7 * DAY,
+            "the series didn't decide"
+        );
+
+        let e = backtest_report(&args("vix,fear_greed"), p())
+            .await
+            .unwrap_err();
+        assert!(format!("{e:#}").contains("unknown indicator"), "{e:#}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn venue_picks_ids_and_data_host() {

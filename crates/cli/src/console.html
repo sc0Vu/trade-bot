@@ -99,8 +99,9 @@
     <h2>Market</h2>
     <div class="tiles" id="tiles"></div>
     <div class="bar"><button id="macrorefresh">Refresh</button><span id="macrostatus" class="status"></span></div>
-    <p class="fine">Display only: these reach no strategy. Each value is the day it describes (FRED posts
-      the next day). Thresholds are yours, kept in this browser; the defaults are common rules of thumb,
+    <p class="fine">Shown here for you; strategies get them only in a backtest (the form's Indicators
+      field), each known 2 days after the day it describes. Each value here is the day it describes (FRED
+      posts the next day). Thresholds are yours, kept in this browser; the defaults are common rules of thumb,
       not calibrated. Sources: Cboe, FRED (S&amp;P 500 10 years, high-yield spread 3 years served:
       their licences; Nasdaq, Baa spread and the stress index are longer stand-ins for backtests).</p>
   </section>
@@ -142,6 +143,11 @@
       <div><label for="fee">Fee rate</label><input id="fee" value="0.001"></div>
       <div><label for="slip">Slippage (bps)</label><input id="slip" placeholder="required"></div>
       <div><label for="hist">History bars</label><input id="hist" value="500"></div>
+    </div>
+    <div class="row">
+      <div><label for="macro_in" title="Cached by fetch-macro; each value known 2 days after its day">Indicators
+        (<code>vix,sp500,hy_oas,nasdaq,baa10y,stlfsi</code>; empty = none)</label>
+        <input id="macro_in" placeholder="e.g. vix,nasdaq" spellcheck="false"></div>
     </div>
     <label for="bench">Benchmark: buy and hold</label>
     <select id="bench"></select>
@@ -366,6 +372,7 @@ async function run() {
     slippage_bps: $("slip").value.trim(),
     history_len: parseInt($("hist").value, 10) || 500,
     benchmark: $("bench").value || null,
+    indicators: macroKeys(),
   });
   if (!body.slippage_bps) { setStatus($("runstatus"), "Set slippage: a market order never fills at the price it saw.", "err"); return; }
   $("run").disabled = true;
@@ -387,7 +394,12 @@ function checkBody() {
     initial_cash: $("cash").value.trim(), fee: $("fee").value.trim(),
     slippage_bps: $("slip").value.trim() || "0",
     history_len: parseInt($("hist").value, 10) || 500,
+    indicators: macroKeys(),
   });
+}
+
+function macroKeys() {
+  return $("macro_in").value.split(",").map((s) => s.trim()).filter((s) => s);
 }
 
 /// Runs a property check; `label` names it, `vacuous` explains a pass

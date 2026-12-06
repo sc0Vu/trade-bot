@@ -130,10 +130,15 @@ keeps each series' last `history_len` values in the `Context`
 (`indicator`, `indicator_history`; a revised day replaces its value);
 brokers ignore it. `check_lookahead_with_events` doubles every value known
 after each cut, so a strategy reading one early fails the check like a
-candle peek does. Nothing delivers these events to a backtest or a run
-yet: the cache `fetch-macro` fills records the day a value describes, not
-when it was published, so a delivery needs a stated publication delay
-first.
+candle peek does.
+
+`backtest --indicators` delivers them from the `fetch-macro` cache. The
+cache records the day a value describes, not when it was published (the
+sources don't say), so the replay assumes a delay: day D is known at D +
+2 days, 00:00 UTC. Cboe posts in the US evening and FRED the next US
+morning, so D + 1 would be early; and early is the costly error (the
+backtest trades on news no live run had), while late only delays a
+reaction. Live runs don't receive these events yet.
 
 **Signals.** `Submit` (market, limit, stop, stop-limit; sized in base or
 by a quote budget), `Cancel` by order id, and `Reduce`: reduce-only, sent
@@ -845,10 +850,8 @@ are not built.
 The page's market panel (VIX, S&P 500 vs its 200-day average, US
 high-yield spread) reads the `fetch-macro` cache and refreshes it from Cboe
 and FRED, keyless. Warning and alert levels are the user's, kept in the
-browser, and only colour the tiles: these series reach no strategy. They
-are stamped with the day they describe, not when they were published, so
-using them in decisions would need a publication-time event first
-(invariant 2).
+browser, and only colour the tiles: no decision depends on them. A
+backtest can replay the same cache to a strategy (`--indicators`, above).
 
 ## Where the design is headed
 

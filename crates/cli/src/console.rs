@@ -422,6 +422,9 @@ struct BacktestRequest {
     /// `binance-usdm` only.
     #[serde(default)]
     leverage: Option<u32>,
+    /// Market-wide series to replay (`backtest --indicators`).
+    #[serde(default)]
+    indicators: Vec<String>,
 }
 
 /// One run's figures for the page; money and ratios as exact strings.
@@ -489,6 +492,7 @@ async fn run_backtest(
             margin: MarginArg::Isolated,
             cfd: false,
             clearance: None,
+            indicators: r.indicators.clone(),
         })
     };
     if r.symbols.is_empty() {
@@ -551,6 +555,8 @@ struct CheckInput {
     params: strategy::Params,
     instruments: Vec<bot_core::Instrument>,
     candles: Vec<bot_core::Candle>,
+    /// Market-wide series replayed beside the candles (`indicators`).
+    events: Vec<bot_core::MarketEvent>,
     paper: backtest::PaperConfig,
     config: engine::EngineConfig,
 }
@@ -602,11 +608,20 @@ fn check_input(c: &Console, r: &BacktestRequest) -> Result<CheckInput, Failure> 
         paper,
     )
     .map_err(bad)?;
+    let events = if r.indicators.is_empty() {
+        Vec::new()
+    } else {
+        let to = date::parse(&r.to).map_err(bad)?;
+        crate::macro_data::events(&c.data_dir, &r.indicators, to)
+            .map_err(|e| bad(format!("{e:#}")))?
+            .0
+    };
     Ok(CheckInput {
         name,
         params,
         instruments: cached.instruments().to_vec(),
         candles: cached.candles().to_vec(),
+        events,
         paper,
         config: engine::EngineConfig {
             whitelist: ids,
@@ -629,9 +644,10 @@ async fn lookahead(
         ));
     };
     let i = check_input(&c, &r)?;
-    let checked = backtest::check_lookahead(
+    let checked = backtest::check_lookahead_with_events(
         &i.instruments,
         &i.candles,
+        &i.events,
         i.paper,
         &|_| strategy::build(&i.name, &i.params),
         &i.params,

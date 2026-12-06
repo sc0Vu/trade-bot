@@ -316,8 +316,11 @@ trait Strategy: Send {
 // midnight), value: Decimal, known_at }): market-wide series (VIX, S&P 500,
 // HY spread), ts = known_at; new() refuses known_at < day + 1 d. Brokers
 // ignore it. `check_lookahead_with_events` doubles values known after the
-// cut (0 → 1). No producer yet (backtest replay / live watch = later steps:
-// need a publication-delay rule; fetch-macro cache is stamped by day).
+// cut (0 → 1). Producer: backtest `--indicators k,..` (`macro_data::events`,
+// console field too; lookahead check gets them): raw cached values, known_at
+// = day + 2 d 00:00 UTC (sources record no publication time; Cboe posts US
+// evening, FRED next US morning → D+1 early; early = backtest trades unknown
+// news, late = ≤ 1 d slower → err late), note per series. Live: none yet.
 
 #[async_trait] trait MarketData { async fn next(&mut self) -> Result<Option<MarketEvent>>; } // feed error stops run
 #[async_trait] trait Broker {
@@ -1301,9 +1304,8 @@ crates/
                served), HY OAS (FRED BAMLH0A0HYM2, 3 y served); long stand-ins (licence
                cuts leave no crisis to test on): nasdaq (NASDAQCOM 1971, shown vs 200-day
                mean), baa10y (BAA10Y 1986), stlfsi (STLFSI4 weekly 1993); Stooq refused
-               (JS bot check); keyless, display only —
-               stamped by described day, not publication → never to strategies (would
-               look ahead); cache `data/macro/<key>.csv` keeps rolled-out rows, download
+               (JS bot check); keyless; cache stamped by described day → to strategies
+               only via backtest replay with the D + 2 d rule (see Indicator above); cache `data/macro/<key>.csv` keeps rolled-out rows, download
                wins per date; header checked; CNN Fear & Greed refused (blocks non-browsers))
                (`config list|init|check`, `configure.rs`: examples embedded
                (`EXAMPLES`, test = dir = registry); `check` = `preflight::route`
