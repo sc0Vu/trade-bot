@@ -11,6 +11,7 @@ mod date;
 mod gate;
 mod logging;
 mod macro_data;
+mod macro_live;
 mod paper_books;
 mod preflight;
 mod service;
@@ -196,6 +197,8 @@ async fn run_spot(
         Orphans::Refuse
     });
     let (mut observer, resume) = observe_run(&cfg, books.clone(), network).await?;
+    let indicators = macro_live::Setup::from_config(&cfg)?;
+    let fed = macro_live::WithIndicators::new(&provider, indicators);
     let params = Params::new(cfg.strategy.params);
     let mut strategy = strategy::build(&cfg.strategy.name, &params)?;
     let engine_cfg = EngineConfig {
@@ -209,7 +212,7 @@ async fn run_spot(
     }
     tracing::info!(provider = provider.id(), strategy = %cfg.strategy.name, run_tag = provider.run_tag(), "starting");
     let outcome = tokio::select! {
-        r = engine::run_observed(&provider, strategy.as_mut(), params, &engine_cfg, &mut observer, resume) => r.map(Some),
+        r = engine::run_observed(&fed, strategy.as_mut(), params, &engine_cfg, &mut observer, resume) => r.map(Some),
         s = shutdown::signal() => {
             eprintln!("{}: stopping; cancelling open orders (signal again to skip)", s?);
             Ok(None)
@@ -264,6 +267,8 @@ async fn run_max_paper(cfg: config::Config) -> anyhow::Result<()> {
         },
         cfg.whitelist.clone(),
     );
+    let indicators = macro_live::Setup::from_config(&cfg)?;
+    let fed = macro_live::WithIndicators::new(&provider, indicators);
     let params = Params::new(cfg.strategy.params.clone());
     let mut strategy = strategy::build(&cfg.strategy.name, &params)?;
     let engine_cfg = EngineConfig {
@@ -280,7 +285,7 @@ async fn run_max_paper(cfg: config::Config) -> anyhow::Result<()> {
         "starting: MAX prices, local paper fills, nothing sent to MAX"
     );
     let outcome = tokio::select! {
-        r = engine::run_observed(&provider, strategy.as_mut(), params, &engine_cfg, &mut observer, None) => r.map(Some),
+        r = engine::run_observed(&fed, strategy.as_mut(), params, &engine_cfg, &mut observer, None) => r.map(Some),
         s = shutdown::signal() => {
             eprintln!("{}: stopping", s?);
             Ok(None)
@@ -338,6 +343,8 @@ async fn run_usdm_paper(cfg: config::Config) -> anyhow::Result<()> {
         },
         cfg.whitelist.clone(),
     );
+    let indicators = macro_live::Setup::from_config(&cfg)?;
+    let fed = macro_live::WithIndicators::new(&provider, indicators);
     let params = Params::new(cfg.strategy.params.clone());
     let mut strategy = strategy::build(&cfg.strategy.name, &params)?;
     let engine_cfg = EngineConfig {
@@ -355,7 +362,7 @@ async fn run_usdm_paper(cfg: config::Config) -> anyhow::Result<()> {
         "starting: Binance futures prices and funding, local paper fills and margin, nothing sent to Binance"
     );
     let outcome = tokio::select! {
-        r = engine::run_observed(&provider, strategy.as_mut(), params, &engine_cfg, &mut observer, None) => r.map(Some),
+        r = engine::run_observed(&fed, strategy.as_mut(), params, &engine_cfg, &mut observer, None) => r.map(Some),
         s = shutdown::signal() => {
             eprintln!("{}: stopping", s?);
             Ok(None)
@@ -498,6 +505,8 @@ async fn run_usdm_orders(
         Orphans::Refuse
     });
     let (mut observer, resume) = observe_run(&cfg, books_ref.clone(), network).await?;
+    let indicators = macro_live::Setup::from_config(&cfg)?;
+    let fed = macro_live::WithIndicators::new(&provider, indicators);
     let params = Params::new(cfg.strategy.params);
     let mut strategy = strategy::build(&cfg.strategy.name, &params)?;
     let engine_cfg = EngineConfig {
@@ -518,7 +527,7 @@ async fn run_usdm_orders(
         "starting"
     );
     let outcome = tokio::select! {
-        r = engine::run_observed(&provider, strategy.as_mut(), params, &engine_cfg, &mut observer, resume) => r.map(Some),
+        r = engine::run_observed(&fed, strategy.as_mut(), params, &engine_cfg, &mut observer, resume) => r.map(Some),
         s = shutdown::signal() => {
             eprintln!("{}: stopping; cancelling open orders (signal again to skip)", s?);
             Ok(None)
@@ -575,6 +584,8 @@ async fn run_etoro(cfg: config::Config, network: Network) -> anyhow::Result<()> 
         books.clone(),
     );
     let (mut observer, resume) = observe_run(&cfg, books, network).await?;
+    let indicators = macro_live::Setup::from_config(&cfg)?;
+    let fed = macro_live::WithIndicators::new(&provider, indicators);
     let params = Params::new(cfg.strategy.params);
     let mut strategy = strategy::build(&cfg.strategy.name, &params)?;
     let engine_cfg = EngineConfig {
@@ -594,7 +605,7 @@ async fn run_etoro(cfg: config::Config, network: Network) -> anyhow::Result<()> 
         "starting"
     );
     let outcome = tokio::select! {
-        r = engine::run_observed(&provider, strategy.as_mut(), params, &engine_cfg, &mut observer, resume) => r.map(Some),
+        r = engine::run_observed(&fed, strategy.as_mut(), params, &engine_cfg, &mut observer, resume) => r.map(Some),
         s = shutdown::signal() => {
             eprintln!("{}: stopping; settling orders in flight (signal again to skip)", s?);
             Ok(None)

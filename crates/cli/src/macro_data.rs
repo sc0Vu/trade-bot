@@ -14,7 +14,8 @@
 //! next morning US time, so "known at D + 1, 00:00 UTC" would hand a
 //! strategy values before they were out. Erring late costs a strategy up
 //! to a day of timeliness; erring early would make the backtest better
-//! than any live run could be. Live runs don't receive them yet.
+//! than any live run could be. A run receives them by the same rule
+//! (`crate::macro_live`).
 //!
 //! History (checked 2026-12-06): Cboe serves VIX from 1990-01-02; FRED
 //! serves `SP500` for the last 10 years and the ICE spread for the last 3

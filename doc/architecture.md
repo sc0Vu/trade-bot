@@ -138,7 +138,17 @@ sources don't say), so the replay assumes a delay: day D is known at D +
 2 days, 00:00 UTC. Cboe posts in the US evening and FRED the next US
 morning, so D + 1 would be early; and early is the costly error (the
 backtest trades on news no live run had), while late only delays a
-reaction. Live runs don't receive these events yet.
+reaction. A run with `[indicators] series` gets them through
+`cli::macro_live`: a feed wrapper over any provider that downloads the
+series every `poll_minutes` into the same cache and releases day D just
+before the first market event at or after D + 2 days 00:00 UTC (ties go
+to the indicator, as in the backtest's merge), so live and backtest show
+the strategy the same value at the same decision. A value downloaded
+after that time goes out before the next event, stamped with the previous
+event's time (the stream never runs backwards). The whole cache is queued
+before the first event; of one release only the newest `history_len` days
+per series go out (the context would drop the rest). A test runs one cache
+both ways and compares what the strategy saw at every bar.
 
 **Signals.** `Submit` (market, limit, stop, stop-limit; sized in base or
 by a quote budget), `Cancel` by order id, and `Reduce`: reduce-only, sent

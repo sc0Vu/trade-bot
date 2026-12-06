@@ -1,8 +1,9 @@
 # Market-indicator examples
 
 Backtest params for strategies that read market-wide series (VIX, the
-S&P 500, credit spreads) through `ctx.indicator`. Backtest only: live runs
-don't receive these series yet, so a gated strategy would never buy there.
+S&P 500, credit spreads) through `ctx.indicator`. A run gets the same
+series from its config's `[indicators] series` (without it a gated
+strategy never buys: it sees no data, which counts as risk-off).
 
 | File | What |
 |---|---|

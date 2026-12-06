@@ -647,7 +647,20 @@ cargo run -p cli --features rhai -- backtest --strategy rhai --params regime.tom
 
 Each series goes to the strategy as its raw value (an index level, a
 percent), not as the console's "vs average": the strategy computes what
-it needs. Live runs don't receive them yet.
+it needs.
+
+A run receives them too: list them in the config and the bot downloads
+them every `poll_minutes` (default 60) into the same cache, handing each
+value to the strategy at the same moment a backtest would (day D at the
+first market event from D + 2 days, 00:00 UTC; one that turns up later
+arrives with the next event). The cached history goes out before the
+first decision, so a restart sees what a backtest would. A failed download
+is a warning; the strategy should check the age of what it has.
+
+```toml
+[indicators]
+series = ["vix", "sp500"]
+```
 
 To verify locally, `config/examples/macro/` holds a gated strategy, the
 same rule without the gate, and buy-and-hold, with their measured results:

@@ -145,6 +145,20 @@ delist_exit_hours = 24
 # kill_drawdown = "0.25"     # 25% from the peak
 # kill_capital = "1000"      # what the strategy trades with, in its quote
 
+# Market-wide series handed to the strategy (`ctx.indicator`, Rhai
+# `ctx.indicator(series)`), as a backtest's --indicators does. Off by
+# default: nothing is fetched. Downloaded from Cboe (VIX) and FRED (the
+# rest), keyless, into the cache `trade-bot fetch-macro` and the console
+# use. A value of day D reaches the strategy with the first market event at
+# or after D + 2 days 00:00 UTC, the delay backtests assume (sources record
+# no publication time); one that turns up later than that arrives with the
+# next event. A failed download is a warning: the strategy sees the newest
+# value it has and should check its age.
+[indicators]
+# series = ["vix", "sp500"]   # vix, sp500, hy_oas, nasdaq, baa10y, stlfsi
+# poll_minutes = 60           # time between downloads (>= 5)
+# data_dir = "data"           # cache root (series under data/macro/)
+
 # Keep a share of the quote cash in Binance Simple Earn. Off by default.
 # Live network only: Binance serves Simple Earn on its live host alone.
 # The ratio counts the account's whole quote cash (spot free + Earn), so

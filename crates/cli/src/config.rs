@@ -71,6 +71,71 @@ pub struct Config {
     pub perp: Option<PerpSection>,
     /// eToro account declarations (`exchange.venue = "etoro"` only).
     pub etoro: Option<EtoroSection>,
+    /// Market-wide series (VIX, the S&P 500, ...) the strategy receives
+    /// (`ctx.indicator`). Default none: the run fetches nothing.
+    #[serde(default)]
+    pub indicators: IndicatorsSection,
+}
+
+/// `[indicators]`: which market-wide series a run fetches and hands the
+/// strategy, as a backtest's `--indicators` does (`crate::macro_live`).
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct IndicatorsSection {
+    /// Series keys (`vix`, `sp500`, `hy_oas`, `nasdaq`, `baa10y`,
+    /// `stlfsi`); empty = none.
+    #[serde(default)]
+    pub series: Vec<String>,
+    /// Minutes between downloads from Cboe / FRED (default 60, at least
+    /// 5: the sources publish once a day).
+    #[serde(default = "sixty")]
+    pub poll_minutes: u64,
+    /// Cache root shared with `fetch-macro` and the console (series under
+    /// `<data_dir>/macro/`). Default `data`.
+    #[serde(default = "data_dir")]
+    pub data_dir: std::path::PathBuf,
+}
+
+fn data_dir() -> std::path::PathBuf {
+    "data".into()
+}
+
+impl Default for IndicatorsSection {
+    fn default() -> Self {
+        Self {
+            series: Vec::new(),
+            poll_minutes: sixty(),
+            data_dir: data_dir(),
+        }
+    }
+}
+
+impl IndicatorsSection {
+    /// The configured series, checked: known keys, none twice, a poll of
+    /// at least 5 minutes.
+    pub(crate) fn checked(&self) -> anyhow::Result<Vec<crate::macro_data::Indicator>> {
+        if self.poll_minutes < 5 {
+            bail!("indicators.poll_minutes must be >= 5 (the sources publish daily)");
+        }
+        let mut out = Vec::new();
+        for key in &self.series {
+            let ind = crate::macro_data::Indicator::from_key(key).with_context(|| {
+                let known: Vec<&str> = crate::macro_data::Indicator::ALL
+                    .iter()
+                    .map(|i| i.key())
+                    .collect();
+                format!(
+                    "indicators.series: unknown {key:?}; one of {}",
+                    known.join(", ")
+                )
+            })?;
+            if out.contains(&ind) {
+                bail!("indicators.series lists {key:?} twice");
+            }
+            out.push(ind);
+        }
+        Ok(out)
+    }
 }
 
 /// `[etoro]`: what the account holder declares about the eToro account.
@@ -597,6 +662,7 @@ impl Config {
         if self.engine.history_len == 0 {
             bail!("engine.history_len must be >= 1");
         }
+        self.indicators.checked()?;
         if self.exchange.http_timeout_secs == 0 {
             bail!("exchange.http_timeout_secs must be >= 1");
         }
@@ -1308,6 +1374,30 @@ mod tests {
             "kill_drawdown = \"1\"\nkill_capital = \"1000\"",
             "kill_drawdown = \"0.25\"\nkill_capital = \"0\"",
             "kill_drawdown = 0.25\nkill_capital = \"1000\"",
+        ] {
+            assert!(with(bad).is_err(), "{bad}");
+        }
+    }
+
+    /// `[indicators]`: off by default; known keys, none twice, a poll of
+    /// at least 5 minutes.
+    #[test]
+    fn indicator_series_are_checked() {
+        use crate::macro_data::Indicator;
+        let with = |extra: &str| parse(&format!("{MIN}\n[indicators]\n{extra}"));
+        assert!(parse(MIN).unwrap().indicators.checked().unwrap().is_empty());
+        let c = with("series = [\"vix\", \"sp500\"]").unwrap();
+        assert_eq!(
+            c.indicators.checked().unwrap(),
+            vec![Indicator::Vix, Indicator::Sp500]
+        );
+        assert_eq!(c.indicators.poll_minutes, 60);
+        assert_eq!(c.indicators.data_dir, PathBuf::from("data"));
+        for bad in [
+            "series = [\"VIX\"]",
+            "series = [\"vix\", \"vix\"]",
+            "series = [\"vix\"]\npoll_minutes = 4",
+            "serie = [\"vix\"]",
         ] {
             assert!(with(bad).is_err(), "{bad}");
         }
