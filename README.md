@@ -316,6 +316,13 @@ same report. Scripts are slower: in a release build, six months of 1-minute
 bars take about 12 s against 3 s for the built-in (about 35 µs a bar). Ask
 for the bars you need with `ctx.history(id, n)` rather than the whole
 history. That is fine for candle intervals, but don't expect native speed.
+
+Scripts can also read market-wide series (VIX, the S&P 500, the
+high-yield spread) with `ctx.indicator("vix")`, each visible only from
+when it was published. `strategies/regime_trend.rhai` gates `sma_trend`
+on them. Nothing feeds these series to a backtest or a run yet, so such a
+script treats them as missing and doesn't buy
+([doc/scripting.md](doc/scripting.md#market-wide-series)).
 The full API is documented in `crates/strategy/src/script/rhai.rs`.
 
 ## Backtesting

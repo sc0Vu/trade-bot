@@ -93,6 +93,8 @@ A read-only snapshot, fresh for each hook call.
 | `ctx.history(id, n)` | The newest `n` closed candles, oldest first, ending at the current one |
 | `ctx.history(id)` | All of them (costs time in proportion to `history_len`: prefer the `n` form) |
 | `ctx.last_candle(id)` | The latest candle, or `()` |
+| `ctx.indicator(series)` | The newest known value of a market-wide series (`"vix"`, `"sp500"`, `"hy_oas"`), or `()` |
+| `ctx.indicator_history(series, n)` | Its newest `n` known values, oldest day first |
 
 Ids are strings (`"binance:BTCUSDT"`); `instrument_id(s)` normalizes one
 for comparing with `candle.instrument`. Sides are `"buy"` / `"sell"`;
@@ -115,6 +117,33 @@ times are ms integers.
   (`base` `quote` `other`) `fee_amount fee_asset fee_value`
 - **Signal** (in `on_rejected`): `action` (`submit` `reduce` `cancel`)
   `instrument side order_id`
+- **Indicator**: `series day value known_at`. `day` is 00:00 UTC of the
+  day the value describes; `known_at` is when it became public, at or
+  after that day's end. The script sees a value only from `known_at` on,
+  so it can't read ahead.
+
+## Market-wide series
+
+`ctx.indicator` reads series that aren't instruments: VIX, the S&P 500,
+the high-yield spread. Each value arrives when it became known, not on the
+day it describes, so the newest one usually describes yesterday or
+earlier. Two rules for using them:
+
+- **Treat missing data as risk-off.** No value yet, or a value whose
+  `day` is old (`ctx.now - v.day` above a few days: the source stopped),
+  should block entries, not wave them through.
+- **Nothing delivers them yet.** The engine and scripts accept them, but
+  neither `backtest` nor `run` feeds them so far (the `fetch-macro` cache
+  has no publication times yet). A script that requires them never buys
+  until a source exists.
+
+`strategies/regime_trend.rhai` is the worked example: `sma_trend`, but no
+buys and the holding sold while VIX is above `vix_max` or the S&P 500 is
+below the mean of its last `sp500_days` values, or either is missing or
+older than `max_age_days`. Tests require it to fill exactly like
+`sma_trend` while calm, never buy without data, stay out while risk-off,
+and pass the lookahead check with its series rewritten after each cut.
+Edge unverified.
 
 ## Signals
 

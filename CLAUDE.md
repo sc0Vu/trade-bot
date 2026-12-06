@@ -421,6 +421,12 @@ disagree); `ctx.history(id, n)` = newest n (whole history costs O(history_len)
 per call). Release, 265k 1m bars: native 2.9 s, script 11.8 s (~35 µs/bar).
 Any script error → `Strategy::fault` → run stops. Shared boundary in
 `script/mod.rs` (source, params split, envelope) for Lua/WASM later.
+`ctx.indicator(series)` / `ctx.indicator_history(series, n)` → Indicator
+`series day value known_at` (Arc-shared, no copy per hook); example
+`strategies/regime_trend.rhai` (sma_trend band 0 gated: VIX ≤ vix_max and
+S&P ≥ mean of sp500_days values; missing / older than max_age_days =
+risk-off → no buys, sell): tests = sma_trend fills while calm, none without
+data, out while risk-off/stale, lookahead with events.
 Reference port `strategies/sma_trend.rhai` = built-in's fills exactly
 (`backtest/tests/rhai_script.rs`, 2000-bar walk, 3 param sets) + restart
 case. `make check` runs `FEATURES` (`strategy/rhai,backtest/rhai,cli/rhai`);
@@ -1328,7 +1334,8 @@ crates/
                (warn/alert, bad above|below) in localStorage, colour only;
                page refreshes when cache > 12 h old)
 migration/     SeaORM migrations
-strategies/    script strategies (`sma_trend.rhai`: reference port, tested vs built-in)
+strategies/    script strategies (`sma_trend.rhai`: reference port, tested vs built-in;
+               `regime_trend.rhai`: indicator-gated example)
 config/        config.example.toml (committed); *.local.toml (gitignored). Env (BOT_*) overrides file.
   examples/    one runnable config per built-in (`<strategy>.toml`, paper/testnet), README
                `etoro/`: venue examples (demo configs + `params/<strategy>-<what>.toml`),

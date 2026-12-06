@@ -30,7 +30,8 @@ pub struct Context {
     /// Closed for the session (`MarketEvent::MarketSession`).
     closed: std::collections::HashSet<InstrumentId>,
     /// Market-wide series (`MarketEvent::Indicator`), oldest day first.
-    indicators: HashMap<SeriesId, VecDeque<IndicatorValue>>,
+    /// Shared so a script's per-hook snapshot copies no value.
+    indicators: HashMap<SeriesId, VecDeque<std::sync::Arc<IndicatorValue>>>,
     params: Params,
     outbox: Vec<Signal>,
 }
@@ -135,7 +136,10 @@ impl Context {
     /// `day` is usually a day or more before [`now`](Self::now). Check
     /// that age: a source that stopped publishing leaves an old value here.
     pub fn indicator(&self, series: &SeriesId) -> Option<&IndicatorValue> {
-        self.indicators.get(series).and_then(VecDeque::back)
+        self.indicators
+            .get(series)
+            .and_then(VecDeque::back)
+            .map(|v| &**v)
     }
 
     /// Known values of a series, oldest day first, ending with
@@ -149,6 +153,15 @@ impl Context {
             .get(series)
             .map(VecDeque::iter)
             .unwrap_or_default()
+            .map(|v| &**v)
+    }
+
+    /// Every series' values, shared (the script snapshot).
+    #[cfg_attr(not(feature = "rhai"), allow(dead_code))]
+    pub(crate) fn indicators_shared(
+        &self,
+    ) -> &HashMap<SeriesId, VecDeque<std::sync::Arc<IndicatorValue>>> {
+        &self.indicators
     }
 
     pub fn params(&self) -> &Params {
@@ -211,9 +224,9 @@ pub mod driver {
         let len = ctx.history_len;
         let h = ctx.indicators.entry(value.series.clone()).or_default();
         match h.iter().position(|v| v.day >= value.day) {
-            Some(i) if h[i].day == value.day => h[i] = value,
-            Some(i) => h.insert(i, value),
-            None => h.push_back(value),
+            Some(i) if h[i].day == value.day => h[i] = std::sync::Arc::new(value),
+            Some(i) => h.insert(i, std::sync::Arc::new(value)),
+            None => h.push_back(std::sync::Arc::new(value)),
         }
         while h.len() > len {
             h.pop_front();

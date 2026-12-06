@@ -46,8 +46,17 @@
 //! `ctx.history(id)` (closed candles, oldest first, ending at the current
 //! one), `ctx.history(id, n)` (only the newest `n` of them: prefer it, as
 //! building the whole history costs a script time in proportion to
-//! `history_len` on every call), `ctx.last_candle(id)` (`()` if none). Ids are strings
+//! `history_len` on every call), `ctx.last_candle(id)` (`()` if none),
+//! `ctx.indicator(series)` (the newest known value of a market-wide
+//! series such as `"vix"`, `()` before the first) and
+//! `ctx.indicator_history(series, n)` (its newest `n` known values, oldest
+//! day first). Ids are strings
 //! (`"binance:BTCUSDT"`), sides `"buy"` / `"sell"`, times ms integers.
+//!
+//! - Indicator: `series day value known_at` (`day` = 00:00 UTC of the day
+//!   it describes; `known_at` = when it became public, at or after the end
+//!   of that day). A value is visible only from `known_at` on: no lookahead.
+//!   Check `ctx.now - v.day`: a source that stopped leaves an old value.
 //!
 //! - Candle: `instrument open_time close_time open high low close volume
 //!   quote_volume`.
@@ -90,8 +99,9 @@
 use super::{Source, load, split_params, unwrap_state, wrap_state};
 use crate::{Context, Params, Strategy, StrategyError, StrategyRegistration};
 use bot_core::{
-    Candle, Decimal, Fee, Fill, Instrument, InstrumentId, Liquidity, Notional, Order, OrderId,
-    OrderKind, Position, Price, Qty, Side, Signal, Size, TimeInForce, Timestamp,
+    Candle, Decimal, Fee, Fill, IndicatorValue, Instrument, InstrumentId, Liquidity, Notional,
+    Order, OrderId, OrderKind, Position, Price, Qty, SeriesId, Side, Signal, Size, TimeInForce,
+    Timestamp,
 };
 use rhai::module_resolvers::DummyModuleResolver;
 use rhai::{
@@ -453,6 +463,8 @@ struct View {
     open: Vec<Order>,
     cancelling: Vec<Order>,
     history: HashMap<InstrumentId, Vec<Arc<Candle>>>,
+    /// Market-wide series, oldest day first (shared with the context).
+    indicators: HashMap<SeriesId, Vec<Arc<IndicatorValue>>>,
 }
 
 impl ScriptContext {
@@ -469,6 +481,11 @@ impl ScriptContext {
             open: Vec::new(),
             cancelling: Vec::new(),
             history: HashMap::new(),
+            indicators: ctx
+                .indicators_shared()
+                .iter()
+                .map(|(k, v)| (k.clone(), v.iter().cloned().collect()))
+                .collect(),
             instruments: Vec::new(),
         };
         for i in &instruments {
@@ -520,6 +537,11 @@ fn dec(v: &Dynamic) -> RhaiResult<Decimal> {
 
 fn ms(t: Timestamp) -> INT {
     t.as_millis()
+}
+
+fn series_id(s: &str) -> RhaiResult<SeriesId> {
+    s.parse()
+        .map_err(|e| format!("bad series name {s:?}: {e}").into())
 }
 
 fn orders_on(orders: &[Order], id: &InstrumentId) -> Array {
@@ -611,6 +633,33 @@ fn register_context(e: &mut Engine) {
                     .and_then(|h| h.last())
                     .map_or(Dynamic::UNIT, |c| Dynamic::from(c.clone())))
             },
+        )
+        .register_fn(
+            "indicator",
+            |c: &mut ScriptContext, s: &str| -> RhaiResult<Dynamic> {
+                let s = series_id(s)?;
+                Ok(c.0
+                    .indicators
+                    .get(&s)
+                    .and_then(|h| h.last())
+                    .map_or(Dynamic::UNIT, |v| Dynamic::from(v.clone())))
+            },
+        )
+        .register_fn(
+            "indicator_history",
+            |c: &mut ScriptContext, s: &str, n: INT| -> RhaiResult<Array> {
+                let s = series_id(s)?;
+                let n = usize::try_from(n).map_err(|_| {
+                    format!("indicator_history(series, n): n must be >= 0, got {n}")
+                })?;
+                Ok(c.0.indicators.get(&s).map_or_else(Array::new, |h| {
+                    h[h.len().saturating_sub(n)..]
+                        .iter()
+                        .cloned()
+                        .map(Dynamic::from)
+                        .collect()
+                }))
+            },
         );
 }
 
@@ -632,6 +681,12 @@ fn register_values(e: &mut Engine) {
         .register_get("close", |c: &mut Arc<Candle>| c.close.get())
         .register_get("volume", |c: &mut Arc<Candle>| c.volume.get())
         .register_get("quote_volume", |c: &mut Arc<Candle>| c.quote_volume.get());
+
+    e.register_type_with_name::<Arc<IndicatorValue>>("Indicator")
+        .register_get("series", |v: &mut Arc<IndicatorValue>| v.series.to_string())
+        .register_get("day", |v: &mut Arc<IndicatorValue>| ms(v.day))
+        .register_get("value", |v: &mut Arc<IndicatorValue>| v.value)
+        .register_get("known_at", |v: &mut Arc<IndicatorValue>| ms(v.known_at));
 
     e.register_type_with_name::<Position>("Position")
         .register_get("instrument", |p: &mut Position| p.instrument().to_string())
@@ -1207,6 +1262,51 @@ mod tests {
                 "last2": [{"$decimal": "100"}, {"$decimal": "101"}], "all": 2,
             })
         );
+    }
+
+    /// `ctx.indicator` is `()` before the first value, then the newest
+    /// known one with its fields; `indicator_history` is oldest day first;
+    /// a malformed series name is a fault.
+    #[test]
+    fn the_script_sees_indicators() {
+        let mut s = make(
+            r#"fn on_candle(ctx, c) {
+                   let v = ctx.indicator("vix");
+                   this.seen = if type_of(v) == "()" { "none" } else {
+                       #{ series: v.series, day: v.day, value: v.value, known_at: v.known_at,
+                          last2: ctx.indicator_history("vix", 2).map(|x| x.value),
+                          other: ctx.indicator_history("sp500", 5).len() }
+                   };
+               }"#,
+        );
+        let mut ctx = ctx();
+        bar(s.as_mut(), &mut ctx, 0, "100");
+        assert_eq!(state(s.as_ref())["seen"], json!("none"));
+        for (day, v) in [(-3, dec!(19.5)), (-2, dec!(21.67)), (-4, dec!(18))] {
+            driver::push_indicator(
+                &mut ctx,
+                IndicatorValue::new(bot_core::IndicatorSpec {
+                    series: "vix".parse().unwrap(),
+                    day: Timestamp::from_millis(day * 86_400_000),
+                    value: v,
+                    known_at: Timestamp::from_millis((day + 1) * 86_400_000),
+                })
+                .unwrap(),
+            );
+        }
+        bar(s.as_mut(), &mut ctx, 1, "100");
+        assert_eq!(s.fault(), None);
+        assert_eq!(
+            state(s.as_ref())["seen"],
+            json!({
+                "series": "vix", "day": -172_800_000, "value": {"$decimal": "21.67"},
+                "known_at": -86_400_000,
+                "last2": [{"$decimal": "19.5"}, {"$decimal": "21.67"}], "other": 0,
+            })
+        );
+        let mut bad = make(r#"fn on_candle(ctx, c) { ctx.indicator("VIX"); }"#);
+        bar(bad.as_mut(), &mut ctx, 2, "100");
+        assert!(bad.fault().unwrap().contains("series"));
     }
 
     /// `market_reduce` builds a reduce-only market order; its `action`
