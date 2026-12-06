@@ -301,6 +301,9 @@ async fn run_inner<P: Provider + ?Sized>(
             }
             driver::set_session(&mut ctx, instrument.clone(), *open);
         }
+        if let MarketEvent::Indicator(v) = &event {
+            driver::push_indicator(&mut ctx, v.clone());
+        }
         driver::set_now(&mut ctx, ts);
         // A backfilled candle is history like any other; whether it is a
         // decision is the strategy's `on_event` (the default says no).
@@ -1700,6 +1703,43 @@ mod tests {
         let (mut s, params) = buy_and_hold("1000");
         let r = run(&provider, s.as_mut(), params, &config()).await.unwrap();
         assert_eq!(r.fills.len(), 1);
+    }
+
+    /// A series value reaches `ctx.indicator` at the event's time (when it
+    /// became known), not before: the candle closing before it sees
+    /// nothing, the two after it see the value; no broker fill comes of it.
+    #[tokio::test]
+    async fn an_indicator_is_seen_from_when_it_became_known() {
+        #[derive(Default)]
+        struct Reads(Vec<Option<Decimal>>);
+        impl Strategy for Reads {
+            fn name(&self) -> &str {
+                "reads"
+            }
+            fn on_candle(&mut self, ctx: &mut Context, _: &bot_core::Candle) -> Vec<Signal> {
+                let vix = "vix".parse().unwrap();
+                self.0.push(ctx.indicator(&vix).map(|v| v.value));
+                Vec::new()
+            }
+        }
+        let mut events = flat_bars(0, 1);
+        events.push(MarketEvent::Indicator(
+            bot_core::IndicatorValue::new(bot_core::IndicatorSpec {
+                series: "vix".parse().unwrap(),
+                day: Timestamp::from_millis(-86_400_000),
+                value: dec!(21.67),
+                known_at: Timestamp::from_millis(HOUR + HOUR / 2),
+            })
+            .unwrap(),
+        ));
+        events.extend(flat_bars(1, 3));
+        let provider = TestProvider::new(events, dec!(0), dec!(0));
+        let mut s = Reads::default();
+        let r = run(&provider, &mut s, Params::default(), &config())
+            .await
+            .unwrap();
+        assert!(r.fills.is_empty());
+        assert_eq!(s.0, vec![None, Some(dec!(21.67)), Some(dec!(21.67))]);
     }
 
     /// A market closed for the session isn't a halt: buy_and_hold's buy

@@ -12,6 +12,13 @@
 //! fills after t, where a fills-only comparison wouldn't look. A strategy,
 //! engine or broker that reads ahead breaks it.
 //!
+//! Market-wide series (`MarketEvent::Indicator`) go through the same test
+//! ([`check_lookahead_with_events`]): every value that became known after
+//! t is doubled (0 → 1), so a strategy that reads a value before its
+//! `known_at` changes a decision up to t. A test-built strategy that
+//! captures the series itself could still cheat unseen: the builder is
+//! handed the candle feed only.
+//!
 //! A pass is meaningful only if the rewrite changed something later
 //! (`future_mattered`): a strategy that never trades passes vacuously.
 //! Runs use the default fill model on a spot paper broker; the cost is one
@@ -126,31 +133,62 @@ pub async fn check_lookahead(
     config: &EngineConfig,
     cuts: usize,
 ) -> Result<LookaheadReport, LookaheadError> {
+    check_lookahead_with_events(
+        instruments,
+        candles,
+        &[],
+        paper,
+        build,
+        params,
+        config,
+        cuts,
+    )
+    .await
+}
+
+/// [`check_lookahead`] with extra events merged into every run
+/// (`BacktestProvider::with_events`); indicator values known after each
+/// cut are rewritten with the candles (module docs).
+#[allow(clippy::too_many_arguments)]
+pub async fn check_lookahead_with_events(
+    instruments: &[Instrument],
+    candles: &[Candle],
+    events: &[MarketEvent],
+    paper: PaperConfig,
+    build: &BuildStrategy<'_>,
+    params: &Params,
+    config: &EngineConfig,
+    cuts: usize,
+) -> Result<LookaheadReport, LookaheadError> {
     let mut closes: Vec<Timestamp> = candles.iter().map(|c| c.close_time).collect();
     closes.sort();
     closes.dedup();
     if closes.is_empty() || cuts == 0 {
         return Err(LookaheadError::NoData);
     }
-    let run = |feed: Vec<Candle>| async move {
+    let run = |feed: Vec<Candle>, extra: Vec<MarketEvent>| async move {
         let log = Arc::new(Mutex::new(Vec::new()));
         let mut s = Recorder {
             inner: build(&feed)?,
             log: log.clone(),
         };
-        let provider = BacktestProvider::new(instruments.to_vec(), feed, paper);
+        let provider = BacktestProvider::new(instruments.to_vec(), feed, paper).with_events(extra);
         let report = engine::run(&provider, &mut s, params.clone(), config).await?;
         let decisions = log.lock().map(|l| l.clone()).unwrap_or_default();
         Ok::<(RunReport, Vec<Decision>), LookaheadError>((report, decisions))
     };
-    let (base, base_decisions) = run(candles.to_vec()).await?;
+    let (base, base_decisions) = run(candles.to_vec(), events.to_vec()).await?;
     // Evenly spread, the last close excluded (nothing after it to rewrite).
     let usable = closes.len().saturating_sub(1).max(1);
     let n = cuts.min(usable);
     let points: Vec<Timestamp> = (0..n).map(|k| closes[k * usable / n]).collect();
     let mut future_mattered = false;
     for cut in &points {
-        let (alt, alt_decisions) = run(rewrite_after(instruments, candles, *cut)).await?;
+        let (alt, alt_decisions) = run(
+            rewrite_after(instruments, candles, *cut),
+            rewrite_events_after(events, *cut),
+        )
+        .await?;
         let early = |d: &[Decision]| -> Vec<Decision> {
             d.iter().filter(|(t, _)| t <= cut).cloned().collect()
         };
@@ -218,6 +256,28 @@ fn rewrite_after(instruments: &[Instrument], candles: &[Candle], cut: Timestamp)
                 ..s
             })
             .unwrap_or_else(|_| c.clone())
+        })
+        .collect()
+}
+
+/// `events` with every indicator value known after `cut` doubled (0 → 1);
+/// other events unchanged.
+fn rewrite_events_after(events: &[MarketEvent], cut: Timestamp) -> Vec<MarketEvent> {
+    events
+        .iter()
+        .map(|e| match e {
+            MarketEvent::Indicator(v) if v.known_at > cut => {
+                let mut spec: bot_core::IndicatorSpec = v.clone().into();
+                spec.value = if spec.value.is_zero() {
+                    Decimal::ONE
+                } else {
+                    spec.value * Decimal::TWO
+                };
+                bot_core::IndicatorValue::new(spec)
+                    .map(MarketEvent::Indicator)
+                    .unwrap_or_else(|_| e.clone())
+            }
+            _ => e.clone(),
         })
         .collect()
 }
@@ -338,6 +398,65 @@ mod tests {
         assert!(
             matches!(err, LookaheadError::Changed { what: "decisions", cut } if cut.as_millis() == 3_599_999),
             "{err}"
+        );
+    }
+
+    /// Buys 1 on each bar while the known VIX is above 20.
+    struct Gate;
+    impl Strategy for Gate {
+        fn name(&self) -> &str {
+            "gate"
+        }
+        fn on_candle(&mut self, ctx: &mut Context, c: &Candle) -> Vec<Signal> {
+            let vix = "vix".parse().unwrap();
+            if ctx.indicator(&vix).is_some_and(|v| v.value > dec!(20)) {
+                vec![buy(c)]
+            } else {
+                vec![]
+            }
+        }
+    }
+
+    /// VIX 15 known at 2.5 h, 25 at 4.5 h. Reading only what is known
+    /// passes; and the rewrite reaches the series: a cut before 2.5 h
+    /// doubles 15 to 30, so the gate opens two bars early (future mattered).
+    #[tokio::test]
+    async fn indicator_values_are_rewritten_after_the_cut() {
+        const H: i64 = 3_600_000;
+        let value = |day: i64, v, at: i64| {
+            MarketEvent::Indicator(
+                bot_core::IndicatorValue::new(bot_core::IndicatorSpec {
+                    series: "vix".parse().unwrap(),
+                    day: Timestamp::from_millis(day * 86_400_000),
+                    value: v,
+                    known_at: Timestamp::from_millis(at),
+                })
+                .unwrap(),
+            )
+        };
+        let events = vec![
+            value(-2, dec!(15), 2 * H + H / 2),
+            value(-1, dec!(25), 4 * H + H / 2),
+        ];
+        let r = check_lookahead_with_events(
+            &[btcusdt()],
+            &bars(),
+            &events,
+            paper(),
+            &|_| Ok(Box::new(Gate)),
+            &Params::default(),
+            &config(),
+            7,
+        )
+        .await
+        .unwrap();
+        assert!(r.future_mattered);
+        let doubled = rewrite_events_after(&events, Timestamp::from_millis(2 * H));
+        assert_eq!(doubled[0], value(-2, dec!(30), 2 * H + H / 2));
+        assert_eq!(doubled[1], value(-1, dec!(50), 4 * H + H / 2));
+        assert_eq!(
+            rewrite_events_after(&events, Timestamp::from_millis(5 * H)),
+            events
         );
     }
 

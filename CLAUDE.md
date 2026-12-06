@@ -308,8 +308,16 @@ trait Strategy: Send {
 // open_orders (ids for Signal::Cancel; as of last settle), cancelling_orders
 // (cancelled, venue hasn't confirmed: may still fill; never cancel again),
 // history (≤ history_len closed candles, oldest first, ends at current event),
-// delisting(id), delisted(id), halted(id), tradable(id), params, submit. Engine mutates via `strategy::driver` (strategy calling it
+// delisting(id), delisted(id), halted(id), tradable(id), params, submit,
+// indicator(series) / indicator_history(series) (≤ history_len days, day
+// order, revised day replaced). Engine mutates via `strategy::driver` (strategy calling it
 // only corrupts own view; broker = source of truth).
+// Indicator(IndicatorValue { series: SeriesId [a-z0-9_]{1,32}, day (UTC
+// midnight), value: Decimal, known_at }): market-wide series (VIX, S&P 500,
+// HY spread), ts = known_at; new() refuses known_at < day + 1 d. Brokers
+// ignore it. `check_lookahead_with_events` doubles values known after the
+// cut (0 → 1). No producer yet (backtest replay / live watch = later steps:
+// need a publication-delay rule; fetch-macro cache is stamped by day).
 
 #[async_trait] trait MarketData { async fn next(&mut self) -> Result<Option<MarketEvent>>; } // feed error stops run
 #[async_trait] trait Broker {

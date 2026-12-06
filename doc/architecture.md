@@ -121,6 +121,20 @@ mark-price bar, used for liquidation; strategies ignore it); marked
 they exist so adding them is additive. A candle's timestamp is its close
 time, because that is when the bar is known.
 
+`Indicator` carries one value of a market-wide series that isn't an
+instrument (VIX, the S&P 500, a credit spread): its series name, the day
+it describes, the value, and `known_at`, when it became public, which is
+the event's time. Building one refuses a value said to be known before its
+day ended, since no source publishes a day's close earlier. The engine
+keeps each series' last `history_len` values in the `Context`
+(`indicator`, `indicator_history`; a revised day replaces its value);
+brokers ignore it. `check_lookahead_with_events` doubles every value known
+after each cut, so a strategy reading one early fails the check like a
+candle peek does. Nothing delivers these events to a backtest or a run
+yet: the cache `fetch-macro` fills records the day a value describes, not
+when it was published, so a delivery needs a stated publication delay
+first.
+
 **Signals.** `Submit` (market, limit, stop, stop-limit; sized in base or
 by a quote budget), `Cancel` by order id, and `Reduce`: reduce-only, sent
 to the venue as such (`reduceOnly`), refused by every broker if it exceeds

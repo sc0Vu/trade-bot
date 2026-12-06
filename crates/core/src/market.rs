@@ -1,4 +1,4 @@
-use crate::{Error, InstrumentId, Notional, Price, Qty, Timestamp, VenueId};
+use crate::{Error, IndicatorValue, InstrumentId, Notional, Price, Qty, Timestamp, VenueId};
 use serde::{Deserialize, Serialize};
 use std::ops::Deref;
 
@@ -272,6 +272,12 @@ pub enum MarketEvent {
         mark: Price,
         ts: Timestamp,
     },
+    /// A value of a market-wide series that is not an instrument (VIX, the
+    /// S&P 500, a credit spread), delivered at `known_at`, when it became
+    /// public, never at the day it describes (invariant 2). The engine keeps
+    /// it in the strategy's `Context::indicator`; strategies that don't ask
+    /// for it are unaffected. No broker settles on it.
+    Indicator(IndicatorValue),
     // Expiry(InstrumentId): deferred with options
 }
 
@@ -289,6 +295,7 @@ impl MarketEvent {
             | Self::TradingStatus { ts, .. }
             | Self::MarketSession { ts, .. }
             | Self::Funding { ts, .. } => *ts,
+            Self::Indicator(v) => v.known_at,
             Self::CorporateAction(a) => match *a {},
         }
     }

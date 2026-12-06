@@ -17,6 +17,9 @@ pub enum Error {
     InvalidCandle(&'static str),
     #[error("invalid quote: {0}")]
     InvalidQuote(&'static str),
+    /// A market-wide series value that would be known before its day ended.
+    #[error("invalid indicator value: {0}")]
+    InvalidIndicator(&'static str),
     #[error("invalid order: {0}")]
     InvalidOrder(&'static str),
     #[error("invalid fill: {0}")]

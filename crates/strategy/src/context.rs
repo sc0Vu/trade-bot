@@ -1,5 +1,7 @@
 use crate::Params;
-use bot_core::{Candle, Instrument, InstrumentId, Order, Position, Signal, Timestamp};
+use bot_core::{
+    Candle, IndicatorValue, Instrument, InstrumentId, Order, Position, SeriesId, Signal, Timestamp,
+};
 use std::collections::{BTreeMap, HashMap, VecDeque};
 
 /// A strategy's only window to the world (invariant 5): the trading
@@ -27,6 +29,8 @@ pub struct Context {
     halted: std::collections::HashSet<InstrumentId>,
     /// Closed for the session (`MarketEvent::MarketSession`).
     closed: std::collections::HashSet<InstrumentId>,
+    /// Market-wide series (`MarketEvent::Indicator`), oldest day first.
+    indicators: HashMap<SeriesId, VecDeque<IndicatorValue>>,
     params: Params,
     outbox: Vec<Signal>,
 }
@@ -124,6 +128,29 @@ impl Context {
         !self.delisted(id) && !self.halted(id)
     }
 
+    /// The newest known value of a market-wide series (VIX, the S&P 500,
+    /// a credit spread: `MarketEvent::Indicator`), or `None` before the
+    /// first. "Known" is the lookahead rule: the value arrived at the time
+    /// it became public, which is after the day it describes, so its
+    /// `day` is usually a day or more before [`now`](Self::now). Check
+    /// that age: a source that stopped publishing leaves an old value here.
+    pub fn indicator(&self, series: &SeriesId) -> Option<&IndicatorValue> {
+        self.indicators.get(series).and_then(VecDeque::back)
+    }
+
+    /// Known values of a series, oldest day first, ending with
+    /// [`indicator`](Self::indicator); at most `history_len` of them. A
+    /// revised value replaces the one of its day in place.
+    pub fn indicator_history(
+        &self,
+        series: &SeriesId,
+    ) -> impl DoubleEndedIterator<Item = &IndicatorValue> + ExactSizeIterator {
+        self.indicators
+            .get(series)
+            .map(VecDeque::iter)
+            .unwrap_or_default()
+    }
+
     pub fn params(&self) -> &Params {
         &self.params
     }
@@ -153,6 +180,7 @@ pub mod driver {
             delisting: HashMap::new(),
             halted: std::collections::HashSet::new(),
             closed: std::collections::HashSet::new(),
+            indicators: HashMap::new(),
             params,
             outbox: Vec::new(),
         }
@@ -171,6 +199,22 @@ pub mod driver {
         let len = ctx.history_len;
         let h = ctx.history.entry(candle.instrument.clone()).or_default();
         h.push_back(candle);
+        while h.len() > len {
+            h.pop_front();
+        }
+    }
+
+    /// Records a series value: a day already held is replaced (a source's
+    /// revision), a new day goes in day order, and the oldest days past
+    /// `history_len` are dropped.
+    pub fn push_indicator(ctx: &mut Context, value: IndicatorValue) {
+        let len = ctx.history_len;
+        let h = ctx.indicators.entry(value.series.clone()).or_default();
+        match h.iter().position(|v| v.day >= value.day) {
+            Some(i) if h[i].day == value.day => h[i] = value,
+            Some(i) => h.insert(i, value),
+            None => h.push_back(value),
+        }
         while h.len() > len {
             h.pop_front();
         }
@@ -275,6 +319,43 @@ mod tests {
         assert!(ctx.halted(&id) && !ctx.tradable(&id));
         driver::set_trading(&mut ctx, id.clone(), true);
         assert!(ctx.tradable(&id));
+    }
+
+    fn value(day: i64, v: i64) -> IndicatorValue {
+        IndicatorValue::new(bot_core::IndicatorSpec {
+            series: "vix".parse().unwrap(),
+            day: Timestamp::from_millis(day * 86_400_000),
+            value: bot_core::Decimal::from(v),
+            known_at: Timestamp::from_millis((day + 2) * 86_400_000),
+        })
+        .unwrap()
+    }
+
+    /// Days 1, 3, 2 (late), 3 revised to 33, 4 with room for 3: newest is
+    /// day 4; kept days 2, 3, 4 in order, day 3 = 33.
+    #[test]
+    fn indicators_keep_day_order_revisions_and_a_bound() {
+        let mut ctx = driver::new(vec![], Params::default(), 3);
+        let vix: SeriesId = "vix".parse().unwrap();
+        assert!(ctx.indicator(&vix).is_none());
+        for (d, v) in [(1, 10), (3, 30), (2, 20), (3, 33), (4, 40)] {
+            driver::push_indicator(&mut ctx, value(d, v));
+        }
+        assert_eq!(
+            ctx.indicator(&vix).unwrap().value,
+            bot_core::Decimal::from(40)
+        );
+        let kept: Vec<(i64, i64)> = ctx
+            .indicator_history(&vix)
+            .map(|v| {
+                (
+                    v.day.as_millis() / 86_400_000,
+                    i64::try_from(v.value.mantissa()).unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(kept, vec![(2, 20), (3, 33), (4, 40)]);
+        assert_eq!(ctx.indicator_history(&"sp500".parse().unwrap()).len(), 0);
     }
 
     #[test]
