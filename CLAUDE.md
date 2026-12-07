@@ -148,7 +148,11 @@ margin included), wallet floored at 0 (negative balance protection).
 Backtest: `BacktestProvider::as_cfds(leverage)` (re-classes instruments
 Cfd, `PerpSetup` with cfd terms, clearance 0, provider's fill model kept:
 touch fills on eToro; asset classes [Cfd]); report treats `is_margined()`
-like perps (cash by realized). CLI `backtest --venue etoro --cfd` (1x only:
+like perps (cash by realized). Paper run: `[etoro] cfd = true` + `[paper]` → `Route::EtoroCfdPaper`
+(`etoro::cfd_paper::EtoroCfdPaperProvider`: eToro feed via shared
+`feed::market_feed`, `cfd_broker` = PerpPaperBroker 1x cfd terms +
+TouchFillModel; in-memory books, no resume; live mode refused; demo
+smoke 2026-12-07). CLI `backtest --venue etoro --cfd` (1x only:
 leveraged CFDs pay overnight fees, unmodelled; dividends not replayed;
 note printed). Pinned: runner test 889.175. Measured: long_short_momentum on
 8 large caps, daily, walk-forward 2022–2026: picks +10.7%, median −6.1%

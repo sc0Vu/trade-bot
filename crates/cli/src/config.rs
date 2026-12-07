@@ -148,6 +148,12 @@ pub struct EtoroSection {
     /// have eToro refuse every order. Default false; demo ignores it.
     #[serde(default)]
     pub w8ben_signed: bool,
+    /// Paper trade the whitelist as stock CFDs on live eToro prices: shorts
+    /// allowed, 1x, closed out where a position's loss reaches half its
+    /// margin, nothing sent to eToro (`[paper]` required, `mode =
+    /// "paper"`). The backtest's `--cfd` model on the run's bars.
+    #[serde(default)]
+    pub cfd: bool,
 }
 
 /// Where a USDⓈ-M run's orders fill.
@@ -682,6 +688,17 @@ impl Config {
         }
         if self.etoro.is_some() && self.exchange.venue != Venue::Etoro {
             bail!("[etoro] is for exchange.venue = \"etoro\"");
+        }
+        if self.etoro.as_ref().is_some_and(|e| e.cfd) {
+            if self.mode == Mode::Live {
+                bail!(
+                    "etoro.cfd is a paper run (no CFD orders are sent to eToro yet); \
+                     use mode = \"paper\""
+                );
+            }
+            if self.paper.is_none() {
+                bail!("etoro.cfd needs a [paper] section (initial_cash, fee, slippage_bps)");
+            }
         }
         if self.exchange.venue == Venue::Etoro {
             if self.exchange.interval == Interval::S1 {
@@ -1377,6 +1394,30 @@ mod tests {
         ] {
             assert!(with(bad).is_err(), "{bad}");
         }
+    }
+
+    /// `[etoro] cfd` is a paper run: it needs `[paper]` and refuses
+    /// `mode = "live"`.
+    #[test]
+    fn etoro_cfd_needs_paper_and_refuses_live() {
+        let base = |mode: &str, paper: bool| {
+            format!(
+                "{mode}\nwhitelist = [\"etoro:KO\"]\n[exchange]\nvenue = \"etoro\"\ninterval = \"1d\"\n\
+                 [strategy]\nname = \"buy_and_hold\"\nparams = {{ coin = \"etoro:KO\", quote_amount = \"100\", \
+                 fee = \"0.0015\", slippage_bps = \"5\" }}\n[etoro]\ncfd = true\n{}",
+                if paper {
+                    "[paper]\ninitial_cash = \"1000\"\nfee = \"0.0015\"\nslippage_bps = \"5\""
+                } else {
+                    ""
+                }
+            )
+        };
+        let ok = parse(&base("", true)).unwrap();
+        assert!(ok.etoro.as_ref().unwrap().cfd);
+        let e = parse(&base("", false)).unwrap_err().to_string();
+        assert!(e.contains("[paper]"), "{e}");
+        let e = format!("{:#}", parse(&base("mode = \"live\"", true)).unwrap_err());
+        assert!(e.contains("paper run"), "{e}");
     }
 
     /// `[indicators]`: off by default; known keys, none twice, a poll of

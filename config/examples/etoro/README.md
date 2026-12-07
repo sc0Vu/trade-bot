@@ -73,3 +73,12 @@ cargo run -p cli -- run --paper --config config/examples/etoro/sma_trend-aapl.to
 account (`network = "demo"`). Real money needs `mode = "live"`,
 `network = "live"`, `--i-understand` on the command line, and for US
 stocks `[etoro] w8ben_signed = true` once your W-8BEN is on file.
+
+## CFD paper run
+
+`long_short_momentum-cfd.toml` shorts as well as buys: it trades the
+whitelist as 1x stock CFDs, filled locally on live eToro prices
+(`[etoro] cfd = true`, `[paper]` costs). Nothing is sent to eToro; the
+keys only read prices. A position is closed out where its loss reaches
+half its margin, as eToro does. Dividends and overnight fees are not
+modelled. Edge: none found in the walk-forward backtest.

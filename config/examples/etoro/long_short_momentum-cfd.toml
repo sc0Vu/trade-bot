@@ -1,0 +1,41 @@
+# eToro CFD paper run: long the strongest and short the weakest of eight
+# large US stocks / ETFs (60-day return), as stock CFDs at 1x, filled
+# locally on live eToro prices: nothing is sent to eToro. A position is
+# closed out where its loss reaches half its margin, as eToro does.
+# Dividends (a short pays them) and overnight fees are not modelled.
+#
+#   cargo run -p cli -- run --paper --config config/examples/etoro/long_short_momentum-cfd.toml
+#
+# Edge: none found. The walk-forward backtest (29 large caps, 2023-2026)
+# chained +1.7% for the picks against +96% for holding SPY.
+
+mode = "paper"
+whitelist = ["AAPL.RTH", "JPM.RTH", "META.RTH", "MSFT.RTH", "UNH.RTH", "V.RTH", "XOM.RTH", "QQQ.RTH"]
+
+[exchange]
+venue = "etoro"
+network = "demo"      # whose prices (the demo account's); nothing is traded on it
+interval = "1d"
+
+[strategy]
+name = "long_short_momentum"
+
+[strategy.params]
+coins = ["AAPL.RTH", "JPM.RTH", "META.RTH", "MSFT.RTH", "UNH.RTH", "V.RTH", "XOM.RTH", "QQQ.RTH"]
+k = 2
+lookback = 60
+capital = "6000"      # USD across 2k positions; leave room for losses
+band = "0.05"
+fee = "0.0015"        # eToro's 0.15% each way on a CFD
+slippage_bps = "5"
+
+[engine]
+history_len = 100
+
+[paper]
+initial_cash = "10000"
+fee = "0.0015"
+slippage_bps = "5"
+
+[etoro]
+cfd = true

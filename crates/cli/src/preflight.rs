@@ -27,6 +27,9 @@ pub enum Route {
     Etoro(Network),
     /// MAX prices, local paper fills (MAX has no testnet).
     MaxPaper,
+    /// eToro prices (the network's account), local CFD paper fills
+    /// (`[etoro] cfd`).
+    EtoroCfdPaper(Network),
 }
 
 impl Route {
@@ -40,7 +43,7 @@ impl Route {
             Self::Spot(n) => (n, ""),
             Self::UsdmOrders(n) => (n, "-usdm"),
             Self::Etoro(n) => (n, "-etoro"),
-            Self::UsdmPaper | Self::MaxPaper => return None,
+            Self::UsdmPaper | Self::MaxPaper | Self::EtoroCfdPaper(_) => return None,
         };
         Some(db.url.clone().unwrap_or_else(|| {
             let bot = name.map(|n| format!("-{n}")).unwrap_or_default();
@@ -73,6 +76,9 @@ impl Route {
             Self::Etoro(Network::Live) => "orders on the real eToro account".into(),
             Self::Etoro(_) => "orders on the eToro demo account".into(),
             Self::MaxPaper => "MAX prices, local paper fills; nothing sent to MAX".into(),
+            Self::EtoroCfdPaper(_) => {
+                "eToro prices, local CFD paper fills (shorts, 1x); nothing sent to eToro".into()
+            }
         }
     }
 }
@@ -110,6 +116,13 @@ pub fn route(cfg: &Config, live: bool, i_understand: bool) -> anyhow::Result<Rou
                 Route::UsdmPaper
             }
         }
+        Venue::Etoro if cfg.etoro.as_ref().is_some_and(|e| e.cfd) => {
+            anyhow::ensure!(
+                !live,
+                "etoro.cfd is a paper run: no CFD orders are sent to eToro yet"
+            );
+            Route::EtoroCfdPaper(cfg.exchange.network)
+        }
         // The same three locks: --paper = demo account only.
         Venue::Etoro => Route::Etoro(gate::decide(
             cfg.mode,
@@ -143,6 +156,9 @@ pub fn books_route(cfg: &Config) -> anyhow::Result<Route> {
     let network = cfg.exchange.network;
     Ok(match cfg.exchange.venue {
         Venue::Binance => Route::Spot(network),
+        Venue::Etoro if cfg.etoro.as_ref().is_some_and(|e| e.cfd) => {
+            anyhow::bail!("a local paper run keeps its books in memory: nothing on disk to audit")
+        }
         Venue::Etoro => Route::Etoro(network),
         Venue::BinanceUsdm
             if cfg
@@ -242,6 +258,23 @@ mod tests {
         assert_eq!(
             route(&etoro, false, false).unwrap(),
             Route::Etoro(Network::Testnet)
+        );
+        let cfd = cfg(
+            "",
+            "etoro:KO",
+            &format!(
+                "[exchange]\nvenue = \"etoro\"\ninterval = \"1d\"\n{PAPER}\n[etoro]\ncfd = true"
+            ),
+        );
+        assert_eq!(
+            route(&cfd, false, false).unwrap(),
+            Route::EtoroCfdPaper(Network::Testnet)
+        );
+        assert!(route(&cfd, true, true).is_err(), "no CFD orders on eToro");
+        assert!(books_route(&cfd).is_err(), "in-memory books");
+        assert_eq!(
+            Route::EtoroCfdPaper(Network::Demo).books_url(&Default::default(), None),
+            None
         );
 
         let usdm = |fills: &str| {

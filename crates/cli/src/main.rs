@@ -154,6 +154,14 @@ async fn run_bot(a: RunArgs, cfg: config::Config) -> anyhow::Result<()> {
             run_usdm_paper(cfg).await
         }
         Route::Etoro(network) => run_etoro(cfg, network).await,
+        Route::EtoroCfdPaper(network) => {
+            if a.cancel_orphans {
+                tracing::warn!(
+                    "--cancel-orphans ignored: a CFD paper run places no orders on eToro"
+                );
+            }
+            run_etoro_cfd_paper(cfg, network).await
+        }
         Route::MaxPaper => {
             if a.cancel_orphans {
                 tracing::warn!("--cancel-orphans ignored: a MAX paper run places no orders on MAX");
@@ -626,6 +634,78 @@ async fn run_etoro(cfg: config::Config, network: Network) -> anyhow::Result<()> 
     }
     let killed = finish_run(outcome?);
     closed?;
+    tripped(killed)
+}
+
+/// An eToro CFD paper run (`[etoro] cfd`): the network's account for
+/// prices only (demo unless `live`), the local CFD broker with `[paper]`
+/// costs. Like the other local paper runs: no db, no state resume (the
+/// broker starts flat), nothing sent to eToro but data requests.
+async fn run_etoro_cfd_paper(cfg: config::Config, network: Network) -> anyhow::Result<()> {
+    use exchange::etoro::cfd_paper::{CfdPaper, EtoroCfdPaperProvider};
+    use exchange::etoro::feed::EtoroConfig;
+    use exchange::etoro::{Account, EtoroClient, EtoroKeys, REST_URL};
+    let paper = cfg
+        .paper
+        .as_ref()
+        .context("etoro.cfd needs a [paper] section")?;
+    let account = if network == Network::Live {
+        Account::Real
+    } else {
+        Account::Demo
+    };
+    let client = EtoroClient::new(
+        REST_URL,
+        EtoroKeys::from_env()?,
+        account,
+        Duration::from_secs(cfg.exchange.http_timeout_secs),
+    );
+    let provider = EtoroCfdPaperProvider::new(
+        client,
+        EtoroConfig {
+            interval: cfg.exchange.interval,
+            warmup: cfg.engine.history_len,
+            max_outage: Duration::from_secs(cfg.exchange.max_outage_secs),
+            w8ben_signed: true,
+        },
+        CfdPaper {
+            fees: RateFee::new(paper.fee, paper.fee, FeeAsset::Quote)
+                .context("paper.fee must be in [0, 1)")?,
+            slippage: BpsSlippage::new(paper.slippage_bps)
+                .context("paper.slippage_bps must be >= 0")?,
+            initial_cash: paper.initial_cash,
+        },
+        cfg.whitelist.clone(),
+    );
+    let indicators = macro_live::Setup::from_config(&cfg)?;
+    let fed = macro_live::WithIndicators::new(&provider, indicators);
+    let params = Params::new(cfg.strategy.params.clone());
+    let mut strategy = strategy::build(&cfg.strategy.name, &params)?;
+    let engine_cfg = EngineConfig {
+        whitelist: cfg.whitelist.clone(),
+        history_len: cfg.engine.history_len,
+        delist_exit: cfg.engine.delist_exit(),
+        kill_switch: cfg.engine.kill_switch(),
+    };
+    telemetry::start(&cfg.metrics);
+    let mut observer = paper_observer(&cfg).await?;
+    tracing::warn!(
+        "CFD paper: dividends are not paid or received, overnight fees not charged (1x)"
+    );
+    tracing::info!(
+        provider = provider.id(),
+        account = ?account,
+        strategy = %cfg.strategy.name,
+        "starting: eToro prices, local CFD paper fills, nothing sent to eToro"
+    );
+    let outcome = tokio::select! {
+        r = engine::run_observed(&fed, strategy.as_mut(), params, &engine_cfg, &mut observer, None) => r.map(Some),
+        s = shutdown::signal() => {
+            eprintln!("{}: stopping", s?);
+            Ok(None)
+        }
+    };
+    let killed = finish_run(outcome?);
     tripped(killed)
 }
 

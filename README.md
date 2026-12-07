@@ -527,8 +527,11 @@ loss reaches half its margin (filled like a stop: at that price, or at the
 open after a gap). Not modelled, so stated: dividends, which a short pays;
 overnight fees (none on an easy-to-borrow short at 1x, but leveraged CFDs
 pay them, which is why leverage above 1 is refused); and a 1x long is a
-CFD here where eToro would buy the real share ($1 an order). Backtest
-only: the bot doesn't place CFD orders yet. Measured (model output):
+CFD here where eToro would buy the real share ($1 an order). The bot
+doesn't place CFD orders on eToro yet; `[etoro] cfd = true` (with
+`[paper]`) paper trades the same model on live eToro prices, filled
+locally, nothing sent (`run --paper`; example
+`config/examples/etoro/long_short_momentum-cfd.toml`). Measured (model output):
 `long_short_momentum` on AAPL, JPM, META, MSFT, UNH, V, XOM and QQQ, daily,
 walk-forward 2022–2026: the picks chained +10.7% out of sample, the median
 parameters −6.1% (the pick beat the median in 9 of 19 windows): a weak,

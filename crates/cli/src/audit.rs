@@ -104,7 +104,9 @@ pub async fn run(a: AuditArgs) -> anyhow::Result<()> {
     let route = preflight::books_route(&cfg)?;
     let network = match route {
         Route::Spot(n) | Route::UsdmOrders(n) | Route::Etoro(n) => n,
-        Route::UsdmPaper | Route::MaxPaper => unreachable!("books_route refuses paper runs"),
+        Route::UsdmPaper | Route::MaxPaper | Route::EtoroCfdPaper(_) => {
+            unreachable!("books_route refuses paper runs")
+        }
     };
     let url = match a.db {
         Some(u) => u,
@@ -255,7 +257,9 @@ pub async fn run(a: AuditArgs) -> anyhow::Result<()> {
                 );
             }
         }
-        Route::UsdmPaper | Route::MaxPaper => unreachable!("books_route refuses paper runs"),
+        Route::UsdmPaper | Route::MaxPaper | Route::EtoroCfdPaper(_) => {
+            unreachable!("books_route refuses paper runs")
+        }
     }
 
     findings.sort_by(|a, b| {

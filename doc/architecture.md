@@ -898,5 +898,6 @@ and perpetual futures.
 - **Perpetual futures** (USDⓈ-M) are built: backtest, paper and venue
   orders, tested on Binance's demo exchange, not yet with real money (see
   above). Coin-margined contracts and hedge mode are not supported.
-- **eToro stocks** are traded as the real asset (above); CFDs, shorts and
-  leverage are not supported.
+- **eToro stocks** are traded as the real asset (above). CFD shorts are
+  backtest and local paper only (`[etoro] cfd`: live eToro prices, fills
+  by the backtest's CFD model, nothing sent); no CFD orders, no leverage.

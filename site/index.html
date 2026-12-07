@@ -297,7 +297,7 @@ footer .wrap { display: flex; justify-content: space-between; gap: 16px; flex-wr
           market-if-touched buys, take-profit sells; an order placed while the market is closed waits for the open,
           as the backtest assumes; requests paced within eToro's limits; exact fees from the private WebSocket
           feed.</p>
-        <div class="caps"><span class="cap ok">backtest</span><span class="cap ok">demo account</span><span class="cap part">CFD shorts: backtest only</span><span class="cap part">live: not run on real money</span></div>
+        <div class="caps"><span class="cap ok">backtest</span><span class="cap ok">demo account</span><span class="cap part">CFD shorts: backtest + local paper</span><span class="cap part">live: not run on real money</span></div>
       </div>
       <div class="venue">
         <h3>MAX (MaiCoin)</h3>
@@ -587,7 +587,7 @@ params = { coins = ["QQQ", "MSFT", "META"], k = 1, lookback = 60, … }
         <p><code>trade-bot sweep</code> picks parameters on one window and scores them only on the next, unseen one,
           beside the median choice. If the pick doesn't beat the median, the tuning was a fit to the past.</p></div>
       <div class="card"><h3><span class="ico">↧</span>Shorts where the venue allows</h3>
-        <p>Signed positions on Binance USDⓈ-M perpetuals, and eToro stock CFDs in backtests: margin per position,
+        <p>Signed positions on Binance USDⓈ-M perpetuals, and eToro stock CFDs in backtests and local paper runs: margin per position,
           forced close at half of it, reduce-only exits, so a refused flip never strands a losing position.</p></div>
       <div class="card"><h3><span class="ico">↓</span>One-line install</h3>
         <p><code>curl -fsSL …/install.sh | sh</code> fetches the latest release for your platform, refuses it

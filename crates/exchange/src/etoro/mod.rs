@@ -26,6 +26,7 @@
 
 pub mod audit;
 pub mod broker;
+pub mod cfd_paper;
 pub mod client;
 pub mod feed;
 pub mod market;
