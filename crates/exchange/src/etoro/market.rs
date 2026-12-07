@@ -253,6 +253,136 @@ impl EtoroClient {
     }
 }
 
+/// eToro's live bid and ask for one instrument (`GET
+/// /api/v2/market-data/rates`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EtoroQuote {
+    pub etoro_id: i64,
+    pub bid: Decimal,
+    pub ask: Decimal,
+    /// When eToro priced it (UTC ms); an old one = market closed.
+    pub at: i64,
+    /// `quoteType: realtime` (else `delayed`). Demo and real-account
+    /// keys both got `realtime` for stocks and crypto, 2026-12-07.
+    pub realtime: bool,
+}
+
+/// One line of eToro's what-if cost breakdown (`POST
+/// /api/v2/trading/info[/demo]/costs`), in USD.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EtoroCost {
+    /// `markup`, `marketSpread`, `transactionFee`, `overnightFee`,
+    /// `overWeekendFee`, `sdrt`. A line may be absent: BTC's had no
+    /// `marketSpread`, only a 0.99% `transactionFee` (demo, 2026-12-07).
+    pub kind: String,
+    pub value: Decimal,
+}
+
+impl EtoroClient {
+    /// Bid and ask of `ids` now (at most 1000), in one request; an id eToro
+    /// has no price for is left out (HTTP 206).
+    pub async fn quotes(&self, ids: &[i64]) -> Result<Vec<EtoroQuote>, ExchangeError> {
+        let list: Vec<String> = ids.iter().map(i64::to_string).collect();
+        let body = self
+            .get(
+                Pool::MarketData,
+                "/api/v2/market-data/rates",
+                &[("instrumentIds", list.join(","))],
+            )
+            .await?;
+        parse_quotes(&body)
+    }
+
+    /// What eToro would charge, in USD, to open a 1x real-asset market buy
+    /// of `amount` USD of `etoro_id` now: the spread it pays
+    /// (`marketSpread`), its fee, markup, overnight fees. Places nothing.
+    /// Checked on demo 2026-12-07: `marketSpread` ≈ amount × quoted
+    /// spread / ask ($1.21 on $1,000 of AAPL at 12 bps; $0.58–0.60 vs
+    /// $0.61 from a fresh quote). Crypto has no `marketSpread` line.
+    pub async fn buy_costs(
+        &self,
+        etoro_id: i64,
+        amount: Decimal,
+    ) -> Result<Vec<EtoroCost>, ExchangeError> {
+        let amount = serde_json::Number::from_str(&amount.normalize().to_string())
+            .map_err(|_| decode("costs: amount"))?;
+        let body = serde_json::json!({
+            "action": "open", "transaction": "buy", "instrumentId": etoro_id,
+            "settlementType": "real", "leverage": 1, "orderType": "mkt",
+            "amount": amount, "orderCurrency": "usd",
+        });
+        let path = self.account().path(
+            "/api/v2/trading/info/costs",
+            "/api/v2/trading/info/demo/costs",
+        );
+        let reply = self
+            .post(Pool::Info, &path, &body, &uuid::Uuid::new_v4().to_string())
+            .await?;
+        parse_costs(&ok(&path, reply)?)
+    }
+}
+
+/// A v2 rates reply → quotes (numbers read exactly from the text).
+pub(crate) fn parse_quotes(body: &str) -> Result<Vec<EtoroQuote>, ExchangeError> {
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Row<'a> {
+        instrument_id: i64,
+        #[serde(borrow)]
+        bid: &'a RawValue,
+        #[serde(borrow)]
+        ask: &'a RawValue,
+        date: String,
+        #[serde(default)]
+        quote_type: String,
+    }
+    #[derive(Deserialize)]
+    struct Reply<'a> {
+        #[serde(borrow, default)]
+        results: Vec<Row<'a>>,
+    }
+    let r: Reply = serde_json::from_str(body).map_err(|e| decode(format!("rates: {e}")))?;
+    r.results
+        .into_iter()
+        .map(|q| {
+            Ok(EtoroQuote {
+                etoro_id: q.instrument_id,
+                bid: raw_decimal(q.bid, "bid")?,
+                ask: raw_decimal(q.ask, "ask")?,
+                at: parse_iso(&q.date)?,
+                realtime: q.quote_type.eq_ignore_ascii_case("realtime"),
+            })
+        })
+        .collect()
+}
+
+/// A what-if costs reply → its lines (`value`; eToro's older docs named
+/// it `amount`).
+pub(crate) fn parse_costs(body: &str) -> Result<Vec<EtoroCost>, ExchangeError> {
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Line<'a> {
+        cost_type: String,
+        #[serde(borrow, alias = "amount")]
+        value: &'a RawValue,
+    }
+    #[derive(Deserialize)]
+    struct Reply<'a> {
+        #[serde(borrow)]
+        costs: Vec<Line<'a>>,
+    }
+    let r: Reply = serde_json::from_str(body).map_err(|e| decode(format!("costs: {e}")))?;
+    r.costs
+        .into_iter()
+        .map(|c| {
+            Ok(EtoroCost {
+                value: raw_decimal(c.value, &c.cost_type)?,
+                kind: c.cost_type,
+            })
+        })
+        .collect()
+}
+
 fn unknown(symbol: &Symbol) -> ExchangeError {
     ExchangeError::UnknownInstrument(InstrumentId::new(
         VenueId::new(VENUE).unwrap_or_else(|_| unreachable!("valid venue id")),
@@ -632,6 +762,73 @@ fn civil(z: i64) -> (i64, i64, i64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Live: quotes and a what-if cost on the demo account agree: the
+    /// spread eToro charges a $1,000 buy is about amount × (ask − bid) /
+    /// ask (`cargo test -p exchange live_quotes_and_costs -- --ignored
+    /// --nocapture`, keys from env). Places nothing.
+    #[tokio::test]
+    #[ignore = "needs eToro demo keys and network"]
+    async fn live_quotes_and_costs() {
+        let c = EtoroClient::new(
+            super::super::REST_URL,
+            super::super::EtoroKeys::from_env().unwrap(),
+            super::super::Account::Demo,
+            std::time::Duration::from_secs(10),
+        );
+        // AAPL (24/5): BTC's costs carry no spread line, only a 0.99% fee.
+        let q = c.quotes(&[1001]).await.unwrap();
+        let costs = c
+            .buy_costs(1001, rust_decimal_macros::dec!(1000))
+            .await
+            .unwrap();
+        let spread = costs
+            .iter()
+            .find(|c| c.kind == "marketSpread")
+            .map_or(Decimal::ZERO, |c| c.value);
+        let quoted = rust_decimal_macros::dec!(1000) * (q[0].ask - q[0].bid) / q[0].ask;
+        println!("quote {q:?}\ncosts {costs:?}\nquoted spread on $1000 {quoted}");
+        assert!(q[0].realtime);
+        // Quotes can lag a minute or two overnight (2026-12-07: $0.58
+        // charged vs $0.81 from a 2-min-old quote, $0.61 from a fresh one).
+        assert!(spread > Decimal::ZERO);
+        assert!(
+            (spread - quoted).abs() <= quoted / Decimal::TWO,
+            "{spread} vs {quoted}"
+        );
+    }
+
+    /// The demo reply of 2026-12-07 10:40 UTC, trimmed: exact decimals,
+    /// eToro's zone-less UTC time, the quote type.
+    #[test]
+    fn quotes_from_v2_rates() {
+        let body = r#"{"results":[{"instrumentId":1001,"bid":346.75,"ask":346.89,"date":"2026-12-07T10:39:58.727","quoteType":"realtime"},{"instrumentId":3000,"bid":727.37,"ask":727.44,"date":"2026-12-07T10:40:00.043","quoteType":"delayed"}]}"#;
+        let q = parse_quotes(body).unwrap();
+        assert_eq!(
+            q[0],
+            EtoroQuote {
+                etoro_id: 1001,
+                bid: rust_decimal_macros::dec!(346.75),
+                ask: rust_decimal_macros::dec!(346.89),
+                // 2026-12-07T10:39:58.727Z (Python: 1796639998727).
+                at: 1_796_639_998_727,
+                realtime: true,
+            }
+        );
+        assert!(!q[1].realtime);
+    }
+
+    /// The demo reply for a $1,000 AAPL buy (2026-12-07 08:55 UTC); a
+    /// line under the older `amount` name reads the same.
+    #[test]
+    fn costs_from_what_if() {
+        let body = r#"{"instrumentId":1001,"symbol":"AAPL","costs":[{"costType":"transactionFee","currency":"USD","value":1.0},{"costType":"markup","currency":"USD","value":0.0},{"costType":"marketSpread","currency":"USD","value":1.21},{"costType":"overnightFee","currency":"USD","amount":0.0}],"lastUpdated":"2026-12-07T08:54:59.7596864Z"}"#;
+        let c = parse_costs(body).unwrap();
+        let spread = c.iter().find(|c| c.kind == "marketSpread").unwrap();
+        assert_eq!(spread.value, rust_decimal_macros::dec!(1.21));
+        assert_eq!(c.len(), 4);
+        assert_eq!(c[3].value, Decimal::ZERO);
+    }
     use rust_decimal_macros::dec;
 
     fn aapl() -> InstrumentId {

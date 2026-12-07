@@ -749,6 +749,11 @@ by signed `GET /api/v3/account` + `canTrade`, bad key = error before first candl
    ask (2026-11-18). Stock orders cost $1 each on demo. Demo 2026-11-18: hand
    round trip + sma_trend 1m run (buy, sell, stop) → books = account to the
    cent (realized −0.41540728 vs credit −0.42).
+   `EtoroClient::quotes` (`/api/v2/market-data/rates`, ≤ 1000 ids,
+   `realtime` flag: demo = realtime 2026-12-07) and `buy_costs` (what-if
+   `POST /api/v2/trading/info[/demo]/costs`: USD lines `marketSpread`,
+   `transactionFee`, …; places nothing; ≈ amount × quoted spread / ask;
+   BTC: no spread line, 0.99% fee). Not used by runs yet.
    USD-priced only: `instrument` refuses conversionRateAsk/Bid ≠ 1
    (`/api/v1/market-data/instruments/rates`; BARC.L pence 0.013219, 7203.T
    yen). Market hours: `feed::MarketHours` wraps the feed, polls each

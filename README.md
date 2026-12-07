@@ -860,7 +860,8 @@ the real share. Overnight costs more: the spread was 0.67 on 345
 (~19 bps) against ~1 bp at the regular close, and hourly volume was
 hundreds of shares instead of millions. eToro's what-if cost endpoint
 priced the spread on a $1,000 buy at $1.21 (12 bps) at 03:55 New York,
-equal to the quoted bid/ask: the quote is what a fill pays. History is
+matching the quoted bid/ask (within cents on later checks): the quote is
+what a fill pays. History is
 bid-side, so a buy pays the whole spread and a sell none; slippage is
 charged on both, so set it near half the spread. Backtests and paper runs
 take a rate per US session (New York time, daylight saving followed,
