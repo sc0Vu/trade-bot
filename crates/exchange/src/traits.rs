@@ -1,13 +1,14 @@
 use crate::ExchangeError;
 use async_trait::async_trait;
 use bot_core::{AssetClass, Fill, Instrument, InstrumentId, MarketEvent, Order, OrderId, Position};
-use storage::{HoldingRepository, Ledger, OrderJournal};
+use storage::{AuditLog, HoldingRepository, Ledger, OrderJournal};
 
 /// The persistence a venue broker keeps its books in: holdings to start
-/// from, an idempotent fill ledger, and the order journal. Any type with
-/// all three (`storage::SqlStore`) qualifies.
-pub trait Books: Ledger + OrderJournal + HoldingRepository {}
-impl<T: Ledger + OrderJournal + HoldingRepository + ?Sized> Books for T {}
+/// from, an idempotent fill ledger, the order journal, and the stored
+/// trades with their venue ids (reconcile reads which positions are
+/// ours). Any type with all four (`storage::SqlStore`) qualifies.
+pub trait Books: Ledger + OrderJournal + HoldingRepository + AuditLog {}
+impl<T: Ledger + OrderJournal + HoldingRepository + AuditLog + ?Sized> Books for T {}
 
 /// Which instruments to fetch reference data for.
 #[derive(Clone, Debug, PartialEq, Eq)]

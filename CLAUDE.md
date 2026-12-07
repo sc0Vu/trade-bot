@@ -732,8 +732,13 @@ by signed `GET /api/v3/account` + `canTrade`, bad key = error before first candl
    `open-<order>-<pos>` / `close-<order>-<pos>`. Reconcile (start + exit):
    rows without id closed (can't look up); opens waiting (11, 12) cancelled
    then polled to the end; TP rows cleared if the position is open, else
-   recorded from history; books ≠ account real units → refuse start
-   (more: closed outside; less: opened outside / split). During the run
+   recorded from history; positions in books but not in the account
+   (closed outside: app, stop loss) booked from trade history (sell at
+   closeRate, fee 0, warn, venue id `close-0-<pos>`, client `outside-<pos>`,
+   → recovered fills; not in history → stays a mismatch);
+   then books ≠ account real units → refuse start
+   (more: closed outside, not in history; less: opened outside / split).
+   `Books` includes `AuditLog` (reads stored trades' venue ids). During the run
    (`with_account_check`, on in `EtoroProvider`): each new close time,
    nothing working, no fill this settle → pnl read, any instrument's books
    ≠ account units → run stops (`account_matches`; one Info call per close

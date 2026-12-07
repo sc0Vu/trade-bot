@@ -1463,6 +1463,8 @@ pub async fn reconcile(
     }
     let body = api.get(Pool::Info, &paths.pnl()).await?;
     let positions = parse_positions(&body)?;
+    recovered
+        .extend(record_outside_closes(api, instruments, books, &positions, now_millis()).await?);
     for (inst, etoro_id) in instruments {
         let held = books
             .get_holding(&inst.id)
@@ -1471,6 +1473,87 @@ pub async fn reconcile(
         account_matches(&inst.id, held, *etoro_id, &positions)?;
     }
     Ok(recovered)
+}
+
+/// Positions the books hold that the account no longer has were closed
+/// outside the bot (the eToro app, a stop loss, eToro itself). Each one
+/// found in eToro's trade history (the last year) is booked as a sell at
+/// its close rate, fee 0 (unknown: history reports none), venue id
+/// `close-0-<position>`, client order id `outside-<position>`, with a
+/// warning; the fills go to the strategy like other recovered ones. One
+/// not in the history is left alone: [`account_matches`] then refuses the
+/// start, as before. Positions opened outside stay refused: they aren't
+/// the bot's to sell.
+async fn record_outside_closes(
+    api: &dyn EtoroApi,
+    instruments: &[(Instrument, i64)],
+    books: &dyn Books,
+    positions: &[EtoroPosition],
+    now_ms: i64,
+) -> Result<Vec<Fill>, ExchangeError> {
+    let trades = books.all_trades().await?;
+    let mut gone: Vec<(&Instrument, i64, Decimal)> = Vec::new();
+    for (inst, etoro_id) in instruments {
+        let mut units: std::collections::BTreeMap<i64, Decimal> = Default::default();
+        for t in trades.iter().filter(|t| t.fill.instrument == inst.id) {
+            let Some(pid) = t
+                .venue_trade_id
+                .as_deref()
+                .and_then(super::audit::position_of)
+            else {
+                continue;
+            };
+            let u = units.entry(pid).or_default();
+            match t.fill.side {
+                Side::Buy => *u += t.fill.qty.get(),
+                Side::Sell => *u -= t.fill.qty.get(),
+            }
+        }
+        for (pid, u) in units {
+            let open = positions
+                .iter()
+                .any(|p| p.position_id == pid && p.etoro_id == *etoro_id);
+            if u > Decimal::ZERO && !open {
+                gone.push((inst, pid, u));
+            }
+        }
+    }
+    if gone.is_empty() {
+        return Ok(Vec::new());
+    }
+    let history = trade_history(api, now_ms - HISTORY_WINDOW_MS, now_ms).await?;
+    let mut out = Vec::new();
+    for (inst, pid, held) in gone {
+        let Some((rate, units, ts)) = parse_history_close(&history, pid)? else {
+            continue;
+        };
+        let units = units.min(held);
+        let client = format!("outside-{pid}");
+        tracing::warn!(
+            instrument = %inst.id,
+            position = pid,
+            "position closed outside the bot; booked from eToro's trade history, fee unknown (0)"
+        );
+        let fill = Fill::new(FillSpec {
+            order_id: OrderId::new(client.clone()).map_err(|e| decode(e.to_string()))?,
+            instrument: inst.id.clone(),
+            side: Side::Sell,
+            qty: Qty::new(units),
+            price: Price::new(rate),
+            fee: Fee::Quote(Notional::ZERO),
+            liquidity: Liquidity::Taker,
+            ts,
+        })
+        .map_err(|e| decode(e.to_string()))?;
+        if books
+            .record_venue_fill(&fill, inst, &format!("close-0-{pid}"), &client)
+            .await?
+            .is_some()
+        {
+            out.push(fill);
+        }
+    }
+    Ok(out)
 }
 
 /// Errors unless the account's real units on `etoro_id` equal the books'
@@ -1703,6 +1786,89 @@ mod tests {
             venue: "etoro".parse().unwrap(),
             ts: Timestamp::from_millis(0),
         }
+    }
+
+    /// A position closed in the eToro app while the bot was down: the
+    /// books hold it (bought 0.000314 @ 63,638.48, fee 0.2), the account
+    /// doesn't, the trade history has its close @ 63,700. Reconcile books
+    /// the sell (fee 0) instead of refusing the start: flat, realized =
+    /// 0.000314 × 63,700 − (19.98248272 + 0.2) = 20.0018 − 20.18248272 =
+    /// −0.18068272. Not in the history → refused, as before.
+    #[tokio::test]
+    async fn reconcile_books_a_close_made_outside_the_bot() {
+        use storage::{HoldingRepository, Ledger};
+        let db = TempDb::new().await;
+        let buy = Fill::new(FillSpec {
+            order_id: OrderId::new("o-1").unwrap(),
+            instrument: btc().id.clone(),
+            side: Side::Buy,
+            qty: Qty::new(dec!(0.000314)),
+            price: Price::new(dec!(63638.48)),
+            fee: Fee::Quote(Notional::new(dec!(0.2))),
+            liquidity: Liquidity::Taker,
+            ts: Timestamp::from_millis(1_000),
+        })
+        .unwrap();
+        db.store
+            .record_venue_fill(&buy, &btc(), "open-394898072-3644945509", "tbrun-o-1")
+            .await
+            .unwrap();
+        // Only the leveraged position 7 left: not a real one.
+        let flat = r#"{"clientPortfolio":{"positions":[{"positionID":7,"openDateTime":"2026-11-10T00:00:00Z","instrumentID":100000,"isBuy":true,"leverage":2,"units":1,"settlementTypeID":0}],"credit":1}}"#;
+        let fake = Fake::default();
+        fake.reply(200, flat);
+        fake.reply(
+            200,
+            r#"[{"positionId":3644945509,"instrumentId":100000,"closeRate":63700,"units":0.000314,"closeTimestamp":"2026-12-07T09:00:00Z"}]"#,
+        );
+        let got = reconcile(
+            &fake,
+            &[(btc(), 100000)],
+            db.store.as_ref(),
+            std::time::Duration::ZERO,
+        )
+        .await
+        .unwrap();
+        assert_eq!(got.len(), 1);
+        assert_eq!(
+            (got[0].side, got[0].qty.get(), got[0].price.get()),
+            (Side::Sell, dec!(0.000314), dec!(63700))
+        );
+        let h = db.store.get_holding(&btc().id).await.unwrap().unwrap();
+        assert!(h.qty().get().is_zero());
+        assert_eq!(h.realized_pnl().get(), dec!(-0.18068272));
+        // A second start finds nothing left to book.
+        let again = Fake::default();
+        again.reply(200, flat);
+        assert!(
+            reconcile(
+                &again,
+                &[(btc(), 100000)],
+                db.store.as_ref(),
+                std::time::Duration::ZERO
+            )
+            .await
+            .unwrap()
+            .is_empty()
+        );
+
+        let db2 = TempDb::new().await;
+        db2.store
+            .record_venue_fill(&buy, &btc(), "open-394898072-3644945509", "tbrun-o-1")
+            .await
+            .unwrap();
+        let none = Fake::default();
+        none.reply(200, flat);
+        none.reply(200, "[]");
+        let e = reconcile(
+            &none,
+            &[(btc(), 100000)],
+            db2.store.as_ref(),
+            std::time::Duration::ZERO,
+        )
+        .await
+        .unwrap_err();
+        assert!(e.to_string().contains("closed outside the bot"), "{e}");
     }
 
     /// The demo round trip of 2026-11-18, replayed: $20 buys 0.000314 @

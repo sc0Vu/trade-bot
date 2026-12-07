@@ -824,8 +824,11 @@ after each interval boundary; a closed market simply produces none. Give
 the bot its symbols to itself: a sell closes the account's oldest
 positions on that symbol, so the bot refuses to start, and stops while
 running, when the account's units on a symbol differ from its books
-(positions opened or closed by hand, or a stock split changing the
-units). eToro's own rules for a partial close apply: it
+(positions opened by hand, or a stock split changing the units). A
+position of the bot's that you closed yourself (in the eToro app, or a
+stop loss) is the exception: the next start finds its close in eToro's
+trade history (the last year) and books the sale, fee unknown (0), with a
+warning. A close made while the bot runs stops it; restart to book it. eToro's own rules for a partial close apply: it
 must take at least eToro's minimum (about $10; smaller is refused before
 sending) and leave at least $1 (a sell that would leave less closes the
 whole position). eToro publishes no unit step; the bot uses the 6 decimals

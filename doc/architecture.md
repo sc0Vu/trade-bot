@@ -674,7 +674,9 @@ stamped. Only GETs are sent. Keys come from the environment or, with
   alone). Binance keeps about 90 days; older stored payments are a note.
 - `etoro::audit::positions`. Books units per position (Σ `open-…-<pos>` −
   Σ `close-…-<pos>`) are compared one by one with the account's real 1x
-  positions. Positions opened or closed outside the bot are errors. Each
+  positions. Positions opened or closed outside the bot are errors (a
+  start books an outside close it finds in the trade history first, so
+  the audit then matches). Each
   position the books closed whole must be in eToro's trade history with
   the same units (a partial close's rows by `parentPositionId`); a
   differing close price is a note. Close fees can't be checked: eToro's

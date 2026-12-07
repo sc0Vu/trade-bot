@@ -306,7 +306,7 @@ fn parse_history(body: &str) -> Result<Vec<HistoryRow>, ExchangeError> {
 
 /// The position a stored eToro fill belongs to: the last `-` field of
 /// `open-<order>-<position>` / `close-<order>-<position>`.
-fn position_of(venue_id: &str) -> Option<i64> {
+pub(crate) fn position_of(venue_id: &str) -> Option<i64> {
     let rest = venue_id
         .strip_prefix("open-")
         .or_else(|| venue_id.strip_prefix("close-"))?;
