@@ -3,8 +3,13 @@
 //! `wss://ws.etoro.com/ws`; `Authenticate` with both keys, then `Subscribe`
 //! to `private:demo` (demo account) or `private` (real). Checked on the
 //! demo account 2026-11-18: within ~50 ms of an execution the feed pushes
-//! the order's events (type `OrderEvent`, not the documented
-//! `Trading.OrderForOpen.Update`), each `content` a JSON-encoded string.
+//! the order's events (type `OrderEvent`), each `content` a JSON-encoded
+//! string. Rechecked 2026-12-07 (`live_private_dump`): the documented
+//! PascalCase events (`Trading.OrderForOpen.Update`,
+//! `Trading.Position.Open`, `Trading.Position.Edit`) come alongside, but
+//! only the undocumented camelCase ones (`OrderEvent`, `PositionEvent`)
+//! carry the close fee and take-profit outcome read here; contents are
+//! matched by their fields, not the type name.
 //! An executed close carries `positionsExecutions[].closingData` with the
 //! average price, units and **the fee** (`fees`), which no REST endpoint
 //! gives for a close (the close-order record has none; trade history says
@@ -361,6 +366,52 @@ async fn session(keys: &EtoroKeys, account: Account, stream: &EtoroStream) -> Re
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Live: prints each private-feed push on the demo account (type, and
+    /// content keys with values) for `ETORO_DUMP_SECS` (default 120) —
+    /// to see what eToro sends while orders run (`cargo test -p exchange
+    /// live_private_dump -- --ignored --nocapture`, keys from env).
+    #[tokio::test]
+    #[ignore = "needs eToro demo keys and network"]
+    async fn live_private_dump() {
+        let keys = EtoroKeys::from_env().unwrap();
+        let secs: u64 = std::env::var("ETORO_DUMP_SECS")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(120);
+        let mut req = WS_URL.into_client_request().unwrap();
+        req.headers_mut()
+            .insert("user-agent", "trade-bot-probe".parse().unwrap());
+        let (mut ws, _) = tokio_tungstenite::connect_async(req).await.unwrap();
+        let (api_key, user_key) = keys.parts();
+        let auth_id = uuid::Uuid::new_v4().to_string();
+        let auth = serde_json::json!({"id": auth_id, "operation": "Authenticate",
+            "data": {"userKey": user_key, "apiKey": api_key}});
+        ws.send(Message::Text(auth.to_string().into()))
+            .await
+            .unwrap();
+        let end = tokio::time::Instant::now() + Duration::from_secs(secs);
+        while let Ok(Some(Ok(m))) = tokio::time::timeout_at(end, ws.next()).await {
+            let Message::Text(t) = m else { continue };
+            let v: serde_json::Value = serde_json::from_str(&t).unwrap_or_default();
+            if v["id"] == auth_id.as_str() || v["operation"] == "Authenticate" {
+                println!("AUTH REPLY {t}");
+                let sub = serde_json::json!({"id": uuid::Uuid::new_v4().to_string(), "operation": "Subscribe",
+                    "data": {"topics": ["private:demo"]}});
+                ws.send(Message::Text(sub.to_string().into()))
+                    .await
+                    .unwrap();
+                continue;
+            }
+            for m in v["messages"].as_array().into_iter().flatten() {
+                println!("TYPE {} TOPIC {}", m["type"], m["topic"]);
+                println!("  {}", m["content"].as_str().unwrap_or_default());
+            }
+            if v.get("messages").is_none() {
+                println!("OTHER {t}");
+            }
+        }
+    }
     use rust_decimal_macros::dec;
 
     fn push(content: &serde_json::Value) -> String {
