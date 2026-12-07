@@ -289,6 +289,59 @@ pub struct EtoroConfig {
     pub w8ben_signed: bool,
 }
 
+/// The universe as eToro instruments with eToro's ids, in one batch:
+/// another venue's id is unknown here; on a real account an instrument
+/// eToro flags `requiresW8Ben` is refused unless `w8ben_signed`.
+pub(crate) async fn resolve_universe(
+    client: &EtoroClient,
+    universe: &[InstrumentId],
+    w8ben_signed: bool,
+) -> Result<Vec<(Instrument, i64)>, ExchangeError> {
+    if let Some(id) = universe.iter().find(|id| id.venue().as_str() != VENUE) {
+        return Err(ExchangeError::UnknownInstrument(id.clone()));
+    }
+    let symbols: Vec<_> = universe.iter().map(|id| id.symbol().clone()).collect();
+    let found = client.instruments(&symbols).await?;
+    let mut out = Vec::with_capacity(found.len());
+    for (id, e) in universe.iter().zip(found) {
+        if e.requires_w8ben && !w8ben_signed && client.account() == super::Account::Real {
+            return Err(ExchangeError::Credentials(format!(
+                "{id}: eToro requires a signed W-8BEN to trade it; once it is on file, \
+                 set [etoro] w8ben_signed = true"
+            )));
+        }
+        out.push((e.instrument, e.etoro_id));
+    }
+    Ok(out)
+}
+
+/// The bars of `universe` ([`EtoroFeed`]) with the market's open and
+/// close ([`MarketHours`]).
+pub(crate) async fn market_feed(
+    client: &EtoroClient,
+    universe: &[InstrumentId],
+    config: &EtoroConfig,
+) -> Result<Box<dyn MarketData>, ExchangeError> {
+    let mut ids = Vec::with_capacity(universe.len());
+    for id in universe {
+        let (etoro_id, _, _) = client.lookup(id.symbol()).await?;
+        ids.push((id.clone(), etoro_id));
+    }
+    let feed = EtoroFeed::new(
+        client.clone(),
+        ids.clone(),
+        config.interval,
+        config.warmup,
+        config.max_outage,
+    );
+    Ok(Box::new(MarketHours::new(
+        Box::new(feed),
+        Box::new(client.clone()),
+        ids,
+        STATUS_POLL,
+    )))
+}
+
 /// eToro as a provider: [`EtoroFeed`] and [`EtoroBroker`] on one account.
 pub struct EtoroProvider {
     client: EtoroClient,
@@ -324,26 +377,8 @@ impl EtoroProvider {
 
     async fn resolved(&self) -> Result<Vec<(Instrument, i64)>, ExchangeError> {
         self.resolved
-            .get_or_try_init(|| async {
-                if let Some(id) = self.universe.iter().find(|id| id.venue().as_str() != VENUE) {
-                    return Err(ExchangeError::UnknownInstrument(id.clone()));
-                }
-                let symbols: Vec<_> = self.universe.iter().map(|id| id.symbol().clone()).collect();
-                let found = self.client.instruments(&symbols).await?;
-                let mut out = Vec::with_capacity(found.len());
-                for (id, e) in self.universe.iter().zip(found) {
-                    if e.requires_w8ben
-                        && !self.config.w8ben_signed
-                        && self.client.account() == super::Account::Real
-                    {
-                        return Err(ExchangeError::Credentials(format!(
-                            "{id}: eToro requires a signed W-8BEN to trade it; once it is on file, \
-                             set [etoro] w8ben_signed = true"
-                        )));
-                    }
-                    out.push((e.instrument, e.etoro_id));
-                }
-                Ok(out)
+            .get_or_try_init(|| {
+                resolve_universe(&self.client, &self.universe, self.config.w8ben_signed)
             })
             .await
             .cloned()
@@ -373,24 +408,7 @@ impl Provider for EtoroProvider {
     }
 
     async fn market_data(&self) -> Result<Box<dyn MarketData>, ExchangeError> {
-        let mut ids = Vec::with_capacity(self.universe.len());
-        for id in &self.universe {
-            let (etoro_id, _, _) = self.client.lookup(id.symbol()).await?;
-            ids.push((id.clone(), etoro_id));
-        }
-        let feed = EtoroFeed::new(
-            self.client.clone(),
-            ids.clone(),
-            self.config.interval,
-            self.config.warmup,
-            self.config.max_outage,
-        );
-        Ok(Box::new(MarketHours::new(
-            Box::new(feed),
-            Box::new(self.client.clone()),
-            ids,
-            STATUS_POLL,
-        )))
+        market_feed(&self.client, &self.universe, &self.config).await
     }
 
     /// Reconciles the books with the account, then opens the broker.
