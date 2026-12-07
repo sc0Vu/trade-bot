@@ -77,8 +77,45 @@ pub enum Pool {
     MarketData,
     /// Order execution (open, close, cancel): 20/min.
     Trading,
-    /// Everything else (portfolio, lookups, history): 60/min.
+    /// Account information: the client picks eToro's own pool by path
+    /// ([`InfoPool::of`]).
     Info,
+}
+
+/// eToro's account-information quotas, each per user key per minute
+/// (reference v1.454.0, read 2026-12-07): they used to be one 60/min
+/// pool here; eToro counts them apart.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InfoPool {
+    /// `orders:lookup`, `close-orders/{id}`: 60/min.
+    OrderInfo,
+    /// `pnl` (and eToro's other portfolio reads): 60/min.
+    Portfolio,
+    /// `eligibility`: 20/min, its own.
+    Eligibility,
+    /// What-if `costs`: 20/min, its own.
+    Costs,
+    /// Anything without a dedicated limit (position edits, trade
+    /// history): 60/min shared.
+    Default,
+}
+
+impl InfoPool {
+    /// The pool of an account-information request on `path`.
+    pub fn of(path: &str) -> Self {
+        let path = path.split('?').next().unwrap_or(path);
+        if path.contains("orders:lookup") || path.contains("/close-orders/") {
+            Self::OrderInfo
+        } else if path.ends_with("/pnl") || path.contains("/portfolio") {
+            Self::Portfolio
+        } else if path.ends_with("/eligibility") {
+            Self::Eligibility
+        } else if path.ends_with("/costs") {
+            Self::Costs
+        } else {
+            Self::Default
+        }
+    }
 }
 
 /// Share of each published limit the client uses.
@@ -115,7 +152,11 @@ pub struct EtoroClient {
     account: Account,
     market: Arc<RateLimiter>,
     trading: Arc<RateLimiter>,
-    info: Arc<RateLimiter>,
+    order_info: Arc<RateLimiter>,
+    portfolio: Arc<RateLimiter>,
+    eligibility: Arc<RateLimiter>,
+    costs: Arc<RateLimiter>,
+    default: Arc<RateLimiter>,
 }
 
 /// A reply: status and body text (money parsed from the text by callers).
@@ -144,7 +185,11 @@ impl EtoroClient {
             account,
             market: limiter(120),
             trading: limiter(20),
-            info: limiter(60),
+            order_info: limiter(60),
+            portfolio: limiter(60),
+            eligibility: limiter(20),
+            costs: limiter(20),
+            default: limiter(60),
         }
     }
 
@@ -219,7 +264,13 @@ impl EtoroClient {
         let limiter = match pool {
             Pool::MarketData => &self.market,
             Pool::Trading => &self.trading,
-            Pool::Info => &self.info,
+            Pool::Info => match InfoPool::of(path) {
+                InfoPool::OrderInfo => &self.order_info,
+                InfoPool::Portfolio => &self.portfolio,
+                InfoPool::Eligibility => &self.eligibility,
+                InfoPool::Costs => &self.costs,
+                InfoPool::Default => &self.default,
+            },
         };
         let id = request_id.map_or_else(|| uuid::Uuid::new_v4().to_string(), str::to_owned);
         let mut tries = 0;
@@ -248,6 +299,12 @@ impl EtoroClient {
             .await
             .map_err(|e| ExchangeError::Http(e.without_url().to_string()))?;
             let status = res.status().as_u16();
+            // eToro's own count (`RateLimit-Remaining`): spent → wait out
+            // `RateLimit-Reset` before the next request on this pool, even
+            // when another process on the key spent it.
+            if let Some(wait) = exhausted(res.headers()) {
+                limiter.block_for(wait);
+            }
             if status == 429 {
                 let wait = res
                     .headers()
@@ -273,6 +330,15 @@ impl EtoroClient {
             return Ok(Reply { status, body });
         }
     }
+}
+
+/// How long to wait when eToro says this pool is spent
+/// (`RateLimit-Remaining: 0`): its `RateLimit-Reset` seconds, else
+/// [`BACKOFF`]. `None` while requests remain or the headers are absent.
+fn exhausted(h: &reqwest::header::HeaderMap) -> Option<Duration> {
+    let num = |name: &str| -> Option<u64> { h.get(name)?.to_str().ok()?.trim().parse().ok() };
+    (num("ratelimit-remaining")? == 0)
+        .then(|| num("ratelimit-reset").map_or(BACKOFF, Duration::from_secs))
 }
 
 /// Attempts per request when the connection fails before eToro answers.
@@ -324,6 +390,55 @@ pub(crate) fn ok(path: &str, r: Reply) -> Result<String, ExchangeError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Each account-information path the bot calls lands in eToro's pool
+    /// for it (reference v1.454.0).
+    #[test]
+    fn info_paths_map_to_etoro_pools() {
+        use InfoPool::*;
+        for (path, want) in [
+            (
+                "/api/v2/trading/info/demo/orders:lookup?orderId=1",
+                OrderInfo,
+            ),
+            ("/api/v1/trading/info/real/close-orders/7", OrderInfo),
+            ("/api/v1/trading/info/demo/pnl", Portfolio),
+            ("/api/v1/trading/info/real/pnl", Portfolio),
+            ("/api/v2/trading/info/demo/eligibility", Eligibility),
+            ("/api/v2/trading/info/costs", Costs),
+            ("/api/v2/trading/demo/positions/5", Default),
+            (
+                "/api/v1/trading/info/trade/history?minDate=2026-01-01",
+                Default,
+            ),
+        ] {
+            assert_eq!(InfoPool::of(path), want, "{path}");
+        }
+    }
+
+    /// `RateLimit-Remaining: 0` waits `RateLimit-Reset` seconds (60 when
+    /// absent); requests left, or no headers, wait nothing.
+    #[test]
+    fn spent_pool_waits_for_the_reset() {
+        use reqwest::header::{HeaderMap, HeaderValue};
+        let h = |rem: Option<&'static str>, reset: Option<&'static str>| {
+            let mut m = HeaderMap::new();
+            if let Some(r) = rem {
+                m.insert("ratelimit-remaining", HeaderValue::from_static(r));
+            }
+            if let Some(r) = reset {
+                m.insert("ratelimit-reset", HeaderValue::from_static(r));
+            }
+            m
+        };
+        assert_eq!(
+            exhausted(&h(Some("0"), Some("17"))),
+            Some(Duration::from_secs(17))
+        );
+        assert_eq!(exhausted(&h(Some("0"), None)), Some(BACKOFF));
+        assert_eq!(exhausted(&h(Some("3"), Some("17"))), None);
+        assert_eq!(exhausted(&h(None, None)), None);
+    }
     use std::sync::atomic::{AtomicU32, Ordering};
 
     /// Two failures then success: answered on the third try. Three

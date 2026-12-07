@@ -21,8 +21,10 @@
 //!   `minPositionExposure` (eligibility).
 //! - **Prices**: most REST money fields are JSON numbers, read from the
 //!   text, never `f64` (invariant 1); the date-range candles carry strings.
-//! - **Rate limits** (per user key, 60 s rolling): market data 120,
-//!   trading execution 20, portfolio info 60, else 60; 80% budgeted.
+//! - **Rate limits** (per user key, 60 s rolling; reference v1.454.0):
+//!   market data 120, execution 20, order info 60, portfolio 60,
+//!   eligibility 20, costs 20, everything else 60 shared; 80% budgeted,
+//!   and eToro's `RateLimit-Remaining: 0` waits out `RateLimit-Reset`.
 
 pub mod audit;
 pub mod broker;

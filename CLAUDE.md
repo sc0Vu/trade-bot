@@ -645,8 +645,11 @@ by signed `GET /api/v3/account` + `canTrade`, bad key = error before first candl
    fresh `x-request-id` UUID (= order idempotency key), non-default
    User-Agent (Cloudflare 1010 otherwise); one user key = one account
    (demo key → `403 InsufficientPermissions` on real paths); demo paths
-   splice `/demo/` (`Account::path`). Limits per user key /60 s: market data
-   120, execution 20, info 60 (80% budgeted per process, plus ≤ 1 request/s
+   splice `/demo/` (`Account::path`). Limits per user key /60 s (reference
+   v1.454.0): market data 120, execution 20, info split by path
+   (`InfoPool::of`: order info 60, portfolio 60, eligibility 20, costs 20,
+   default 60: PATCH positions, trade history); `RateLimit-Remaining: 0`
+   → pool waits `RateLimit-Reset` (80% budgeted per process, plus ≤ 1 request/s
    per pool: a startup burst under the minute budget got 429, 2026-11-19);
    429 → wait `Retry-After` (else 60 s) and resend, same request id, ≤ 3
    tries. Instruments resolved in batches (`instruments`: lookup by
