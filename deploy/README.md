@@ -35,8 +35,13 @@ search* box, or query Loki directly:
 {job="trade-bot", level="WARN"}
 {job="trade-bot"} |= "tbmvqk2hzs-o-2"
 ```
-The bot doesn't rotate the file; rotate with `copytruncate` (logrotate
-or newsyslog), which Alloy follows.
+The bot rotates the file itself by size (`[log] max_mb`, default 100;
+`keep`, default 5): `run.jsonl` is renamed `run.jsonl.1` and a new one
+started. Alloy follows the rename and finishes the old file; the rotated
+names don't match `*.jsonl`, so nothing is shipped twice. To rotate with
+logrotate instead, set `max_mb = 0` and use `copytruncate`. On Linux the
+service's stdout also goes to the systemd journal, which Alloy can read
+with `loki.source.journal` instead of a file (set `[log] format = "json"`).
 
 Alerts reach nobody until you give Alertmanager a receiver: edit
 `alertmanager/alertmanager.yml` (email, Slack, Telegram, a webhook).

@@ -240,7 +240,12 @@ format = "text"
 # (deploy/ ships Grafana Alloy into Loki; Vector or the Datadog agent read
 # it too). Keys: timestamp, level, target, message, then the event's
 # fields; order lines' `order` is the client order id Binance holds
-# (<run tag>-o-N). Not rotated by the bot: rotate with copytruncate.
-# Unset: no file.
+# (<run tag>-o-N). Unset: no file.
 # A file that can't be opened is a warning; the run goes on.
 # file = "data/logs/run.jsonl"
+# The file rotates by size: at max_mb it becomes <file>.1 (older ones move
+# to .2 .. .keep, the oldest is deleted) and a new file starts. Shippers
+# (Alloy, Promtail, Vector, Fluent Bit) follow the rename; the rotated
+# names don't end in .jsonl, so a *.jsonl glob never reads a line twice.
+# max_mb = 100   # 0 = never rotate (rotate it yourself, e.g. logrotate)
+# keep = 5       # rotated files kept, >= 1

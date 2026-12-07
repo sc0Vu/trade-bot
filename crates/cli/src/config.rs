@@ -360,7 +360,7 @@ fn exact_decimal<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Decimal, D::E
 }
 
 /// Logging for `run`.
-#[derive(Debug, Default, Deserialize)]
+#[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct LogSection {
     /// A `tracing` filter, the syntax `RUST_LOG` takes (`"info,sqlx=warn"`,
@@ -372,8 +372,37 @@ pub struct LogSection {
     pub format: LogFormat,
     /// Also append every log line, as JSON, to this file: the one a log
     /// shipper (Grafana Alloy, Vector, the Datadog agent) tails. Unset: no
-    /// file. Not rotated by the bot; rotate with `copytruncate`.
+    /// file. Rotated by size (`max_mb`, `keep`).
     pub file: Option<PathBuf>,
+    /// Rotate `file` once it reaches this many MiB: renamed `<file>.1`
+    /// (older ones shift up to `.keep`), a new `<file>` started. 0 = never
+    /// (rotate externally). Default 100.
+    #[serde(default = "default_log_max_mb")]
+    pub max_mb: u64,
+    /// Rotated files kept (`<file>.1` .. `<file>.<keep>`), ≥ 1; the oldest
+    /// is deleted. Default 5.
+    #[serde(default = "default_log_keep")]
+    pub keep: u32,
+}
+
+fn default_log_max_mb() -> u64 {
+    100
+}
+
+fn default_log_keep() -> u32 {
+    5
+}
+
+impl Default for LogSection {
+    fn default() -> Self {
+        Self {
+            level: None,
+            format: LogFormat::default(),
+            file: None,
+            max_mb: default_log_max_mb(),
+            keep: default_log_keep(),
+        }
+    }
 }
 
 /// Console log format.
@@ -680,6 +709,9 @@ impl Config {
         if let Some(level) = &self.log.level {
             tracing_subscriber::EnvFilter::try_new(level)
                 .with_context(|| format!("log.level {level:?} is not a valid filter"))?;
+        }
+        if self.log.keep == 0 {
+            bail!("log.keep must be >= 1 (rotated files kept)");
         }
         if self.whitelist.is_empty() {
             bail!("whitelist is empty: list the instruments the bot may trade");
@@ -1059,6 +1091,16 @@ mod tests {
             assert_eq!(c.strategy.params["quote_amount"].as_str(), Some("100"));
             Ok(())
         });
+    }
+
+    #[test]
+    fn log_rotation_defaults_and_keep_zero_fails() {
+        let c = parse(MIN).unwrap();
+        assert_eq!((c.log.max_mb, c.log.keep), (100, 5));
+        let c = parse(&format!("{MIN}\n[log]\nmax_mb = 0\nkeep = 2\n")).unwrap();
+        assert_eq!((c.log.max_mb, c.log.keep), (0, 2));
+        let e = parse(&format!("{MIN}\n[log]\nkeep = 0\n")).unwrap_err();
+        assert!(format!("{e:#}").contains("log.keep"), "{e:#}");
     }
 
     #[test]

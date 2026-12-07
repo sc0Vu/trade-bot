@@ -1507,7 +1507,10 @@ Layered; each source overrides one above:
   `[log] format` `text` (default) | `json` (console); `[log] file` = also
   append JSON lines (`cli::logging`: flat `timestamp`, `level`, `target`,
   `message`, fields — keys `deploy/alloy` parses) for a shipper; open
-  failure = warning. Fatal run error also logged (`run stopped`). Engine
+  failure = warning. Rotated by size (`logging::RotatingFile`, `[log]
+  max_mb` 100 (0 = never), `keep` 5 ≥ 1): `<file>` → `<file>.1` .. `.keep`
+  (not `*.jsonl`: shipper glob never re-reads), a line never split,
+  rotation failure → stderr, writing goes on. Fatal run error also logged (`run stopped`). Engine
   order/cancel/fill lines log `Broker::client_order_id` (log only, never
   a decision): Binance `<run tag>-o-N`, paper the engine id.
 

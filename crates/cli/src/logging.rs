@@ -8,6 +8,12 @@
 //! holds, `<run tag>-o-N`). `deploy/alloy/config.alloy` reads exactly
 //! these keys; keep them in step. Logging can never stop trading: a file that
 //! can't be opened is a warning on the console, and the run goes on.
+//!
+//! The file rotates by size ([`RotatingFile`]): at `max_mb` it is renamed
+//! `<file>.1` (older ones shift to `.2` .. `.keep`, the oldest deleted) and
+//! a new `<file>` started. Shippers (Alloy, Promtail, Vector, Fluent Bit)
+//! follow a renamed file by inode and finish reading it; the rotated names
+//! don't end in `.jsonl`, so a `*.jsonl` glob never reads a line twice.
 
 use crate::config::{LogFormat, LogSection};
 use std::fs::{File, OpenOptions};
@@ -33,6 +39,71 @@ where
         .boxed()
 }
 
+/// The log file, renamed aside once it reaches `max` bytes (module docs).
+/// A rotation that fails (disk, permissions) is reported on stderr and
+/// writing goes on in the current file: logging never stops a run.
+pub(crate) struct RotatingFile {
+    path: std::path::PathBuf,
+    file: File,
+    size: u64,
+    /// Bytes at which to rotate; 0 = never.
+    max: u64,
+    keep: u32,
+}
+
+impl RotatingFile {
+    pub(crate) fn open(path: &Path, max: u64, keep: u32) -> std::io::Result<Self> {
+        let file = open(path)?;
+        let size = file.metadata()?.len();
+        Ok(Self {
+            path: path.to_path_buf(),
+            file,
+            size,
+            max,
+            keep: keep.max(1),
+        })
+    }
+
+    fn aside(&self, n: u32) -> std::path::PathBuf {
+        let mut s = self.path.clone().into_os_string();
+        s.push(format!(".{n}"));
+        s.into()
+    }
+
+    fn rotate(&mut self) -> std::io::Result<()> {
+        let _ = std::fs::remove_file(self.aside(self.keep));
+        for n in (1..self.keep).rev() {
+            let from = self.aside(n);
+            if from.exists() {
+                std::fs::rename(&from, self.aside(n + 1))?;
+            }
+        }
+        std::fs::rename(&self.path, self.aside(1))?;
+        self.file = open(&self.path)?;
+        self.size = 0;
+        Ok(())
+    }
+}
+
+impl std::io::Write for RotatingFile {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if self.max > 0
+            && self.size > 0
+            && self.size + buf.len() as u64 > self.max
+            && let Err(e) = self.rotate()
+        {
+            eprintln!("log file {} not rotated: {e}", self.path.display());
+        }
+        // Whole line or nothing, so a line never straddles two files.
+        self.file.write_all(buf)?;
+        self.size += buf.len() as u64;
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.file.flush()
+    }
+}
+
 /// Opens `path` for appending, creating it and its directory.
 fn open(path: &Path) -> std::io::Result<File> {
     if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
@@ -51,7 +122,7 @@ pub fn init(filter: &str, cfg: &LogSection) {
     }];
     let mut failed = None;
     if let Some(path) = &cfg.file {
-        match open(path) {
+        match RotatingFile::open(path, cfg.max_mb.saturating_mul(1024 * 1024), cfg.keep) {
             Ok(f) => layers.push(json(Mutex::new(f))),
             Err(e) => failed = Some((path, e)),
         }
@@ -129,6 +200,42 @@ mod tests {
         ] {
             assert!(alloy.contains(key), "deploy/alloy/config.alloy lacks {key}");
         }
+    }
+
+    /// 10-byte cap, keep 2: lines go to run.jsonl until the next would
+    /// pass the cap; then run.jsonl → .1, .1 → .2, the old .2 dropped. A
+    /// line is never split; a reopened file continues its size.
+    #[test]
+    fn rotates_by_size_and_keeps_n() {
+        let dir = std::env::temp_dir().join(format!("tradebot-rot-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("run.jsonl");
+        let read = |p: &std::path::Path| std::fs::read_to_string(p).unwrap_or_default();
+        let aside = |n: u32| dir.join(format!("run.jsonl.{n}"));
+        let mut f = RotatingFile::open(&path, 10, 2).unwrap();
+        f.write_all(b"aaaa\n").unwrap(); // 5
+        f.write_all(b"bbbb\n").unwrap(); // 10: at the cap, not past it
+        f.write_all(b"cccc\n").unwrap(); // would be 15 → rotate first
+        assert_eq!(
+            (read(&path), read(&aside(1))),
+            ("cccc\n".into(), "aaaa\nbbbb\n".into())
+        );
+        drop(f);
+        let mut f = RotatingFile::open(&path, 10, 2).unwrap(); // size 5 carried
+        f.write_all(b"dddd\n").unwrap(); // 10
+        f.write_all(b"eeee\n").unwrap(); // rotate: .1 → .2
+        f.write_all(b"ffffffffffffffff\n").unwrap(); // longer than the cap: rotate, then whole
+        f.write_all(b"g\n").unwrap(); // rotate again: the oldest file dropped
+        assert_eq!(read(&path), "g\n");
+        assert_eq!(read(&aside(1)), "ffffffffffffffff\n");
+        assert_eq!(read(&aside(2)), "eeee\n");
+        assert!(!aside(3).exists());
+        let mut never = RotatingFile::open(&dir.join("big.jsonl"), 0, 1).unwrap();
+        for _ in 0..10 {
+            never.write_all(b"0123456789\n").unwrap();
+        }
+        assert!(!dir.join("big.jsonl.1").exists());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
