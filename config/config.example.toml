@@ -227,6 +227,8 @@ dashboard = false
 # doesn't parse fails at startup.
 # level = "info,sqlx=error"      # also hide slow-statement warnings
 # level = "info,exchange=debug"  # more detail from the exchange layer
+# info = orders, fills, session changes, recoveries; a poll failing again
+# and again warns once, then logs at debug until it recovers.
 # Console format: "text" (default) or "json", one object per line, for a
 # container or supervisor that collects stdout.
 format = "text"

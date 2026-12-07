@@ -52,6 +52,7 @@ pub struct StatusWatch {
     /// Pairs the events sent so far report halted.
     halted: HashSet<InstrumentId>,
     queue: VecDeque<MarketEvent>,
+    failing: crate::streak::FailureStreak,
 }
 
 impl StatusWatch {
@@ -69,6 +70,7 @@ impl StatusWatch {
             last_poll: None,
             halted: HashSet::new(),
             queue: VecDeque::new(),
+            failing: Default::default(),
         }
     }
 }
@@ -87,6 +89,9 @@ impl MarketData for StatusWatch {
             let symbols: Vec<Symbol> = self.universe.iter().map(|i| i.symbol().clone()).collect();
             match self.source.statuses(&symbols).await {
                 Ok(status) => {
+                    if let Some(n) = self.failing.ok() {
+                        tracing::info!(failed_polls = n, "pair status available again");
+                    }
                     for id in &self.universe {
                         let Some(&trading) = status.get(id.symbol()) else {
                             continue;
@@ -109,7 +114,11 @@ impl MarketData for StatusWatch {
                     }
                 }
                 Err(e) => {
-                    tracing::warn!(error = %e, "pair status unavailable; retrying at the next poll")
+                    if self.failing.fail() {
+                        tracing::warn!(error = %e, "pair status unavailable; retrying at the next poll")
+                    } else {
+                        tracing::debug!(error = %e, "pair status still unavailable")
+                    }
                 }
             }
         }

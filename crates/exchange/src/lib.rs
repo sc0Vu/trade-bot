@@ -16,6 +16,7 @@ pub mod max;
 pub mod metrics;
 pub mod paper;
 pub mod rate_limit;
+pub mod streak;
 #[cfg(test)]
 mod test_db;
 mod traits;

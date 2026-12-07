@@ -211,6 +211,7 @@ pub struct MarketHours {
     /// Instruments the events sent so far report closed.
     closed: std::collections::HashSet<InstrumentId>,
     queue: VecDeque<MarketEvent>,
+    failing: std::collections::HashMap<InstrumentId, crate::streak::FailureStreak>,
 }
 
 impl MarketHours {
@@ -228,6 +229,7 @@ impl MarketHours {
             last_poll: None,
             closed: std::collections::HashSet::new(),
             queue: VecDeque::new(),
+            failing: std::collections::HashMap::new(),
         }
     }
 }
@@ -246,14 +248,18 @@ impl MarketData for MarketHours {
             for (id, etoro_id) in &self.ids {
                 match self.source.tradable(*etoro_id).await {
                     Ok(open) => {
+                        if let Some(n) = self.failing.entry(id.clone()).or_default().ok() {
+                            tracing::info!(instrument = %id, failed_polls = n, "eToro market status available again");
+                        }
                         let was_closed = self.closed.contains(id);
                         if open == was_closed {
                             if open {
                                 self.closed.remove(id);
-                                tracing::info!(instrument = %id, "eToro market open");
+                                // The engine logs the session change at info.
+                                tracing::debug!(instrument = %id, "eToro market open");
                             } else {
                                 self.closed.insert(id.clone());
-                                tracing::info!(instrument = %id, "eToro market closed: orders wait for the open");
+                                tracing::debug!(instrument = %id, "eToro market closed");
                             }
                             self.queue.push_back(MarketEvent::MarketSession {
                                 instrument: id.clone(),
@@ -263,7 +269,11 @@ impl MarketData for MarketHours {
                         }
                     }
                     Err(e) => {
-                        tracing::warn!(instrument = %id, error = %e, "eToro market status unavailable; keeping the last known")
+                        if self.failing.entry(id.clone()).or_default().fail() {
+                            tracing::warn!(instrument = %id, error = %e, "eToro market status unavailable; keeping the last known")
+                        } else {
+                            tracing::debug!(instrument = %id, error = %e, "eToro market status still unavailable")
+                        }
                     }
                 }
             }

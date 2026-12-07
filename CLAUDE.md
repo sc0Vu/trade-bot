@@ -1536,7 +1536,14 @@ Not finished until all hold — per task, not at end:
 - Errors: `thiserror` in libraries, `anyhow` in binary. No `unwrap()` outside
   tests.
 - Async `tokio`; JSON `serde`; money `rust_decimal`; logs `tracing` (structured,
-  no money values at info level).
+  no money values at info level). Levels: error = run stops / a person must
+  act; warn = degraded, or an order/decision refused or dropped (rare, worth
+  reading); info = the operator's timeline (start/stop, orders, fills,
+  cancels, session changes, recoveries: a few per instrument per day);
+  debug = per poll / value / request. Never per bar or per poll at info/warn:
+  a repeating failure warns once (`exchange::streak::FailureStreak`), debug
+  while it lasts, info on recovery with the count. One log line per event
+  (feed and engine don't both log a session change).
 - Metrics via `metrics` facade (`engine::metrics`, `exchange::metrics` name
   consts; no recorder = no-op, backtest clean). Bounded labels only (no ids,
   amounts). Metric `f64` = display/alerting only, never read back into a

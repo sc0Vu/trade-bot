@@ -85,6 +85,7 @@ pub struct FundingWatch {
     /// Newest settlement seen per instrument (starts at the run's start).
     seen: HashMap<InstrumentId, Timestamp>,
     queue: VecDeque<MarketEvent>,
+    failing: HashMap<InstrumentId, crate::streak::FailureStreak>,
 }
 
 impl FundingWatch {
@@ -106,6 +107,7 @@ impl FundingWatch {
             last_poll: None,
             seen,
             queue: VecDeque::new(),
+            failing: HashMap::new(),
         }
     }
 
@@ -114,6 +116,9 @@ impl FundingWatch {
             let after = self.seen[id];
             match self.source.after(id.symbol(), after).await {
                 Ok(rates) => {
+                    if let Some(n) = self.failing.entry(id.clone()).or_default().ok() {
+                        tracing::info!(instrument = %id, failed_polls = n, "funding history available again");
+                    }
                     for r in rates.into_iter().filter(|r| r.ts > after) {
                         self.seen.insert(id.clone(), r.ts);
                         let Some(mark) = r.mark else {
@@ -129,7 +134,11 @@ impl FundingWatch {
                     }
                 }
                 Err(e) => {
-                    tracing::warn!(instrument = %id, error = %e, "funding history unavailable; retrying at the next poll")
+                    if self.failing.entry(id.clone()).or_default().fail() {
+                        tracing::warn!(instrument = %id, error = %e, "funding history unavailable; retrying at the next poll")
+                    } else {
+                        tracing::debug!(instrument = %id, error = %e, "funding history still unavailable")
+                    }
                 }
             }
         }
@@ -195,6 +204,7 @@ pub struct MarkWatch {
     inner: Box<dyn MarketData>,
     source: Box<dyn MarkSource>,
     queue: VecDeque<MarketEvent>,
+    missing: HashMap<InstrumentId, crate::streak::FailureStreak>,
 }
 
 impl MarkWatch {
@@ -203,6 +213,7 @@ impl MarkWatch {
             inner,
             source,
             queue: VecDeque::new(),
+            missing: HashMap::new(),
         }
     }
 }
@@ -223,6 +234,9 @@ impl MarketData for MarkWatch {
                 .await
             {
                 Ok(Some(mut m)) => {
+                    if let Some(n) = self.missing.entry(c.instrument.clone()).or_default().ok() {
+                        tracing::info!(instrument = %c.instrument, missed_bars = n, "mark-price bars available again");
+                    }
                     // The REST bar carries the futures venue's id already
                     // (same client); keep it on this instrument regardless.
                     if m.instrument != c.instrument {
@@ -236,10 +250,18 @@ impl MarketData for MarkWatch {
                     return Ok(Some(MarketEvent::Mark(m)));
                 }
                 Ok(None) => {
-                    tracing::warn!(instrument = %c.instrument, "no mark-price bar yet; liquidation checked on last price")
+                    if self.missing.entry(c.instrument.clone()).or_default().fail() {
+                        tracing::warn!(instrument = %c.instrument, "no mark-price bar yet; liquidation checked on last price")
+                    } else {
+                        tracing::debug!(instrument = %c.instrument, "no mark-price bar yet")
+                    }
                 }
                 Err(e) => {
-                    tracing::warn!(instrument = %c.instrument, error = %e, "mark-price bar unavailable; liquidation checked on last price")
+                    if self.missing.entry(c.instrument.clone()).or_default().fail() {
+                        tracing::warn!(instrument = %c.instrument, error = %e, "mark-price bar unavailable; liquidation checked on last price")
+                    } else {
+                        tracing::debug!(instrument = %c.instrument, error = %e, "mark-price bar unavailable")
+                    }
                 }
             }
         }
