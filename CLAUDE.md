@@ -324,7 +324,9 @@ trait Strategy: Send {
 // midnight), value: Decimal, known_at }): market-wide series (VIX, S&P 500,
 // HY spread), ts = known_at; new() refuses known_at < day + 1 d. Brokers
 // ignore it. `check_lookahead_with_events` doubles values known after the
-// cut (0 → 1). Producer: backtest `--indicators k,..` (`macro_data::events`,
+// cut (0 → 1). Producer: backtest `--indicators k,..` (`macro_data::events`;
+`fetch_missing` first: a series with nothing cached downloaded once, note
+printed, cached ones never refreshed → reruns offline/repeatable;
 // console field too; lookahead check gets them): raw cached values, known_at
 // = day + 2 d 00:00 UTC (sources record no publication time; Cboe posts US
 // evening, FRED next US morning → D+1 early; early = backtest trades unknown

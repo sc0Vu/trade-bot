@@ -646,6 +646,13 @@ async fn lookahead(
             "a backtest is already running".into(),
         ));
     };
+    crate::macro_data::fetch_missing(
+        &crate::macro_data::Sources::default(),
+        &c.data_dir,
+        &r.indicators,
+    )
+    .await
+    .map_err(|e| bad(format!("{e:#}")))?;
     let i = check_input(&c, &r)?;
     let checked = backtest::check_lookahead_with_events(
         &i.instruments,

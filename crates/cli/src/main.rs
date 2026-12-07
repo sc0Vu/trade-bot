@@ -905,7 +905,8 @@ struct BacktestArgs {
     #[arg(long, default_value = "0.0005", value_parser = parse_decimal)]
     perp_fee: Decimal,
     /// Market-wide series to replay (`vix,sp500,hy_oas,nasdaq,baa10y,stlfsi`,
-    /// cached by `fetch-macro`), read by strategies through
+    /// cached by `fetch-macro`; one not cached yet is downloaded once,
+    /// a cached one never refreshed), read by strategies through
     /// `ctx.indicator`. Each value is taken as known 2 days after the day
     /// it describes (an assumed publication delay; see the notes printed).
     #[arg(long, value_delimiter = ',')]
@@ -1101,6 +1102,10 @@ async fn backtest_report(
         provider = provider.with_earn(backtest::EarnModel { ratio, apr });
     }
     if !a.indicators.is_empty() {
+        notes.extend(
+            macro_data::fetch_missing(&macro_data::Sources::default(), &a.data_dir, &a.indicators)
+                .await?,
+        );
         let (events, n) = macro_data::events(&a.data_dir, &a.indicators, a.to)?;
         provider = provider.with_events(events);
         notes.extend(n);

@@ -323,7 +323,10 @@ high-yield spread) with `ctx.indicator("vix")`, each visible only from
 when it was published. `strategies/regime_trend.rhai` gates `sma_trend`
 on them. `backtest --indicators vix,sp500` replays them, each known 2 days
 after the day it describes
-([Market indicators](#market-indicators)); a run gets them from
+([Market indicators](#market-indicators)). A series not cached yet is
+downloaded on first use; one already cached is never refreshed by a
+backtest, so reruns stay offline and repeatable (`fetch-macro` updates
+it). A run gets them from
 `[indicators] series` in its config, by the same rule
 ([doc/scripting.md](doc/scripting.md#market-wide-series)).
 The full API is documented in `crates/strategy/src/script/rhai.rs`.
@@ -574,7 +577,8 @@ cargo run -p cli --features rhai -- console   # release binaries: trade-bot cons
 ```
 
 - **Backtest indicators**: the form's *Indicators* field (e.g.
-  `vix,nasdaq`) replays those cached series, as `--indicators` does, in
+  `vix,nasdaq`) replays those series, as `--indicators` does (missing
+  ones downloaded once), in
   the backtest and in *Check lookahead* (values known after each cut are
   rewritten too).
 - **Market**: VIX, the S&P 500 against its 200-day average and the US

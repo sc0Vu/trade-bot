@@ -435,6 +435,52 @@ pub(crate) async fn fetch(
     merge(data_dir, ind, rows)
 }
 
+/// Downloads each of `keys` that has nothing cached, so a backtest asking
+/// for a series never fetched works without a separate `fetch-macro`. A
+/// series already cached is left alone, never refreshed: a backtest stays
+/// offline and repeatable once its data is there (refresh with
+/// `fetch-macro`). Returns a note per download. Unknown key, or a failed
+/// download of a missing series: an error.
+pub(crate) async fn fetch_missing(
+    sources: &Sources,
+    data_dir: &Path,
+    keys: &[String],
+) -> anyhow::Result<Vec<String>> {
+    let mut missing = Vec::new();
+    for key in keys {
+        let ind = Indicator::from_key(key).with_context(|| {
+            let known: Vec<&str> = Indicator::ALL.iter().map(|i| i.key()).collect();
+            format!("unknown indicator {key:?}; one of {}", known.join(", "))
+        })?;
+        if read_cache(data_dir, ind)?.is_empty() && !missing.contains(&ind) {
+            missing.push(ind);
+        }
+    }
+    if missing.is_empty() {
+        return Ok(Vec::new());
+    }
+    let http = client()?;
+    let mut notes = Vec::new();
+    for ind in missing {
+        let u = fetch(&http, sources, data_dir, ind)
+            .await
+            .with_context(|| {
+                format!(
+                    "{} not cached and its download failed; retry with `trade-bot fetch-macro`",
+                    ind.key()
+                )
+            })?;
+        notes.push(format!(
+            "note: {}: not cached; downloaded {} values from {} (later runs reuse them; \
+             refresh with `trade-bot fetch-macro`)",
+            ind.key(),
+            u.total,
+            ind.source()
+        ));
+    }
+    Ok(notes)
+}
+
 /// Every indicator, each on its own: one failing source leaves the others
 /// updated.
 pub(crate) async fn fetch_all(
@@ -947,5 +993,44 @@ pub(crate) mod tests {
         assert!(format!("{:#}", out[1].1.as_ref().unwrap_err()).contains("404"));
         assert_eq!(read_cache(&d, Indicator::Vix).unwrap().len(), 2);
         assert_eq!(read_cache(&d, Indicator::HyOas).unwrap().len(), 2);
+
+        // Only what's missing is downloaded: VIX is cached now, so a
+        // changed source doesn't touch it; the spread is fetched once.
+        let e = temp("missing");
+        write_cache(
+            &e,
+            Indicator::Vix,
+            &BTreeMap::from([("2026-01-02".to_string(), dec!(99))]),
+        )
+        .unwrap();
+        let src = Sources {
+            cboe: format!("http://{addr}"),
+            fred: format!("http://{addr}"),
+        };
+        let keys = |k: &[&str]| k.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let notes = fetch_missing(&src, &e, &keys(&["vix", "hy_oas", "hy_oas"]))
+            .await
+            .unwrap();
+        assert_eq!(notes.len(), 1, "{notes:?}");
+        assert!(notes[0].contains("hy_oas: not cached; downloaded 2 values"));
+        assert_eq!(
+            read_cache(&e, Indicator::Vix).unwrap(),
+            BTreeMap::from([("2026-01-02".to_string(), dec!(99))])
+        );
+        assert!(
+            fetch_missing(&src, &e, &keys(&["vix", "hy_oas"]))
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        let err = fetch_missing(&src, &e, &keys(&["sp500"]))
+            .await
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("sp500 not cached and its download failed"));
+        assert!(
+            fetch_missing(&src, &e, &keys(&["fear_greed"]))
+                .await
+                .is_err()
+        );
     }
 }
