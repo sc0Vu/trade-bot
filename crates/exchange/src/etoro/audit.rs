@@ -12,7 +12,8 @@
 //!
 //! Closes: each position the books closed whole must be in eToro's trade
 //! history (`.../trade[/demo]/history?minDate=`, from the day before the
-//! oldest stored close) with the units the books closed (a partial close's
+//! oldest stored close, every page; eToro keeps a year, so older closes
+//! are a note) with the units the books closed (a partial close's
 //! rows matched by `parentPositionId` too); a close price that differs is a
 //! note (the books keep the stream's average price when they saw it). One
 //! read of the portfolio, one of the history; nothing written.
@@ -23,7 +24,7 @@
 //! books booked with fee 0 (the feed was down; the broker warned) is a
 //! note, so the understated cost is visible.
 
-use super::broker::{EtoroApi, parse_positions};
+use super::broker::{EtoroApi, parse_positions, trade_history};
 use super::client::Pool;
 use crate::ExchangeError;
 use crate::audit::Finding;
@@ -39,6 +40,20 @@ pub async fn positions(
     instruments: &[(Instrument, i64)],
     trades: &[LoggedTrade],
     holdings: &[Position],
+) -> Result<Vec<Finding>, ExchangeError> {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX));
+    positions_at(api, instruments, trades, holdings, now).await
+}
+
+/// [`positions`] as of `now_ms` (eToro's history window ends there).
+async fn positions_at(
+    api: &dyn EtoroApi,
+    instruments: &[(Instrument, i64)],
+    trades: &[LoggedTrade],
+    holdings: &[Position],
+    now_ms: i64,
 ) -> Result<Vec<Finding>, ExchangeError> {
     let body = api
         .get(
@@ -60,19 +75,12 @@ pub async fn positions(
         .map(|t| t.fill.ts.as_millis())
         .min()
     {
-        Some(oldest) => {
-            let day = super::market::iso((oldest - 86_400_000).max(0));
-            let path = api.account().path(
-                &format!("/api/v1/trading/info/trade/history?minDate={}", &day[..10]),
-                &format!(
-                    "/api/v1/trading/info/trade/demo/history?minDate={}",
-                    &day[..10]
-                ),
-            );
-            parse_history(&api.get(Pool::Info, &path).await?)?
-        }
+        Some(oldest) => parse_history(&trade_history(api, oldest - 86_400_000, now_ms).await?)?,
         None => Vec::new(),
     };
+    // Closes before eToro's history window (a day's margin: `minDate` is
+    // a day) can't be checked against it.
+    let cutoff = now_ms - super::broker::HISTORY_WINDOW_MS + 86_400_000;
     let mut out = Vec::new();
     for (inst, etoro_id) in instruments {
         let id = Some(&inst.id);
@@ -176,9 +184,14 @@ pub async fn positions(
         ));
 
         let mut closed_ok = 0;
+        let mut too_old = 0;
         for (pid, fills) in &closes {
             if !books.get(pid).is_some_and(Decimal::is_zero) {
                 continue; // partly closed, still open: the portfolio check covers it
+            }
+            if fills.iter().all(|t| t.fill.ts.as_millis() < cutoff) {
+                too_old += 1;
+                continue;
             }
             let rows: Vec<&HistoryRow> = history
                 .iter()
@@ -234,6 +247,15 @@ pub async fn positions(
                      overstated by that fee",
                     unpriced.len(),
                     unpriced.join(", ")
+                ),
+            ));
+        }
+        if too_old > 0 {
+            out.push(Finding::note(
+                id,
+                format!(
+                    "{too_old} closed position(s) older than eToro's trade history (1 year) \
+                     not checked"
                 ),
             ));
         }
@@ -304,6 +326,9 @@ mod tests {
     };
     use rust_decimal_macros::dec;
     use storage::{AuditLog, HoldingRepository, Ledger};
+
+    /// The audit's clock: just after the fixtures' fills (1 ms).
+    const NOW: i64 = 1_000_000;
 
     /// The portfolio, and the trade history (`None`: must not be asked).
     struct Pnl(String, Option<String>);
@@ -406,7 +431,7 @@ mod tests {
             pos(4, "0.001"),
             r#"{"positionID":5,"openDateTime":"2026-11-17T18:18:57.373Z","instrumentID":100000,"leverage":2,"units":1,"settlementTypeID":0}"#
         );
-        let found = positions(
+        let found = positions_at(
             &Pnl(
                 pnl,
                 Some(r#"[{"positionId":1,"parentPositionId":0,"units":0.0003,"closeRate":60000.5,"closeTimestamp":"2026-11-18T12:28:33.1Z"}]"#.into()),
@@ -414,6 +439,7 @@ mod tests {
             &[(inst, 100000)],
             &s.all_trades().await.unwrap(),
             &s.list_holdings().await.unwrap(),
+            NOW,
         )
         .await
         .unwrap();
@@ -486,7 +512,7 @@ mod tests {
         )
         .await
         .unwrap();
-        let found = positions(
+        let found = positions_at(
             &Pnl(
                 r#"{"clientPortfolio":{"positions":[],"credit":1}}"#.into(),
                 None,
@@ -494,6 +520,7 @@ mod tests {
             &[(inst, 100000)],
             &s.all_trades().await.unwrap(),
             &s.list_holdings().await.unwrap(),
+            NOW,
         )
         .await
         .unwrap();
@@ -543,7 +570,7 @@ mod tests {
         let history = r#"[
             {"netProfit":-0.2,"closeRate":60000,"closeTimestamp":"2026-11-24T10:14:53.847Z","positionId":99,"instrumentId":100000,"isBuy":true,"leverage":1,"orderId":1,"parentPositionId":8,"fees":0.0,"units":0.0001},
             {"netProfit":-0.2,"closeRate":60000,"closeTimestamp":"2026-11-24T10:15:53.847Z","positionId":8,"instrumentId":100000,"isBuy":true,"leverage":1,"orderId":1,"parentPositionId":0,"fees":0.0,"units":0.0003}]"#;
-        let found = positions(
+        let found = positions_at(
             &Pnl(
                 r#"{"clientPortfolio":{"positions":[],"credit":1}}"#.into(),
                 Some(history.into()),
@@ -551,6 +578,7 @@ mod tests {
             &[(inst, 100000)],
             &s.all_trades().await.unwrap(),
             &s.list_holdings().await.unwrap(),
+            NOW,
         )
         .await
         .unwrap();
@@ -576,6 +604,29 @@ mod tests {
             "{lines:#?}"
         );
         assert_eq!(found.len(), 4, "{lines:#?}");
+
+        // A year and more later, eToro's history no longer reaches those
+        // closes: noted as unchecked, not reported missing.
+        let later = positions_at(
+            &Pnl(
+                r#"{"clientPortfolio":{"positions":[],"credit":1}}"#.into(),
+                Some("[]".into()),
+            ),
+            &[(btc(), 100000)],
+            &s.all_trades().await.unwrap(),
+            &s.list_holdings().await.unwrap(),
+            NOW + 400 * 86_400_000,
+        )
+        .await
+        .unwrap();
+        let lines: Vec<String> = later.iter().map(|f| f.to_string()).collect();
+        assert!(
+            later.iter().any(|f| f.level == Level::Note
+                && f.text
+                    .contains("2 closed position(s) older than eToro's trade history")),
+            "{lines:#?}"
+        );
+        assert!(later.iter().all(|f| f.level != Level::Error), "{lines:#?}");
     }
 
     #[test]

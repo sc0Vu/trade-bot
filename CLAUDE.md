@@ -817,7 +817,9 @@ by signed `GET /api/v3/account` + `canTrade`, bad key = error before first candl
    payments all stored (bot owns symbol); `etoro::audit::positions`: units
    per position id (Σ open − Σ close of `open|close-<order>-<pos>`) =
    account's real 1x positions; positions closed whole in the books → in
-   `trade[/demo]/history?minDate=` (day before oldest close) with same
+   `trade[/demo]/history?minDate=` (day before oldest close; every page,
+   `pageSize` 500: eToro's default page is 20; window ≤ 364 days,
+   `broker::trade_history`, older closes = note) with same
    units (rows by `positionId` or `parentPositionId`), price differs = note;
    close fees uncheckable (history `fees` 0, `netProfit` = price gain only,
    20 demo closes 2026-12-03) → closes booked with fee 0 = note.

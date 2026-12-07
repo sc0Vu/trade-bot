@@ -631,11 +631,8 @@ impl EtoroBroker {
         &self,
         position_id: i64,
     ) -> Result<Option<(Decimal, Decimal, Timestamp)>, ExchangeError> {
-        let since = super::market::iso(now_millis() - 86_400_000);
-        let body = self
-            .api
-            .get(Pool::Info, &self.paths().history(&since[..10]))
-            .await?;
+        let now = now_millis();
+        let body = trade_history(&*self.api, now - 86_400_000, now).await?;
         parse_history_close(&body, position_id)
     }
 
@@ -801,6 +798,57 @@ impl EtoroBroker {
 }
 
 /// `position_id`'s close in a trade-history reply: (rate, units, time).
+/// How far back eToro's trade history reaches: "maximum 1 year minus 1
+/// day" (reference v1.454.0); an older `minDate` is answered 404.
+pub(crate) const HISTORY_WINDOW_MS: i64 = 364 * 86_400_000;
+/// Rows asked per trade-history page. eToro's default is 20 (seen on demo
+/// 2026-12-07: 28 closes came as 20 + 8); one page was read before, so a
+/// busy account lost the rest.
+const HISTORY_PAGE: usize = 500;
+/// Pages read at most (`HISTORY_PAGE` each).
+const HISTORY_MAX_PAGES: u32 = 100;
+
+/// The day trade history is read from: `since_ms`, no older than eToro's
+/// window allows at `now_ms`.
+pub(crate) fn history_from(since_ms: i64, now_ms: i64) -> i64 {
+    since_ms.max(now_ms - HISTORY_WINDOW_MS)
+}
+
+/// Every position closed since the day of `since_ms` (clamped by
+/// [`history_from`]), all pages, as one JSON array (rows kept as eToro's
+/// text: numbers never pass through `f64`).
+pub(crate) async fn trade_history(
+    api: &dyn EtoroApi,
+    since_ms: i64,
+    now_ms: i64,
+) -> Result<String, ExchangeError> {
+    let day = super::market::iso(history_from(since_ms, now_ms).max(0));
+    let day = &day[..10];
+    let mut rows: Vec<String> = Vec::new();
+    for page in 1..=HISTORY_MAX_PAGES {
+        let path = api.account().path(
+            &format!(
+                "/api/v1/trading/info/trade/history?minDate={day}&pageSize={HISTORY_PAGE}&page={page}"
+            ),
+            &format!(
+                "/api/v1/trading/info/trade/demo/history?minDate={day}&pageSize={HISTORY_PAGE}&page={page}"
+            ),
+        );
+        let body = api.get(Pool::Info, &path).await?;
+        let got: Vec<&RawValue> =
+            serde_json::from_str(&body).map_err(|e| decode(format!("trade history: {e}")))?;
+        let n = got.len();
+        rows.extend(got.into_iter().map(|r| r.get().to_owned()));
+        if n < HISTORY_PAGE {
+            return Ok(format!("[{}]", rows.join(",")));
+        }
+    }
+    Err(decode(format!(
+        "trade history: more than {} rows since {day}",
+        HISTORY_PAGE * HISTORY_MAX_PAGES as usize
+    )))
+}
+
 pub(crate) fn parse_history_close(
     body: &str,
     position_id: i64,
@@ -873,12 +921,6 @@ impl Paths {
         self.0.path(
             &format!("/api/v2/trading/positions/{id}"),
             &format!("/api/v2/trading/demo/positions/{id}"),
-        )
-    }
-    fn history(&self, min_date: &str) -> String {
-        self.0.path(
-            &format!("/api/v1/trading/info/trade/history?minDate={min_date}"),
-            &format!("/api/v1/trading/info/trade/demo/history?minDate={min_date}"),
         )
     }
     fn pnl(&self) -> String {
@@ -1302,8 +1344,8 @@ pub async fn reconcile(
                     .await?,
                 )?;
             } else {
-                let since = super::market::iso(now_millis() - 7 * 86_400_000);
-                let body = api.get(Pool::Info, &paths.history(&since[..10])).await?;
+                let now = now_millis();
+                let body = trade_history(api, now - 7 * 86_400_000, now).await?;
                 if let Some((rate, units, ts)) = parse_history_close(&body, *order_id)? {
                     tracing::warn!(
                         position = order_id,
@@ -1472,6 +1514,95 @@ mod tests {
     use rust_decimal_macros::dec;
     use std::collections::VecDeque;
     use std::sync::Mutex;
+
+    /// Trade history pages: `rows[k]` answers page k + 1; paths recorded.
+    struct History {
+        pages: Vec<String>,
+        asked: Mutex<Vec<String>>,
+    }
+
+    #[async_trait]
+    impl EtoroApi for History {
+        fn account(&self) -> Account {
+            Account::Demo
+        }
+        async fn get(&self, pool: Pool, path: &str) -> Result<String, ExchangeError> {
+            assert_eq!(pool, Pool::Info);
+            self.asked.lock().unwrap().push(path.to_owned());
+            let page: usize = path.rsplit("page=").next().unwrap().parse().unwrap();
+            Ok(self
+                .pages
+                .get(page - 1)
+                .cloned()
+                .unwrap_or_else(|| "[]".into()))
+        }
+        async fn post(
+            &self,
+            _: Pool,
+            _: &str,
+            _: serde_json::Value,
+        ) -> Result<Reply, ExchangeError> {
+            unreachable!()
+        }
+        async fn delete(&self, _: Pool, _: &str) -> Result<Reply, ExchangeError> {
+            unreachable!()
+        }
+        async fn patch(
+            &self,
+            _: Pool,
+            _: &str,
+            _: serde_json::Value,
+        ) -> Result<Reply, ExchangeError> {
+            unreachable!()
+        }
+    }
+
+    /// Live: the demo account's whole history since 2026-11-01 in one
+    /// read, more than eToro's default page of 20 (`cargo test -p exchange
+    /// live_trade_history -- --ignored`, keys from env).
+    #[tokio::test]
+    #[ignore = "needs eToro demo keys and network"]
+    async fn live_trade_history() {
+        let client = crate::etoro::EtoroClient::new(
+            crate::etoro::REST_URL,
+            crate::etoro::EtoroKeys::from_env().unwrap(),
+            Account::Demo,
+            std::time::Duration::from_secs(10),
+        );
+        let body = trade_history(&client, 1_793_491_200_000, now_millis())
+            .await
+            .unwrap();
+        let rows: Vec<serde_json::Value> = serde_json::from_str(&body).unwrap();
+        assert!(rows.len() > 20, "{} rows", rows.len());
+    }
+
+    /// A full first page (500 rows) asks for the next; the short second
+    /// one ends it: 503 rows, eToro's number text kept exactly. `minDate`
+    /// older than a year is moved up to 364 days before now.
+    #[tokio::test]
+    async fn trade_history_reads_every_page_within_a_year() {
+        let row = |i: usize| format!(r#"{{"positionId":{i},"closeRate":0.1000000001,"units":1}}"#);
+        let page =
+            |r: std::ops::Range<usize>| format!("[{}]", r.map(row).collect::<Vec<_>>().join(","));
+        let api = History {
+            pages: vec![page(0..500), page(500..503)],
+            asked: Mutex::new(Vec::new()),
+        };
+        // now = 2026-12-07 00:00 UTC; asked from 2020-01-01 (ms 1_577_836_800_000).
+        let now = 1_796_601_600_000;
+        let body = trade_history(&api, 1_577_836_800_000, now).await.unwrap();
+        let rows: Vec<serde_json::Value> = serde_json::from_str(&body).unwrap();
+        assert_eq!(rows.len(), 503);
+        assert!(body.contains("0.1000000001"));
+        let asked = api.asked.lock().unwrap();
+        assert_eq!(
+            *asked,
+            [
+                "/api/v1/trading/info/trade/demo/history?minDate=2025-12-08&pageSize=500&page=1",
+                "/api/v1/trading/info/trade/demo/history?minDate=2025-12-08&pageSize=500&page=2",
+            ]
+        );
+    }
 
     /// Replies from the demo account, 2026-11-18 (trimmed).
     const OPEN_ACK: &str = r#"{"token":"2510f263","orderId":394898072,"referenceId":"81516bcb"}"#;
