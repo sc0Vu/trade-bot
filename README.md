@@ -850,7 +850,9 @@ bars and keeps trading the ones that are open.
 US stock hours: `etoro:AAPL` (the plain symbol) trades eToro's 24/5
 session, about 23.5 hours a day from Sunday 20:05 to Friday 16:00 New York
 time, so US stocks trade through Asian and European daytime;
-`etoro:AAPL.RTH` trades regular hours only (9:30–16:00). The 24/5 session
+`etoro:AAPL.RTH` trades regular hours only (9:30–16:00). They are two
+eToro instruments: both may be whitelisted, each with its own position.
+Bare `AAPL` / `AAPL.RTH` work too on `exchange.venue = "etoro"`. The 24/5 session
 pauses twice a day (19:50–20:05 and 03:50–04:05 New York): eToro reports
 the stock closed, and orders wait as above. Checked on the demo account
 2026-12-07 at 01:54 New York: a market buy of `AAPL` filled at once as
