@@ -165,6 +165,8 @@ delist_exit_hours = 24
 [indicators]
 # series = ["vix", "sp500"]   # vix, sp500, hy_oas, nasdaq, baa10y, stlfsi
 # poll_minutes = 60           # time between downloads (>= 5)
+# Logs one info line per batch released ("indicator values released");
+# each value only at debug: [log] level = "info,cli::macro_live=debug".
 # data_dir = "data"           # cache root (series under data/macro/)
 
 # Keep a share of the quote cash in Binance Simple Earn. Off by default.

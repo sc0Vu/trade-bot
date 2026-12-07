@@ -198,10 +198,20 @@ impl MarketData for IndicatorFeed {
                 "indicator history handed to the strategy"
             );
         }
+        // One info line per live batch; each value (and anything released
+        // during warm-up, ~2 per series per bar replayed) only at debug, so
+        // a restart doesn't add hundreds of lines to the log file.
+        if self.last.is_some() && !released.is_empty() && !matches!(event, MarketEvent::Backfill(_))
+        {
+            let newest = released
+                .iter()
+                .map(|v| v.day)
+                .max()
+                .map(crate::date::format);
+            tracing::info!(values = released.len(), newest_day = ?newest, "indicator values released");
+        }
         for v in released {
-            if self.last.is_some() {
-                tracing::info!(series = %v.series, day = %crate::date::format(v.day), "indicator value");
-            }
+            tracing::debug!(series = %v.series, day = %crate::date::format(v.day), value = %v.value, "indicator value");
             self.ready.push_back(MarketEvent::Indicator(v));
         }
         self.ready.push_back(event);
