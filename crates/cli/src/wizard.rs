@@ -503,7 +503,7 @@ fn ask_all(p: &mut Prompt, doc: &mut DocumentMut) -> anyhow::Result<()> {
             stocks_from_elsewhere = !was_etoro || crypto_now;
             let regular = !was_etoro || old_symbols.iter().all(|s| s.ends_with(".RTH"));
             rth = p.choose(
-                "Trading hours: regular (9:30-16:00 New York) or extended (pre- and after-market too)",
+                "Trading hours: regular (9:30-16:00 New York) or extended (eToro's 24/5 session: Sunday 20:05 to Friday 16:00 New York, overnight spreads wider)",
                 &["regular", "extended"],
                 if regular { "regular" } else { "extended" },
             )? == "regular";

@@ -158,7 +158,7 @@ trade-bot config check --env-file ~/.trade-bot.env  # keys from the service's fi
 Each default comes from the strategy's example, and each param's help is the
 example's comment beside it. Changing the coins renames them in the params.
 On eToro it asks the market: US stocks and ETFs (regular hours, which
-adds `.RTH`, or extended; daily bars by default) or crypto (`BTC`, not
+adds `.RTH`, or extended = eToro's 24/5 session; daily bars by default) or crypto (`BTC`, not
 `BTCUSDT`). Money answers must be exact decimals, and a bare `0.5` in a table is
 refused. Nothing is written until the config loads and the strategy builds;
 otherwise the questions repeat with your answers as defaults. It writes
@@ -845,8 +845,27 @@ eToro accepts orders while closed and fills them when the market opens
 fills them too. So a daily strategy deciding after the close still
 trades, at the next open; and a strategy over several instruments
 (`etoro:AAPL` with `etoro:BTC`, say) stops waiting for a closed stock's
-bars and keeps trading the ones that are open. `etoro:AAPL` trades eToro's extended
-hours; `etoro:AAPL.RTH` regular hours only. Only USD-priced instruments are
+bars and keeps trading the ones that are open.
+
+US stock hours: `etoro:AAPL` (the plain symbol) trades eToro's 24/5
+session, about 23.5 hours a day from Sunday 20:05 to Friday 16:00 New York
+time, so US stocks trade through Asian and European daytime;
+`etoro:AAPL.RTH` trades regular hours only (9:30–16:00). The 24/5 session
+pauses twice a day (19:50–20:05 and 03:50–04:05 New York): eToro reports
+the stock closed, and orders wait as above. Checked on the demo account
+2026-12-07 at 01:54 New York: a market buy of `AAPL` filled at once as
+the real share. Overnight costs more: the spread was 0.67 on 345
+(~19 bps) against ~1 bp at the regular close, and hourly volume was
+hundreds of shares instead of millions; history is bid-side, so a
+backtest of an overnight strategy needs `--slippage-bps` near 20, not 5.
+Daily bars of the plain symbol run midnight to midnight UTC (19:00 New
+York), and their volume figures are unreliable. eToro also lists
+`AAPL.24-7` with weekend prices; the bot hasn't been checked against it.
+
+Known eToro issue (2026-12-07, demo): eToro's close-position endpoint
+refuses every request ("ExternalOperationData should be not null",
+a field its docs don't list), so the bot's sells fail until eToro fixes
+it; buys work. Only USD-priced instruments are
 supported (a London or Tokyo stock is refused). On a real account US
 stocks need a W-8BEN on file with eToro; declare it with `[etoro]
 w8ben_signed = true`, or the bot refuses them at start.
