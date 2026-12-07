@@ -4,6 +4,7 @@
 //! `mode = "live"`, `exchange.network = "live"`, and `--i-understand`.
 
 mod audit;
+mod books_lock;
 mod config;
 mod configure;
 mod console;
@@ -37,7 +38,7 @@ use exchange::max::paper::{MaxPaperConfig, MaxPaperProvider};
 use exchange::max::public::MaxPublicClient;
 use exchange::paper::{BpsSlippage, FeeAsset, RateFee};
 use preflight::Route;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use storage::SqlStore;
@@ -123,12 +124,14 @@ struct RunArgs {
 }
 
 /// Opens (and migrates) `route`'s database ([`Route::books_url`]) and
-/// checks it belongs to `network`.
+/// checks it belongs to `network`. Takes the books' lock first
+/// ([`books_lock`]): a second run on the same books is refused. Keep the
+/// returned lock for the whole run.
 async fn open_books(
     cfg: &config::Config,
     route: Route,
     network: Network,
-) -> anyhow::Result<Arc<SqlStore>> {
+) -> anyhow::Result<(Arc<SqlStore>, Option<books_lock::BooksLock>)> {
     let db = &cfg.db;
     let url = route
         .books_url(db, cfg.name.as_deref())
@@ -137,9 +140,13 @@ async fn open_books(
         // The default SQLite file lives under data/ (gitignored).
         std::fs::create_dir_all("data").context("creating data/")?;
     }
+    let lock = books_lock::acquire(&url, Path::new("data"))?;
+    if let Some(l) = &lock {
+        tracing::debug!(lock = %l.path().display(), "books locked for this run");
+    }
     let store = SqlStore::open(&url).await.context("opening the database")?;
     store.bind_network(config::network_name(network)).await?;
-    Ok(Arc::new(store))
+    Ok((Arc::new(store), lock))
 }
 
 async fn run_bot(a: RunArgs, cfg: config::Config) -> anyhow::Result<()> {
@@ -180,7 +187,7 @@ async fn run_spot(
 ) -> anyhow::Result<()> {
     // Hard error in every mode: fake-money networks need their own keys too.
     let creds = Credentials::from_env()?;
-    let books = open_books(&cfg, Route::Spot(network), network).await?;
+    let (books, _books_lock) = open_books(&cfg, Route::Spot(network), network).await?;
     // Fail before connecting: a public API without a token is refused.
     config::api_token(&cfg.api, std::env::var(config::API_TOKEN_VAR).ok())?;
     let provider = BinanceSpotProvider::new(
@@ -489,7 +496,7 @@ async fn run_usdm_orders(
         .as_ref()
         .context("exchange.venue = \"binance-usdm\" needs a [perp] section")?;
     let creds = Credentials::from_env()?;
-    let books = open_books(&cfg, Route::UsdmOrders(network), network).await?;
+    let (books, _books_lock) = open_books(&cfg, Route::UsdmOrders(network), network).await?;
     let books_ref = books.clone();
     let provider = UsdmProvider::new(
         UsdmConfig {
@@ -577,7 +584,7 @@ async fn run_etoro(cfg: config::Config, network: Network) -> anyhow::Result<()> 
         account,
         Duration::from_secs(cfg.exchange.http_timeout_secs),
     );
-    let books = open_books(&cfg, Route::Etoro(network), network).await?;
+    let (books, _books_lock) = open_books(&cfg, Route::Etoro(network), network).await?;
     let provider = EtoroProvider::new(
         client,
         EtoroConfig {

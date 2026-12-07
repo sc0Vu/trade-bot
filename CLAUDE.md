@@ -530,7 +530,11 @@ by signed `GET /api/v3/account` + `canTrade`, bad key = error before first candl
    id, position = stored holding → survives restart (engine seeds ctx
    positions from broker before `on_start`). Balances outside bot's own fills
    ignored. `run` db: `db.url`, default `sqlite://data/<network>[-<name>].db` (`preflight::Route::books_url`; config `name` = several bots, one machine), migrated
-   on open, network-stamped.
+   on open, network-stamped. One run per books (`cli::books_lock`): OS file
+   lock `<sqlite file>.lock` (other backends `data/locks/<sha256(url)>.lock`,
+   no password on disk), taken before open, held all run, freed by the OS
+   on any exit (no stale lock); holder's pid + start shown to a second run,
+   which refuses. This machine only (MySQL across machines: not covered).
    Refusals identical to PaperBroker. Fee in third asset (BNB) → valued
    (`binance::fees`) at `close` of 1m `{asset}{quote}` kline containing trade
    (REST includes minute in progress: valued during it = latest price then,

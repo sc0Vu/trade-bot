@@ -187,6 +187,10 @@ delist_exit_hours = 24
 # database is stamped with its network on first use; opening it for another
 # network is refused, so fake fills never count as real holdings.
 # url = "sqlite://data/demo.db?mode=rwc"
+# Only one run may use a database at a time: a second start on the same
+# books is refused (lock file beside it, e.g. data/demo.db.lock, freed when
+# the run ends however it ends). Two machines sharing one MySQL database
+# are not stopped by it.
 
 [metrics]
 # Prometheus metrics at http://<listen>/metrics during `run` (orders, fills,

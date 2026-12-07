@@ -587,6 +587,13 @@ pending migrations applied and stamped with its network on first use.
 Opening it for another network fails, so fake fills never count as real
 holdings.
 
+One run per books: `run` takes an operating-system lock on a file beside
+the database (`cli::books_lock`) before opening it, so a second run on the
+same books (two processes trading one account, each cancelling and
+selling what the other placed) is refused at start, naming the holder's
+process id. The system frees the lock when the process ends, crash
+included, so a restart never meets a stale lock. It covers one machine.
+
 ## Restarts
 
 A restart should carry on, not start over. Three things make that work:
