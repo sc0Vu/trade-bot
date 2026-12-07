@@ -322,9 +322,9 @@ high-yield spread) with `ctx.indicator("vix")`, each visible only from
 when it was published. `strategies/regime_trend.rhai` gates `sma_trend`
 on them. `backtest --indicators vix,sp500` replays them, each known 2 days
 after the day it describes
-([Market indicators](#market-indicators)); live runs don't
-receive them yet, so there such a script treats them as missing and
-doesn't buy ([doc/scripting.md](doc/scripting.md#market-wide-series)).
+([Market indicators](#market-indicators)); a run gets them from
+`[indicators] series` in its config, by the same rule
+([doc/scripting.md](doc/scripting.md#market-wide-series)).
 The full API is documented in `crates/strategy/src/script/rhai.rs`.
 
 ## Backtesting
