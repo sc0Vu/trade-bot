@@ -51,6 +51,14 @@
   .pos { color: var(--good); } .neg { color: var(--bad); }
   .empty { color: var(--muted); font-size: 13px; padding: 6px 0; }
   .fine { font-size: 12px; color: var(--muted); }
+  .info { position: relative; display: inline-block; margin-left: 4px; cursor: help;
+          border: 1px solid var(--muted); border-radius: 50%; width: 14px; height: 14px;
+          line-height: 12px; text-align: center; font-size: 10px; color: var(--muted); }
+  .info .tip { display: none; position: absolute; z-index: 5; left: -8px; top: 18px; width: 280px;
+               padding: 8px 10px; background: var(--panel); color: var(--ink); border: 1px solid var(--line);
+               border-radius: 6px; box-shadow: 0 4px 14px rgba(0,0,0,.18); font-size: 12px; line-height: 1.4;
+               white-space: normal; font-family: inherit; }
+  .info:hover .tip, .info:focus .tip { display: block; }
   #auth { display: none; gap: 8px; align-items: center; flex-wrap: wrap; }
   #auth input { font: inherit; padding: 6px 8px; border: 1px solid var(--line); border-radius: 6px;
                 background: var(--bg); color: var(--ink); min-width: 0; flex: 1; }
@@ -195,6 +203,26 @@ function rows(tbody, items, cells, empty) {
 }
 
 const left = (text) => (td) => { td.className = "l"; td.textContent = text; };
+// What each series' RAW value means (the strategy sees raw values; the
+// console shows S&P / Nasdaq as % vs average instead). Context only, not a
+// signal. Keys = every macro series (cli test dashboard_explains_every_indicator).
+const IND_ABOUT = {
+  vix: "VIX: expected S&P 500 volatility over the next 30 days, annualized, from option prices. Divide by 3.5 for a one-month move: 20 ≈ ±6%. Under 15 calm, about 20 the long-run norm, over 30 fear (closing peaks 81 in 2008, 83 in 2020).",
+  sp500: "S&P 500 daily close (index level). Compare with its 200-day average: above = long-term uptrend, below = downtrend.",
+  hy_oas: "US high-yield spread, %: extra yield junk bonds pay over Treasuries. Around 5 is the long-run norm; under 4 tight; over 6 credit stress (about 11 in 2020, 20 in 2008).",
+  nasdaq: "Nasdaq Composite daily close (index level); read like the S&P 500 against its 200-day average, swings wider.",
+  baa10y: "Baa corporate yield over the 10-year Treasury, %. About 2–2.5 in normal years, over 3 credit stress (near 6 in late 2008).",
+  stlfsi: "St. Louis Fed Financial Stress Index (weekly): 0 = average stress since 1994. Below 0 calmer than usual, above 1 clearly elevated.",
+};
+const series = (id) => (td) => {
+  td.className = "l"; td.textContent = id;
+  const about = IND_ABOUT[id];
+  if (!about) return;
+  const i = document.createElement("span"), tip = document.createElement("span");
+  i.className = "info"; i.tabIndex = 0; i.textContent = "i"; i.setAttribute("aria-label", about);
+  tip.className = "tip"; tip.textContent = about; tip.setAttribute("aria-hidden", "true");
+  i.appendChild(tip); td.appendChild(i);
+};
 function kind(k) {
   if (typeof k === "string") return k;
   const [name, v] = Object.entries(k)[0];
@@ -253,7 +281,7 @@ function render(status) {
     "No bar yet.");
   const inds = live && live.indicators ? live.indicators : [];
   $("ind-section").hidden = !inds.length;
-  rows($("indicators"), inds, (v) => [left(v.series), utc(v.day).slice(0, 10), raw(v.value), utc(v.known_at),
+  rows($("indicators"), inds, (v) => [series(v.series), utc(v.day).slice(0, 10), raw(v.value), utc(v.known_at),
     since(v.day)], "No value yet.");
   const key = live ? `${live.fills}|${live.rejections}|${live.open_orders.map((o) => o.id).join(",")}` : "";
   if (key !== booksKey) {

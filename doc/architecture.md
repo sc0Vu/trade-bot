@@ -885,7 +885,9 @@ are not built.
 The page's market panel (VIX, S&P 500 vs its 200-day average, US
 high-yield spread) reads the `fetch-macro` cache and refreshes it from Cboe
 and FRED, keyless. Warning and alert levels are the user's, kept in the
-browser, and only colour the tiles: no decision depends on them. A
+browser, and only colour the tiles: no decision depends on them. Each
+series carries a short explanation (`Indicator::about`, the tooltip; the
+run dashboard keeps its own copy for raw values, kept complete by a test). A
 backtest can replay the same cache to a strategy (`--indicators`, above).
 
 ## Where the design is headed

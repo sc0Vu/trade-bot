@@ -76,6 +76,14 @@
   .tile.ok { border-left-color: var(--good); } .tile.warn { border-left-color: var(--warn); }
   .tile.alert { border-left-color: var(--bad); }
   .tile .name { font-size: 12px; color: var(--muted); }
+  .info { position: relative; display: inline-block; margin-left: 4px; cursor: help;
+          border: 1px solid var(--muted); border-radius: 50%; width: 14px; height: 14px;
+          line-height: 12px; text-align: center; font-size: 10px; font-style: normal; }
+  .info .tip { display: none; position: absolute; z-index: 5; left: -8px; top: 18px; width: 260px;
+               padding: 8px 10px; background: var(--panel); color: var(--ink); border: 1px solid var(--line);
+               border-radius: 6px; box-shadow: 0 4px 14px rgba(0,0,0,.18); font-size: 12px; line-height: 1.4;
+               text-align: left; white-space: normal; }
+  .info:hover .tip, .info:focus .tip { display: block; }
   .tile .value { font-size: 24px; font-weight: 600; font-variant-numeric: tabular-nums; }
   .tile .unit { font-size: 12px; color: var(--muted); font-weight: normal; margin-left: 4px; }
   .tile .level { font-size: 12px; font-weight: 600; margin-left: 8px; }
@@ -518,7 +526,8 @@ function renderMacro() {
     tile.className = "tile " + level;
     const esc = (t) => String(t ?? "").replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[c]);
     const shown = r.value == null ? "—" : esc(r.value);
-    tile.innerHTML = `<div class="name">${esc(r.name)}</div>
+    const info = r.about ? `<span class="info" tabindex="0" aria-label="${esc(r.about)}">i<span class="tip" aria-hidden="true">${esc(r.about)}</span></span>` : "";
+    tile.innerHTML = `<div class="name">${esc(r.name)}${info}</div>
       <div><span class="value">${shown}</span><span class="unit">${esc(r.unit)}</span>
         <span class="level">${{ ok: "OK", warn: "Warning", alert: "Alert" }[level] || ""}</span></div>
       <div class="meta">${r.date ? "as of " + esc(r.date) : "nothing cached yet"}${r.detail ? " · " + esc(r.detail) : ""}</div>

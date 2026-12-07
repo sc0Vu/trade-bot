@@ -145,6 +145,48 @@ impl Indicator {
         }
     }
 
+    /// What the shown value means and the usual reading of it: plain
+    /// rules of thumb, context only (the page's tooltip). Not a signal:
+    /// any level can persist, and the thresholds here are not backtested.
+    pub(crate) fn about(self) -> &'static str {
+        match self {
+            Indicator::Vix => {
+                "Expected S&P 500 volatility over the next 30 days, annualized, \
+                 from option prices. Divide by 3.5 for a one-month move: 20 ≈ ±6%. \
+                 Under 15 calm, about 20 the long-run norm, over 30 fear \
+                 (closing peaks 81 in 2008, 83 in 2020). Spikes tend to fade."
+            }
+            Indicator::Sp500 => {
+                "How far the S&P 500 is above (+) or below (−) its average of the \
+                 last 200 closes. Above 0 = long-term uptrend; below 0 = downtrend, \
+                 where most large bear markets spent their time. Crosses near 0 \
+                 whipsaw."
+            }
+            Indicator::HyOas => {
+                "Extra yield junk bonds pay over Treasuries. Around 5% is the \
+                 long-run norm; under 4% = tight, lenders relaxed; over 6% = credit \
+                 stress (about 11% in 2020, 20% in 2008). Rising fast matters more \
+                 than the level."
+            }
+            Indicator::Nasdaq => {
+                "The Nasdaq Composite against its 200-day average, read like the \
+                 S&P 500 one; tech-heavy, so it swings wider. Kept for history \
+                 before 2016."
+            }
+            Indicator::Baa10y => {
+                "Yield of medium-grade (Baa) corporate bonds over the 10-year \
+                 Treasury. About 2–2.5% in normal years, over 3% = credit stress \
+                 (near 6% in late 2008). Stand-in for the high-yield spread \
+                 before 2023."
+            }
+            Indicator::Stlfsi => {
+                "18 weekly market series (rates, spreads, volatility) combined; \
+                 0 = average stress since 1994. Below 0 calmer than usual, above \
+                 0 more stressed, above 1 clearly elevated."
+            }
+        }
+    }
+
     fn source(self) -> &'static str {
         match self {
             Indicator::Vix => "Cboe VIX_History.csv",
@@ -424,6 +466,8 @@ pub(crate) struct Reading {
     pub(crate) name: &'static str,
     pub(crate) unit: &'static str,
     pub(crate) source: &'static str,
+    /// [`Indicator::about`]: the tooltip.
+    pub(crate) about: &'static str,
     /// Day of the newest value (the day it describes, not publication).
     pub(crate) date: Option<String>,
     /// The newest value of the shown measure.
@@ -452,6 +496,7 @@ fn reading(data_dir: &Path, ind: Indicator) -> Reading {
         name: ind.name(),
         unit: ind.unit(),
         source: ind.source(),
+        about: ind.about(),
         date: None,
         value: None,
         detail: None,
@@ -655,6 +700,21 @@ pub(crate) async fn fetch_command(a: FetchMacroArgs) -> anyhow::Result<()> {
 
 #[cfg(test)]
 pub(crate) mod tests {
+    /// The run dashboard (api crate) explains each series in its own copy
+    /// of the text, since it shows raw levels; it must know every one.
+    #[test]
+    fn dashboard_explains_every_indicator() {
+        let page = include_str!("../../api/src/dashboard.html");
+        for ind in super::Indicator::ALL {
+            assert!(
+                page.contains(&format!("  {}: \"", ind.key())),
+                "dashboard.html IND_ABOUT lacks {}",
+                ind.key()
+            );
+            assert!(!ind.about().is_empty());
+        }
+    }
+
     use super::*;
     use rust_decimal_macros::dec;
 

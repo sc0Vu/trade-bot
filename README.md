@@ -636,7 +636,9 @@ cargo run -p cli -- fetch-macro      # cache under data/macro/, print the latest
 ```
 
 The [console](#console-web) shows them with thresholds you set and fetches
-them itself when its cache is stale.
+them itself when its cache is stale. Each tile's ⓘ (and each row's on the
+run dashboard) explains the series and its usual reading, e.g. VIX over
+30 = fear. Rules of thumb for context, not trading signals.
 
 The cache keeps every row it has seen, so history grows past the sources'
 windows from the first fetch on; a revised value replaces the old one.
