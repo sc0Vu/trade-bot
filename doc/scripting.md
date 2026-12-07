@@ -9,7 +9,9 @@ the whole script API; the reference implementation is
 fills).
 
 Script support is the cargo feature `rhai`. Release binaries and the
-container have it; from source, build with `--features rhai`.
+container have it; from source, build with `--features rhai`. The same API
+exists in Lua 5.4 (feature `lua`, `strategy.name = "lua"`): see [Lua](#lua)
+at the end for what differs.
 
 ## Running one
 
@@ -245,3 +247,55 @@ fn restore(saved, ctx) {}   // stateless: any saved state is fine
    unadjusted split or a bad print). A strategy that can't beat holding
    has no edge there.
 5. **Paper run** before real money; real money needs the three locks.
+
+## Lua
+
+`strategy.name = "lua"` runs a Lua 5.4 script with the same hooks, `ctx`,
+types and signal functions as above; `strategies/sma_trend.lua` is the
+port of `sma_trend` (identical fills, tested, and through a restart).
+What differs is Lua's idiom and its numbers:
+
+- **Money is `dec(..)`.** Lua numbers are 64-bit integers and binary
+  floats. Every price, quantity and amount from the host is a decimal
+  value with exact `+ - * / %`, unary `-`, comparisons, `..` and
+  `tostring`; integers mix in. Make one with `dec("0.001")` (or
+  `parse_decimal`, or `dec(3)`). A float literal (`0.5`, `1e-3`) refuses
+  the script at build; `math.sqrt` and the other float functions are
+  gone; `/` between two integers gives a float in Lua, which fails the
+  hook when it reaches money, a decimal or `state`: use `//` or decimals.
+  Decimal methods: `round_dp(n)`, `floor`, `ceil`, `trunc`, `abs`,
+  `sqrt` (`nil` if negative), `to_int`, `is_zero`.
+- **Hooks are global functions** (`function on_candle(ctx, c) .. end`);
+  return `nil`, a signal or a list `{ .. }` of signals. `check_params`
+  refuses with `error("..")`. The file's top level runs once at build to
+  define them; after that globals are read-only.
+- **State is the global table `state`** (instead of `this`): saved after
+  every hook, holding only `nil`, booleans, integers, decimals, strings
+  and tables of them (a list when the keys are 1..n, else string keys).
+  Don't keep state in a `local` above a function: it isn't saved, so a
+  restart would change the decisions (*Check restart* finds it).
+  `restore(saved, ctx)` copies what it keeps into `state` and returns
+  `nil`, or returns a reason string.
+- **Methods take `:`**: `ctx:history(id, n)`, `ctx:position(id)`,
+  `inst:round_qty(q)`, `inst:market_ok(units, c.close, "sell")`. Fields
+  take `.`: `ctx.now`, `ctx.params`, `c.close`, `pos.qty`. Lists are
+  sequences from 1 (`#hist`, `hist[1]` = oldest).
+- **Sandbox**: `table`, `string` (no `dump`), `utf8` and integer `math`;
+  no `io`, `os`, `debug`, `require`, `load`, `dofile`, `collectgarbage`,
+  `setmetatable`. Each hook call may run 10 million VM instructions; the
+  whole script may hold 64 MiB.
+- **Speed**: slower than Rhai, each decimal operation allocating a value
+  (six months of 1m bars: built-in 2.5 s, Rhai 17 s, Lua 24 s, measured
+  2026-12-07). Fine at candle intervals.
+- The console edits and runs Rhai scripts only; run a Lua script with
+  `backtest --strategy lua --params ..` or from a config.
+
+```lua
+function on_candle(ctx, c)
+  local hist = ctx:history(c.instrument, 2)   -- only the newest 2 bars
+  if #hist < 2 then return end
+  if c.close > hist[1].close and ctx:position(c.instrument).is_flat then
+    return market_buy_quote(c.instrument, dec("100"))
+  end
+end
+```

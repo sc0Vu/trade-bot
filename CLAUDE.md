@@ -413,6 +413,7 @@ four real answers. v1 registry; rest open via invariant 5.
 | **Registry** (`inventory`) | yes | Rust + source tree | native | n/a | v1; strategies by you/contributors |
 | **cdylib** (`libloading`) | no | Rust, exact compiler ver. | native | no (ABI/UB) | rarely |
 | **Rhai script** | no | just write a script | interpreted | yes | external users, candle freq. |
+| **Lua script** (`mlua`) | no | just write a script | interpreted | yes | external users who know Lua |
 | **WASM** (`wasmtime`) | no | compile to wasm | near-native | yes | external users, sandbox + speed |
 
 Built: **Rhai** (`strategy::script`, feature `rhai`, off by default):
@@ -431,7 +432,24 @@ candles shared via an `Arc` mirror synced incrementally (rebuilt if ends
 disagree); `ctx.history(id, n)` = newest n (whole history costs O(history_len)
 per call). Release, 265k 1m bars: native 2.9 s, script 11.8 s (~35 µs/bar).
 Any script error → `Strategy::fault` → run stops. Shared boundary in
-`script/mod.rs` (source, params split, envelope) for Lua/WASM later.
+`script/mod.rs` (source, params split, envelope, `View` snapshot, `Mirror`
+candle mirror, side/kind/tif names) for Lua and WASM later.
+Built: **Lua** (`strategy::script::lua`, feature `lua`, off by default; mlua
+`lua54 vendored send`): `strategy.name = "lua"`, same API, Lua idiom (methods
+`ctx:history(id, n)`, fields `.`, lists from 1, global `state` table instead of
+`this`, `error()` = throw). Money = `Dec` userdata (`dec("0.001")`/
+`parse_decimal`, exact metamethods incl. mixed int, checked arithmetic →
+error on overflow / ÷0); float literal → build refused (`float_literal`
+lexer: strings/comments skipped), float `math` fns removed, runtime float
+(int `/` int) → fault where it meets money/decimal/state. Sandbox: TABLE,
+STRING (no dump), UTF8, MATH (no random/float fns); no load/dofile/require/
+collectgarbage/raw*/metatable fns; `MAX_INSTRUCTIONS` 10M per hook (hook
+every 1000), `MEMORY_LIMIT` 64 MiB; globals frozen after the chunk runs.
+`strategies/sma_trend.lua` = built-in fills (`backtest/tests/lua_script.rs`)
++ restart case. Release 265k 1m BTC bars (2026-12-07): native 2.5 s, Rhai
+17.0 s, Lua 24.2 s, no-op Lua 6.3 s; identical reports. Console: Rhai only
+(`lua` excluded from its built-ins). `make check` FEATURES include lua;
+release binaries + container `--features rhai,lua`.
 `ctx.indicator(series)` / `ctx.indicator_history(series, n)` → Indicator
 `series day value known_at` (Arc-shared, no copy per hook); example
 `strategies/regime_trend.rhai` (sma_trend band 0 gated: VIX ≤ vix_max and
@@ -448,7 +466,7 @@ windows) sma {20,50,100} × vix_max {20,25,30} × sp500_days {50,200}: picks
 close = open time → fetch-data refuses it (fetch from 2017-09-07).
 Reference port `strategies/sma_trend.rhai` = built-in's fills exactly
 (`backtest/tests/rhai_script.rs`, 2000-bar walk, 3 param sets) + restart
-case. `make check` runs `FEATURES` (`strategy/rhai,backtest/rhai,cli/rhai`);
+case. `make check` runs `FEATURES` (`rhai` + `lua` on strategy, backtest, cli);
 `cli` feature `rhai` on in release binaries + container (no-recompile users).
 v1: `inventory` so strategy file self-registers (`inventory::submit!`); add
 one = add file — no central match — runs in backtest free.
@@ -1296,8 +1314,8 @@ rising). Edge unverified.
 Cargo.toml              workspace
 crates/
   core/        (package `bot-core`: `core` clashes with Rust built-in) Price/Qty/Notional, ids, Instrument, Candle, MarketEvent, Signal, Order, Fill, Position
-  strategy/    Strategy trait, Context, inventory registry, `script` (feature `rhai`:
-               script strategies), built-ins (atr_breakout, avwap, bollinger_reversion,
+  strategy/    Strategy trait, Context, inventory registry, `script` (features `rhai`,
+               `lua`: script strategies), built-ins (atr_breakout, avwap, bollinger_reversion,
                buy_and_hold, dca, donchian_breakout, dual_ma_cross, funding_carry, grid, ichimoku, long_short_momentum, macd_cross,
                momentum_rotation, pair_reversion, ratio_hop, rebalance, risk_parity, rsi_reversion,
                sma_long_short, sma_trend, stochastic, supertrend, top_k_momentum, trailing_stop, tsmom, tsmom_long_short, turn_of_month, vol_target,
@@ -1355,7 +1373,7 @@ crates/
                (warn/alert, bad above|below) in localStorage, colour only;
                page refreshes when cache > 12 h old)
 migration/     SeaORM migrations
-strategies/    script strategies (`sma_trend.rhai`: reference port, tested vs built-in;
+strategies/    script strategies (`sma_trend.rhai`, `sma_trend.lua`: reference ports, tested vs built-in;
                `regime_trend.rhai`: indicator-gated example)
 config/        config.example.toml (committed); *.local.toml (gitignored). Env (BOT_*) overrides file.
   examples/    one runnable config per built-in (`<strategy>.toml`, paper/testnet), README

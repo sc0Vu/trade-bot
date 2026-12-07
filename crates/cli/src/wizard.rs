@@ -1279,9 +1279,11 @@ mod tests {
         assert_eq!(param(&c, "sma_period").as_integer(), Some(50));
         assert_eq!(c.exchange.interval, Interval::H1);
         assert_eq!(route(&c), Route::Spot(Network::Testnet));
+        // Every example but funding_carry is offered.
+        let offered = format!("1 to {}", EXAMPLES.len() - 1);
         for said in [
             "not a strategy",
-            "1 to 29",
+            offered.as_str(),
             "one of binance",
             "symbols only",
             "not an interval",

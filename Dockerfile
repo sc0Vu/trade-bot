@@ -20,7 +20,7 @@ ENV RUSTUP_HOME=/usr/local/rustup CARGO_HOME=/usr/local/cargo PATH=/usr/local/ca
 RUN curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain none
 WORKDIR /src
 COPY . .
-RUN cargo build --release --locked -p cli --features rhai \
+RUN cargo build --release --locked -p cli --features rhai,lua \
  && cp target/release/cli /trade-bot
 
 FROM debian:trixie-slim

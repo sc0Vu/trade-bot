@@ -798,6 +798,7 @@ strategy" has several real answers:
 | Registry (`inventory`) | yes | n/a | v1: strategies in this repo |
 | `cdylib` | no | no (no stable ABI) | rarely |
 | Rhai script | no | yes | external authors, candle frequency |
+| Lua script | no | yes | external authors who know Lua, candle frequency |
 | WASM (`wasmtime`) | no | yes | external authors who need speed |
 
 v1 uses the registry: a strategy file calls `inventory::submit!` and is
@@ -839,6 +840,28 @@ script shared, not copied, and `ctx.history(id, n)` hands over only the
 newest `n`, so the cost doesn't grow with `history_len` (building the whole
 history every bar at `history_len` 500 took 30 s). Fine at candle
 frequency.
+
+**Lua scripts** (`lua` feature, `strategy.name = "lua"`) bind the same
+API to Lua 5.4 through `mlua` (bundled C source, `send`). The context
+snapshot, candle mirror and state envelope are shared with Rhai
+(`strategy::script`); only the language binding differs. The constraint
+that shapes it is exact money: Lua's numbers are binary floats and
+64-bit integers, so money is a decimal userdata (`dec("0.001")`) with
+exact arithmetic metamethods; a float literal refuses the script at build,
+the float functions of `math` are removed, and a float made at run time
+(`/` between integers) fails the hook it reaches the host in (an
+argument, a decimal operation or `state`). The sandbox is the libraries
+loaded (`table`, `string` without `dump`, `utf8`, integer `math`) minus
+`load`, `dofile`, `require`, `collectgarbage` and the raw/metatable
+functions; a VM instruction count (10 million per hook) and a 64 MiB
+memory limit bound it; globals are read-only after the chunk's top level
+defines the hooks, so state lives in the saved `state` table.
+`strategies/sma_trend.lua` makes the built-in's fills exactly (the Rhai
+port's 2,000-bar walk, three parameter sets) and passes the restart
+check. Speed on the same 265,000 1m bars (2026-12-07, release): native
+2.5 s, Rhai 17.0 s, Lua 24.2 s, a no-op Lua script 6.3 s; each decimal
+operation allocates a userdata, which is where Lua loses to Rhai's
+native decimals. All three gave the same report.
 
 ## Console
 

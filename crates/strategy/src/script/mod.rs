@@ -11,7 +11,8 @@
 //! from (`strategy.params.script`), what the rest of the params are, and
 //! the envelope saved state travels in, the snapshot of the context a hook
 //! sees (`View`) and the names scripts use for sides, kinds and time in
-//! force. Each runtime ([`rhai`]) binds the same API to its language.
+//! force. Each runtime ([`rhai`], [`lua`]) binds the same API to its
+//! language.
 //!
 //! Every runtime must keep:
 //! - money exact (invariant 1): no float reaches a script;
@@ -21,6 +22,8 @@
 //! - errors loud: a script error is a [`Strategy::fault`](crate::Strategy::fault)
 //!   and stops the run, never a silently skipped decision.
 
+#[cfg(feature = "lua")]
+pub mod lua;
 #[cfg(feature = "rhai")]
 pub mod rhai;
 

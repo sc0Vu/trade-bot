@@ -169,7 +169,7 @@ impl Context {
     }
 
     /// Every series' values, shared (the script snapshot).
-    #[cfg_attr(not(feature = "rhai"), allow(dead_code))]
+    #[cfg_attr(not(any(feature = "rhai", feature = "lua")), allow(dead_code))]
     pub(crate) fn indicators_shared(
         &self,
     ) -> &HashMap<SeriesId, VecDeque<std::sync::Arc<IndicatorValue>>> {

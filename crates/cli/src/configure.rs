@@ -40,6 +40,7 @@ pub const EXAMPLES: &[(&str, &str)] = examples![
     "grid",
     "ichimoku",
     "long_short_momentum",
+    "lua",
     "macd_cross",
     "momentum_rotation",
     "pair_reversion",

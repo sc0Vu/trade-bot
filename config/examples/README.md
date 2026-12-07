@@ -34,6 +34,7 @@ One complete, runnable config per built-in strategy:
 | `tsmom.toml` | time-series momentum, long-only, volatility-targeted |
 | `risk_parity.toml` | several coins weighted by inverse volatility |
 | `rhai.toml` | a Rhai script strategy (`strategies/sma_trend.rhai`); needs the `rhai` feature |
+| `lua.toml` | a Lua script strategy (`strategies/sma_trend.lua`); needs the `lua` feature |
 
 Venue- and topic-specific examples live in subdirectories: `etoro/` (US
 stocks and ETFs on eToro: demo-account configs, backtest params, and `make

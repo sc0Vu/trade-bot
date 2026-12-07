@@ -43,6 +43,8 @@ vendored-tls = ["exchange/vendored-tls"]
 # binaries and the container turn it on: running a script without
 # recompiling is the point, and those users don't compile.
 rhai = ["strategy/rhai"]
+# Strategies written as Lua scripts (`strategy.name = "lua"`), as `rhai`.
+lua = ["strategy/lua"]
 
 [dev-dependencies]
 rust_decimal_macros.workspace = true

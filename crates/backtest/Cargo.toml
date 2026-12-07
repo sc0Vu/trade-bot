@@ -9,6 +9,7 @@ license.workspace = true
 [features]
 # Script strategies; also runs the script acceptance tests.
 rhai = ["strategy/rhai"]
+lua = ["strategy/lua"]
 
 [dependencies]
 async-trait.workspace = true

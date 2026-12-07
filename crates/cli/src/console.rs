@@ -186,7 +186,8 @@ fn script_path(c: &Console, name: &str) -> Result<PathBuf, Failure> {
 
 #[derive(Serialize)]
 struct Catalog {
-    /// Built-in strategies (registered names, `rhai` excluded).
+    /// Built-in strategies (registered names, the script runtimes `rhai`
+    /// and `lua` excluded: the console edits and runs Rhai scripts only).
     strategies: Vec<String>,
     /// Script names in the scripts directory.
     scripts: Vec<String>,
@@ -213,7 +214,7 @@ async fn catalog(State(c): State<Console>) -> Json<Catalog> {
     Json(Catalog {
         strategies: names
             .iter()
-            .filter(|n| **n != "rhai")
+            .filter(|n| !matches!(**n, "rhai" | "lua"))
             .map(|n| (*n).to_owned())
             .collect(),
         scripts,

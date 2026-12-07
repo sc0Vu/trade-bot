@@ -48,6 +48,11 @@ metrics-util = { version = "0.20.4", default-features = false, features = ["debu
 # included, is a rust_decimal::Decimal, never f64 (invariant 1). `no_time`:
 # no clock, so a script decides the same in backtest and live.
 rhai = { version = "1.27.0", features = ["sync", "no_float", "decimal", "no_time"] }
+# Script strategies in Lua (`strategy` feature `lua`): Lua 5.4 compiled
+# from the bundled C source (`vendored`: no system Lua), `send`: a strategy
+# is Send. Lua numbers are f64/i64, so money crosses as a decimal userdata
+# (invariant 1; see strategy::script::lua).
+mlua = { version = "0.12.3", features = ["lua54", "vendored", "send"] }
 reqwest = { version = "0.13.5", default-features = false, features = ["native-tls", "http2", "query"] }
 rust_decimal = "1.43.0"
 rust_decimal_macros = "1.40.0"

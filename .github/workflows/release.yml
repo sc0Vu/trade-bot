@@ -65,7 +65,7 @@ jobs:
 
       - name: Build
         shell: bash
-        run: cargo build --release --locked -p cli --features vendored-tls,rhai --target ${{ matrix.target }}
+        run: cargo build --release --locked -p cli --features vendored-tls,rhai,lua --target ${{ matrix.target }}
 
       - name: Package
         id: package

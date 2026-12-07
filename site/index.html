@@ -261,7 +261,7 @@ footer .wrap { display: flex; justify-content: space-between; gap: 16px; flex-wr
   </div>
 
   <div class="stats" role="list">
-    <div class="stat" role="listitem"><b>29</b><span>built-in strategies, plus Rhai scripts</span></div>
+    <div class="stat" role="listitem"><b>29</b><span>built-in strategies, plus Rhai and Lua scripts</span></div>
     <div class="stat" role="listitem"><b>4</b><span>venues: Binance spot, USDⓈ-M, eToro, MAX</span></div>
     <div class="stat" role="listitem"><b>0</b><span>floats in money: every price is a Decimal</span></div>
     <div class="stat" role="listitem"><b>3</b><span>separate locks before a real order</span></div>
@@ -419,7 +419,7 @@ footer .wrap { display: flex; justify-content: space-between; gap: 16px; flex-wr
     <h2>Built-in strategies</h2>
     <p class="sub">Each implements one trait and registers itself, so it runs in backtests and live unchanged. Each
       one says what it bets on and how it fails. Compare any of them against <code>buy_and_hold</code> on the same
-      asset after costs. Or write your own as a sandboxed Rhai script.</p>
+      asset after costs. Or write your own as a sandboxed Rhai or Lua script.</p>
     <div class="toolbar" role="group" aria-label="Filter strategies">
       <button class="chip" aria-pressed="true" data-k="all">all</button>
       <button class="chip" aria-pressed="false" data-k="bench">benchmark</button>
@@ -513,7 +513,7 @@ footer .wrap { display: flex; justify-content: space-between; gap: 16px; flex-wr
     --from 2022-01-01 --to 2026-11-01 --slippage-bps 5 --train-days 365 --test-days 90
 <span class="c"># 2. then paper trade it (Binance testnet by default)</span>
 <span class="p">$ </span>trade-bot run --paper --config my.toml
-<span class="c"># your own: a Rhai script (name = "rhai"), see doc/scripting.md,</span>
+<span class="c"># your own: a Rhai or Lua script (name = "rhai" | "lua"), see doc/scripting.md,</span>
 <span class="c"># or a Rust built-in, see doc/builtin-strategies.md</span></pre></div>
 <div class="panel" role="tabpanel" id="p-bt" aria-labelledby="t-bt" hidden><pre><span class="c"># cache public history (no key needed), then backtest on it</span>
 <span class="p">$ </span>make fetch-data SYMBOL=BTCUSDT FROM=2024-01-01
@@ -577,7 +577,7 @@ params = { coins = ["QQQ", "MSFT", "META"], k = 1, lookback = 60, … }
         <p>A live dashboard per bot (<code>[api] dashboard = true</code>, market indicators included), Prometheus metrics, JSON logs, a Grafana stack
           in <code>deploy/</code>, and an HTTP API that can never place or cancel an order.</p></div>
       <div class="card"><h3><span class="ico">λ</span>Strategies as scripts</h3>
-        <p>Rhai scripts with exact decimals, no file or network access, and an operation budget per call. Drop one in
+        <p>Rhai or Lua scripts with exact decimals, no file or network access, and an operation budget per call. Drop one in
           and run it without recompiling; the console checks it before you trust it.</p></div>
       <div class="card"><h3><span class="ico">▣</span>Ship it anywhere</h3>
         <p>Release binaries for five platforms, <code>trade-bot service</code> for launchd and systemd, a Dockerfile,

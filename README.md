@@ -266,11 +266,12 @@ A strategy's only window to the world is its `Context`: positions, recent
 candles, open orders, params, and a way to submit signals. It never touches
 the broker, the network or the database.
 
-### Script strategies (Rhai)
+### Script strategies (Rhai, Lua)
 
-A strategy can also be a [Rhai](https://rhai.rs) script, loaded at startup,
-with no Rust and no recompiling. Release binaries and the container include
-it; from source, build with `--features rhai`.
+A strategy can also be a [Rhai](https://rhai.rs) or a
+[Lua 5.4](https://www.lua.org) script, loaded at startup, with no Rust and
+no recompiling. Release binaries and the container include both; from
+source, build with `--features rhai` and/or `--features lua`.
 
 The full script API, a worked example and a checklist for vetting a
 script are in [doc/scripting.md](doc/scripting.md).
@@ -326,6 +327,17 @@ after the day it describes
 `[indicators] series` in its config, by the same rule
 ([doc/scripting.md](doc/scripting.md#market-wide-series)).
 The full API is documented in `crates/strategy/src/script/rhai.rs`.
+
+**Lua.** The same API in Lua (`name = "lua"`, `strategies/sma_trend.lua`,
+also tested to the built-in's exact fills and through a restart). Lua's
+numbers are binary floats, so money is a decimal: `dec("0.001")`, exact in
+arithmetic and comparisons; a float literal in the script refuses it, and
+a float made at run time (`/` between integers) stops the run where it
+reaches money or state. Methods take `:` (`ctx:history(id, n)`,
+`inst:round_qty(q)`), state lives in the global table `state`, and
+`error(..)` refuses. On the benchmark above it is slower than Rhai (24 s
+against 17 s; the built-in 2.5 s, 2026-12-07). The console edits Rhai
+scripts only. See [doc/scripting.md](doc/scripting.md#lua).
 
 ## Backtesting
 
@@ -1046,7 +1058,7 @@ crates/
   api/        read-only HTTP API: status, positions, orders, trades
   cli/        the `cli` binary (`trade-bot`): fetch-data, fetch-macro, backtest, sweep, run, config, console, service, audit
 migration/    SeaORM schema migrations
-strategies/   script strategies (Rhai), e.g. sma_trend.rhai
+strategies/   script strategies (Rhai, Lua), e.g. sma_trend.rhai, sma_trend.lua
 config/       config.example.toml, examples/ (one per strategy; etoro/ for stocks),
               delistings/ (announced delistings for backtests); real configs gitignored
 doc/          architecture notes

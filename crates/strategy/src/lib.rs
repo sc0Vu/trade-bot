@@ -11,7 +11,7 @@ mod error;
 pub mod indicator;
 mod params;
 mod registry;
-#[cfg(feature = "rhai")]
+#[cfg(any(feature = "rhai", feature = "lua"))]
 pub mod script;
 
 pub use context::{Context, driver};

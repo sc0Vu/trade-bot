@@ -484,3 +484,26 @@ async fn rhai_script_survives_a_restart() {
     })
     .await;
 }
+
+/// The shipped `sma_trend.lua` script restarts like the built-in: its
+/// `state` table travels through the same save / restore path.
+#[cfg(feature = "lua")]
+#[tokio::test]
+async fn lua_script_survives_a_restart() {
+    let params = format!(
+        "script = {:?}\ncoin = \"binance:BTCUSDT\"\nsma_period = 3\n\
+         quote_amount = \"1009.08\"\nfee = \"0.001\"\nslippage_bps = \"10\"",
+        concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../strategies/sma_trend.lua"
+        )
+    );
+    run_case(&Case {
+        strategy: "lua",
+        fixture: "sma_trend",
+        coins: BTC,
+        bars: 7,
+        params: Box::leak(params.into_boxed_str()),
+    })
+    .await;
+}

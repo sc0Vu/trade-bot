@@ -28,7 +28,7 @@ MACRO_TO     ?= 2026-12-01
 
 CLI := cargo run -p cli --
 # Optional features `check` also covers, so code behind them can't rot.
-FEATURES := --features strategy/rhai,backtest/rhai,cli/rhai
+FEATURES := --features strategy/rhai,backtest/rhai,cli/rhai,strategy/lua,backtest/lua,cli/lua
 
 .DEFAULT_GOAL := help
 .PHONY: help build test lint fmt fmt-check doc check \

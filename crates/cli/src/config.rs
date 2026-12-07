@@ -1273,7 +1273,7 @@ mod tests {
             });
             let mut c = loaded.unwrap();
             if !strategy::names().contains(&c.strategy.name.as_str()) {
-                // Behind a cargo feature this build lacks (`rhai`).
+                // Behind a cargo feature this build lacks (`rhai`, `lua`).
                 continue;
             }
             // A script path is relative to the working directory, which

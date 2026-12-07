@@ -10,10 +10,14 @@ license.workspace = true
 # Strategies written as Rhai scripts (`strategy.name = "rhai"`). Off by
 # default: the default build stays as small as before.
 rhai = ["dep:rhai", "dep:sha2", "dep:hex"]
+# Strategies written as Lua scripts (`strategy.name = "lua"`). Off by
+# default; compiles the bundled Lua 5.4 C library.
+lua = ["dep:mlua", "dep:sha2", "dep:hex"]
 
 [dependencies]
 bot-core.workspace = true
 hex = { workspace = true, optional = true }
+mlua = { workspace = true, optional = true }
 rhai = { workspace = true, optional = true }
 sha2 = { workspace = true, optional = true }
 inventory.workspace = true
