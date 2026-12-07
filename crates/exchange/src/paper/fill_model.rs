@@ -1,4 +1,4 @@
-use bot_core::{Candle, Liquidity, Order, OrderKind, Price, Side, TimeInForce};
+use bot_core::{Candle, Liquidity, Order, OrderKind, Price, Side, TimeInForce, Timestamp};
 
 /// Where a simulated order executes, before slippage.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -9,6 +9,18 @@ pub struct Execution {
     /// somewhere inside it (stamped `close_time`, the first moment the
     /// fill is known).
     pub at_open: bool,
+}
+
+impl Execution {
+    /// When it executed in `candle`: its open, or its close for a fill
+    /// somewhere inside it (the first moment it is known).
+    pub fn time(&self, candle: &Candle) -> Timestamp {
+        if self.at_open {
+            candle.open_time
+        } else {
+            candle.close_time
+        }
+    }
 }
 
 /// Broker-tracked state of a pending order that the model may need.

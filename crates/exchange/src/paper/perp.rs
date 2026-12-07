@@ -291,15 +291,18 @@ impl PerpPaperBroker {
                 && after.is_sign_negative() != held.is_sign_negative())
     }
 
-    fn slipped(&self, inst: &Instrument, side: Side, price: Price) -> Price {
+    /// `price` worsened by taker slippage, for an estimate of `order`
+    /// (filled at the next open: just after it was decided).
+    fn slipped(&self, inst: &Instrument, order: &Order, price: Price) -> Price {
         self.slippage.apply(
             inst,
-            side,
+            order.side,
             super::Execution {
                 price,
                 liquidity: Liquidity::Taker,
                 at_open: true,
             },
+            super::slippage::next_open(order),
         )
     }
 
@@ -560,7 +563,7 @@ impl Broker for PerpPaperBroker {
             .get(&order.instrument)
             .copied()
             .ok_or(ExchangeError::Rejected("no price yet to check the margin"))?;
-        let price = self.slipped(&inst, order.side, reference);
+        let price = self.slipped(&inst, &order, reference);
         let qty = match order.size {
             Size::Base(q) => q.get(),
             Size::Quote(n) => n.get() / price.get(),
@@ -650,7 +653,7 @@ impl Broker for PerpPaperBroker {
                             let inst = self.instruments[&p.order.instrument].clone();
                             let price = cap_at_limit(
                                 &p.order,
-                                self.slippage.apply(&inst, p.order.side, exec),
+                                self.slippage.apply(&inst, p.order.side, exec, exec.time(c)),
                             );
                             let qty = match p.order.size {
                                 Size::Base(q) => q,

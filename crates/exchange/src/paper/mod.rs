@@ -19,7 +19,7 @@ pub use fill_model::{
     Decision, Execution, FillModel, NextOpenFillModel, OrderState, TouchFillModel,
 };
 pub use perp::{PerpPaperBroker, PerpTerms};
-pub use slippage::{BpsSlippage, SlippageModel};
+pub use slippage::{BpsSlippage, SlippageModel, UsSession};
 
 #[cfg(test)]
 pub(crate) mod test_support {

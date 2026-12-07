@@ -919,7 +919,16 @@ Candle = four prices, can't tell whether high or low first. So:
   broker sizes at slipped fill price — largest lot multiple with notional +
   quote fee ≤ budget. Spend never exceeds budget; too small → dropped.
 - fee (taker/maker rate, received asset like Binance or quote) every fill;
-  slippage (bps) taker fills only, rounded to tick against trader. Maker
+  slippage (bps) taker fills only, rounded to tick against trader.
+  `SlippageModel::apply(.., at)` = fill time (`Execution::time`: open or
+  close of the bar; estimates: `next_open(order)` = created_at + 1 ms);
+  `BpsSlippage::with_sessions(extended, overnight)` charges by
+  `UsSession::at` (New York, US DST rule, no holidays: Regular Mon–Fri
+  9:30–16:00, Extended 4:00–9:30 + 16:00–20:00, else Overnight). CLI
+  `--slippage-extended-bps` / `--slippage-overnight-bps`, `[paper]`
+  `slippage_extended_bps` / `slippage_overnight_bps` (default = day rate).
+  eToro bars bid-side: per-side rate ≈ half the spread (what-if `costs`
+  endpoint = quoted spread, checked 2026-12-07). Maker
   fills never slipped: limit can't fill worse than itself.
 - PaperBroker refuses sells > holding − pending sells, and an order past
   the instrument's open-order caps (`exchange::check_open_count`, own

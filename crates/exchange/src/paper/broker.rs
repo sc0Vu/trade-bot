@@ -1,3 +1,4 @@
+use super::slippage::next_open;
 use super::{Decision, Execution, FeeModel, FillModel, OrderState, SlippageModel};
 use crate::{Broker, ExchangeError};
 use async_trait::async_trait;
@@ -200,8 +201,9 @@ impl PaperBroker {
             .unwrap_or(Notional::ZERO)
     }
 
-    /// `price` worsened by taker slippage for `side`.
-    fn slipped(&self, instrument: &Instrument, side: Side, price: Price) -> Price {
+    /// `price` worsened by taker slippage for `side`, for an estimate of
+    /// `order` (filled at the next open: just after it was decided).
+    fn slipped(&self, instrument: &Instrument, order: &Order, side: Side, price: Price) -> Price {
         self.slippage.apply(
             instrument,
             side,
@@ -210,6 +212,7 @@ impl PaperBroker {
                 liquidity: Liquidity::Taker,
                 at_open: true,
             },
+            next_open(order),
         )
     }
 
@@ -246,7 +249,7 @@ impl PaperBroker {
                     OrderKind::StopMarket { stop } => last.max(stop),
                     _ => last,
                 };
-                self.slipped(instrument, Side::Buy, base)
+                self.slipped(instrument, order, Side::Buy, base)
             }
         };
         Ok(instrument.notional(qty, price) + self.worst_quote_fee(instrument, qty, price))
@@ -336,7 +339,7 @@ impl PaperBroker {
         ) else {
             return Notional::ZERO;
         };
-        let price = self.slipped(instrument, Side::Sell, *last);
+        let price = self.slipped(instrument, order, Side::Sell, *last);
         let fee = quote_part(
             &self
                 .fees
@@ -402,7 +405,9 @@ impl PaperBroker {
         // A limit never fills worse than its limit: slippage on a taker
         // limit fill (marketable at the open) stops at the limit price —
         // unless the model's limit is market-if-touched (eToro).
-        let slipped = self.slippage.apply(instrument, order.side, exec);
+        let slipped = self
+            .slippage
+            .apply(instrument, order.side, exec, exec.time(candle));
         let price = if self.fill_model.caps_at_limit() {
             cap_at_limit(order, slipped)
         } else {
@@ -745,6 +750,40 @@ mod tests {
         assert_eq!(pos.qty(), Qty::new(dec!(9.99)));
         assert_eq!(pos.cost_basis(), Notional::new(dec!(1010)));
         assert_eq!(b.open_orders().len(), 0);
+    }
+
+    /// Session rates price a fill by when it executes. Bar `i` opens at
+    /// hour `i` of 1970-01-01, a Thursday: bar 1 at 01:00 UTC = 20:00 EST
+    /// Wednesday (night, 20 bps: 101 * 1.002 = 101.202, up to 101.21);
+    /// bar 15 at 15:00 UTC = 10:00 EST (day, 5 bps: 101.0505 → 101.06).
+    #[tokio::test]
+    async fn session_slippage_follows_the_fill_time() {
+        let night_and_day = BpsSlippage::new(dec!(5))
+            .unwrap()
+            .with_sessions(None, Some(dec!(20)))
+            .unwrap();
+        let mut b = PaperBroker::new(
+            vec![btcusdt()],
+            Box::new(NextOpenFillModel),
+            Box::new(night_and_day),
+            Box::new(RateFee::new(dec!(0), dec!(0), FeeAsset::Received).unwrap()),
+        );
+        b.submit(market("o-1", Side::Buy, dec!(1), 0))
+            .await
+            .unwrap();
+        let f = b
+            .settle(&ev(1, ["101", "103", "100", "102"]))
+            .await
+            .unwrap();
+        assert_eq!(f[0].price, Price::new(dec!(101.21)));
+        b.submit(market("o-2", Side::Buy, dec!(1), 14))
+            .await
+            .unwrap();
+        let f = b
+            .settle(&ev(15, ["101", "103", "100", "102"]))
+            .await
+            .unwrap();
+        assert_eq!(f[0].price, Price::new(dec!(101.06)));
     }
 
     /// Same with 10 bps: 101 * 1.001 = 101.101, up to tick 101.11;

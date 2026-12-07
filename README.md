@@ -194,7 +194,7 @@ are errors, so a typo fails loudly instead of falling back to a default.
 | `[exchange]` | `rest_url`, `ws_url` | Host overrides; a paper run refuses real-money hosts |
 | `[exchange]` | `max_outage_secs` | Longest market-data outage before the run stops (default 600) |
 | `[exchange]` | `user_stream` | Binance spot: learn of fills over the user-data WebSocket, REST still authoritative (default `true`) |
-| `[paper]` | `initial_cash`, `fee`, `slippage_bps` | Local paper broker for MAX and for `binance-usdm` with `fills = "local"` |
+| `[paper]` | `initial_cash`, `fee`, `slippage_bps`, optional `slippage_extended_bps` / `slippage_overnight_bps` (US pre/after-market and night, New York time) | Local paper broker for MAX, `binance-usdm` with `fills = "local"` and eToro CFD paper |
 | `[perp]` | `fills`, `leverage`, `margin`, `brackets_from`, `clearance` | Perpetuals (`binance-usdm`): local paper fills or venue orders, leverage, isolated or cross margin |
 | `[etoro]` | `w8ben_signed` | Set `true` once your W-8BEN is on file; a real account refuses US stocks without it |
 | `[earn]` | `enabled`, `ratio`, `band`, `product`, `locked_days`, `interval_minutes` | Binance live only: keep a share of idle quote cash in Simple Earn |
@@ -858,8 +858,18 @@ the stock closed, and orders wait as above. Checked on the demo account
 2026-12-07 at 01:54 New York: a market buy of `AAPL` filled at once as
 the real share. Overnight costs more: the spread was 0.67 on 345
 (~19 bps) against ~1 bp at the regular close, and hourly volume was
-hundreds of shares instead of millions; history is bid-side, so a
-backtest of an overnight strategy needs `--slippage-bps` near 20, not 5.
+hundreds of shares instead of millions. eToro's what-if cost endpoint
+priced the spread on a $1,000 buy at $1.21 (12 bps) at 03:55 New York,
+equal to the quoted bid/ask: the quote is what a fill pays. History is
+bid-side, so a buy pays the whole spread and a sell none; slippage is
+charged on both, so set it near half the spread. Backtests and paper runs
+take a rate per US session (New York time, daylight saving followed,
+holidays not): `--slippage-bps` in regular hours, `--slippage-extended-bps`
+pre/after-market (4:00–9:30, 16:00–20:00), `--slippage-overnight-bps` at
+night and on weekends (`[paper] slippage_extended_bps` /
+`slippage_overnight_bps` in a run config; `make backtest
+SLIPPAGE_OVERNIGHT_BPS=10`). Provisional, from a few readings: 5 by day,
+10 overnight; quotes are being logged to measure them per hour.
 Daily bars of the plain symbol run midnight to midnight UTC (19:00 New
 York), and their volume figures are unreliable. eToro also lists
 `AAPL.24-7` with weekend prices; the bot hasn't been checked against it.

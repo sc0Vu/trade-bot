@@ -251,6 +251,25 @@ pub struct PaperSection {
     /// the decision saw.
     #[serde(deserialize_with = "exact_decimal")]
     pub slippage_bps: Decimal,
+    /// Slippage in US pre- and after-market hours (4:00–9:30 and
+    /// 16:00–20:00 New York), when it differs (`"10"`). Default:
+    /// `slippage_bps`.
+    #[serde(default, deserialize_with = "opt_exact_decimal")]
+    pub slippage_extended_bps: Option<Decimal>,
+    /// Slippage at night (20:00–4:00 New York) and on weekends, when it
+    /// differs (`"10"`): eToro's 24/5 session. Default: `slippage_bps`.
+    #[serde(default, deserialize_with = "opt_exact_decimal")]
+    pub slippage_overnight_bps: Option<Decimal>,
+}
+
+impl PaperSection {
+    /// The broker's slippage model: `slippage_bps`, with the session rates
+    /// where set.
+    pub fn slippage(&self) -> anyhow::Result<exchange::paper::BpsSlippage> {
+        exchange::paper::BpsSlippage::new(self.slippage_bps)
+            .and_then(|s| s.with_sessions(self.slippage_extended_bps, self.slippage_overnight_bps))
+            .context("paper slippage rates must be >= 0")
+    }
 }
 
 /// `[earn]`: keep `ratio` of the quote cash in Binance Simple Earn.
@@ -773,6 +792,13 @@ impl Config {
             if p.slippage_bps < Decimal::ZERO {
                 bail!("paper.slippage_bps must be >= 0");
             }
+            if [p.slippage_extended_bps, p.slippage_overnight_bps]
+                .into_iter()
+                .flatten()
+                .any(|b| b < Decimal::ZERO)
+            {
+                bail!("paper.slippage_extended_bps and slippage_overnight_bps must be >= 0");
+            }
         }
         if self.earn.enabled {
             let ratio = self
@@ -947,6 +973,24 @@ mod tests {
             assert_eq!(p.initial_cash, Notional::new(Decimal::from(30_000)));
             assert_eq!(p.fee, Decimal::new(15, 4));
             assert_eq!(p.slippage_bps, Decimal::from(20));
+            assert_eq!(
+                (p.slippage_extended_bps, p.slippage_overnight_bps),
+                (None, None)
+            );
+            let night = MAX_PAPER.replace(
+                "slippage_bps = \"20\"\n",
+                "slippage_bps = \"20\"\nslippage_overnight_bps = \"40\"\n",
+            );
+            let p = parse(&night).unwrap().paper.unwrap();
+            assert_eq!(p.slippage_overnight_bps, Some(Decimal::from(40)));
+            p.slippage().unwrap();
+            let float = MAX_PAPER.replace(
+                "slippage_bps = \"20\"\n",
+                "slippage_bps = \"20\"\nslippage_overnight_bps = 40\n",
+            );
+            assert!(parse(&float).is_err(), "money as a bare number");
+            let negative = night.replace("\"40\"", "\"-1\"");
+            assert!(parse(&negative).is_err());
             // Binance stays the default venue.
             assert_eq!(parse(MIN).unwrap().exchange.venue, Venue::Binance);
             Ok(())

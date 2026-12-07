@@ -478,6 +478,8 @@ async fn run_backtest(
             initial_cash: parse_decimal(&r.initial_cash).map_err(|e| bad(format!("{e:#}")))?,
             fee: parse_decimal(&r.fee).map_err(|e| bad(format!("{e:#}")))?,
             slippage_bps: parse_decimal(&r.slippage_bps).map_err(|e| bad(format!("{e:#}")))?,
+            slippage_extended_bps: None,
+            slippage_overnight_bps: None,
             delistings: None,
             max_gap_hours: None,
             earn_ratio: None,

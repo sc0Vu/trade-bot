@@ -269,8 +269,7 @@ async fn run_max_paper(cfg: config::Config) -> anyhow::Result<()> {
             http_timeout: std::time::Duration::from_secs(cfg.exchange.http_timeout_secs),
             fees: RateFee::new(paper.fee, paper.fee, FeeAsset::Received)
                 .context("paper.fee must be in [0, 1)")?,
-            slippage: BpsSlippage::new(paper.slippage_bps)
-                .context("paper.slippage_bps must be >= 0")?,
+            slippage: paper.slippage()?,
             initial_cash: paper.initial_cash,
         },
         cfg.whitelist.clone(),
@@ -343,8 +342,7 @@ async fn run_usdm_paper(cfg: config::Config) -> anyhow::Result<()> {
             http_timeout: Duration::from_secs(cfg.exchange.http_timeout_secs),
             fees: RateFee::new(paper.fee, paper.fee, FeeAsset::Quote)
                 .context("paper.fee must be in [0, 1)")?,
-            slippage: BpsSlippage::new(paper.slippage_bps)
-                .context("paper.slippage_bps must be >= 0")?,
+            slippage: paper.slippage()?,
             initial_cash: paper.initial_cash,
             terms,
             clearance: perp.clearance,
@@ -671,8 +669,7 @@ async fn run_etoro_cfd_paper(cfg: config::Config, network: Network) -> anyhow::R
         CfdPaper {
             fees: RateFee::new(paper.fee, paper.fee, FeeAsset::Quote)
                 .context("paper.fee must be in [0, 1)")?,
-            slippage: BpsSlippage::new(paper.slippage_bps)
-                .context("paper.slippage_bps must be >= 0")?,
+            slippage: paper.slippage()?,
             initial_cash: paper.initial_cash,
         },
         cfg.whitelist.clone(),
@@ -855,6 +852,15 @@ struct BacktestArgs {
     /// that cost.
     #[arg(long, value_parser = parse_decimal)]
     slippage_bps: Decimal,
+    /// Slippage in US pre- and after-market hours (4:00–9:30, 16:00–20:00
+    /// New York), when it differs: eToro's plain stock symbols trade then
+    /// at wider spreads. Default: `--slippage-bps`.
+    #[arg(long, value_parser = parse_decimal)]
+    slippage_extended_bps: Option<Decimal>,
+    /// Slippage at night (20:00–4:00 New York) and on weekends: eToro's
+    /// 24/5 session. Default: `--slippage-bps`.
+    #[arg(long, value_parser = parse_decimal)]
+    slippage_overnight_bps: Option<Decimal>,
     /// Announced delistings to replay (see `config/delistings/`): default
     /// `config/delistings/<venue>.toml` when it exists.
     #[arg(long)]
@@ -1008,7 +1014,9 @@ async fn backtest_report(
         FeeAsset::Received
     };
     let fees = RateFee::new(a.fee, a.fee, fee_asset).context("fee must be in [0, 1)")?;
-    let slippage = BpsSlippage::new(a.slippage_bps).context("slippage must be >= 0")?;
+    let slippage = BpsSlippage::new(a.slippage_bps)
+        .and_then(|s| s.with_sessions(a.slippage_extended_bps, a.slippage_overnight_bps))
+        .context("slippage must be >= 0")?;
     let dir = DataDir::new(a.data_dir.clone());
     let provider = BacktestProvider::from_cache(
         &dir,

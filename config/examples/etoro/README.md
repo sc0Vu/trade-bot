@@ -48,8 +48,9 @@ Things to know:
 - `.RTH` instruments trade regular US hours only and their history starts
   in mid-2023. The plain symbols (`AAPL`, `SPY`) trade eToro's 24/5
   session (about 23.5 h a day, Sunday 20:05 to Friday 16:00 New York;
-  overnight spreads ~19 bps vs ~1 bp in regular hours: backtest them with
-  `SLIPPAGE_BPS=20`) and have daily bars from August 2018 (hourly from 2011 for AAPL):
+  overnight spreads ~12–19 bps vs ~1 bp in regular hours: backtest them
+  with `SLIPPAGE_OVERNIGHT_BPS=10`, about half the spread, since bars are
+  bid-side and both legs are charged) and have daily bars from August 2018 (hourly from 2011 for AAPL):
   use them for longer backtests.
 - eToro charges a fixed $1 per stock order (seen on the demo account). The
   backtest models fees as a rate, so set `--fee` to $1 / your order size:

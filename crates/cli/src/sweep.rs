@@ -651,6 +651,8 @@ mod tests {
                 initial_cash: dec!(1000),
                 fee: dec!(0.001),
                 slippage_bps: dec!(5),
+                slippage_extended_bps: None,
+                slippage_overnight_bps: None,
                 delistings: None,
                 max_gap_hours: None,
                 earn_ratio: None,

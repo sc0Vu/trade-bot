@@ -13,6 +13,10 @@ TO           ?= 2024-06-01
 STRATEGY     ?= ratio_hop
 # Taker slippage for backtests, in bps. No default on purpose: set it.
 SLIPPAGE_BPS ?=
+# Optional: slippage in US pre/after-market and overnight hours (New York
+# time), for eToro's 24/5 stock symbols. Default: SLIPPAGE_BPS.
+SLIPPAGE_EXTENDED_BPS  ?=
+SLIPPAGE_OVERNIGHT_BPS ?=
 # Optional backtest overrides: fee rate (default 0.001) and starting cash
 # (default 1000, in the symbol's quote asset).
 FEE          ?=
@@ -87,7 +91,9 @@ backtest: ## Backtest STRATEGY on VENUE's SYMBOL over FROM..TO (SLIPPAGE_BPS req
 	$(CLI) backtest --venue $(VENUE) --strategy $(STRATEGY) --symbol $(SYMBOL) --interval $(INTERVAL) \
 		--from $(FROM) --to $(TO) --slippage-bps $(SLIPPAGE_BPS) $(if $(PARAMS),--params $(PARAMS)) \
 		$(if $(FEE),--fee $(FEE)) $(if $(INITIAL_CASH),--initial-cash $(INITIAL_CASH)) \
-		$(if $(HISTORY_LEN),--history-len $(HISTORY_LEN))
+		$(if $(HISTORY_LEN),--history-len $(HISTORY_LEN)) \
+		$(if $(SLIPPAGE_EXTENDED_BPS),--slippage-extended-bps $(SLIPPAGE_EXTENDED_BPS)) \
+		$(if $(SLIPPAGE_OVERNIGHT_BPS),--slippage-overnight-bps $(SLIPPAGE_OVERNIGHT_BPS))
 
 etoro-stocks-data: ## Cache daily eToro stock history since 2022 (ETORO_PUBLIC_KEY / ETORO_PRIVATE_KEY)
 	$(CLI) fetch-data --venue etoro --symbol $(ETORO_STOCKS) --interval 1d --from 2022-01-01
