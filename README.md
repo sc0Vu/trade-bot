@@ -439,6 +439,17 @@ margin brackets (a signed call; `--brackets-from demo|testnet|live`
 names the host your key belongs to, default demo). The backtest refuses
 to run without brackets rather than guess them.
 
+Binance's stock, ETF and commodity perpetuals (`TRADIFI_PERPETUAL`:
+`binance-usdm:SPYUSDT`, `AAPLUSDT`, `QQQUSDT`, `XAUUSDT`, about 250) load
+the same way. They trade 24/7, weekends included, and pay funding every
+8 hours; history starts in April 2026. On the demo account they cost
+0.04% taker and 0 maker. Holding SPYUSDT only from the US close to
+the next open (April to December 2026) made +18.0% before costs against
++11.2% for holding throughout; after taker fees and funding, +4.7%. QQQ:
++20.1% → +4.2% against +11.9%. Only maker fills at zero fee would keep
+the gap, and 173 nights are weak evidence (t ≈ 2 for SPY, 1.3 for QQQ):
+no edge shown.
+
 ```sh
 cargo run -p cli -- fetch-data --venue binance-usdm --symbol BTCUSDT --from 2026-01-01
 cargo run -p cli -- backtest --venue binance-usdm --strategy buy_and_hold --params p.toml \

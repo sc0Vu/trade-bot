@@ -6,8 +6,10 @@
 //! symbol. Klines come from [`PublicClient::usdm`] (same shape as spot).
 //!
 //! - **Instrument** (`GET /fapi/v1/exchangeInfo`, weight 1, all symbols):
-//!   only `contractType = PERPETUAL` with `marginAsset = quoteAsset`
-//!   (linear). Tick from `PRICE_FILTER`, lot / min qty from `LOT_SIZE`,
+//!   only `contractType = PERPETUAL` or `TRADIFI_PERPETUAL` (Binance's
+//!   stock, ETF and commodity perpetuals: SPYUSDT, AAPLUSDT, XAUUSDT; same
+//!   filters, funding every 8 h, checked 2026-12-07) with `marginAsset =
+//!   quoteAsset` (linear). Tick from `PRICE_FILTER`, lot / min qty from `LOT_SIZE`,
 //!   minimum notional from `MIN_NOTIONAL.notional`, open-order caps from
 //!   `MAX_NUM_ORDERS` / `MAX_NUM_ALGO_ORDERS` (`limit`). No price band:
 //!   futures' `PERCENT_PRICE` is relative to the mark price, which the
@@ -142,7 +144,10 @@ pub(crate) fn parse_perp_info(
         .ok_or_else(|| {
             ExchangeError::UnknownInstrument(InstrumentId::new(venue.clone(), symbol.clone()))
         })?;
-    if s["contractType"] != "PERPETUAL" {
+    if !matches!(
+        s["contractType"].as_str(),
+        Some("PERPETUAL" | "TRADIFI_PERPETUAL")
+    ) {
         return Err(decode(format!("{symbol}: not a perpetual")));
     }
     if s["marginAsset"] != s["quoteAsset"] {
@@ -301,6 +306,27 @@ mod tests {
         let q = parse_perp_info(&info, &"BTCUSDT_261225".parse().unwrap(), &venue());
         assert!(q.is_err());
         assert!(parse_perp_info(&info, &"ETHUSDT".parse().unwrap(), &venue()).is_err());
+    }
+
+    /// SPYUSDT as exchangeInfo returned it on 2026-12-07 (trimmed): a
+    /// stock perpetual reads like a crypto one.
+    #[test]
+    fn reads_a_tradfi_perpetual() {
+        let info: Value = serde_json::from_str(r#"{"symbols":[
+          {"symbol":"SPYUSDT","contractType":"TRADIFI_PERPETUAL","baseAsset":"SPY","quoteAsset":"USDT","marginAsset":"USDT","liquidationFee":"0.015000","underlyingType":"EQUITY",
+           "filters":[{"filterType":"PRICE_FILTER","tickSize":"0.01000","maxPrice":"20000","minPrice":"0.01000"},
+                      {"minQty":"0.01","filterType":"LOT_SIZE","maxQty":"20000","stepSize":"0.01"},
+                      {"limit":200,"filterType":"MAX_NUM_ORDERS"},
+                      {"notional":"5","filterType":"MIN_NOTIONAL"}]}]}"#).unwrap();
+        let p = parse_perp_info(&info, &"SPYUSDT".parse().unwrap(), &venue()).unwrap();
+        let i = &p.instrument;
+        assert_eq!(i.class, AssetClass::Perpetual);
+        assert_eq!(
+            (i.tick_size.get(), i.lot_size.get()),
+            (dec!(0.01), dec!(0.01))
+        );
+        assert_eq!(i.min_notional.get(), dec!(5));
+        assert_eq!(p.liquidation_fee, dec!(0.015));
     }
 
     /// Real records: 2020's carry an empty mark, 2025's a mark.

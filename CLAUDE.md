@@ -197,7 +197,11 @@ closed bar's mark bar over REST (published at once, checked 2026-11-18; miss
 = warning, trade bar). Live: the venue liquidates itself.
 Data (`exchange::binance::usdm`): venue `binance-usdm` (own ids, cache,
 books); `PublicClient::usdm(host)` klines `/fapi/v1/klines`;
-`perp_instrument` from `/fapi/v1/exchangeInfo` (PERPETUAL + margin =
+`perp_instrument` from `/fapi/v1/exchangeInfo` (PERPETUAL or
+TRADIFI_PERPETUAL — stock/ETF/commodity perps SPYUSDT, AAPLUSDT, XAUUSDT:
+24/7, funding 8 h, from 2026-04; demo fee 0.04% taker / 0 maker;
+overnight-only SPY Apr–Dec 2026 +4.7% after taker + funding vs hold
++11.2%: no edge — + margin =
 quote only; MIN_NOTIONAL `notional`, caps `limit`, no band: futures'
 PERCENT_PRICE is vs mark) + `liquidationFee`; `funding_rates` (mark
 `None` when venue left it empty: pre-2023 history); `brackets` (signed

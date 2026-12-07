@@ -470,7 +470,9 @@ error, never a guess.
 
 ## Perpetual futures
 
-Binance USDⓈ-M, venue `binance-usdm`, linear contracts, one-way mode. Perpetuals break the
+Binance USDⓈ-M, venue `binance-usdm`, linear contracts, one-way mode;
+crypto (`PERPETUAL`) and Binance's stock, ETF and commodity contracts
+(`TRADIFI_PERPETUAL`, e.g. SPYUSDT) alike. Perpetuals break the
 "owned inventory" assumption, so they change the position model rather
 than adding an asset class beside it:
 
