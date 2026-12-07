@@ -4,13 +4,13 @@
 //! [`Strategy`](crate::Strategy) and forwards each hook into the script. The
 //! engine, risk, brokers and backtester see an ordinary strategy, so a
 //! script runs unchanged in backtest and live (invariant 3) and reaches the
-//! world only through a snapshot of [`Context`](crate::Context)
+//! world only through a snapshot of [`Context`]
 //! (invariant 5).
 //!
 //! This module holds what every runtime shares: where the script comes
 //! from (`strategy.params.script`), what the rest of the params are, and
 //! the envelope saved state travels in, the snapshot of the context a hook
-//! sees ([`View`]) and the names scripts use for sides, kinds and time in
+//! sees (`View`) and the names scripts use for sides, kinds and time in
 //! force. Each runtime ([`rhai`]) binds the same API to its language.
 //!
 //! Every runtime must keep:

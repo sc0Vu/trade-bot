@@ -409,7 +409,7 @@ fn engine() -> Engine {
 
 // ---------------------------------------------------------------- ctx
 
-/// What a script sees of [`Context`] ([`View`]), with the script's params.
+/// What a script sees of [`Context`] (the shared `View`), with the script's params.
 #[derive(Clone)]
 pub struct ScriptContext {
     view: Arc<View>,
