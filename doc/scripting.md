@@ -151,7 +151,9 @@ and pass the lookahead check with its series rewritten after each cut.
 Measured 2026-12-07 (`make macro-backtest`, params in
 `config/examples/macro/`): BTC 4h 2018–2026, the gate returned +27.2%
 against +49.1% for `sma_trend` ungated and +114.3% for holding, with a
-drawdown of 20.1% against 24.7% and 55.3%. No edge on these params.
+drawdown of 20.1% against 24.7% and 55.3%. No edge on these params, and
+none tuned: a walk-forward sweep (picked on 365 days, scored on the next
+90) chained +83.0% for the gate against +109.9% for the ungated rule.
 
 ## Signals
 

@@ -674,6 +674,9 @@ Measured 2026-12-07 (BTC 4h, 1000 per entry of 3000 cash, fee 0.1%, 5 bps):
 the VIX + S&P gate returned +27.2% (drawdown 20.1%) against +49.1% (24.7%)
 for the same trend rule ungated and +114.3% (55.3%) for holding. It cost
 22 points of return for 4.5 points of drawdown: no edge on these params.
+Tuned walk-forward (thresholds and windows picked on each past year,
+scored on the next 90 days) it chained +83.0% against +109.9% for the
+ungated rule: no edge there either.
 
 **When a value counts as known in a backtest.** Neither Cboe nor FRED
 records when each historical value was published, so a backtest has to

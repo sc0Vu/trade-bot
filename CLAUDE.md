@@ -442,7 +442,9 @@ data, out while risk-off/stale, lookahead with events. Examples
 path from repo root, rhai skipped without feature), `make macro-data` /
 `macro-backtest`. Measured 2026-12-07 BTC 4h 2018–Dec 2026, 1000/entry of
 3000, fee 0.1%, 5 bps: gated +27.2% (dd 20.1%) vs sma_trend +49.1% (24.7%)
-vs hold +114.3% (55.3%): no edge. Binance 4h bar 2017-09-06 16:00 has
+vs hold +114.3% (55.3%): no edge. Walk-forward (365/90 d, Sharpe, 32
+windows) sma {20,50,100} × vix_max {20,25,30} × sp500_days {50,200}: picks
++83.0%, median +27.3% vs sma_trend sma {20,50,100}: +109.9%, +63.8%. Binance 4h bar 2017-09-06 16:00 has
 close = open time → fetch-data refuses it (fetch from 2017-09-07).
 Reference port `strategies/sma_trend.rhai` = built-in's fills exactly
 (`backtest/tests/rhai_script.rs`, 2000-bar walk, 3 param sets) + restart

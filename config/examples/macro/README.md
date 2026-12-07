@@ -38,6 +38,14 @@ of 3000 cash, fee 0.1%, slippage 5 bps:
 | buy_and_hold | 6430.23 | +114.3% | 55.31% | 0.43 | |
 
 The gate cost 22 points of return for 4.5 points less drawdown: no edge on
-these params. One parameter set, untuned; a fair test of others is
-`trade-bot sweep` (picked on one window, scored on the next), not the best
-of many runs.
+these params. One parameter set, untuned; so a walk-forward sweep followed
+(`trade-bot sweep`, picked by Sharpe on 365 days, scored on the next 90,
+32 windows, same window, cash and costs; measured 2026-12-07):
+
+| | Grid | Picks, chained | Median combination | Pick beat median |
+|---|---|---|---|---|
+| regime_trend | sma_period {20, 50, 100} × vix_max {20, 25, 30} × sp500_days {50, 200} | +83.0% | +27.3% | 20 of 32 |
+| sma_trend | sma_period {20, 50, 100} | +109.9% | +63.8% | 18 of 32 |
+
+Tuned out of sample, the gate still trails the ungated rule: no edge
+found. Picks favour sma_period 100 in both.
