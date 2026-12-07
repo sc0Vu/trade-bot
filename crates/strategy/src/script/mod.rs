@@ -9,8 +9,9 @@
 //!
 //! This module holds what every runtime shares: where the script comes
 //! from (`strategy.params.script`), what the rest of the params are, and
-//! the envelope saved state travels in. Each runtime (today only
-//! [`rhai`]) binds the same API to its language.
+//! the envelope saved state travels in, the snapshot of the context a hook
+//! sees ([`View`]) and the names scripts use for sides, kinds and time in
+//! force. Each runtime ([`rhai`]) binds the same API to its language.
 //!
 //! Every runtime must keep:
 //! - money exact (invariant 1): no float reaches a script;
@@ -20,12 +21,19 @@
 //! - errors loud: a script error is a [`Strategy::fault`](crate::Strategy::fault)
 //!   and stops the run, never a silently skipped decision.
 
+#[cfg(feature = "rhai")]
 pub mod rhai;
 
-use crate::StrategyError;
+use crate::{Context, StrategyError};
+use bot_core::{
+    Candle, IndicatorValue, Instrument, InstrumentId, Order, OrderKind, Position, SeriesId, Side,
+    TimeInForce, Timestamp,
+};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 /// Format version of the saved-state envelope.
 const ENVELOPE_VERSION: u64 = 1;
@@ -97,6 +105,163 @@ pub(crate) fn unwrap_state(name: &str, digest: &str, saved: Value) -> Result<Val
         return Err(refuse("not an object".to_owned()));
     };
     Ok(map.remove("state").unwrap_or(Value::Null))
+}
+
+/// The engine's history per instrument as shared candles, brought up to
+/// date before each hook by appending only what is new, so a hook call
+/// costs no copy of the whole history.
+#[derive(Default)]
+pub(crate) struct Mirror(HashMap<InstrumentId, VecDeque<Arc<Candle>>>);
+
+impl Mirror {
+    /// Brings the mirror up to `ctx`'s history: appends the candles newer
+    /// than its last, drops what the engine evicted, and rebuilds it whole
+    /// if the two still disagree at either end.
+    pub(crate) fn sync(&mut self, ctx: &Context) {
+        for inst in ctx.instruments() {
+            let id = &inst.id;
+            let m = self.0.entry(id.clone()).or_default();
+            let last = m.back().map(|c| c.close_time);
+            let new: Vec<Arc<Candle>> = ctx
+                .history(id)
+                .rev()
+                .take_while(|c| last.is_none_or(|t| c.close_time > t))
+                .map(|c| Arc::new(c.clone()))
+                .collect();
+            m.extend(new.into_iter().rev());
+            let len = ctx.history(id).len();
+            while m.len() > len {
+                m.pop_front();
+            }
+            let ends = |h: &VecDeque<Arc<Candle>>| {
+                (
+                    h.front().map(|c| c.close_time),
+                    h.back().map(|c| c.close_time),
+                )
+            };
+            let engine = (
+                ctx.history(id).next().map(|c| c.close_time),
+                ctx.last_candle(id).map(|c| c.close_time),
+            );
+            if m.len() != len || ends(m) != engine {
+                *m = ctx.history(id).map(|c| Arc::new(c.clone())).collect();
+            }
+        }
+    }
+
+    /// `c` as the shared candle the mirror holds (a copy if it holds none).
+    pub(crate) fn bar(&self, c: &Candle) -> Arc<Candle> {
+        self.0
+            .get(&c.instrument)
+            .and_then(|m| m.back())
+            .filter(|b| b.close_time == c.close_time)
+            .cloned()
+            .unwrap_or_else(|| Arc::new(c.clone()))
+    }
+}
+
+/// What a script sees of [`Context`], built before each hook call: a
+/// script holds no reference into the engine, and nothing it does to this
+/// reaches the books. Candles and indicator values are shared (`Arc`), not
+/// copied.
+pub(crate) struct View {
+    pub(crate) now: Option<Timestamp>,
+    pub(crate) instruments: Vec<Instrument>,
+    pub(crate) positions: HashMap<InstrumentId, Position>,
+    pub(crate) open: Vec<Order>,
+    pub(crate) cancelling: Vec<Order>,
+    pub(crate) history: HashMap<InstrumentId, Vec<Arc<Candle>>>,
+    /// Market-wide series, oldest day first (shared with the context).
+    pub(crate) indicators: HashMap<SeriesId, Vec<Arc<IndicatorValue>>>,
+}
+
+impl View {
+    pub(crate) fn new(ctx: &Context, mirror: &Mirror) -> Self {
+        let instruments: Vec<Instrument> = ctx.instruments().cloned().collect();
+        let mut view = View {
+            now: ctx.now(),
+            positions: HashMap::new(),
+            open: Vec::new(),
+            cancelling: Vec::new(),
+            history: HashMap::new(),
+            indicators: ctx
+                .indicators_shared()
+                .iter()
+                .map(|(k, v)| (k.clone(), v.iter().cloned().collect()))
+                .collect(),
+            instruments: Vec::new(),
+        };
+        for i in &instruments {
+            view.positions.insert(i.id.clone(), ctx.position(&i.id));
+            view.open.extend(ctx.open_orders(&i.id).cloned());
+            view.cancelling
+                .extend(ctx.cancelling_orders(&i.id).cloned());
+            let shared = mirror
+                .0
+                .get(&i.id)
+                .map(|m| m.iter().cloned().collect())
+                .unwrap_or_default();
+            view.history.insert(i.id.clone(), shared);
+        }
+        view.instruments = instruments;
+        view
+    }
+}
+
+/// An instrument id as a script writes it (`"binance:btcusdt"`).
+pub(crate) fn instrument_id(s: &str) -> Result<InstrumentId, String> {
+    s.parse()
+        .map_err(|e| format!("bad instrument id {s:?}: {e}"))
+}
+
+/// `"buy"` / `"sell"`.
+pub(crate) fn side(s: &str) -> Result<Side, String> {
+    match s {
+        "buy" => Ok(Side::Buy),
+        "sell" => Ok(Side::Sell),
+        _ => Err(format!("side must be \"buy\" or \"sell\", got {s:?}")),
+    }
+}
+
+/// The inverse of [`side`].
+pub(crate) fn side_name(s: Side) -> &'static str {
+    match s {
+        Side::Buy => "buy",
+        Side::Sell => "sell",
+    }
+}
+
+/// `"gtc"` / `"ioc"` / `"fok"`.
+pub(crate) fn tif(s: &str) -> Result<TimeInForce, String> {
+    match s {
+        "gtc" => Ok(TimeInForce::Gtc),
+        "ioc" => Ok(TimeInForce::Ioc),
+        "fok" => Ok(TimeInForce::Fok),
+        _ => Err(format!("time in force must be gtc, ioc or fok, got {s:?}")),
+    }
+}
+
+/// A series name (`"vix"`).
+pub(crate) fn series_id(s: &str) -> Result<SeriesId, String> {
+    s.parse().map_err(|e| format!("bad series name {s:?}: {e}"))
+}
+
+/// An order kind as scripts name it.
+pub(crate) fn kind_name(k: &OrderKind) -> &'static str {
+    match k {
+        OrderKind::Market => "market",
+        OrderKind::Limit { .. } => "limit",
+        OrderKind::StopMarket { .. } => "stop_market",
+        OrderKind::StopLimit { .. } => "stop_limit",
+    }
+}
+
+/// The orders of `orders` on `id`.
+pub(crate) fn orders_on<'a>(
+    orders: &'a [Order],
+    id: &'a InstrumentId,
+) -> impl Iterator<Item = Order> + 'a {
+    orders.iter().filter(move |o| o.instrument == *id).cloned()
 }
 
 #[cfg(test)]

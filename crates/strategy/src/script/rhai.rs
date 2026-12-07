@@ -96,7 +96,7 @@
 //! [`Strategy::fault`] before anything the failing call returned is
 //! routed.
 
-use super::{Source, load, split_params, unwrap_state, wrap_state};
+use super::{Mirror, Source, View, load, split_params, unwrap_state, wrap_state};
 use crate::{Context, Params, Strategy, StrategyError, StrategyRegistration};
 use bot_core::{
     Candle, Decimal, Fee, Fill, IndicatorValue, Instrument, InstrumentId, Liquidity, Notional,
@@ -108,7 +108,7 @@ use rhai::{
     AST, Array, CallFnOptions, Dynamic, Engine, EvalAltResult, INT, ImmutableString, Map, Scope,
 };
 use serde_json::Value;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::HashSet;
 use std::sync::Arc;
 
 const NAME: &str = "rhai";
@@ -136,10 +136,8 @@ pub struct RhaiStrategy {
     /// `this` as JSON after the last hook: what `save_state` hands out.
     saved: Value,
     fault: Option<String>,
-    /// The engine's history per instrument as shared candles, brought up to
-    /// date before each hook by appending only what is new, so a hook call
-    /// costs no copy of the whole history.
-    mirror: HashMap<InstrumentId, VecDeque<Arc<Candle>>>,
+    /// The engine's history as shared candles (see [`Mirror`]).
+    mirror: Mirror,
 }
 
 inventory::submit! {
@@ -172,7 +170,7 @@ impl RhaiStrategy {
             this: Dynamic::from_map(Map::new()),
             saved: Value::Object(Default::default()),
             fault: None,
-            mirror: HashMap::new(),
+            mirror: Mirror::default(),
         };
         if s.has("check_params", 1) {
             let args = vec![Dynamic::from_map((*s.params).clone())];
@@ -200,43 +198,11 @@ impl RhaiStrategy {
     }
 
     fn view(&mut self, ctx: &Context) -> Dynamic {
-        self.sync(ctx);
-        Dynamic::from(ScriptContext::new(ctx, &self.params, &self.mirror))
-    }
-
-    /// Brings [`mirror`](Self::mirror) up to `ctx`'s history: appends the
-    /// candles newer than its last, drops what the engine evicted, and
-    /// rebuilds it whole if the two still disagree at either end.
-    fn sync(&mut self, ctx: &Context) {
-        for inst in ctx.instruments() {
-            let id = &inst.id;
-            let m = self.mirror.entry(id.clone()).or_default();
-            let last = m.back().map(|c| c.close_time);
-            let new: Vec<Arc<Candle>> = ctx
-                .history(id)
-                .rev()
-                .take_while(|c| last.is_none_or(|t| c.close_time > t))
-                .map(|c| Arc::new(c.clone()))
-                .collect();
-            m.extend(new.into_iter().rev());
-            let len = ctx.history(id).len();
-            while m.len() > len {
-                m.pop_front();
-            }
-            let ends = |h: &VecDeque<Arc<Candle>>| {
-                (
-                    h.front().map(|c| c.close_time),
-                    h.back().map(|c| c.close_time),
-                )
-            };
-            let engine = (
-                ctx.history(id).next().map(|c| c.close_time),
-                ctx.last_candle(id).map(|c| c.close_time),
-            );
-            if m.len() != len || ends(m) != engine {
-                *m = ctx.history(id).map(|c| Arc::new(c.clone())).collect();
-            }
-        }
+        self.mirror.sync(ctx);
+        Dynamic::from(ScriptContext {
+            view: Arc::new(View::new(ctx, &self.mirror)),
+            params: self.params.clone(),
+        })
     }
 
     /// Calls `hook` if the script defines it and nothing has failed yet,
@@ -327,13 +293,7 @@ impl Strategy for RhaiStrategy {
 
     fn on_candle(&mut self, ctx: &mut Context, c: &Candle) -> Vec<Signal> {
         let view = self.view(ctx);
-        let bar = self
-            .mirror
-            .get(&c.instrument)
-            .and_then(|m| m.back())
-            .filter(|b| b.close_time == c.close_time)
-            .cloned()
-            .unwrap_or_else(|| Arc::new(c.clone()));
+        let bar = self.mirror.bar(c);
         let args = vec![view, Dynamic::from(bar)];
         let returned = self.call("on_candle", args);
         self.signals("on_candle", returned)
@@ -449,79 +409,23 @@ fn engine() -> Engine {
 
 // ---------------------------------------------------------------- ctx
 
-/// What a script sees of [`Context`], built before each hook call: a
-/// script holds no reference into the engine, and nothing it does to this
-/// reaches the books. Candles are shared (`Arc`), not copied.
+/// What a script sees of [`Context`] ([`View`]), with the script's params.
 #[derive(Clone)]
-pub struct ScriptContext(Arc<View>);
-
-struct View {
-    now: Option<Timestamp>,
+pub struct ScriptContext {
+    view: Arc<View>,
     params: Arc<Map>,
-    instruments: Vec<Instrument>,
-    positions: HashMap<InstrumentId, Position>,
-    open: Vec<Order>,
-    cancelling: Vec<Order>,
-    history: HashMap<InstrumentId, Vec<Arc<Candle>>>,
-    /// Market-wide series, oldest day first (shared with the context).
-    indicators: HashMap<SeriesId, Vec<Arc<IndicatorValue>>>,
-}
-
-impl ScriptContext {
-    fn new(
-        ctx: &Context,
-        params: &Arc<Map>,
-        mirror: &HashMap<InstrumentId, VecDeque<Arc<Candle>>>,
-    ) -> Self {
-        let instruments: Vec<Instrument> = ctx.instruments().cloned().collect();
-        let mut view = View {
-            now: ctx.now(),
-            params: params.clone(),
-            positions: HashMap::new(),
-            open: Vec::new(),
-            cancelling: Vec::new(),
-            history: HashMap::new(),
-            indicators: ctx
-                .indicators_shared()
-                .iter()
-                .map(|(k, v)| (k.clone(), v.iter().cloned().collect()))
-                .collect(),
-            instruments: Vec::new(),
-        };
-        for i in &instruments {
-            view.positions.insert(i.id.clone(), ctx.position(&i.id));
-            view.open.extend(ctx.open_orders(&i.id).cloned());
-            view.cancelling
-                .extend(ctx.cancelling_orders(&i.id).cloned());
-            let shared = mirror
-                .get(&i.id)
-                .map(|m| m.iter().cloned().collect())
-                .unwrap_or_default();
-            view.history.insert(i.id.clone(), shared);
-        }
-        view.instruments = instruments;
-        Self(Arc::new(view))
-    }
 }
 
 fn instrument_id(s: &str) -> RhaiResult<InstrumentId> {
-    s.parse()
-        .map_err(|e| format!("bad instrument id {s:?}: {e}").into())
+    Ok(super::instrument_id(s)?)
 }
 
 fn side(s: &str) -> RhaiResult<Side> {
-    match s {
-        "buy" => Ok(Side::Buy),
-        "sell" => Ok(Side::Sell),
-        _ => Err(format!("side must be \"buy\" or \"sell\", got {s:?}").into()),
-    }
+    Ok(super::side(s)?)
 }
 
 fn side_str(s: Side) -> ImmutableString {
-    match s {
-        Side::Buy => "buy".into(),
-        Side::Sell => "sell".into(),
-    }
+    super::side_name(s).into()
 }
 
 /// An exact decimal from an integer or a decimal argument.
@@ -540,27 +444,24 @@ fn ms(t: Timestamp) -> INT {
 }
 
 fn series_id(s: &str) -> RhaiResult<SeriesId> {
-    s.parse()
-        .map_err(|e| format!("bad series name {s:?}: {e}").into())
+    Ok(super::series_id(s)?)
 }
 
 fn orders_on(orders: &[Order], id: &InstrumentId) -> Array {
-    orders
-        .iter()
-        .filter(|o| o.instrument == *id)
-        .cloned()
-        .map(Dynamic::from)
-        .collect()
+    super::orders_on(orders, id).map(Dynamic::from).collect()
 }
 
 fn register_context(e: &mut Engine) {
     e.register_type_with_name::<ScriptContext>("Context")
         .register_get("now", |c: &mut ScriptContext| {
-            c.0.now.map_or(Dynamic::UNIT, |t| Dynamic::from_int(ms(t)))
+            c.view
+                .now
+                .map_or(Dynamic::UNIT, |t| Dynamic::from_int(ms(t)))
         })
-        .register_get("params", |c: &mut ScriptContext| (*c.0.params).clone())
+        .register_get("params", |c: &mut ScriptContext| (*c.params).clone())
         .register_get("instruments", |c: &mut ScriptContext| -> Array {
-            c.0.instruments
+            c.view
+                .instruments
                 .iter()
                 .map(|i| Dynamic::from(i.id.to_string()))
                 .collect()
@@ -569,7 +470,7 @@ fn register_context(e: &mut Engine) {
             "instrument",
             |c: &mut ScriptContext, id: &str| -> RhaiResult<Dynamic> {
                 let id = instrument_id(id)?;
-                Ok(c.0
+                Ok(c.view
                     .instruments
                     .iter()
                     .find(|i| i.id == id)
@@ -580,7 +481,7 @@ fn register_context(e: &mut Engine) {
             "position",
             |c: &mut ScriptContext, id: &str| -> RhaiResult<Position> {
                 let id = instrument_id(id)?;
-                Ok(c.0
+                Ok(c.view
                     .positions
                     .get(&id)
                     .cloned()
@@ -590,20 +491,20 @@ fn register_context(e: &mut Engine) {
         .register_fn(
             "open_orders",
             |c: &mut ScriptContext, id: &str| -> RhaiResult<Array> {
-                Ok(orders_on(&c.0.open, &instrument_id(id)?))
+                Ok(orders_on(&c.view.open, &instrument_id(id)?))
             },
         )
         .register_fn(
             "cancelling_orders",
             |c: &mut ScriptContext, id: &str| -> RhaiResult<Array> {
-                Ok(orders_on(&c.0.cancelling, &instrument_id(id)?))
+                Ok(orders_on(&c.view.cancelling, &instrument_id(id)?))
             },
         )
         .register_fn(
             "history",
             |c: &mut ScriptContext, id: &str| -> RhaiResult<Array> {
                 let id = instrument_id(id)?;
-                Ok(c.0.history.get(&id).map_or_else(Array::new, |h| {
+                Ok(c.view.history.get(&id).map_or_else(Array::new, |h| {
                     h.iter().cloned().map(Dynamic::from).collect()
                 }))
             },
@@ -614,7 +515,7 @@ fn register_context(e: &mut Engine) {
                 let id = instrument_id(id)?;
                 let n = usize::try_from(n)
                     .map_err(|_| format!("history(id, n): n must be >= 0, got {n}"))?;
-                Ok(c.0.history.get(&id).map_or_else(Array::new, |h| {
+                Ok(c.view.history.get(&id).map_or_else(Array::new, |h| {
                     h[h.len().saturating_sub(n)..]
                         .iter()
                         .cloned()
@@ -627,7 +528,7 @@ fn register_context(e: &mut Engine) {
             "last_candle",
             |c: &mut ScriptContext, id: &str| -> RhaiResult<Dynamic> {
                 let id = instrument_id(id)?;
-                Ok(c.0
+                Ok(c.view
                     .history
                     .get(&id)
                     .and_then(|h| h.last())
@@ -638,7 +539,7 @@ fn register_context(e: &mut Engine) {
             "indicator",
             |c: &mut ScriptContext, s: &str| -> RhaiResult<Dynamic> {
                 let s = series_id(s)?;
-                Ok(c.0
+                Ok(c.view
                     .indicators
                     .get(&s)
                     .and_then(|h| h.last())
@@ -652,7 +553,7 @@ fn register_context(e: &mut Engine) {
                 let n = usize::try_from(n).map_err(|_| {
                     format!("indicator_history(series, n): n must be >= 0, got {n}")
                 })?;
-                Ok(c.0.indicators.get(&s).map_or_else(Array::new, |h| {
+                Ok(c.view.indicators.get(&s).map_or_else(Array::new, |h| {
                     h[h.len().saturating_sub(n)..]
                         .iter()
                         .cloned()
@@ -759,12 +660,7 @@ fn register_values(e: &mut Engine) {
         .register_get("instrument", |o: &mut Order| o.instrument.to_string())
         .register_get("side", |o: &mut Order| side_str(o.side))
         .register_get("kind", |o: &mut Order| -> ImmutableString {
-            match o.kind {
-                OrderKind::Market => "market".into(),
-                OrderKind::Limit { .. } => "limit".into(),
-                OrderKind::StopMarket { .. } => "stop_market".into(),
-                OrderKind::StopLimit { .. } => "stop_limit".into(),
-            }
+            super::kind_name(&o.kind).into()
         })
         .register_get("qty", |o: &mut Order| match o.size {
             Size::Base(q) => Dynamic::from_decimal(q.get()),
@@ -845,12 +741,7 @@ fn price(p: &Dynamic) -> RhaiResult<Price> {
 }
 
 fn tif(s: &str) -> RhaiResult<TimeInForce> {
-    match s {
-        "gtc" => Ok(TimeInForce::Gtc),
-        "ioc" => Ok(TimeInForce::Ioc),
-        "fok" => Ok(TimeInForce::Fok),
-        _ => Err(format!("time in force must be gtc, ioc or fok, got {s:?}").into()),
-    }
+    Ok(super::tif(s)?)
 }
 
 fn register_signals(e: &mut Engine) {
