@@ -161,16 +161,16 @@ pub(crate) fn parse_positions(body: &str) -> Result<Vec<EtoroPosition>, Exchange
     #[derive(Deserialize)]
     #[serde(rename_all = "camelCase")]
     struct Pos<'a> {
-        #[serde(rename = "positionID")]
+        #[serde(rename = "positionID", alias = "positionId")]
         position_id: i64,
-        #[serde(rename = "instrumentID")]
+        #[serde(rename = "instrumentID", alias = "instrumentId")]
         instrument_id: i64,
-        #[serde(rename = "orderID", default)]
+        #[serde(rename = "orderID", alias = "orderId", default)]
         order_id: i64,
         #[serde(borrow)]
         units: &'a RawValue,
         open_date_time: String,
-        #[serde(rename = "settlementTypeID", default)]
+        #[serde(rename = "settlementTypeID", alias = "settlementTypeId", default)]
         settlement_type_id: i64,
         #[serde(default = "one")]
         leverage: i64,
@@ -349,7 +349,7 @@ pub(crate) fn parse_close(
     }
     #[derive(Deserialize)]
     struct Closed<'a> {
-        #[serde(rename = "positionID")]
+        #[serde(rename = "positionID", alias = "positionId")]
         position_id: i64,
         #[serde(default)]
         occurred: Option<String>,
@@ -1844,6 +1844,23 @@ mod tests {
         let p = parse_positions(PNL).unwrap();
         assert_eq!(p.len(), 1);
         assert_eq!((p[0].position_id, p[0].units), (3644945509, dec!(0.000314)));
+    }
+
+    /// The reference's own example spells the ids camelCase
+    /// (`positionId`, `instrumentId`, `orderId`; its schema and the demo
+    /// account say `positionID`): read the same either way.
+    #[test]
+    fn positions_read_in_either_casing() {
+        let camel = PNL
+            .replace("positionID", "positionId")
+            .replace("instrumentID", "instrumentId")
+            .replace("settlementTypeID", "settlementTypeId");
+        let p = parse_positions(&camel).unwrap();
+        assert_eq!(p.len(), 1);
+        assert_eq!(
+            (p[0].position_id, p[0].etoro_id, p[0].units),
+            (3644945509, 100000, dec!(0.000314))
+        );
     }
 
     fn limit(id: &str, side: Side, size: Size, price: Decimal) -> Order {
