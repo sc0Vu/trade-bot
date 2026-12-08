@@ -5,7 +5,7 @@
 #   cargo run -p cli -- run --paper --config config/examples/rsi_reversion.toml
 
 mode = "paper"
-whitelist = ["binance:BTCUSDT"]
+whitelist = ["BTCUSDT"]
 
 [exchange]
 network = "testnet"
@@ -15,7 +15,7 @@ interval = "4h"
 name = "rsi_reversion"
 
 [strategy.params]
-coin = "binance:BTCUSDT"
+coin = "BTCUSDT"
 rsi_period = 14         # needs rsi_period + 1 closes
 oversold = "30"
 overbought = "70"

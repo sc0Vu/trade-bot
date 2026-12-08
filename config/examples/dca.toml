@@ -10,7 +10,7 @@
 # strings, never bare numbers.
 
 mode = "paper"
-whitelist = ["binance:BTCUSDT"]
+whitelist = ["BTCUSDT"]
 
 [exchange]
 network = "testnet"   # or "demo" (demo.binance.com keys)
@@ -20,7 +20,7 @@ interval = "1h"
 name = "dca"
 
 [strategy.params]
-coin = "binance:BTCUSDT"
+coin = "BTCUSDT"
 quote_amount = "20"    # USDT per buy
 every = "week"         # "hour" | "day" | "week" (from Monday) | "month"
 max_buys = 52          # optional: stop after this many (a year of weeks)

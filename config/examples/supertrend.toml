@@ -5,7 +5,7 @@
 #   cargo run -p cli -- run --paper --config config/examples/supertrend.toml
 
 mode = "paper"
-whitelist = ["binance:BTCUSDT"]
+whitelist = ["BTCUSDT"]
 
 [exchange]
 network = "testnet"
@@ -15,7 +15,7 @@ interval = "1d"
 name = "supertrend"
 
 [strategy.params]
-coin = "binance:BTCUSDT"
+coin = "BTCUSDT"
 period = 10             # true ranges in the ATR
 mult = "3"              # band width in ATRs
 window = 100            # bars the recursion runs over; <= history_len

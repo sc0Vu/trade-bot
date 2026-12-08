@@ -5,7 +5,7 @@
 #   cargo run -p cli -- run --paper --config config/examples/avwap.toml
 
 mode = "paper"
-whitelist = ["binance:BTCUSDT"]
+whitelist = ["BTCUSDT"]
 
 [exchange]
 network = "testnet"
@@ -15,7 +15,7 @@ interval = "1h"
 name = "avwap"
 
 [strategy.params]
-coin = "binance:BTCUSDT"
+coin = "BTCUSDT"
 anchor = "week"         # "day" | "week" (from Monday UTC) | "month" | "swing_low" | "swing_high"
 # swing_lookback = 72   # swing anchors only: bars searched for the swing
 band_pct = "0.005"      # 0.5% dead zone each side, against whipsaw

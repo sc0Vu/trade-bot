@@ -4,7 +4,7 @@
 # `--indicators vix,sp500` (cached by `trade-bot fetch-macro`) and a build
 # with the `rhai` feature. Edge: none measured (see README.md here).
 script = "strategies/regime_trend.rhai"   # relative to the repo root
-coin = "binance:BTCUSDT"
+coin = "BTCUSDT"
 sma_period = 50
 quote_amount = "1000"   # fixed per entry, out of 3000 cash: losses never block a buy
 vix_max = "25"

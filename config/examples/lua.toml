@@ -11,7 +11,7 @@
 # Money in params stays a string.
 
 mode = "paper"
-whitelist = ["binance:BTCUSDT"]
+whitelist = ["BTCUSDT"]
 
 [exchange]
 network = "testnet"
@@ -23,7 +23,7 @@ name = "lua"
 [strategy.params]
 script = "strategies/sma_trend.lua"   # relative to the working directory
 # Everything below is the script's own params.
-coin = "binance:BTCUSDT"
+coin = "BTCUSDT"
 sma_period = 200
 band_pct = "0.01"
 quote_amount = "100"

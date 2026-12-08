@@ -6,7 +6,7 @@
 #   cargo run -p cli -- run --paper --config config/examples/stochastic.toml
 
 mode = "paper"
-whitelist = ["binance:BTCUSDT"]
+whitelist = ["BTCUSDT"]
 
 [exchange]
 network = "testnet"
@@ -16,7 +16,7 @@ interval = "4h"
 name = "stochastic"
 
 [strategy.params]
-coin = "binance:BTCUSDT"
+coin = "BTCUSDT"
 k_period = 14           # bars in %K's high-low range
 d_period = 3            # %K values averaged into %D
 oversold = "20"         # a cross up below this buys

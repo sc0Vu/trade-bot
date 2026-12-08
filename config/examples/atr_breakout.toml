@@ -7,7 +7,7 @@
 #   cargo run -p cli -- run --paper --config config/examples/atr_breakout.toml
 
 mode = "paper"
-whitelist = ["binance:BTCUSDT"]
+whitelist = ["BTCUSDT"]
 
 [exchange]
 network = "testnet"
@@ -17,7 +17,7 @@ interval = "4h"
 name = "atr_breakout"
 
 [strategy.params]
-coin = "binance:BTCUSDT"
+coin = "BTCUSDT"
 period = 22             # needs period + 1 candles of history
 entry_mult = "1"        # ATRs above the average to buy
 exit_mult = "3"         # ATRs below the window's high to sell

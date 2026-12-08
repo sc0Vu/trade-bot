@@ -16,7 +16,7 @@
 #   cargo run -p cli -- run --paper --config config/examples/sma_long_short.toml
 
 mode = "paper"
-whitelist = ["binance-usdm:BTCUSDT"]
+whitelist = ["BTCUSDT"]
 
 [exchange]
 venue = "binance-usdm"
@@ -36,7 +36,7 @@ brackets_from = "demo"  # the network your API key belongs to
 name = "sma_long_short"
 
 [strategy.params]
-coin = "binance-usdm:BTCUSDT"
+coin = "BTCUSDT"
 sma_period = 200        # closes in the average; <= engine.history_len
 band_pct = "0.01"       # 1% dead zone each side, against whipsaw
 notional = "900"        # USDT per position at entry; leave room for fees at 1x

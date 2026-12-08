@@ -5,7 +5,7 @@
 #   cargo run -p cli -- run --paper --config config/examples/ichimoku.toml
 
 mode = "paper"
-whitelist = ["binance:BTCUSDT"]
+whitelist = ["BTCUSDT"]
 
 [exchange]
 network = "testnet"
@@ -15,7 +15,7 @@ interval = "1d"
 name = "ichimoku"
 
 [strategy.params]
-coin = "binance:BTCUSDT"
+coin = "BTCUSDT"
 tenkan = 9              # bars in the conversion line
 kijun = 26              # bars in the base line
 senkou_b = 52           # bars in leading span B

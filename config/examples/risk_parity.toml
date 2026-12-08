@@ -7,7 +7,7 @@
 #   cargo run -p cli -- run --paper --config config/examples/risk_parity.toml
 
 mode = "paper"
-whitelist = ["binance:BTCUSDT", "binance:ETHUSDT", "binance:SOLUSDT"]
+whitelist = ["BTCUSDT", "ETHUSDT", "SOLUSDT"]
 
 [exchange]
 network = "testnet"
@@ -17,7 +17,7 @@ interval = "1d"
 name = "risk_parity"
 
 [strategy.params]
-coins = ["binance:BTCUSDT", "binance:ETHUSDT", "binance:SOLUSDT"]   # one quote asset
+coins = ["BTCUSDT", "ETHUSDT", "SOLUSDT"]   # one quote asset
 capital = "1000"        # USDT the strategy manages (its starting cash)
 vol_period = 30         # daily returns per volatility estimate; <= engine.history_len - 1
 exposure = "1"          # fraction of capital in coins; the rest stays USDT

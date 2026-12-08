@@ -7,7 +7,7 @@
 #   cargo run -p cli -- run --paper --config config/examples/turn_of_month.toml
 
 mode = "paper"
-whitelist = ["binance:BTCUSDT"]
+whitelist = ["BTCUSDT"]
 
 [exchange]
 network = "testnet"
@@ -17,7 +17,7 @@ interval = "1d"
 name = "turn_of_month"
 
 [strategy.params]
-coin = "binance:BTCUSDT"
+coin = "BTCUSDT"
 enter_days = 2          # bars closing in the month's last 2 days buy
 hold_bars = 3           # the 3rd bar of the new month sells
 quote_amount = "100"    # USDT per buy (quote-budget market buy)

@@ -7,7 +7,7 @@
 #   cargo run -p cli -- run --paper --config config/examples/bollinger_reversion.toml
 
 mode = "paper"
-whitelist = ["binance:BTCUSDT"]
+whitelist = ["BTCUSDT"]
 
 [exchange]
 network = "testnet"
@@ -17,7 +17,7 @@ interval = "4h"
 name = "bollinger_reversion"
 
 [strategy.params]
-coin = "binance:BTCUSDT"
+coin = "BTCUSDT"
 period = 20             # closes in the mean and deviation
 k = "2"                 # standard deviations below the mean to buy
 quote_amount = "100"

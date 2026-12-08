@@ -4,7 +4,7 @@
 #   cargo run -p cli -- run --paper --config config/examples/dual_ma_cross.toml
 
 mode = "paper"
-whitelist = ["binance:BTCUSDT"]
+whitelist = ["BTCUSDT"]
 
 [exchange]
 network = "testnet"
@@ -14,7 +14,7 @@ interval = "4h"
 name = "dual_ma_cross"
 
 [strategy.params]
-coin = "binance:BTCUSDT"
+coin = "BTCUSDT"
 fast_period = 50
 slow_period = 200       # > fast_period, <= engine.history_len
 quote_amount = "100"

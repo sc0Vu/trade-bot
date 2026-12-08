@@ -8,7 +8,7 @@
 # strings, never bare numbers.
 
 mode = "paper"
-whitelist = ["binance:BTCUSDT"]
+whitelist = ["BTCUSDT"]
 
 [exchange]
 network = "testnet"   # or "demo" (demo.binance.com keys)
@@ -18,7 +18,7 @@ interval = "1h"
 name = "buy_and_hold"
 
 [strategy.params]
-coin = "binance:BTCUSDT"
+coin = "BTCUSDT"
 quote_amount = "100"   # USDT spent on the one buy
 fee = "0.001"          # stated costs; unused in decisions
 slippage_bps = "5"

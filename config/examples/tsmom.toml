@@ -7,7 +7,7 @@
 #   cargo run -p cli -- run --paper --config config/examples/tsmom.toml
 
 mode = "paper"
-whitelist = ["binance:BTCUSDT", "binance:ETHUSDT"]
+whitelist = ["BTCUSDT", "ETHUSDT"]
 
 [exchange]
 network = "testnet"
@@ -17,7 +17,7 @@ interval = "1d"
 name = "tsmom"
 
 [strategy.params]
-coins = ["binance:BTCUSDT", "binance:ETHUSDT"]   # one quote asset
+coins = ["BTCUSDT", "ETHUSDT"]   # one quote asset
 capital = "1000"        # USDT the strategy manages (its starting cash)
 lookback = 90           # daily bars the trend is measured over (~3 months)
 target_vol = "0.5"      # annualized, per coin, before the 1/N split

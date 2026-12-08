@@ -5,7 +5,7 @@
 #   cargo run -p cli -- run --paper --config config/examples/sma_trend.toml
 
 mode = "paper"
-whitelist = ["binance:BTCUSDT"]
+whitelist = ["BTCUSDT"]
 
 [exchange]
 network = "testnet"
@@ -15,7 +15,7 @@ interval = "4h"
 name = "sma_trend"
 
 [strategy.params]
-coin = "binance:BTCUSDT"
+coin = "BTCUSDT"
 sma_period = 200        # closes in the average; <= engine.history_len
 band_pct = "0.01"       # 1% dead zone each side, against whipsaw
 quote_amount = "100"    # USDT per entry (quote-budget market buy)

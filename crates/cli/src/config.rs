@@ -1448,6 +1448,24 @@ mod tests {
                     if let Some(toml::Value::String(script)) = table.get_mut("script") {
                         *script = root.join("../..").join(&*script).display().to_string();
                     }
+                    // As `backtest --params` does with its `--symbol`s:
+                    // here the file's own symbols, on the directory's venue.
+                    let on: VenueId = if venue.ends_with("etoro") {
+                        "etoro"
+                    } else {
+                        "binance"
+                    }
+                    .parse()
+                    .unwrap();
+                    let mut bare = Vec::new();
+                    for (k, v) in &table {
+                        if k != "script" {
+                            symbol_strings(v, &mut bare);
+                        }
+                    }
+                    let universe = crate::symbols::qualify(&bare, &on).unwrap();
+                    crate::symbols::qualify_params(&mut table, &universe)
+                        .unwrap_or_else(|e| panic!("{}: {e:#}", path.display()));
                     let p = strategy::Params::new(table);
                     strategy::build(name, &p).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
                     seen += 1;
@@ -1455,6 +1473,27 @@ mod tests {
             }
         }
         assert!(seen >= 5, "the eToro examples are found ({seen})");
+    }
+
+    /// Strings in `v` written like a bare symbol (`BTCUSDT`, `AAPL.RTH`).
+    fn symbol_strings(v: &toml::Value, out: &mut Vec<String>) {
+        let symbol = |s: &str| {
+            !s.is_empty()
+                && s.chars().any(|c| c.is_ascii_uppercase())
+                && s.chars()
+                    .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '.')
+        };
+        match v {
+            toml::Value::String(s) if symbol(s) => out.push(s.clone()),
+            toml::Value::Array(a) => a.iter().for_each(|x| symbol_strings(x, out)),
+            toml::Value::Table(t) => t.iter().for_each(|(k, x)| {
+                if symbol(k) {
+                    out.push(k.clone());
+                }
+                symbol_strings(x, out);
+            }),
+            _ => {}
+        }
     }
 
     /// Both kill-switch fields or neither; the drawdown in (0, 1), the

@@ -8,7 +8,7 @@
 #   cargo run -p cli -- run --paper --config config/examples/vol_target.toml
 
 mode = "paper"
-whitelist = ["binance:BTCUSDT"]
+whitelist = ["BTCUSDT"]
 
 [exchange]
 network = "testnet"
@@ -18,7 +18,7 @@ interval = "1d"
 name = "vol_target"
 
 [strategy.params]
-coin = "binance:BTCUSDT"
+coin = "BTCUSDT"
 capital = "1000"        # USDT the strategy manages (its starting cash)
 target_vol = "0.4"      # 40% a year; BTC has mostly run at 40-80%
 vol_period = 30         # daily returns measured; needs 31 candles

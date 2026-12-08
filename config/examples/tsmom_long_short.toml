@@ -15,7 +15,7 @@
 #   cargo run -p cli -- run --paper --config config/examples/tsmom_long_short.toml
 
 mode = "paper"
-whitelist = ["binance-usdm:BTCUSDT", "binance-usdm:ETHUSDT"]
+whitelist = ["BTCUSDT", "ETHUSDT"]
 
 [exchange]
 venue = "binance-usdm"
@@ -35,7 +35,7 @@ brackets_from = "demo"
 name = "tsmom_long_short"
 
 [strategy.params]
-coins = ["binance-usdm:BTCUSDT", "binance-usdm:ETHUSDT"]
+coins = ["BTCUSDT", "ETHUSDT"]
 capital = "1000"        # notional base: each coin up to capital / 2 x max_weight
 lookback = 180          # 4h bars: 30 days
 vol_period = 42         # 4h bars: 7 days of returns

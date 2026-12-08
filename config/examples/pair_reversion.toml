@@ -8,7 +8,7 @@
 #   cargo run -p cli -- run --paper --config config/examples/pair_reversion.toml
 
 mode = "paper"
-whitelist = ["binance:BTCUSDT", "binance:ETHUSDT"]
+whitelist = ["BTCUSDT", "ETHUSDT"]
 
 [exchange]
 network = "testnet"
@@ -18,7 +18,7 @@ interval = "1d"
 name = "pair_reversion"
 
 [strategy.params]
-coins = ["binance:BTCUSDT", "binance:ETHUSDT"]   # A, B: the ratio is A / B
+coins = ["BTCUSDT", "ETHUSDT"]   # A, B: the ratio is A / B
 capital = "1000"        # USDT the strategy manages (its starting cash)
 period = 30             # daily bars in the ratio's mean and spread
 entry_z = "2"           # switch at 2 standard deviations from the mean

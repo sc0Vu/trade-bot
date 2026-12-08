@@ -117,7 +117,7 @@ make backtest STRATEGY=buy_and_hold SYMBOL=BTCUSDT \
 `my-params.toml` holds the strategy's parameters, for example:
 
 ```toml
-coin = "binance:BTCUSDT"
+coin = "BTCUSDT"
 quote_amount = "1000"
 fee = "0.001"        # match the backtest's fee
 slippage_bps = "5"   # match SLIPPAGE_BPS
@@ -186,7 +186,7 @@ are errors, so a typo fails loudly instead of falling back to a default.
 |---|---|---|
 | top level | `mode` | `"paper"` (default) or `"live"` |
 | top level | `name` | Optional bot name (`a-z 0-9 _ -`, up to 64). Several bots on one machine each get their own default database (`data/<network>[-usdm\|-etoro]-<name>.db`) and kill-switch marker; also give each its own `[api] listen` port if the API is on. Two runs on the same database are refused: the second names the first's process id (lock file `<db>.lock`, freed when that run ends, even by a crash) |
-| top level | `whitelist` | The only instruments the bot may trade, e.g. `["binance:BTCUSDT"]`, or bare symbols on `exchange.venue` (`["BTCUSDT"]`). In strategy params, a string naming a whitelisted symbol (`coin = "BTCUSDT"`, `coins = [...]`, map keys) gets its venue too; a symbol on two venues (a spot + perpetual hedge) must be written in full |
+| top level | `whitelist` | The only instruments the bot may trade, bare symbols on `exchange.venue`, e.g. `["BTCUSDT"]`, or full ids (`["binance:BTCUSDT"]`). In strategy params, a string naming a whitelisted symbol (`coin = "BTCUSDT"`, `coins = [...]`, map keys) gets its venue too; a symbol on two venues (a spot + perpetual hedge) must be written in full |
 | `[exchange]` | `venue` | `"binance"` (default, spot), `"binance-usdm"` (perpetuals), `"etoro"` or `"max"`; the whitelist must use the same venue |
 | `[exchange]` | `network` | `"testnet"` (default), `"demo"` or `"live"` |
 | `[exchange]` | `interval` | Candle width: `1s`, `1m`, `5m`, `15m`, `1h`, `4h`, `1d` |
@@ -281,7 +281,7 @@ script are in [doc/scripting.md](doc/scripting.md).
 name = "rhai"
 [strategy.params]
 script = "strategies/sma_trend.rhai"   # relative to the working directory
-coin = "binance:BTCUSDT"               # the rest are the script's own params
+coin = "BTCUSDT"               # the rest are the script's own params
 sma_period = 50
 quote_amount = "1000"
 fee = "0.001"
@@ -913,7 +913,7 @@ Positions are in memory: each run starts flat from `paper.initial_cash`, and
 the read-only API is off.
 
 ```toml
-whitelist = ["max:BTCTWD"]
+whitelist = ["BTCTWD"]
 [exchange]
 venue = "max"
 interval = "1m"

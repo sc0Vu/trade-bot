@@ -6,7 +6,7 @@
 #   cargo run -p cli -- run --paper --config config/examples/momentum_rotation.toml
 
 mode = "paper"
-whitelist = ["binance:BTCUSDT", "binance:ETHUSDT", "binance:BNBUSDT", "binance:SOLUSDT"]
+whitelist = ["BTCUSDT", "ETHUSDT", "BNBUSDT", "SOLUSDT"]
 
 [exchange]
 network = "testnet"
@@ -16,7 +16,7 @@ interval = "1d"
 name = "momentum_rotation"
 
 [strategy.params]
-coins = ["binance:BTCUSDT", "binance:ETHUSDT", "binance:BNBUSDT", "binance:SOLUSDT"]
+coins = ["BTCUSDT", "ETHUSDT", "BNBUSDT", "SOLUSDT"]
 lookback = 30           # bars; needs lookback + 1 closes per coin
 min_momentum = "0"      # a return at or below this means cash
 quote_amount = "100"

@@ -5,7 +5,7 @@
 #   cargo run -p cli -- run --paper --config config/examples/macd_cross.toml
 
 mode = "paper"
-whitelist = ["binance:BTCUSDT"]
+whitelist = ["BTCUSDT"]
 
 [exchange]
 network = "testnet"
@@ -15,7 +15,7 @@ interval = "4h"
 name = "macd_cross"
 
 [strategy.params]
-coin = "binance:BTCUSDT"
+coin = "BTCUSDT"
 fast_period = 12
 slow_period = 26
 signal_period = 9       # needs 3 x slow + signal = 87 candles of history

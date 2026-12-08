@@ -16,7 +16,8 @@
 # fee = "0.001". A bare number is rejected: TOML parses it as a binary float,
 # which loses precision before it can become a Decimal.
 #
-# Instruments are written venue:SYMBOL, e.g. "binance:BTCUSDT".
+# Instruments are bare symbols on exchange.venue ("BTCUSDT"), or full ids
+# "venue:SYMBOL" ("binance:BTCUSDT") when one config spans two venues.
 
 # "paper" (default) or "live". Live trading needs ALL of: mode = "live",
 # exchange.network = "live", and `run --live --i-understand`.
@@ -30,9 +31,9 @@ mode = "paper"
 # name = "btc-trend"
 
 # The only instruments the bot may trade. Must not be empty.
-# Full ids ("binance:BTCUSDT") or bare symbols on exchange.venue below
-# ("BTCUSDT"). Params naming a whitelisted symbol get its venue the same way.
-whitelist = ["binance:BTCUSDT", "binance:ETHUSDT"]
+# Bare symbols on exchange.venue below ("BTCUSDT") or full ids
+# ("binance:BTCUSDT"). Params naming a whitelisted symbol get its venue the same way.
+whitelist = ["BTCUSDT", "ETHUSDT"]
 
 [exchange]
 # "binance" (default) or "max" (MAX by MaiCoin). MAX has no testnet: with
@@ -90,7 +91,7 @@ name = "ratio_hop"
 
 # Strategy-specific; checked when the strategy is built.
 [strategy.params]
-coins = ["binance:BTCUSDT", "binance:ETHUSDT"]
+coins = ["BTCUSDT", "ETHUSDT"]
 quote_amount = "100"
 fee = "0.001"
 slippage_bps = "5"

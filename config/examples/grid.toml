@@ -11,7 +11,7 @@
 #   cargo run -p cli -- run --paper --config config/examples/grid.toml
 
 mode = "paper"
-whitelist = ["binance:BTCUSDT"]
+whitelist = ["BTCUSDT"]
 
 [exchange]
 network = "testnet"
@@ -21,7 +21,7 @@ interval = "15m"
 name = "grid"
 
 [strategy.params]
-coin = "binance:BTCUSDT"
+coin = "BTCUSDT"
 lower = "72000"
 upper = "88000"
 grids = 20              # gaps; 21 levels

@@ -7,7 +7,7 @@
 #   cargo run -p cli -- run --paper --config config/examples/trailing_stop.toml
 
 mode = "paper"
-whitelist = ["binance:BTCUSDT"]
+whitelist = ["BTCUSDT"]
 
 [exchange]
 network = "testnet"
@@ -17,7 +17,7 @@ interval = "1d"
 name = "trailing_stop"
 
 [strategy.params]
-coin = "binance:BTCUSDT"
+coin = "BTCUSDT"
 quote_amount = "100"    # USDT per entry (quote-budget market buy)
 trail_pct = "0.2"       # sell 20% below the best close since entry
 reentry_pct = "0.1"     # buy back 10% above the lowest close since exit

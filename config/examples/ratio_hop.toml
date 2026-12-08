@@ -5,7 +5,7 @@
 #   cargo run -p cli -- run --paper --config config/examples/ratio_hop.toml
 
 mode = "paper"
-whitelist = ["binance:BTCUSDT", "binance:ETHUSDT", "binance:BNBUSDT", "binance:SOLUSDT"]
+whitelist = ["BTCUSDT", "ETHUSDT", "BNBUSDT", "SOLUSDT"]
 
 [exchange]
 network = "testnet"
@@ -15,7 +15,7 @@ interval = "1h"
 name = "ratio_hop"
 
 [strategy.params]
-coins = ["binance:BTCUSDT", "binance:ETHUSDT", "binance:BNBUSDT", "binance:SOLUSDT"]
+coins = ["BTCUSDT", "ETHUSDT", "BNBUSDT", "SOLUSDT"]
 quote_amount = "100"    # USDT for the first buy (the first coin)
 fee = "0.001"           # per-leg estimate
 slippage_bps = "5"      # per-leg estimate; match the backtest

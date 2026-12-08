@@ -6,7 +6,7 @@
 #   cargo run -p cli -- run --paper --config config/examples/top_k_momentum.toml
 
 mode = "paper"
-whitelist = ["binance:BTCUSDT", "binance:ETHUSDT", "binance:SOLUSDT", "binance:BNBUSDT"]
+whitelist = ["BTCUSDT", "ETHUSDT", "SOLUSDT", "BNBUSDT"]
 
 [exchange]
 network = "testnet"
@@ -16,7 +16,7 @@ interval = "1d"
 name = "top_k_momentum"
 
 [strategy.params]
-coins = ["binance:BTCUSDT", "binance:ETHUSDT", "binance:SOLUSDT", "binance:BNBUSDT"]
+coins = ["BTCUSDT", "ETHUSDT", "SOLUSDT", "BNBUSDT"]
 k = 2                   # hold the best 2, each at half of capital
 lookback = 30           # daily bars the return is ranked over
 min_momentum = "0"      # only coins that rose over the lookback
