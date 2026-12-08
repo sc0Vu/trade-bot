@@ -569,7 +569,8 @@ fn ask_all(p: &mut Prompt, doc: &mut DocumentMut) -> anyhow::Result<()> {
         table(doc, "exchange")["interval"] = value("1d");
     }
 
-    let new_ids: Vec<String> = symbols.iter().map(|s| format!("{venue}:{s}")).collect();
+    // Bare: `exchange.venue` (set below) names the venue for all of them.
+    let new_ids: Vec<String> = symbols.clone();
     doc["whitelist"] = value(Array::from_iter(new_ids.iter().map(String::as_str)));
 
     let ex = table(doc, "exchange");

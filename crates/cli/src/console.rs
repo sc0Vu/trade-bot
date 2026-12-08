@@ -1105,7 +1105,14 @@ mod tests {
             done["toml"]
                 .as_str()
                 .unwrap()
-                .contains("whitelist = [\"binance:ETHUSDT\"]")
+                .contains("whitelist = [\"ETHUSDT\"]")
+        );
+        // Params name the coin bare too: `exchange.venue` gives the venue.
+        assert!(
+            done["toml"]
+                .as_str()
+                .unwrap()
+                .contains("coin = \"ETHUSDT\"")
         );
         let hint = &done["backtest"];
         assert_eq!(hint["strategy"], "sma_trend");
