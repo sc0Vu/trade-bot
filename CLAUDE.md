@@ -785,9 +785,9 @@ by signed `GET /api/v3/account` + `canTrade`, bad key = error before first candl
    session (Sun 20:05 → Fri 16:00 NY, breaks 19:50–20:05 + 03:50–04:05 =
    not tradable → MarketSession; overnight spread ~19 bps vs ~1 bp RTH, demo
    buy filled 01:54 NY 2026-12-07; day bars = UTC days, volume unreliable),
-   `AAPL.RTH` = regular hours. 2026-12-07: eToro's v1 close endpoint refuses
-   every body (`ExternalOperationData should be not null`, undocumented) →
-   market sells fail until eToro fixes it. Config `[etoro] w8ben_signed`
+   `AAPL.RTH` = regular hours. 2026-12-07: eToro's v1 close endpoint refused
+   every body (`ExternalOperationData should be not null`, undocumented);
+   working again 2026-12-08 (demo ETH open + whole close, status 3). Config `[etoro] w8ben_signed`
    (default false; etoro venue only): real account + eligibility
    `requiresW8Ben` + not declared → refused at start (demo exempt).
 2. **Coin whitelist** — `config.whitelist: Vec<InstrumentId>` only universe
