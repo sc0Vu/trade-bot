@@ -14,6 +14,7 @@
 use super::VENUE;
 use super::broker::{EtoroApi, EtoroBroker, reconcile};
 use super::client::EtoroClient;
+use super::market::EtoroQuote;
 use crate::{Books, Broker, ExchangeError, InstrumentQuery, MarketData, Provider};
 use async_trait::async_trait;
 use bot_core::{AssetClass, Candle, Instrument, InstrumentId, Interval, MarketEvent, Timestamp};
@@ -394,6 +395,16 @@ impl EtoroProvider {
             .cloned()
     }
 
+    /// The universe's live bid and ask now, in one rates request (market
+    /// data pool, shared with the feed), each with our instrument id. For
+    /// display (the API values positions between bars); never a decision.
+    /// An instrument eToro has no price for is left out.
+    pub async fn quotes(&self) -> Result<Vec<(InstrumentId, EtoroQuote)>, ExchangeError> {
+        let resolved = self.resolved().await?;
+        let ids: Vec<i64> = resolved.iter().map(|(_, id)| *id).collect();
+        Ok(name_quotes(&resolved, self.client.quotes(&ids).await?))
+    }
+
     /// Settles every order still in flight and records its fills; positions
     /// stay. Call it however a run ends.
     pub async fn close_out(&self) -> Result<usize, ExchangeError> {
@@ -405,6 +416,23 @@ impl EtoroProvider {
                 .len(),
         )
     }
+}
+
+/// Pairs eToro's quotes with our instrument ids by eToro id; a quote for an
+/// id outside the universe is dropped.
+fn name_quotes(
+    resolved: &[(Instrument, i64)],
+    quotes: Vec<EtoroQuote>,
+) -> Vec<(InstrumentId, EtoroQuote)> {
+    quotes
+        .into_iter()
+        .filter_map(|q| {
+            resolved
+                .iter()
+                .find(|(_, id)| *id == q.etoro_id)
+                .map(|(i, _)| (i.id.clone(), q))
+        })
+        .collect()
 }
 
 #[async_trait]
@@ -484,6 +512,96 @@ mod tests {
             quote_volume: Notional::ZERO,
         })
         .unwrap()
+    }
+
+    fn spot(sym: &str) -> Instrument {
+        Instrument::new(bot_core::InstrumentSpec {
+            id: format!("etoro:{sym}").parse().unwrap(),
+            class: AssetClass::Spot,
+            base: bot_core::Asset::new(sym).unwrap(),
+            quote: bot_core::Asset::new("USD").unwrap(),
+            tick_size: Price::new(dec!(0.00000001)),
+            lot_size: Qty::new(dec!(0.000001)),
+            min_qty: Qty::new(dec!(0.000001)),
+            min_notional: Notional::new(dec!(10)),
+            price_band: None,
+            max_open_orders: None,
+            max_open_stops: None,
+        })
+        .unwrap()
+    }
+
+    fn quote(etoro_id: i64, bid: rust_decimal::Decimal) -> EtoroQuote {
+        EtoroQuote {
+            etoro_id,
+            bid,
+            ask: bid + dec!(1),
+            at: 5,
+            realtime: true,
+        }
+    }
+
+    /// Against eToro demo (read-only: instrument lookup + one rates
+    /// request): SPY and BTC come back named, bid ≤ ask, priced.
+    /// `cargo test -p exchange live_provider_quotes -- --ignored --nocapture`
+    #[tokio::test]
+    #[ignore = "needs eToro demo keys and network"]
+    async fn live_provider_quotes() {
+        let client = EtoroClient::new(
+            super::super::REST_URL,
+            EtoroKeys::from_env().unwrap(),
+            Account::Demo,
+            Duration::from_secs(10),
+        );
+        let books = Arc::new(storage::SqlStore::in_memory().await.unwrap());
+        let provider = EtoroProvider::new(
+            client,
+            EtoroConfig {
+                interval: Interval::D1,
+                warmup: 1,
+                max_outage: Duration::from_secs(600),
+                w8ben_signed: false,
+            },
+            vec!["etoro:SPY".parse().unwrap(), "etoro:BTC".parse().unwrap()],
+            books,
+        );
+        let quotes = provider.quotes().await.unwrap();
+        for (id, q) in &quotes {
+            println!(
+                "{id}: bid {} ask {} at {} realtime {}",
+                q.bid, q.ask, q.at, q.realtime
+            );
+            assert!(q.bid.is_sign_positive() && q.bid <= q.ask, "{id}: {q:?}");
+        }
+        let mut ids: Vec<String> = quotes.iter().map(|(id, _)| id.to_string()).collect();
+        ids.sort();
+        assert_eq!(ids, ["etoro:BTC", "etoro:SPY"]);
+    }
+
+    /// Quotes take our id by eToro id, whatever order eToro answers in; a
+    /// quote for an id we didn't ask about is dropped.
+    #[test]
+    fn quotes_are_named_by_etoro_id() {
+        let resolved = vec![(spot("AAPL"), 1001), (spot("BTC"), 100000)];
+        let named = name_quotes(
+            &resolved,
+            vec![
+                quote(100000, dec!(90000)),
+                quote(7, dec!(1)),
+                quote(1001, dec!(250)),
+            ],
+        );
+        let got: Vec<(String, rust_decimal::Decimal)> = named
+            .iter()
+            .map(|(id, q)| (id.to_string(), q.bid))
+            .collect();
+        assert_eq!(
+            got,
+            vec![
+                ("etoro:BTC".to_owned(), dec!(90000)),
+                ("etoro:AAPL".to_owned(), dec!(250))
+            ]
+        );
     }
 
     fn feed() -> EtoroFeed {
