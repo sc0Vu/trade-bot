@@ -24,6 +24,7 @@ that pins it is named.
 - [Audit](#audit)
 - [Shutdown](#shutdown)
 - [Observability](#observability)
+- [Dashboard: how the page stays current](#dashboard-how-the-page-stays-current)
 - [The live gate](#the-live-gate)
 - [Configuration](#configuration)
 - [Strategies and how they are loaded](#strategies-and-how-they-are-loaded)
@@ -768,6 +769,138 @@ gate. Off loopback the API needs `api.allow_public` and a bearer token from
 Metric values are `f64`, converted at the moment of recording. They are for
 display and alerting only and are never read back into a decision or the
 books, so invariant 1 still holds where money is decided.
+
+## Dashboard: how the page stays current
+
+`[api] dashboard = true` serves one static page (`crates/api/src/dashboard.html`,
+embedded in the binary) at `/`. The page holds no data. Everything it shows
+comes from the API routes, and there is no WebSocket anywhere between the
+browser and the bot.
+
+```
+ engine loop ──Snapshot (after every event)──> RunObserver ──watch──┐
+                                                                    │
+ quote poller (every 10 s, venue REST) ──Vec<LiveQuote>──watch──────┤
+                                                                    ▼
+                                                     api::events (SSE, per browser)
+                                                                    │  one HTTP response,
+                                                                    │  kept open
+                                                                    ▼
+ browser: fetch("/events") ── reads stream ──> render() ──> tables
+          fetch("/trades"), fetch("/orders") ── only when fills / working orders change
+```
+
+**Transport: server-sent events (SSE), not WebSocket.** The page sends one
+`GET /events`. The server answers `Content-Type: text/event-stream` and
+`Cache-Control: no-cache` and never finishes the response. Each update is a
+text block, and a blank line ends each block:
+
+```
+event: status
+data: {"network":"demo","strategy":"sma_trend","started_at":...,"live":{...Snapshot...}}
+
+event: quotes
+data: [{"instrument":"etoro:AAPL","bid":"251.10","ask":"251.13","at":1765380000000}]
+
+: (keep-alive comment, every 15 s)
+```
+
+SSE fits because the stream goes one way: the bot talks and the page
+listens. The API is read-only by design, so the page never has to send
+anything back, and a WebSocket's second direction would have no use. SSE
+is a plain HTTP response, so the bearer token, proxies and TLS
+termination work as for any other route. The cost is the same as a
+WebSocket: one open socket per tab and one small task on the server,
+nearly free between messages.
+
+The page reads the stream with `fetch` and a stream reader, not the
+browser's `EventSource`. `EventSource` cannot send an `Authorization`
+header, which would force the token into the URL, where it lands in logs
+and history. With `fetch` the token stays in the header.
+
+**What the server sends, and when** (`api::events`):
+
+1. On connect, the `status` event: run info and the latest engine
+   `Snapshot` (`null` before the first event).
+2. With a quote poller, the `quotes` event at once.
+3. Then a `status` event each time the engine publishes a snapshot (after
+   every market event: a bar, a funding payment, a session change), and a
+   `quotes` event each time the polled quotes change. Quotes travel apart so
+   that a quote tick doesn't resend the whole snapshot, strategy state
+   included.
+
+Both sources are `tokio::sync::watch` channels. A watch channel holds only
+the newest value. The engine calls `send_replace` and never waits for a
+reader. A slow browser skips straight to the latest value: no queue
+builds up, and no reader can slow trading. The stream ends when the run
+drops the snapshot sender. A dropped quote sender only stops the quotes.
+
+**What the browser does** (`listen` and `render` in the page):
+
+- It splits the stream on blank lines and reads each block's `event:`
+  and `data:` lines. Comment lines (keep-alives) are skipped.
+- On `status` it renders everything: run facts, positions, open orders,
+  latest bars and indicators. It keeps this status as `lastStatus`.
+- On `quotes` it stores them by instrument and renders `lastStatus` again,
+  so only the valuation changes.
+- Trades and orders come from the books (`/trades`, `/orders`: db reads).
+  They are fetched only when the fill count, rejection count or set of
+  working orders changes from the last status, not on every message.
+- If the stream fails or ends, the page shows the error and reconnects
+  after 1 s, doubling up to 30 s. The first message after a reconnect is
+  the whole current state, because each message is a full snapshot (not a
+  diff), so nothing is lost.
+- On 401 it asks for the token and keeps it in `sessionStorage`, for this
+  tab only.
+
+**How a position is valued** (in the browser, display only):
+
+- Position (qty, cost basis, realized P&L) comes from the snapshot, which
+  holds the broker's positions as of the last event. For Binance and
+  eToro runs these are the books. For local paper runs they are in memory.
+- The mark is the venue's live bid for a long or ask for a short (the side
+  the position would close at), when a quote newer than the last closed
+  bar is in. Otherwise it is the last bar's close.
+- Value = qty × mark. Unrealized = value − cost basis. The page shows
+  three totals over the instruments: unrealized, realized (closed trades
+  net of fees, plus funding on perps), and total = unrealized + realized. The cost basis includes the entry
+  fee. The exit fee is not deducted.
+- This arithmetic is JavaScript floating point, so the page shows it with
+  "≈". The books keep exact decimals, and nothing on the page is ever read
+  back into a decision.
+
+**Why the bot polls the venue for quotes.** Polling happens only between
+the bot and the venue, never between the browser and the bot. Without
+quotes, the snapshot changes only when an event arrives: on a daily
+strategy, the P&L would stand still for a day. The poller
+(`cli::quotes`) runs beside the engine in the run's `select!`, not inside
+it, so the strategy never sees a quote (no lookahead, no backtest/live
+gap). It runs only when the API is on. Its first poll comes one period
+after start, so it doesn't race the engine's startup. One poll serves
+every open tab, so tabs can't spend the venue's rate limit, and the keys
+never go to the browser. A failure keeps the last quotes and warns once
+per outage; the page then values at the last bar. Only a change is
+published.
+
+| Venue | Quote source | Cost |
+|---|---|---|
+| eToro | `GET /api/v2/market-data/rates` for the universe (`EtoroProvider::quotes`), eToro's price time as `at` | 1 request / 10 s = 6/min, market data pool (120/min per key) |
+| others | none yet: positions marked at the last close | |
+
+A streamed quote (eToro's `instrument:<id>` topic, Binance `bookTicker`)
+would be fresher and cost no requests. The REST poll was chosen first
+because it reuses a tested client and needs no new socket to keep alive.
+
+**Limits:**
+
+- Plain HTTP/1.1: a browser opens at most 6 connections per host, and each
+  dashboard tab holds one open. Around 6 tabs on one bot, the page's
+  `/trades` and `/orders` fetches would queue. TLS in front (HTTP/2)
+  removes the limit.
+- No TLS in the bot. Off loopback, put a TLS proxy in front: the token
+  travels in a header.
+- Hidden tabs keep their stream. Mobile browsers may close it when the tab
+  is suspended; the page reconnects when it wakes.
 
 ## The live gate
 

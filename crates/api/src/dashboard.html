@@ -94,18 +94,22 @@
     <div class="stat"><b id="s-events">–</b><span>events</span></div>
     <div class="stat"><b id="s-fills">–</b><span>fills this run</span></div>
     <div class="stat"><b id="s-rej">–</b><span>rejected signals</span></div>
-    <div class="stat"><b id="s-pnl">–</b><span>P&amp;L of open + closed (≈)</span></div>
+    <div class="stat"><b id="s-unreal">–</b><span>unrealized P&amp;L, open positions at the mark (≈)</span></div>
+    <div class="stat"><b id="s-real">–</b><span>realized P&amp;L, closed trades net of fees (perps: + funding)</span></div>
+    <div class="stat"><b id="s-pnl">–</b><span>total P&amp;L = unrealized + realized (≈)</span></div>
   </div>
 
   <section>
     <h2>Positions</h2>
     <div class="scroll"><table>
-      <thead><tr><th>Instrument</th><th>Qty</th><th>Avg cost</th><th>Last close</th><th>Value</th>
+      <thead><tr><th>Instrument</th><th>Qty</th><th>Avg cost</th><th>Mark</th><th>Value</th>
         <th>Unrealized</th><th>Realized</th></tr></thead>
       <tbody id="positions"></tbody>
     </table></div>
-    <p class="fine">Value and unrealized P&amp;L are computed here at the last close, for display (≈); the bot's books
-      keep exact decimals. A short (negative qty) is a perpetual.</p>
+    <p class="fine">Mark = the venue's live bid (long) or ask (short) when a quote newer than the last bar is in
+      (polled by the bot, display only), else the last close. Value and unrealized P&amp;L are computed here at
+      the mark, for display (≈), before the exit fee; the bot's books keep exact decimals. A short (negative qty)
+      is a perpetual.</p>
   </section>
 
   <div class="two">
@@ -150,7 +154,7 @@
       <tbody id="orders"></tbody>
     </table></div>
   </section>
-  <p class="fine">Read-only: nothing on this page can place, cancel or change an order. Updates as the bot handles each event.</p>
+  <p class="fine">Read-only: nothing on this page can place, cancel or change an order. Updates as the bot handles each event, and as quotes arrive.</p>
 </main>
 <script>
 "use strict";
@@ -246,10 +250,26 @@ function fee(f) {
 // the token stays in a header, never in the URL); the books (trades,
 // orders) are re-read only when a fill or the working orders change. If
 // the stream can't be opened or drops, the page reconnects with backoff.
+// Quotes come as their own event; each one re-renders the last status.
 let startedAt = null;
 let booksKey = null;
+let lastStatus = null;
+let quotes = {};
+
+// The price a position is valued at: the side it would close at (bid for
+// a long, ask for a short) if that quote is newer than the last bar, else
+// the bar's close. [price, where it came from].
+function mark(qty, bar, q) {
+  const closeAt = bar ? bar.close_time + 1 : -Infinity;
+  if (q && q.at > closeAt) {
+    const short = qty < 0;
+    return [num(short ? q.ask : q.bid), (short ? "ask " : "bid ") + new Date(q.at).toISOString().slice(11, 19)];
+  }
+  return [bar ? num(bar.close) : NaN, "close"];
+}
 
 function render(status) {
+  lastStatus = status;
   $("auth").style.display = "none";
   $("strategy").textContent = status.strategy;
   $("network").textContent = status.network;
@@ -258,22 +278,28 @@ function render(status) {
   $("s-up").textContent = since(startedAt);
   const live = status.live;
   const bars = live ? live.last_candles : [];
-  const close = Object.fromEntries(bars.map((c) => [c.instrument, num(c.close)]));
+  const bar = Object.fromEntries(bars.map((c) => [c.instrument, c]));
   $("s-at").textContent = live && live.at ? utc(live.at).slice(5) : "–";
   $("s-events").textContent = live ? live.events.toLocaleString() : "–";
   $("s-fills").textContent = live ? live.fills : "–";
   $("s-rej").textContent = live ? live.rejections : "–";
   const held = (live ? live.positions : []).filter((p) => num(p.qty) !== 0 || num(p.realized_pnl) !== 0);
-  let total = 0;
+  let unrealTotal = 0, realTotal = 0;
   rows($("positions"), held, (p) => {
-    const q = num(p.qty), basis = num(p.cost_basis), c = close[p.instrument];
+    const q = num(p.qty), basis = num(p.cost_basis);
+    const [c, from] = mark(q, bar[p.instrument], quotes[p.instrument]);
     const value = q * c, unreal = value - basis, real = num(p.realized_pnl);
-    total += (Number.isFinite(unreal) ? unreal : 0) + real;
-    return [p.instrument, raw(p.qty), q ? fmt(basis / q) : "–", fmt(c), fmt(value),
+    unrealTotal += Number.isFinite(unreal) ? unreal : 0;
+    realTotal += real;
+    const shown = (td) => { td.textContent = fmt(c); td.title = from; };
+    return [p.instrument, raw(p.qty), q ? fmt(basis / q) : "–", shown, fmt(value),
             (td) => signed(td, q ? unreal : 0), (td) => signed(td, real)];
   }, "Nothing held.");
-  $("s-pnl").textContent = held.length ? fmt(total, 2) : "–";
-  $("s-pnl").className = total > 0 ? "pos" : total < 0 ? "neg" : "";
+  const total = unrealTotal + realTotal;
+  for (const [id, x] of [["s-unreal", unrealTotal], ["s-real", realTotal], ["s-pnl", total]]) {
+    $(id).textContent = held.length ? fmt(x, 2) : "–";
+    $(id).className = x > 0 ? "pos" : x < 0 ? "neg" : "";
+  }
   rows($("open"), live ? live.open_orders : [], (o) =>
     [o.id, left(o.instrument), left(o.side), left(kind(o.kind) + (o.reduce_only ? " · reduce-only" : "")),
      size(o.size), utc(o.created_at)], "No working orders.");
@@ -333,9 +359,16 @@ async function listen() {
         while ((cut = buf.indexOf("\n\n")) >= 0) {
           const block = buf.slice(0, cut);
           buf = buf.slice(cut + 2);
-          const data = block.split("\n").filter((l) => l.startsWith("data:")).map((l) => l.slice(5).trimStart()).join("\n");
+          const lines = block.split("\n");
+          const name = (lines.find((l) => l.startsWith("event:")) || "event: status").slice(6).trim();
+          const data = lines.filter((l) => l.startsWith("data:")).map((l) => l.slice(5).trimStart()).join("\n");
           if (!data) continue; // keep-alive comment
-          render(JSON.parse(data));
+          if (name === "quotes") {
+            quotes = Object.fromEntries(JSON.parse(data).map((q) => [q.instrument, q]));
+            if (lastStatus) render(lastStatus);
+          } else if (name === "status") {
+            render(JSON.parse(data));
+          }
           state("live · " + new Date().toLocaleTimeString());
         }
       }

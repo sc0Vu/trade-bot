@@ -15,6 +15,7 @@ mod macro_data;
 mod macro_live;
 mod paper_books;
 mod preflight;
+mod quotes;
 mod service;
 mod shutdown;
 mod state;
@@ -211,7 +212,7 @@ async fn run_spot(
     } else {
         Orphans::Refuse
     });
-    let (mut observer, resume) = observe_run(&cfg, books.clone(), network).await?;
+    let (mut observer, resume) = observe_run(&cfg, books.clone(), network, None).await?;
     let indicators = macro_live::Setup::from_config(&cfg)?;
     let fed = macro_live::WithIndicators::new(&provider, indicators);
     let params = Params::new(cfg.strategy.params);
@@ -393,6 +394,7 @@ async fn serve_api(
     books: Arc<dyn api::ApiBooks>,
     network: &str,
     token: Option<String>,
+    quotes: Option<tokio::sync::watch::Receiver<Vec<api::LiveQuote>>>,
 ) -> Option<tokio::sync::watch::Sender<Option<engine::Snapshot>>> {
     if !cfg.api.enabled {
         return None;
@@ -408,6 +410,7 @@ async fn serve_api(
         books,
         token,
         dashboard: cfg.api.dashboard,
+        quotes,
     };
     match api::serve(cfg.api.listen, state).await {
         Ok(addr) if cfg.api.dashboard => {
@@ -438,7 +441,7 @@ async fn paper_observer(cfg: &config::Config) -> anyhow::Result<telemetry::RunOb
                 .await
                 .context("the API's in-memory books")?,
         );
-        observer.live = serve_api(cfg, books.clone(), "paper", token).await;
+        observer.live = serve_api(cfg, books.clone(), "paper", token, None).await;
         observer.paper = Some(paper_books::Recorder::start(books));
     }
     Ok(observer)
@@ -452,6 +455,7 @@ async fn observe_run(
     cfg: &config::Config,
     books: Arc<SqlStore>,
     network: Network,
+    quotes: Option<tokio::sync::watch::Receiver<Vec<api::LiveQuote>>>,
 ) -> anyhow::Result<(telemetry::RunObserver, Option<serde_json::Value>)> {
     let api_token = config::api_token(&cfg.api, std::env::var(config::API_TOKEN_VAR).ok())?;
     let state_hash = state::params_hash(&cfg.strategy.name, &cfg.strategy.params);
@@ -467,7 +471,7 @@ async fn observe_run(
         now,
     );
     telemetry::start(&cfg.metrics);
-    let live = serve_api(cfg, books, config::network_name(network), api_token).await;
+    let live = serve_api(cfg, books, config::network_name(network), api_token, quotes).await;
     Ok((
         telemetry::RunObserver {
             include_money: cfg.metrics.include_money,
@@ -517,7 +521,7 @@ async fn run_usdm_orders(
     } else {
         Orphans::Refuse
     });
-    let (mut observer, resume) = observe_run(&cfg, books_ref.clone(), network).await?;
+    let (mut observer, resume) = observe_run(&cfg, books_ref.clone(), network, None).await?;
     let indicators = macro_live::Setup::from_config(&cfg)?;
     let fed = macro_live::WithIndicators::new(&provider, indicators);
     let params = Params::new(cfg.strategy.params);
@@ -596,7 +600,8 @@ async fn run_etoro(cfg: config::Config, network: Network) -> anyhow::Result<()> 
         cfg.whitelist.clone(),
         books.clone(),
     );
-    let (mut observer, resume) = observe_run(&cfg, books, network).await?;
+    let (quote_tx, quote_rx) = quotes::channel(cfg.api.enabled);
+    let (mut observer, resume) = observe_run(&cfg, books, network, quote_rx).await?;
     let indicators = macro_live::Setup::from_config(&cfg)?;
     let fed = macro_live::WithIndicators::new(&provider, indicators);
     let params = Params::new(cfg.strategy.params);
@@ -607,6 +612,7 @@ async fn run_etoro(cfg: config::Config, network: Network) -> anyhow::Result<()> 
         delist_exit: cfg.engine.delist_exit(),
         kill_switch: cfg.engine.kill_switch(),
     };
+    let quote_source = quotes::EtoroQuotes(&provider);
     if account == Account::Real {
         eprintln!("LIVE: sending real orders to eToro");
     }
@@ -619,6 +625,7 @@ async fn run_etoro(cfg: config::Config, network: Network) -> anyhow::Result<()> 
     );
     let outcome = tokio::select! {
         r = engine::run_observed(&fed, strategy.as_mut(), params, &engine_cfg, &mut observer, resume) => r.map(Some),
+        n = quotes::poll(&quote_source, quote_tx, quotes::QUOTE_POLL) => match n {},
         s = shutdown::signal() => {
             eprintln!("{}: stopping; settling orders in flight (signal again to skip)", s?);
             Ok(None)

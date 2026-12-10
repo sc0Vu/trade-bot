@@ -1568,7 +1568,13 @@ Not finished until all hold — per task, not at end:
   sessionStorage), follows `/events` (SSE over the `watch` channel: status now + each
   snapshot, latest only, ends with the run; read via fetch so the token stays in the
   header), re-reads /trades /orders when fills/working orders change; value / P&L computed in
-  the browser for display only. `[api]` same rules: off, loopback default, non-loopback needs
+  the browser for display only, marked at the live bid (long) / ask (short) when a quote
+  newer than the last bar is in, else last close. Quotes: `cli::quotes` poller beside the
+  engine (run's `select!`, API on only, every `QUOTE_POLL` 10 s, first after one period,
+  failure = keep last + warn once, change only) → `watch` → `ApiState.quotes` → `/quotes`
+  + SSE event `quotes` (apart from `status`); never a `MarketEvent` (strategy can't see
+  it). Sources: eToro (`EtoroProvider::quotes`, rates, 6/min); others none yet. Deep
+  walkthrough: doc/architecture.md "Dashboard". `[api]` same rules: off, loopback default, non-loopback needs
   `allow_public` + token in `TRADEBOT_API_TOKEN` (not `BOT_*`: that prefix is
   config layer), live view via observer `watch` channel, bind failure =
   warning. API stays read-only; future controls only pause/cancel/stop.

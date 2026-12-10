@@ -9,16 +9,22 @@
 //! | `/open-orders` | the broker's working orders, as of the latest snapshot |
 //! | `/orders?limit=N` | the latest journaled orders, newest first |
 //! | `/trades?limit=N` | the latest fills, newest first |
-//! | `/events` | server-sent events: the `/status` body now, then again after every engine snapshot (event `status`); a slow reader skips to the latest; ends with the run |
+//! | `/quotes` | the venue's latest bid and ask per instrument ([`LiveQuote`]; empty when the run has no quote poller) |
+//! | `/events` | server-sent events: the `/status` body now, then again after every engine snapshot (event `status`); the quotes now and after each change (event `quotes`, only when the run polls quotes); a slow reader skips to the latest; ends with the run |
 //!
 //! With [`ApiState::dashboard`], `/` serves a page (the run, positions with
-//! value and P&L at the last close, open orders, latest bars, the newest
-//! market indicators the strategy has, recent trades and orders) that reads these routes every 5 s. The page itself holds no
+//! value and P&L, open orders, latest bars, the newest market indicators
+//! the strategy has, recent trades and orders). The page itself holds no
 //! data, so it loads without the token; it asks for the token when the API
 //! answers 401 and keeps it for that browser tab only. The page follows
 //! `/events` (read with `fetch`, so the token travels in the header, never
 //! the URL) and re-reads `/trades` and `/orders` only when fills or the
-//! working orders change.
+//! working orders change. It values a position at the live quote (bid for
+//! a long, ask for a short) when one newer than the last bar is in, else
+//! at the last close.
+//!
+//! Quotes are display only: the strategy never sees them (they are not a
+//! `MarketEvent`), so they can't open a lookahead or a backtest/live gap.
 //!
 //! There is deliberately no route that places, cancels or changes
 //! anything: orders come only from the strategy through risk, and nothing
@@ -33,7 +39,7 @@ use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::get;
 use axum::{Json, Router};
-use bot_core::{Fill, InstrumentId, Side, Timestamp};
+use bot_core::{Fill, InstrumentId, Price, Side, Timestamp};
 use engine::Snapshot;
 use serde::{Deserialize, Serialize};
 use std::net::SocketAddr;
@@ -70,6 +76,22 @@ pub struct ApiState {
     pub token: Option<String>,
     /// Serve the dashboard page at `/` (`[api] dashboard`).
     pub dashboard: bool,
+    /// The venue's latest quotes, from a poller beside the engine; `None`
+    /// when the run has none (`/quotes` empty, no `quotes` events). A
+    /// dropped sender just stops the updates.
+    pub quotes: Option<watch::Receiver<Vec<LiveQuote>>>,
+}
+
+/// The venue's bid and ask for one instrument, for display only (valuing
+/// a position between bars): never read back into a decision or the books.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct LiveQuote {
+    pub instrument: InstrumentId,
+    pub bid: Price,
+    pub ask: Price,
+    /// When the venue priced it, else when it was fetched (UTC ms). An old
+    /// one on eToro = market closed.
+    pub at: Timestamp,
 }
 
 /// The dashboard page: one static file, no external scripts.
@@ -96,6 +118,7 @@ fn router(state: ApiState) -> Router {
         .route("/open-orders", get(open_orders))
         .route("/orders", get(orders))
         .route("/trades", get(trades))
+        .route("/quotes", get(quotes))
         .route("/events", get(events))
         .layer(middleware::from_fn_with_state(state.clone(), require_token));
     // The page carries no data (it fetches the routes above, with the
@@ -159,32 +182,95 @@ struct StatusBody {
 }
 
 /// `/events`: the status body at once, then after each change of the live
-/// view. Built on the `watch` channel, so a reader slower than the engine
-/// sees only the newest snapshot and the engine never waits; the stream
-/// ends when the run drops the sender. A keep-alive comment every 15 s
-/// keeps idle connections (and proxies) open between bars.
+/// view (event `status`); with a quote poller, the quotes at once and after
+/// each change (event `quotes`, kept apart so a quote tick doesn't resend
+/// the whole snapshot). Built on `watch` channels, so a reader slower than
+/// the engine sees only the newest value and the engine never waits; the
+/// stream ends when the run drops the snapshot sender (a dropped quote
+/// sender only stops quotes). A keep-alive comment every 15 s keeps idle
+/// connections (and proxies) open between updates.
 async fn events(
     State(s): State<ApiState>,
 ) -> Sse<impl futures_util::Stream<Item = Result<Event, std::convert::Infallible>>> {
-    let info = s.info.clone();
-    let stream = futures_util::stream::unfold((s.live.clone(), true), move |(mut rx, first)| {
-        let info = info.clone();
-        async move {
-            if !first && rx.changed().await.is_err() {
-                return None;
+    let feed = Feed {
+        info: s.info.clone(),
+        live: s.live.clone(),
+        quotes: s.quotes.clone(),
+        sent_status: false,
+        sent_quotes: false,
+    };
+    let stream = futures_util::stream::unfold(feed, |mut f| async move {
+        let next = if !f.sent_status {
+            f.sent_status = true;
+            Due::Status
+        } else if !f.sent_quotes && f.quotes.is_some() {
+            f.sent_quotes = true;
+            Due::Quotes
+        } else {
+            tokio::select! {
+                r = f.live.changed() => match r {
+                    Ok(()) => Due::Status,
+                    Err(_) => return None,
+                },
+                () = quotes_changed(&mut f.quotes) => Due::Quotes,
             }
-            let body = StatusBody {
-                info,
-                live: rx.borrow_and_update().clone(),
-            };
-            let event = Event::default()
-                .event("status")
-                .json_data(&body)
-                .unwrap_or_else(|e| Event::default().event("error").data(e.to_string()));
-            Some((Ok(event), (rx, false)))
-        }
+        };
+        let event = match next {
+            Due::Status => {
+                let body = StatusBody {
+                    info: f.info.clone(),
+                    live: f.live.borrow_and_update().clone(),
+                };
+                Event::default().event("status").json_data(&body)
+            }
+            Due::Quotes => {
+                let q = f
+                    .quotes
+                    .as_mut()
+                    .map(|rx| rx.borrow_and_update().clone())
+                    .unwrap_or_default();
+                Event::default().event("quotes").json_data(&q)
+            }
+        };
+        let event = event.unwrap_or_else(|e| Event::default().event("error").data(e.to_string()));
+        Some((Ok(event), f))
     });
     Sse::new(stream).keep_alive(KeepAlive::default())
+}
+
+/// One `/events` reader's position in the two channels.
+struct Feed {
+    info: RunInfo,
+    live: watch::Receiver<Option<Snapshot>>,
+    quotes: Option<watch::Receiver<Vec<LiveQuote>>>,
+    sent_status: bool,
+    sent_quotes: bool,
+}
+
+/// What an `/events` reader is due next.
+enum Due {
+    Status,
+    Quotes,
+}
+
+/// Resolves when the quotes change; never, when there are none or their
+/// sender is gone (the snapshot channel alone then ends the stream).
+async fn quotes_changed(quotes: &mut Option<watch::Receiver<Vec<LiveQuote>>>) {
+    if let Some(rx) = quotes
+        && rx.changed().await.is_ok()
+    {
+        return;
+    }
+    std::future::pending::<()>().await
+}
+
+async fn quotes(State(s): State<ApiState>) -> Json<Vec<LiveQuote>> {
+    Json(
+        s.quotes
+            .as_ref()
+            .map(|rx| rx.borrow().clone())
+            .unwrap_or_default(),
+    )
 }
 
 async fn status(State(s): State<ApiState>) -> Json<StatusBody> {
@@ -338,6 +424,14 @@ mod tests {
     /// Serves the API over `db` on a free loopback port; returns its base
     /// URL and the sender for live snapshots.
     async fn start(db: &Db, token: Option<&str>) -> (String, watch::Sender<Option<Snapshot>>) {
+        start_with(db, token, None).await
+    }
+
+    async fn start_with(
+        db: &Db,
+        token: Option<&str>,
+        quotes: Option<watch::Receiver<Vec<LiveQuote>>>,
+    ) -> (String, watch::Sender<Option<Snapshot>>) {
         let (tx, rx) = watch::channel(None);
         let state = ApiState {
             info: RunInfo {
@@ -349,6 +443,7 @@ mod tests {
             books: db.store.clone(),
             token: token.map(str::to_owned),
             dashboard: true,
+            quotes,
         };
         let addr = serve("127.0.0.1:0".parse().unwrap(), state).await.unwrap();
         (format!("http://{addr}"), tx)
@@ -480,7 +575,7 @@ mod tests {
         let db = db().await;
         let (base, _tx) = start(&db, None).await;
         let client = reqwest::Client::new();
-        for path in ["/orders", "/positions", "/open-orders"] {
+        for path in ["/orders", "/positions", "/open-orders", "/quotes"] {
             let code = client
                 .post(format!("{base}{path}"))
                 .send()
@@ -550,6 +645,7 @@ mod tests {
             books: db.store.clone(),
             token: None,
             dashboard: false,
+            quotes: None,
         };
         let addr = serve("127.0.0.1:0".parse().unwrap(), state).await.unwrap();
         let r = reqwest::get(format!("http://{addr}/")).await.unwrap();
@@ -615,5 +711,92 @@ mod tests {
             next_event(&mut r).await.is_none(),
             "stream ends with the run"
         );
+    }
+
+    /// Reads SSE chunks until a whole message is in; its event name and
+    /// JSON. Keep-alive comments are skipped.
+    async fn next_named(r: &mut reqwest::Response, buf: &mut String) -> Option<(String, Value)> {
+        loop {
+            while let Some(cut) = buf.find("\n\n") {
+                let block: String = buf.drain(..cut + 2).collect();
+                let name = block.lines().find_map(|l| l.strip_prefix("event:"));
+                let data = block.lines().find_map(|l| l.strip_prefix("data:"));
+                if let (Some(name), Some(data)) = (name, data) {
+                    return Some((
+                        name.trim().to_owned(),
+                        serde_json::from_str(data.trim()).unwrap(),
+                    ));
+                }
+            }
+            let chunk = r.chunk().await.unwrap()?;
+            buf.push_str(std::str::from_utf8(&chunk).unwrap());
+        }
+    }
+
+    fn quote(bid: rust_decimal::Decimal, ask: rust_decimal::Decimal, at: i64) -> LiveQuote {
+        LiveQuote {
+            instrument: btcusdt().id.clone(),
+            bid: Price::new(bid),
+            ask: Price::new(ask),
+            at: Timestamp::from_millis(at),
+        }
+    }
+
+    /// With a quote poller: `/events` sends the status, then the quotes, then
+    /// a `quotes` event per change (not a whole status); prices are exact
+    /// strings; `/quotes` answers the latest. A dropped quote sender stops
+    /// quotes but not the stream; snapshots still arrive.
+    #[tokio::test]
+    async fn quotes_stream_apart_from_snapshots() {
+        let db = db().await;
+        let (qtx, qrx) = watch::channel(vec![quote(dec!(100.5), dec!(100.7), 5_000)]);
+        let (base, tx) = start_with(&db, None, Some(qrx)).await;
+        let mut r = reqwest::get(format!("{base}/events")).await.unwrap();
+        let mut buf = String::new();
+        let (name, _) = next_named(&mut r, &mut buf).await.unwrap();
+        assert_eq!(name, "status");
+        let (name, body) = next_named(&mut r, &mut buf).await.unwrap();
+        assert_eq!(name, "quotes");
+        assert_eq!(
+            body,
+            serde_json::json!([{ "instrument": "binance:BTCUSDT", "bid": "100.5", "ask": "100.7", "at": 5_000 }])
+        );
+
+        qtx.send_replace(vec![quote(dec!(99.1), dec!(99.2), 6_000)]);
+        let (name, body) = next_named(&mut r, &mut buf).await.unwrap();
+        assert_eq!(name, "quotes");
+        assert_eq!(body[0]["bid"], "99.1");
+        let (_, latest) = get(&format!("{base}/quotes")).await;
+        assert_eq!(latest[0]["ask"], "99.2");
+
+        drop(qtx);
+        tx.send_replace(Some(Snapshot {
+            events: 3,
+            ..Snapshot::default()
+        }));
+        let (name, body) = next_named(&mut r, &mut buf).await.unwrap();
+        assert_eq!(name, "status");
+        assert_eq!(body["live"]["events"], 3);
+        drop(tx);
+        assert!(
+            next_named(&mut r, &mut buf).await.is_none(),
+            "stream ends with the run"
+        );
+    }
+
+    /// Without a poller: no `quotes` event, `/quotes` empty.
+    #[tokio::test]
+    async fn no_quotes_without_a_poller() {
+        let db = db().await;
+        let (base, tx) = start(&db, None).await;
+        let (_, latest) = get(&format!("{base}/quotes")).await;
+        assert_eq!(latest, serde_json::json!([]));
+        let mut r = reqwest::get(format!("{base}/events")).await.unwrap();
+        let mut buf = String::new();
+        let (name, _) = next_named(&mut r, &mut buf).await.unwrap();
+        assert_eq!(name, "status");
+        tx.send_replace(Some(Snapshot::default()));
+        let (name, _) = next_named(&mut r, &mut buf).await.unwrap();
+        assert_eq!(name, "status", "no quotes event in between");
     }
 }
