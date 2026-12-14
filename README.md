@@ -576,6 +576,15 @@ cargo run -p cli --features rhai -- console   # release binaries: trade-bot cons
 # open http://127.0.0.1:9186/
 ```
 
+**As an app.** `trade-bot console --app` opens the console in its own
+window (Chrome, Edge, Brave or Chromium in app mode, else your default
+browser) and stops 30 s after you close the last window; run it again
+while it serves and it only opens another window. The page is also
+installable: Chrome or Edge's *Install* button in the address bar, or
+Safari's *File > Add to Dock* (macOS 14+), gives it a Dock or Start-menu
+icon. An installed console is a window onto `trade-bot console`, so it
+works only while that runs (`--app` starts it for you).
+
 - **Backtest indicators**: the form's *Indicators* field (e.g.
   `vix,nasdaq`) replays those series, as `--indicators` does (missing
   ones downloaded once), in

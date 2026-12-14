@@ -1024,6 +1024,18 @@ preflight that is never granted. Running paper strategies from the page,
 and multi-user hosting (which would mean holding other people's keys),
 are not built.
 
+It is installable as an app (a PWA: `/app.webmanifest` and icons from
+`api::app`, shared with the dashboard; no service worker, so an upgrade
+never meets a stale cached page). `console --app` opens it in a
+Chromium browser's app mode (else the default browser) and stops once no
+page has been open for 30 s: each page holds `/api/alive`, a server-sent
+event stream that never sends, and the server counts open streams. That
+makes a window's lifetime the server's without a native shell: the macOS
+`TradeBot.app` (`deploy/app/`) is a launcher script that starts
+`console --app` in the background and returns. A webview app (Tauri) would
+have added a system webview per platform (breaking the static Linux
+builds) and per-OS bundling for the same page.
+
 The page's market panel (VIX, S&P 500 vs its 200-day average, US
 high-yield spread) reads the `fetch-macro` cache and refreshes it from Cboe
 and FRED, keyless. Warning and alert levels are the user's, kept in the

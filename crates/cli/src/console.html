@@ -3,6 +3,10 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="theme-color" content="#2563eb">
+<link rel="manifest" href="/app.webmanifest">
+<link rel="icon" href="/icon-192.png">
+<link rel="apple-touch-icon" href="/icon-192.png">
 <title>trade-bot console</title>
 <style>
   :root {
@@ -213,6 +217,8 @@
 <script>
 "use strict";
 const $ = (id) => document.getElementById(id);
+// Held while this page is open: `console --app` stops once no page holds it.
+new EventSource("/api/alive");
 const TEMPLATE = `// A new script strategy. The API is documented in
 // crates/strategy/src/script/rhai.rs; strategies/sma_trend.rhai is a full example.
 // Non-integer numbers are exact decimals; money params are strings.

@@ -13,6 +13,14 @@
 //! this server, and every write is `application/json` (a cross-site form
 //! can't send that without a CORS preflight, which is never granted).
 //!
+//! It installs as an app like the dashboard ([`api::app`]: manifest and
+//! icons; loopback is a secure origin). `--app` opens it in its own window
+//! ([`window`]: a Chromium browser's app mode, else the default browser)
+//! and stops serving once no page has been open for [`GRACE`]: each open
+//! page holds `/api/alive` (a server-sent event stream that never sends),
+//! so closing the last window ends the process. That is what the macOS
+//! `TradeBot.app` runs (`deploy/app/`).
+//!
 //! Backtests run through the same code as `trade-bot backtest`
 //! ([`crate::backtest_report`]), on the cache `fetch-data` fills, one at a
 //! time. Results are model output, labelled as such on the page.
@@ -22,6 +30,7 @@ use crate::{BacktestArgs, MarginArg, backtest_report, date, parse_decimal, parse
 use axum::extract::{Path as UrlPath, Request, State};
 use axum::http::{HeaderMap, Method, StatusCode, header};
 use axum::middleware::{self, Next};
+use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
@@ -30,8 +39,11 @@ use serde::{Deserialize, Serialize};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 use strategy::Params;
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, watch};
+
+mod window;
 
 /// The page: one static file, no external scripts.
 const PAGE: &str = include_str!("console.html");
@@ -39,6 +51,16 @@ const PAGE: &str = include_str!("console.html");
 const MAX_SCRIPT: usize = 256 * 1024;
 /// Most points of an equity curve sent to the page (display only).
 const MAX_POINTS: usize = 2000;
+/// With `--app`: how long the first window may take to open (a cold
+/// browser start) before the console gives up and stops.
+const FIRST_WINDOW: Duration = Duration::from_secs(120);
+/// With `--app`: how long the console keeps serving after its last page
+/// closed. Covers a reload and EventSource's reconnect after a dropped
+/// connection (a few seconds).
+const GRACE: Duration = Duration::from_secs(30);
+/// What the console's manifest names it: `--app` recognises an already
+/// running console by it.
+const APP_NAME: &str = "trade-bot console";
 
 #[derive(clap::Args)]
 pub(crate) struct ConsoleArgs {
@@ -54,6 +76,12 @@ pub(crate) struct ConsoleArgs {
     /// Example configs, for each strategy's starting params.
     #[arg(long, default_value = "config/examples")]
     examples_dir: PathBuf,
+    /// Open the console in its own window (Chrome, Edge, Brave or Chromium
+    /// in app mode, else the default browser) and stop once no window has
+    /// had it open for 30 s. A console already serving on `--listen` just
+    /// gets a new window.
+    #[arg(long)]
+    app: bool,
 }
 
 /// Shared by every request.
@@ -71,21 +99,121 @@ pub(crate) struct Console {
     /// One indicator refresh at a time (a second waits, then reads the
     /// cache the first wrote).
     refreshing: Arc<Mutex<()>>,
+    /// How many pages hold `/api/alive` now.
+    open_pages: Arc<watch::Sender<usize>>,
 }
 
-/// Serves the console until the process ends.
+/// Serves the console until the process ends (with `--app`: until its
+/// last window closed).
 pub(crate) async fn run(a: ConsoleArgs) -> anyhow::Result<()> {
     anyhow::ensure!(
         a.listen.ip().is_loopback(),
         "the console serves loopback only ({} is not); use an SSH tunnel to reach it",
         a.listen
     );
-    let listener = tokio::net::TcpListener::bind(a.listen).await?;
+    let listener = match tokio::net::TcpListener::bind(a.listen).await {
+        Ok(l) => l,
+        Err(e) if a.app && e.kind() == std::io::ErrorKind::AddrInUse => {
+            if console_at(a.listen).await {
+                let url = format!("http://{}/", a.listen);
+                println!("console already serving: opening a window on {url}");
+                window::open(&url);
+                return Ok(());
+            }
+            return Err(
+                anyhow::Error::new(e).context(format!("{} is taken by something else", a.listen))
+            );
+        }
+        Err(e) => return Err(e.into()),
+    };
     let addr = listener.local_addr()?;
     let console = Console::new(&a, addr.port());
-    println!("console: http://{addr}/  (local only; places no orders; Ctrl-C stops)");
-    axum::serve(listener, router(console)).await?;
+    let url = format!("http://{addr}/");
+    if a.app {
+        println!("console: {url}  (local only; places no orders; stops when its window closes)");
+        let pages = console.open_pages.subscribe();
+        window::open(&url);
+        axum::serve(listener, router(console))
+            .with_graceful_shutdown(until_closed(pages, FIRST_WINDOW, GRACE))
+            .await?;
+        println!("console: no window open, stopped");
+    } else {
+        println!("console: {url}  (local only; places no orders; Ctrl-C stops)");
+        axum::serve(listener, router(console)).await?;
+    }
     Ok(())
+}
+
+/// Whether a trade-bot console serves on `addr` (its manifest answers with
+/// the console's name).
+async fn console_at(addr: SocketAddr) -> bool {
+    let Ok(client) = reqwest::Client::builder()
+        .timeout(Duration::from_secs(3))
+        .build()
+    else {
+        return false;
+    };
+    let url = format!("http://{addr}/app.webmanifest");
+    let Ok(r) = client.get(url).send().await else {
+        return false;
+    };
+    let Ok(body) = r.bytes().await else {
+        return false;
+    };
+    serde_json::from_slice::<serde_json::Value>(&body).is_ok_and(|m| m["name"] == APP_NAME)
+}
+
+/// Resolves once the console should stop: no page opened within `first`,
+/// or `grace` passed with none open after the last one closed. `pages` =
+/// how many pages hold `/api/alive`.
+async fn until_closed(mut pages: watch::Receiver<usize>, first: Duration, grace: Duration) {
+    if !matches!(
+        tokio::time::timeout(first, pages.wait_for(|n| *n > 0)).await,
+        Ok(Ok(_))
+    ) {
+        return;
+    }
+    loop {
+        if pages.wait_for(|n| *n == 0).await.is_err() {
+            return;
+        }
+        if !matches!(
+            tokio::time::timeout(grace, pages.wait_for(|n| *n > 0)).await,
+            Ok(Ok(_))
+        ) {
+            return;
+        }
+    }
+}
+
+/// One page holding `/api/alive`; counted down when its stream is dropped
+/// (the page closed or the connection broke).
+struct OpenPage(Arc<watch::Sender<usize>>);
+
+impl OpenPage {
+    fn new(count: Arc<watch::Sender<usize>>) -> Self {
+        count.send_modify(|n| *n += 1);
+        Self(count)
+    }
+}
+
+impl Drop for OpenPage {
+    fn drop(&mut self) {
+        self.0.send_modify(|n| *n -= 1);
+    }
+}
+
+/// `/api/alive`: a stream that sends nothing but keep-alive comments and
+/// never ends, so the page holding it counts as open while it is.
+async fn alive(
+    State(c): State<Console>,
+) -> Sse<impl futures_util::Stream<Item = Result<Event, std::convert::Infallible>>> {
+    let page = OpenPage::new(c.open_pages.clone());
+    let stream = futures_util::stream::once(async move {
+        let _page = page;
+        std::future::pending::<Result<Event, std::convert::Infallible>>().await
+    });
+    Sse::new(stream).keep_alive(KeepAlive::default())
 }
 
 impl Console {
@@ -102,6 +230,7 @@ impl Console {
             busy: Arc::new(Mutex::new(())),
             macro_sources: Arc::new(crate::macro_data::Sources::default()),
             refreshing: Arc::new(Mutex::new(())),
+            open_pages: Arc::new(watch::Sender::new(0)),
         }
     }
 }
@@ -119,6 +248,8 @@ fn router(console: Console) -> Router {
         .route("/api/config/step", post(config_step))
         .route("/api/macro", get(macro_readings))
         .route("/api/macro/refresh", post(macro_refresh))
+        .route("/api/alive", get(alive))
+        .merge(api::app::routes(APP_NAME, "console"))
         .layer(middleware::from_fn_with_state(console.clone(), guard))
         .with_state(console)
 }
@@ -838,9 +969,65 @@ mod tests {
                 data_dir: dir.join("data"),
                 scripts_dir: dir.join("strategies"),
                 examples_dir: dir.join("examples"),
+                app: false,
             },
             9186,
         )
+    }
+
+    /// `--app` stops 120 s after start when no window ever opened, and 30 s
+    /// after the last one closed; a reload inside those 30 s keeps it.
+    #[tokio::test(start_paused = true)]
+    async fn app_stops_once_its_windows_are_closed() {
+        use tokio::time::{Instant, sleep};
+        let (_tx, rx) = watch::channel(0);
+        let t0 = Instant::now();
+        until_closed(rx, FIRST_WINDOW, GRACE).await;
+        assert_eq!(t0.elapsed(), Duration::from_secs(120));
+
+        let (tx, rx) = watch::channel(0);
+        let t0 = Instant::now();
+        tokio::spawn(async move {
+            for (at, open) in [(10, 1), (50, 0), (70, 1), (100, 0)] {
+                sleep(Duration::from_secs(at) - t0.elapsed()).await;
+                tx.send_replace(open);
+            }
+            std::future::pending::<()>().await;
+        });
+        until_closed(rx, FIRST_WINDOW, GRACE).await;
+        assert_eq!(t0.elapsed(), Duration::from_secs(130));
+    }
+
+    /// The served console: its manifest names it (how `--app` recognises a
+    /// running one) and a page holding `/api/alive` counts as open until
+    /// its connection goes.
+    #[tokio::test]
+    async fn open_pages_are_counted_and_the_console_recognised() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let d = temp("alive");
+        let mut c = console(&d);
+        c.hosts = Arc::new(vec![format!("127.0.0.1:{}", addr.port())]);
+        let pages = c.open_pages.subscribe();
+        tokio::spawn(async move { axum::serve(listener, router(c)).await });
+
+        assert!(console_at(addr).await);
+        let page = reqwest::get(format!("http://{addr}/api/alive"))
+            .await
+            .unwrap();
+        assert_eq!(page.status().as_u16(), 200);
+        assert_eq!(page.headers()["content-type"], "text/event-stream");
+        let wait = |n: usize| {
+            let mut p = pages.clone();
+            async move {
+                tokio::time::timeout(Duration::from_secs(20), p.wait_for(|c| *c == n))
+                    .await
+                    .is_ok()
+            }
+        };
+        assert!(wait(1).await);
+        drop(page);
+        assert!(wait(0).await, "a closed page stops counting");
     }
 
     fn headers(pairs: &[(header::HeaderName, &str)]) -> HeaderMap {

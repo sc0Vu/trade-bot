@@ -1405,6 +1405,11 @@ crates/
                decision bars only, `meaningful` flag) / backtest via
                `backtest_report` (= `backtest` command) + buy_and_hold benchmark;
                guard: Host = own loopback addr, Origin same, writes JSON only;
+               installable (PWA: `api::app` manifest + icons, shared with the
+               dashboard; no service worker); `--app` = `console::window`
+               (Chrome/Edge/Brave/Chromium `--app=`, else default browser) +
+               stop when no page holds `/api/alive` (SSE) for 30 s (first: 120 s);
+               port busy with a console (manifest name) → new window only;
                writes only `<scripts_dir>/<[a-z0-9_]{1,64}>.rhai`; one backtest at
                a time; no keys, no orders; `Report.equity_curve` for the chart;
                run config: POST `/api/config/step` {answers} = `wizard::step`:
