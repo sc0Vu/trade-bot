@@ -558,6 +558,13 @@ impl Broker for PerpPaperBroker {
             return Err(ExchangeError::DuplicateOrder(order.id.clone()));
         }
         crate::check_reduce_only(self.pos(&order.instrument).qty().get(), &order)?;
+        // Same refusals as the spot paper broker and the venue: what the
+        // fill model can't execute (eToro: stops, IOC/FOK) and orders past
+        // the instrument's open-order caps.
+        self.fill_model
+            .accepts(&order)
+            .map_err(ExchangeError::Rejected)?;
+        crate::check_open_count(&inst, self.pending.iter().map(|p| &p.order), &order)?;
         let reference = self
             .marks
             .get(&order.instrument)
@@ -651,10 +658,15 @@ impl Broker for PerpPaperBroker {
                         Decision::Fill(exec) => {
                             let p = self.pending.remove(i);
                             let inst = self.instruments[&p.order.instrument].clone();
-                            let price = cap_at_limit(
-                                &p.order,
-                                self.slippage.apply(&inst, p.order.side, exec, exec.time(c)),
-                            );
+                            let slipped =
+                                self.slippage.apply(&inst, p.order.side, exec, exec.time(c));
+                            // eToro's touched limit runs at market: its
+                            // slippage isn't capped (`FillModel::caps_at_limit`).
+                            let price = if self.fill_model.caps_at_limit() {
+                                cap_at_limit(&p.order, slipped)
+                            } else {
+                                slipped
+                            };
                             let qty = match p.order.size {
                                 Size::Base(q) => q,
                                 Size::Quote(n) => inst.round_qty(Qty::new(n.get() / price.get())),
@@ -1128,6 +1140,123 @@ mod tests {
         assert_eq!(f[0].fee, Fee::Quote(Notional::new(dec!(3.00))));
         assert!(b.position(&cfd().id).is_flat());
         assert_eq!(b.wallet(), Notional::ZERO);
+    }
+
+    /// eToro-like CFD broker with its fill model (touched limits run at
+    /// market, stops and IOC refused) and 10 bps slippage, 1x, wallet 2,000.
+    fn etoro_cfd_broker() -> PerpPaperBroker {
+        let i = cfd();
+        PerpPaperBroker::new(
+            vec![i.clone()],
+            HashMap::from([(i.id.clone(), PerpTerms::cfd(1).unwrap())]),
+            Box::new(crate::paper::TouchFillModel),
+            Box::new(BpsSlippage::new(dec!(10)).unwrap()),
+            Box::new(RateFee::new(dec!(0.0015), dec!(0.0015), FeeAsset::Quote).unwrap()),
+            Notional::new(dec!(2000)),
+            dec!(0),
+        )
+        .unwrap()
+    }
+
+    fn cfd_order(n: u32, side: Side, qty: Decimal, kind: OrderKind) -> Order {
+        Order::new(OrderSpec {
+            id: OrderId::new(format!("o-{n}")).unwrap(),
+            instrument: cfd().id.clone(),
+            side,
+            size: Size::Base(Qty::new(qty)),
+            kind,
+            created_at: candle(0, ["1", "1", "1", "1"]).close_time,
+        })
+        .unwrap()
+    }
+
+    /// As the spot broker on eToro: a buy limit at 100 touched (low 99.5)
+    /// executes at market, 100 + 10 bps = 100.10, not capped back to 100.
+    #[tokio::test]
+    async fn a_touched_cfd_limit_pays_slippage_past_its_limit() {
+        let mut b = etoro_cfd_broker();
+        bar(&mut b, 0, ["100", "100", "100", "100"]).await;
+        let limit = OrderKind::Limit {
+            price: Price::new(dec!(100)),
+            tif: bot_core::TimeInForce::Gtc,
+        };
+        b.submit(cfd_order(1, Side::Buy, dec!(10), limit))
+            .await
+            .unwrap();
+        let f = bar(&mut b, 1, ["101", "102", "99.5", "100"]).await;
+        assert_eq!(f.len(), 1);
+        assert_eq!(f[0].price, Price::new(dec!(100.10)));
+    }
+
+    /// The fill model's refusals hold here too: eToro has no stops and no
+    /// IOC limits (refused at submit, not left to expire unseen).
+    #[tokio::test]
+    async fn cfd_orders_etoro_cant_place_are_refused_at_submit() {
+        let mut b = etoro_cfd_broker();
+        bar(&mut b, 0, ["100", "100", "100", "100"]).await;
+        let stop = OrderKind::StopMarket {
+            stop: Price::new(dec!(110)),
+        };
+        let ioc = OrderKind::Limit {
+            price: Price::new(dec!(99)),
+            tif: bot_core::TimeInForce::Ioc,
+        };
+        for (n, kind) in [(1, stop), (2, ioc)] {
+            assert!(matches!(
+                b.submit(cfd_order(n, Side::Buy, dec!(1), kind)).await,
+                Err(ExchangeError::Rejected(_))
+            ));
+        }
+        assert!(b.open_orders().is_empty());
+    }
+
+    /// The instrument's open-order cap (Binance `MAX_NUM_ORDERS`) refuses
+    /// the order past it, as the venue does.
+    #[tokio::test]
+    async fn orders_past_the_open_order_cap_are_refused() {
+        let capped = Instrument::new(InstrumentSpec {
+            max_open_orders: Some(1),
+            ..(*perp()).clone()
+        })
+        .unwrap();
+        let mut b = PerpPaperBroker::new(
+            vec![capped.clone()],
+            HashMap::from([(
+                capped.id.clone(),
+                PerpTerms {
+                    leverage: 10,
+                    mode: MarginMode::Isolated,
+                    brackets: brackets(),
+                    close_out: None,
+                },
+            )]),
+            Box::new(NextOpenFillModel),
+            Box::new(BpsSlippage::new(dec!(0)).unwrap()),
+            Box::new(RateFee::new(dec!(0.0002), dec!(0.0005), FeeAsset::Quote).unwrap()),
+            Notional::new(dec!(10000)),
+            dec!(0.0125),
+        )
+        .unwrap();
+        bar(&mut b, 0, ["30000", "30000", "30000", "30000"]).await;
+        let limit = |n, px| {
+            Order::new(OrderSpec {
+                id: OrderId::new(format!("o-{n}")).unwrap(),
+                instrument: capped.id.clone(),
+                side: Side::Buy,
+                size: Size::Base(Qty::new(dec!(0.01))),
+                kind: OrderKind::Limit {
+                    price: Price::new(px),
+                    tif: bot_core::TimeInForce::Gtc,
+                },
+                created_at: candle(0, ["1", "1", "1", "1"]).close_time,
+            })
+            .unwrap()
+        };
+        b.submit(limit(1, dec!(29000))).await.unwrap();
+        assert!(matches!(
+            b.submit(limit(2, dec!(28000))).await,
+            Err(ExchangeError::Rejected(_))
+        ));
     }
 
     /// A CFD can't be given bracket liquidation or cross margin.
