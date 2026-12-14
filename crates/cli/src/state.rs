@@ -133,8 +133,12 @@ mod tests {
             let _ = std::fs::remove_file(&self.1);
         }
     }
+    /// A fresh database per test (tests run in parallel).
     async fn db() -> Db {
-        let path = std::env::temp_dir().join(format!("trade-bot-state-{}.db", std::process::id()));
+        static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let path =
+            std::env::temp_dir().join(format!("trade-bot-state-{}-{n}.db", std::process::id()));
         let _ = std::fs::remove_file(&path);
         let s = SqlStore::open(&format!("sqlite://{}?mode=rwc", path.display()))
             .await
@@ -144,6 +148,37 @@ mod tests {
 
     fn at() -> Timestamp {
         Timestamp::from_millis(42)
+    }
+
+    /// A run's observer writes the last state it saw when the run ends,
+    /// on the error path too (`finish_state` runs before the error is
+    /// returned); a second call is a no-op.
+    #[tokio::test]
+    async fn the_run_observer_flushes_state_at_the_end() {
+        use engine::Observer;
+        let db = db().await;
+        let mut obs = crate::telemetry::RunObserver {
+            include_money: false,
+            live: None,
+            state: Some(Saver::start(
+                db.0.clone(),
+                "s".into(),
+                "h1".into(),
+                None,
+                at,
+            )),
+            paper: None,
+        };
+        obs.on_snapshot(&engine::Snapshot {
+            strategy_state: Some(serde_json::json!({ "v": 1, "n": 7 })),
+            ..engine::Snapshot::default()
+        });
+        obs.finish_state().await;
+        obs.finish_state().await;
+        assert_eq!(
+            load(&*db.0, "s", "h1").await.unwrap(),
+            Some(serde_json::json!({ "v": 1, "n": 7 }))
+        );
     }
 
     /// The last state published before finish is the one stored, it loads

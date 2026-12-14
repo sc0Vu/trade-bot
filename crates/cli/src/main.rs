@@ -251,10 +251,8 @@ async fn run_spot(
         ),
         Err(e) => eprintln!("could not close out open orders: {e}; check the account"),
     }
+    observer.finish_state().await;
     let killed = finish_run(outcome?);
-    if let Some(saver) = observer.state.take() {
-        saver.finish().await;
-    }
     closed?;
     tripped(killed)
 }
@@ -565,6 +563,7 @@ async fn run_usdm_orders(
         ),
         Err(e) => eprintln!("could not close out open orders: {e}; check the account"),
     }
+    observer.finish_state().await;
     let killed = finish_run(outcome?);
     closed?;
     tripped(killed)
@@ -644,6 +643,7 @@ async fn run_etoro(cfg: config::Config, network: Network) -> anyhow::Result<()> 
         ),
         Err(e) => eprintln!("could not settle orders in flight: {e}; check the account"),
     }
+    observer.finish_state().await;
     let killed = finish_run(outcome?);
     closed?;
     tripped(killed)

@@ -70,6 +70,18 @@ fn shown(d: Decimal) -> f64 {
     d.to_f64().unwrap_or(f64::NAN)
 }
 
+impl RunObserver {
+    /// Writes the last published strategy state and stops its writer.
+    /// Every run calls it once the engine has stopped and before any error
+    /// is returned, so an error exit loses no state either; a second call
+    /// does nothing.
+    pub async fn finish_state(&mut self) {
+        if let Some(saver) = self.state.take() {
+            saver.finish().await;
+        }
+    }
+}
+
 impl Observer for RunObserver {
     fn on_snapshot(&mut self, s: &Snapshot) {
         if let Some(tx) = &self.live {
