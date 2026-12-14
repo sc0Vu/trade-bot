@@ -294,9 +294,14 @@ impl PerpPaperBroker {
     /// `price` worsened by taker slippage, for an estimate of `order`
     /// (filled at the next open: just after it was decided).
     fn slipped(&self, inst: &Instrument, order: &Order, price: Price) -> Price {
+        self.slipped_as(inst, order.side, order, price)
+    }
+
+    /// [`slipped`](Self::slipped) for a `side` trade decided with `order`.
+    fn slipped_as(&self, inst: &Instrument, side: Side, order: &Order, price: Price) -> Price {
         self.slippage.apply(
             inst,
-            order.side,
+            side,
             super::Execution {
                 price,
                 liquidity: Liquidity::Taker,
@@ -428,6 +433,30 @@ impl PerpPaperBroker {
         let lev = self.terms[&inst.id].leverage;
         let im = |p: &Position| margin::initial_margin(p.cost_basis(), lev);
         Ok(im(&after) - im(&self.pos(&inst.id)) - wallet_delta)
+    }
+
+    /// [`need`](Self::need) of a market trade of `signed` units (buy > 0)
+    /// at `reference`, slipped and charged the taker fee as one decided
+    /// with `order`; zero for no units.
+    fn need_signed(
+        &self,
+        inst: &Instrument,
+        order: &Order,
+        signed: Decimal,
+        reference: Price,
+    ) -> Result<Notional, ExchangeError> {
+        if signed.is_zero() {
+            return Ok(Notional::ZERO);
+        }
+        let side = if signed.is_sign_positive() {
+            Side::Buy
+        } else {
+            Side::Sell
+        };
+        let qty = Qty::new(signed.abs());
+        let price = self.slipped_as(inst, side, order, reference);
+        let fee = self.quote_fee(inst, side, qty, price, Liquidity::Taker);
+        self.need(inst, side, qty, price, fee)
     }
 
     /// Liquidates a position breached at `c`; the liquidation fill.
@@ -570,26 +599,55 @@ impl Broker for PerpPaperBroker {
             .get(&order.instrument)
             .copied()
             .ok_or(ExchangeError::Rejected("no price yet to check the margin"))?;
+        let signed_units = |o: &Order| {
+            let q = match o.size {
+                Size::Base(q) => q.get(),
+                Size::Quote(n) => n.get() / self.slipped(&inst, o, reference).get(),
+            };
+            match o.side {
+                Side::Buy => q,
+                Side::Sell => -q,
+            }
+        };
+        let signed = signed_units(&order);
+        // Market orders sent earlier on this instrument fill first: this
+        // one is judged on the position they leave, so two closes of one
+        // position don't both free its margin, and a second "close" that
+        // would open the other way needs margin.
+        let ahead: Decimal = self
+            .pending
+            .iter()
+            .filter(|p| {
+                p.order.instrument == order.instrument
+                    && matches!(p.order.kind, bot_core::OrderKind::Market)
+            })
+            .map(|p| signed_units(&p.order))
+            .sum();
         let price = self.slipped(&inst, &order, reference);
-        let qty = match order.size {
-            Size::Base(q) => q.get(),
-            Size::Quote(n) => n.get() / price.get(),
-        };
         let t = &self.terms[&order.instrument];
-        let held = self.pos(&order.instrument).qty().get();
-        let signed = match order.side {
-            Side::Buy => qty,
-            Side::Sell => -qty,
+        let before = self.pos(&order.instrument).qty().get() + ahead;
+        // Reduce-only is clipped at the fill to what's left: never opens.
+        let signed = if order.reduce_only()
+            && (before + signed).is_sign_negative() != before.is_sign_negative()
+        {
+            -before
+        } else {
+            signed
         };
-        let after = Notional::new((held + signed).abs() * price.get());
+        let after_qty = before + signed;
+        let after = Notional::new(after_qty.abs() * price.get());
         if t.leverage > t.brackets.max_leverage(after) {
             return Err(ExchangeError::Rejected(
                 "leverage above the bracket's maximum for this size",
             ));
         }
-        let opens = self.opens(&order.instrument, order.side, qty);
-        let fee = self.quote_fee(&inst, order.side, Qty::new(qty), price, Liquidity::Taker);
-        let need = self.need(&inst, order.side, Qty::new(qty), price, fee)?;
+        let opens = after_qty.abs() > before.abs()
+            || (!after_qty.is_zero()
+                && !before.is_zero()
+                && after_qty.is_sign_negative() != before.is_sign_negative());
+        // What this order adds to what the earlier ones already need.
+        let need = self.need_signed(&inst, &order, ahead + signed, reference)?
+            - self.need_signed(&inst, &order, ahead, reference)?;
         let reserved = need.max(Notional::ZERO);
         if opens && reserved > self.available_after(&order.instrument, self.pending.len()) {
             return Err(ExchangeError::Rejected("insufficient margin"));
@@ -1275,6 +1333,88 @@ mod tests {
             dec!(0),
         );
         assert!(r.is_err());
+    }
+
+    /// Two market sells of a long ZZZ 9 at 100 (CFD 1x, no fees, wallet
+    /// 100 after the buy): the first closes and frees 900, the second
+    /// opens a short 9 needing 900, covered by what the close frees. They
+    /// leave nothing: an AAA opening of 900 is refused (judged against
+    /// the current position, both sells freed 900 and AAA got through).
+    /// A second reduce-only close of the same position frees nothing.
+    #[tokio::test]
+    async fn orders_on_one_instrument_are_judged_after_the_earlier_ones() {
+        let mk = |sym: &str| {
+            Instrument::new(InstrumentSpec {
+                id: format!("binance:{sym}USDT").parse().unwrap(),
+                base: bot_core::Asset::new(sym).unwrap(),
+                ..(*cfd()).clone()
+            })
+            .unwrap()
+        };
+        let (a, z) = (mk("AAA"), mk("ZZZ"));
+        let broker = || {
+            PerpPaperBroker::new(
+                vec![a.clone(), z.clone()],
+                HashMap::from([
+                    (a.id.clone(), PerpTerms::cfd(1).unwrap()),
+                    (z.id.clone(), PerpTerms::cfd(1).unwrap()),
+                ]),
+                Box::new(NextOpenFillModel),
+                Box::new(BpsSlippage::new(dec!(0)).unwrap()),
+                Box::new(RateFee::new(dec!(0), dec!(0), FeeAsset::Quote).unwrap()),
+                Notional::new(dec!(1000)),
+                dec!(0),
+            )
+            .unwrap()
+        };
+        let on = |i: &Instrument, n: i64| {
+            MarketEvent::Candle(
+                bot_core::Candle::new(bot_core::CandleSpec {
+                    instrument: i.id.clone(),
+                    ..candle(n, ["100", "100", "100", "100"]).into()
+                })
+                .unwrap(),
+            )
+        };
+        let order = |n: u32, i: &Instrument, side: Side, after: i64| {
+            Order::new(OrderSpec {
+                id: OrderId::new(format!("o-{n}")).unwrap(),
+                instrument: i.id.clone(),
+                side,
+                size: Size::Base(Qty::new(dec!(9))),
+                kind: OrderKind::Market,
+                created_at: candle(after, ["1", "1", "1", "1"]).close_time,
+            })
+            .unwrap()
+        };
+        let held = || async {
+            let mut b = broker();
+            for i in [&a, &z] {
+                b.settle(&on(i, 0)).await.unwrap();
+            }
+            b.submit(order(1, &z, Side::Buy, 0)).await.unwrap();
+            b.settle(&on(&a, 1)).await.unwrap();
+            b.settle(&on(&z, 1)).await.unwrap();
+            assert_eq!(b.wallet(), Notional::new(dec!(100)));
+            b
+        };
+        let mut b = held().await;
+        b.submit(order(2, &z, Side::Sell, 1)).await.unwrap();
+        b.submit(order(3, &z, Side::Sell, 1)).await.unwrap();
+        assert!(b.submit(order(4, &a, Side::Buy, 1)).await.is_err());
+        b.settle(&on(&a, 2)).await.unwrap();
+        b.settle(&on(&z, 2)).await.unwrap();
+        assert_eq!(b.position(&z.id).qty(), Qty::new(dec!(-9)));
+        assert_eq!(b.wallet(), Notional::new(dec!(100)));
+
+        let mut b = held().await;
+        for n in [2, 3] {
+            b.submit(order(n, &z, Side::Sell, 1).with_reduce_only().unwrap())
+                .await
+                .unwrap();
+        }
+        assert!(b.submit(order(4, &a, Side::Buy, 1)).await.is_ok());
+        assert!(b.submit(order(5, &a, Side::Buy, 1)).await.is_err());
     }
 
     /// A rotation in one decision: close ZZZ (held 9 at 100, all the

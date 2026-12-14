@@ -175,7 +175,9 @@ realized + fees → wallet, funding → position margin; cross: shared
 wallet, available = wallet + cross UPNL − cross IM − reservations).
 Refuses leverage above the bracket at the resulting size and an order
 (available + what earlier-sent pending market reduce-only orders free:
-`Pending.frees`, at submit and at fill, as live the close fills first) whose exact wallet cost (`flow`: new margin − returned margin − realized −
+`Pending.frees`, at submit and at fill, as live the close fills first; at submit an
+order is judged on the position earlier pending market orders on its symbol leave:
+marginal need, reduce-only clamped) whose exact wallet cost (`flow`: new margin − returned margin − realized −
 fee; cross: ΔIM − realized) > available (submit at last close; fill at real price → dropped unfilled).
 After each candle: low (long) / high (short) ≤/≥ liquidation price →
 closed at LP (tick against trader) + clearance fee capped at margin left
