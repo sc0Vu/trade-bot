@@ -14,6 +14,8 @@ pub struct Model {
     pub state: String,
     /// ms since the Unix epoch.
     pub updated_at: i64,
+    /// Highest `trades.id` the strategy had seen (migration 7).
+    pub fills_mark: Option<i64>,
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]

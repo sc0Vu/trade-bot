@@ -215,6 +215,14 @@ async fn run_spot(
     let (mut observer, resume) = observe_run(&cfg, books.clone(), network, None).await?;
     let indicators = macro_live::Setup::from_config(&cfg)?;
     let fed = macro_live::WithIndicators::new(&provider, indicators);
+    // The fills booked after the resumed state reach the strategy.
+    let fed = exchange::fills_mark::WithFillsMark::new(
+        &fed,
+        books.clone(),
+        resume.as_ref().and_then(|r| r.fills_mark),
+        cfg.whitelist.clone(),
+    );
+    let resume = resume.map(|r| r.state);
     let params = Params::new(cfg.strategy.params);
     let mut strategy = strategy::build(&cfg.strategy.name, &params)?;
     let engine_cfg = EngineConfig {
@@ -454,7 +462,7 @@ async fn observe_run(
     books: Arc<SqlStore>,
     network: Network,
     quotes: Option<tokio::sync::watch::Receiver<Vec<api::LiveQuote>>>,
-) -> anyhow::Result<(telemetry::RunObserver, Option<serde_json::Value>)> {
+) -> anyhow::Result<(telemetry::RunObserver, Option<state::Resume>)> {
     let api_token = config::api_token(&cfg.api, std::env::var(config::API_TOKEN_VAR).ok())?;
     let state_hash = state::params_hash(&cfg.strategy.name, &cfg.strategy.params);
     let resume = state::load(&*books, &cfg.strategy.name, &state_hash).await?;
@@ -522,6 +530,14 @@ async fn run_usdm_orders(
     let (mut observer, resume) = observe_run(&cfg, books_ref.clone(), network, None).await?;
     let indicators = macro_live::Setup::from_config(&cfg)?;
     let fed = macro_live::WithIndicators::new(&provider, indicators);
+    // The fills booked after the resumed state reach the strategy.
+    let fed = exchange::fills_mark::WithFillsMark::new(
+        &fed,
+        books_ref.clone(),
+        resume.as_ref().and_then(|r| r.fills_mark),
+        cfg.whitelist.clone(),
+    );
+    let resume = resume.map(|r| r.state);
     let params = Params::new(cfg.strategy.params);
     let mut strategy = strategy::build(&cfg.strategy.name, &params)?;
     let engine_cfg = EngineConfig {
@@ -600,9 +616,17 @@ async fn run_etoro(cfg: config::Config, network: Network) -> anyhow::Result<()> 
         books.clone(),
     );
     let (quote_tx, quote_rx) = quotes::channel(cfg.api.enabled);
-    let (mut observer, resume) = observe_run(&cfg, books, network, quote_rx).await?;
+    let (mut observer, resume) = observe_run(&cfg, books.clone(), network, quote_rx).await?;
     let indicators = macro_live::Setup::from_config(&cfg)?;
     let fed = macro_live::WithIndicators::new(&provider, indicators);
+    // The fills booked after the resumed state reach the strategy.
+    let fed = exchange::fills_mark::WithFillsMark::new(
+        &fed,
+        books.clone(),
+        resume.as_ref().and_then(|r| r.fills_mark),
+        cfg.whitelist.clone(),
+    );
+    let resume = resume.map(|r| r.state);
     let params = Params::new(cfg.strategy.params);
     let mut strategy = strategy::build(&cfg.strategy.name, &params)?;
     let engine_cfg = EngineConfig {

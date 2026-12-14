@@ -7,6 +7,10 @@
 //! loop never waits for the database, and quick successive changes collapse
 //! into one write. A failed write is a warning: it costs restart state, not
 //! money.
+//!
+//! Each state is saved with the broker's fills mark of the same event
+//! (`exchange::fills_mark`): the restart hands the strategy every fill
+//! booked after it.
 
 use anyhow::Context as _;
 use bot_core::Timestamp;
@@ -25,13 +29,25 @@ pub fn params_hash(name: &str, params: &toml::Table) -> String {
     hex::encode(h.finalize())
 }
 
+/// What a run resumes from: the strategy's saved state and the fills mark
+/// saved with it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Resume {
+    pub state: serde_json::Value,
+    /// `None`: saved before the mark existed.
+    pub fills_mark: Option<i64>,
+}
+
+/// One saved moment: a state and the fills mark of the same event.
+type Moment = Option<(serde_json::Value, Option<i64>)>;
+
 /// The state to resume from: `strategy`'s saved state, if it was saved
 /// under the same params.
 pub async fn load(
     books: &dyn StrategyStateRepository,
     strategy: &str,
     hash: &str,
-) -> anyhow::Result<Option<serde_json::Value>> {
+) -> anyhow::Result<Option<Resume>> {
     let Some(saved) = books
         .load_state(strategy)
         .await
@@ -44,7 +60,10 @@ pub async fn load(
         return Ok(None);
     }
     match serde_json::from_str(&saved.state) {
-        Ok(v) => Ok(Some(v)),
+        Ok(state) => Ok(Some(Resume {
+            state,
+            fills_mark: saved.fills_mark.map(storage::TradeId::get),
+        })),
         Err(e) => {
             tracing::warn!(strategy, error = %e, "saved state is not valid JSON; starting fresh");
             Ok(None)
@@ -54,7 +73,7 @@ pub async fn load(
 
 /// Writes the latest published state in the background.
 pub struct Saver {
-    tx: watch::Sender<Option<serde_json::Value>>,
+    tx: watch::Sender<Moment>,
     task: tokio::task::JoinHandle<()>,
 }
 
@@ -65,21 +84,22 @@ impl Saver {
         books: Arc<dyn StrategyStateRepository>,
         strategy: String,
         hash: String,
-        initial: Option<serde_json::Value>,
+        initial: Option<Resume>,
         now: fn() -> Timestamp,
     ) -> Self {
-        let (tx, mut rx) = watch::channel(initial);
+        let (tx, mut rx) = watch::channel(initial.map(|r| (r.state, r.fills_mark)));
         rx.mark_unchanged();
         let task = tokio::spawn(async move {
             // Ends once the sender is dropped and the last value is written.
             while rx.changed().await.is_ok() {
-                let Some(state) = rx.borrow_and_update().clone() else {
+                let Some((state, fills_mark)) = rx.borrow_and_update().clone() else {
                     continue;
                 };
                 let saved = SavedState {
                     params_hash: hash.clone(),
                     state: state.to_string(),
                     updated_at: now(),
+                    fills_mark: fills_mark.map(storage::TradeId::from_saved),
                 };
                 if let Err(e) = books.save_state(&strategy, &saved).await {
                     tracing::warn!(error = %e, "strategy state not saved; a restart would start fresh");
@@ -89,18 +109,21 @@ impl Saver {
         Self { tx, task }
     }
 
-    /// Publishes `state` if it differs from the last one.
-    pub fn publish(&self, state: &Option<serde_json::Value>) {
-        if state.is_some() {
-            self.tx.send_if_modified(|cur| {
-                if cur == state {
-                    false
-                } else {
-                    cur.clone_from(state);
-                    true
-                }
-            });
-        }
+    /// Publishes `state` with the fills mark of the same event if either
+    /// differs from the last published.
+    pub fn publish(&self, state: &Option<serde_json::Value>, fills_mark: Option<i64>) {
+        let Some(state) = state else { return };
+        self.tx.send_if_modified(|cur| {
+            if cur
+                .as_ref()
+                .is_some_and(|(s, m)| s == state && *m == fills_mark)
+            {
+                false
+            } else {
+                *cur = Some((state.clone(), fills_mark));
+                true
+            }
+        });
     }
 
     /// Waits until the last published state is written.
@@ -171,13 +194,24 @@ mod tests {
         };
         obs.on_snapshot(&engine::Snapshot {
             strategy_state: Some(serde_json::json!({ "v": 1, "n": 7 })),
+            fills_mark: Some(5),
+            ..engine::Snapshot::default()
+        });
+        // Same state, mark moved on (the fills it marks changed nothing
+        // the strategy saves): written all the same.
+        obs.on_snapshot(&engine::Snapshot {
+            strategy_state: Some(serde_json::json!({ "v": 1, "n": 7 })),
+            fills_mark: Some(6),
             ..engine::Snapshot::default()
         });
         obs.finish_state().await;
         obs.finish_state().await;
         assert_eq!(
             load(&*db.0, "s", "h1").await.unwrap(),
-            Some(serde_json::json!({ "v": 1, "n": 7 }))
+            Some(Resume {
+                state: serde_json::json!({ "v": 1, "n": 7 }),
+                fills_mark: Some(6)
+            })
         );
     }
 
@@ -187,13 +221,16 @@ mod tests {
     async fn latest_state_is_written_and_loads_back() {
         let db = db().await;
         let saver = Saver::start(db.0.clone(), "s".into(), "h1".into(), None, at);
-        saver.publish(&Some(serde_json::json!({ "v": 1, "n": 1 })));
-        saver.publish(&Some(serde_json::json!({ "v": 1, "n": 2 })));
-        saver.publish(&None);
+        saver.publish(&Some(serde_json::json!({ "v": 1, "n": 1 })), None);
+        saver.publish(&Some(serde_json::json!({ "v": 1, "n": 2 })), Some(3));
+        saver.publish(&None, Some(4));
         saver.finish().await;
         assert_eq!(
             load(&*db.0, "s", "h1").await.unwrap(),
-            Some(serde_json::json!({ "v": 1, "n": 2 }))
+            Some(Resume {
+                state: serde_json::json!({ "v": 1, "n": 2 }),
+                fills_mark: Some(3)
+            })
         );
         assert_eq!(load(&*db.0, "s", "other").await.unwrap(), None);
         assert_eq!(load(&*db.0, "nobody", "h1").await.unwrap(), None);

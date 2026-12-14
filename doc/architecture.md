@@ -613,6 +613,16 @@ the startup reconcile and delivered to `on_fill` with the first decision
 event, so, for example, `ratio_hop` restarted between the legs of a rotation
 buys with the proceeds of the sell that filled meanwhile.
 
+Not every fill the strategy missed happens while the bot is down: the exit
+close-out books what cancelled orders filled after the last event, and a
+settle that fails may have booked some before failing. So each saved state
+carries a fills mark, the newest books trade id whose fill had reached the
+engine at that event (`Broker::fills_mark`, `exchange::fills_mark`). A
+restart resuming that state hands the strategy every trade of its
+whitelist stored after the mark, the reconcile's recoveries among them,
+each exactly once. A state saved before marks existed falls back to the
+reconcile's list.
+
 `backtest::check_restart` checks this for any strategy (each built-in is,
 in `crates/backtest/tests/restart.rs`; the console offers it too): the
 series runs once uninterrupted, then at each idle cut point the first half

@@ -12,6 +12,7 @@ pub mod audit;
 pub mod binance;
 mod error;
 pub mod etoro;
+pub mod fills_mark;
 pub mod max;
 pub mod metrics;
 pub mod paper;

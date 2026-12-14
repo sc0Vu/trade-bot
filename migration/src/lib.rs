@@ -16,6 +16,7 @@ mod m20261022_000003_add_trade_fee_value;
 mod m20261023_000004_create_strategy_state;
 mod m20261026_000005_add_trade_client_order_id;
 mod m20261118_000006_create_funding;
+mod m20261214_000007_add_strategy_state_fills_mark;
 
 /// Ordered list of every migration. Append only; never edit or reorder one
 /// that has shipped.
@@ -31,6 +32,7 @@ impl MigratorTrait for Migrator {
             Box::new(m20261023_000004_create_strategy_state::Migration),
             Box::new(m20261026_000005_add_trade_client_order_id::Migration),
             Box::new(m20261118_000006_create_funding::Migration),
+            Box::new(m20261214_000007_add_strategy_state_fills_mark::Migration),
         ]
     }
 }
@@ -53,6 +55,12 @@ mod tests {
         assert!(schema.has_column("trades", "venue_trade_id").await.unwrap());
         assert!(schema.has_column("trades", "fee_value").await.unwrap());
         assert!(schema.has_table("strategy_state").await.unwrap());
+        assert!(
+            schema
+                .has_column("strategy_state", "fills_mark")
+                .await
+                .unwrap()
+        );
         assert!(schema.has_table("funding").await.unwrap());
         assert!(
             schema
@@ -75,6 +83,14 @@ mod tests {
             assert!(schema.has_index(table, index).await.unwrap(), "{index}");
         }
 
+        Migrator::down(&db, Some(1)).await.unwrap();
+        assert!(
+            !schema
+                .has_column("strategy_state", "fills_mark")
+                .await
+                .unwrap()
+        );
+        assert!(schema.has_table("strategy_state").await.unwrap());
         Migrator::down(&db, Some(1)).await.unwrap();
         assert!(!schema.has_table("funding").await.unwrap());
         Migrator::down(&db, Some(1)).await.unwrap();

@@ -88,7 +88,7 @@ impl Observer for RunObserver {
             tx.send_replace(Some(s.clone()));
         }
         if let Some(saver) = &self.state {
-            saver.publish(&s.strategy_state);
+            saver.publish(&s.strategy_state, s.fills_mark);
         }
         if let Some(books) = &mut self.paper {
             books.publish(s);

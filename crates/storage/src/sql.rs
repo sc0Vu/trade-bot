@@ -532,6 +532,7 @@ impl StrategyStateRepository for SqlStore {
                 params_hash: m.params_hash,
                 state: m.state,
                 updated_at: Timestamp::from_millis(m.updated_at),
+                fills_mark: m.fills_mark.map(TradeId),
             }))
     }
 
@@ -541,6 +542,7 @@ impl StrategyStateRepository for SqlStore {
             params_hash: Set(saved.params_hash.clone()),
             state: Set(saved.state.clone()),
             updated_at: Set(saved.updated_at.as_millis()),
+            fills_mark: Set(saved.fills_mark.map(TradeId::get)),
         };
         strategy_state::Entity::insert(row)
             .on_conflict(
@@ -549,6 +551,7 @@ impl StrategyStateRepository for SqlStore {
                         strategy_state::Column::ParamsHash,
                         strategy_state::Column::State,
                         strategy_state::Column::UpdatedAt,
+                        strategy_state::Column::FillsMark,
                     ])
                     .to_owned(),
             )
@@ -638,6 +641,31 @@ impl OrderJournal for SqlStore {
 
 #[async_trait]
 impl AuditLog for SqlStore {
+    async fn trades_after(
+        &self,
+        after: Option<TradeId>,
+    ) -> Result<Vec<(TradeId, Fill)>, StorageError> {
+        let mut q = trade::Entity::find().order_by_asc(trade::Column::Id);
+        if let Some(a) = after {
+            q = q.filter(trade::Column::Id.gt(a.0));
+        }
+        q.all(&self.db)
+            .await
+            .map_err(StorageError::backend)?
+            .into_iter()
+            .map(from_trade_row)
+            .collect()
+    }
+
+    async fn last_trade_id(&self) -> Result<Option<TradeId>, StorageError> {
+        Ok(trade::Entity::find()
+            .order_by_desc(trade::Column::Id)
+            .one(&self.db)
+            .await
+            .map_err(StorageError::backend)?
+            .map(|m| TradeId(m.id)))
+    }
+
     async fn all_trades(&self) -> Result<Vec<LoggedTrade>, StorageError> {
         trade::Entity::find()
             .order_by_asc(trade::Column::Id)
@@ -1459,17 +1487,64 @@ mod tests {
             params_hash: "abc".into(),
             state: r#"{"v":1,"phase":"start"}"#.into(),
             updated_at: Timestamp::from_millis(5),
+            fills_mark: None,
         };
         s.save_state("ratio_hop", &first).await.unwrap();
-        assert_eq!(s.load_state("ratio_hop").await.unwrap(), Some(first));
+        assert_eq!(
+            s.load_state("ratio_hop").await.unwrap(),
+            Some(first.clone())
+        );
         let second = SavedState {
             params_hash: "def".into(),
             state: r#"{"v":1,"phase":"holding"}"#.into(),
             updated_at: Timestamp::from_millis(9),
+            fills_mark: Some(TradeId(42)),
         };
         s.save_state("ratio_hop", &second).await.unwrap();
         assert_eq!(s.load_state("ratio_hop").await.unwrap(), Some(second));
-        assert_eq!(s.load_state("sma_trend").await.unwrap(), None);
+        // A state saved before migration 7 (no mark) reads back as None.
+        s.save_state("sma_trend", &first).await.unwrap();
+        assert_eq!(
+            s.load_state("sma_trend").await.unwrap().unwrap().fills_mark,
+            None
+        );
+    }
+
+    /// `trades_after` = everything recorded later, in insert order.
+    #[tokio::test]
+    async fn trades_after_a_mark_come_in_insert_order() {
+        let s = store().await;
+        let mut ids = Vec::new();
+        for i in 0..3 {
+            // Later inserts carry earlier fill times: order is by insert.
+            let f = fill(
+                Side::Buy,
+                Qty::new(dec!(1)),
+                Price::new(dec!(100)),
+                Fee::Quote(Notional::ZERO),
+                10 - i,
+            );
+            ids.push(s.insert_trade(&f).await.unwrap());
+        }
+        let all: Vec<TradeId> = s
+            .trades_after(None)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|t| t.0)
+            .collect();
+        assert_eq!(all, ids);
+        let later: Vec<TradeId> = s
+            .trades_after(Some(ids[0]))
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|t| t.0)
+            .collect();
+        assert_eq!(later, ids[1..]);
+        assert!(s.trades_after(Some(ids[2])).await.unwrap().is_empty());
+        assert_eq!(s.last_trade_id().await.unwrap(), Some(ids[2]));
+        assert_eq!(store().await.last_trade_id().await.unwrap(), None);
     }
 
     #[tokio::test]

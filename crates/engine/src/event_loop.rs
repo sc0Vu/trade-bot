@@ -108,6 +108,11 @@ pub struct Snapshot {
     pub last_candles: Vec<Candle>,
     /// The strategy's [`Strategy::save_state`] after this event.
     pub strategy_state: Option<serde_json::Value>,
+    /// [`Broker::fills_mark`] after this event: saved with
+    /// `strategy_state`, so a restart hands the strategy the fills booked
+    /// after it. Not serialized (books bookkeeping, not a view).
+    #[serde(skip)]
+    pub fills_mark: Option<i64>,
     /// Newest value the strategy knows of each market-wide series
     /// (`MarketEvent::Indicator`), ordered by series id; empty when the
     /// run receives none.
@@ -219,8 +224,10 @@ async fn run_inner<P: Provider + ?Sized>(
     check_fault(strategy)?;
     // Fills made while the bot was down reach `on_fill` with the first
     // event the strategy decides on, once its history has warmed up (a
-    // follow-up order may need a last close).
-    let mut recovered = run.broker.take_recovered_fills();
+    // follow-up order may need a last close). Taken from the broker only
+    // then, before that event's settle: its fills mark (`Broker::
+    // fills_mark`) covers them from that settle on, not before.
+    let mut recovered_pending = true;
 
     let mut last: Option<Timestamp> = None;
     while let Some(event) = feed.next().await? {
@@ -240,10 +247,14 @@ async fn run_inner<P: Provider + ?Sized>(
                 .set(c.close_time.as_millis() as f64 / 1000.0);
         }
 
+        let mut late = Vec::new();
+        if recovered_pending && !matches!(event, MarketEvent::Backfill(_)) {
+            recovered_pending = false;
+            late = run.broker.take_recovered_fills();
+        }
         let mut fills = run.broker.settle(&event).await?;
         let first_fill = run.report.fills.len();
-        if !recovered.is_empty() && !matches!(event, MarketEvent::Backfill(_)) {
-            let mut late = std::mem::take(&mut recovered);
+        if !late.is_empty() {
             late.append(&mut fills);
             fills = late;
         }
@@ -356,6 +367,7 @@ async fn run_inner<P: Provider + ?Sized>(
                     .filter_map(|id| ctx.last_candle(id).cloned())
                     .collect(),
                 strategy_state: strategy.save_state(),
+                fills_mark: run.broker.fills_mark(),
                 indicators: ctx.latest_indicators().into_iter().cloned().collect(),
                 new_fills: run.report.fills[first_fill..].to_vec(),
             });
@@ -1247,9 +1259,21 @@ mod tests {
         .unwrap();
         provider.recovered = vec![recovered];
         let mut s = counting(false);
-        let r = run(&provider, &mut s, Params::default(), &config())
-            .await
-            .unwrap();
+        let mut keep = Keep(Vec::new());
+        let r = run_observed(
+            &provider,
+            &mut s,
+            Params::default(),
+            &config(),
+            &mut keep,
+            None,
+        )
+        .await
+        .unwrap();
+        // Taken from the broker only at c2: until then a saved mark must
+        // not claim the strategy has them.
+        let marks: Vec<Option<i64>> = keep.0.iter().map(|s| s.fills_mark).collect();
+        assert_eq!(marks, vec![Some(0), Some(0), Some(1)]);
         // Delivered before c2's decision (seen still 0), exactly once.
         assert_eq!(
             s.fills,

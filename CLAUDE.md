@@ -407,8 +407,14 @@ backtest; no band / no avg → unchecked). Strategy state: `save_state() -> Opti
 in `Snapshot.strategy_state` after each event; `run_observed(.., resume)`
 calls `restore_state(state, &ctx)` after `on_start`, all-or-nothing, must
 refuse state contradicting books; refused → fresh + warning.
-`Broker::take_recovered_fills` (startup reconcile) → engine delivers to
-`on_fill` with first non-Backfill event (history warm).
+`Broker::take_recovered_fills` (startup reconcile) → engine takes and delivers to
+`on_fill` with first non-Backfill event (history warm), before its settle.
+`Broker::fills_mark` (newest books trade id whose fill reached the engine) →
+`Snapshot.fills_mark`, saved with the state (`strategy_state.fills_mark`,
+migration 7); live runs wrap the provider in `exchange::fills_mark::
+WithFillsMark`: resumed with a mark → recovered = every trade of the
+whitelist stored after it (exit close-out, errored settle, reconcile),
+else the reconcile's list; mark held until they're taken.
 `run_observed(.., &mut dyn Observer)` = same loop + `Snapshot` (positions,
 open orders, last candles, newest indicator per series, counts) after each event; `run` = no observer, no
 snapshot cost. Observer can't change run, must return fast. Rejected signal (risk, or venue refusing that one order:
@@ -857,7 +863,8 @@ by signed `GET /api/v3/account` + `canTrade`, bad key = error before first candl
    migrations; `bind_network` stamps db with network (testnet/demo/live),
    mismatch = `WrongNetwork` error: one db per network.
    `StrategyStateRepository` (`strategy_state`, migration 4): one row per
-   strategy name = last `save_state` JSON + params hash + time. `cli::state`:
+   strategy name = last `save_state` JSON + params hash + time + fills
+   mark (migration 7; `AuditLog::trades_after` / `last_trade_id`). `cli::state`:
    params hash = SHA-256(name, params table); mismatch → fresh. Observer
    publishes changed state on `watch`, background task writes (engine never
    waits), flushed on exit; write failure = warning.

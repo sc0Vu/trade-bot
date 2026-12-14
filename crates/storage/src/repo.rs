@@ -12,6 +12,12 @@ impl TradeId {
     pub fn get(self) -> i64 {
         self.0
     }
+
+    /// An id read back from where it was kept as a number (a saved
+    /// [`SavedState::fills_mark`]); only meaningful against the same books.
+    pub fn from_saved(id: i64) -> Self {
+        Self(id)
+    }
 }
 
 impl fmt::Display for TradeId {
@@ -96,6 +102,18 @@ pub trait AuditLog: Send + Sync {
 
     /// Every journaled order in any status, oldest first.
     async fn all_orders(&self) -> Result<Vec<JournalOrder>, StorageError>;
+
+    /// Every trade recorded after `after` (all when `None`), in insert
+    /// order: what a strategy hasn't been given since its saved
+    /// [`SavedState::fills_mark`].
+    async fn trades_after(
+        &self,
+        after: Option<TradeId>,
+    ) -> Result<Vec<(TradeId, Fill)>, StorageError>;
+
+    /// The newest trade's id, `None` while no trade is stored: a broker's
+    /// [`SavedState::fills_mark`] once it has handed every stored fill on.
+    async fn last_trade_id(&self) -> Result<Option<TradeId>, StorageError>;
 }
 
 /// Current position per instrument, one row each. A cache of the trade log
@@ -171,6 +189,10 @@ pub struct SavedState {
     /// JSON from the strategy's `save_state`.
     pub state: String,
     pub updated_at: Timestamp,
+    /// The highest trade the strategy had been given when this state was
+    /// taken (`Broker::fills_mark`); `None` without books, or saved before
+    /// the mark existed.
+    pub fills_mark: Option<TradeId>,
 }
 
 /// The last state each strategy saved, one row per strategy name.

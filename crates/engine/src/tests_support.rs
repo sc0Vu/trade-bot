@@ -121,8 +121,9 @@ impl Broker for SlowCancel {
 /// Paper broker whose submits all fail with one venue error code.
 struct FailingSubmit(PaperBroker, i64);
 
-/// Paper broker that hands out recovered fills once.
-struct Recovering(PaperBroker, Vec<Fill>);
+/// Paper broker that hands out recovered fills once; its fills mark is 1
+/// once they're taken, 0 before.
+struct Recovering(PaperBroker, Vec<Fill>, bool);
 
 #[async_trait]
 impl Broker for Recovering {
@@ -142,7 +143,11 @@ impl Broker for Recovering {
         self.0.open_orders()
     }
     fn take_recovered_fills(&mut self) -> Vec<Fill> {
+        self.2 = true;
         std::mem::take(&mut self.1)
+    }
+    fn fills_mark(&self) -> Option<i64> {
+        Some(i64::from(self.2))
     }
 }
 
@@ -232,7 +237,7 @@ impl Provider for TestProvider {
                 cancelling: Vec::new(),
             }),
             (None, None) if !self.recovered.is_empty() => {
-                Box::new(Recovering(paper, self.recovered.clone()))
+                Box::new(Recovering(paper, self.recovered.clone(), false))
             }
             (None, None) => Box::new(paper),
         })

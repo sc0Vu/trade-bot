@@ -98,4 +98,12 @@ pub trait Broker: Send {
     fn client_order_id(&self, id: &OrderId) -> String {
         id.to_string()
     }
+
+    /// The newest books trade id whose fill has reached the engine (from
+    /// `settle` or `take_recovered_fills`), saved with the strategy's
+    /// state: a restart hands the strategy every trade stored after it
+    /// ([`crate::fills_mark`]). Default: none (a broker without books).
+    fn fills_mark(&self) -> Option<i64> {
+        None
+    }
 }
