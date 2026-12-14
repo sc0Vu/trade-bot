@@ -184,14 +184,10 @@ async fn close_out(
                 .signed(Method::Get, "/api/v3/order", &by_venue_id)
                 .await?;
         }
-        let trades = client
-            .signed(Method::Get, "/api/v3/myTrades", &by_venue_id)
-            .await?;
+        let trades =
+            super::broker::order_trades(client, "/api/v3/myTrades", &symbol, venue_id).await?;
         let mut seen = Qty::ZERO;
-        for t in trades
-            .as_array()
-            .ok_or_else(|| ExchangeError::Decode("myTrades".into()))?
-        {
+        for t in &trades {
             let fill = trade_to_fill(inst, &order_id, order.side, t)?;
             seen += fill.qty;
             let id = trade_id(t)?;

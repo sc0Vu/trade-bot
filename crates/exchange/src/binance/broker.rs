@@ -218,19 +218,9 @@ impl BinanceBroker {
                 ],
             )
             .await?;
-        let trades = self
-            .client
-            .signed(
-                Method::Get,
-                "/api/v3/myTrades",
-                &[("symbol", symbol), ("orderId", exchange_id.to_string())],
-            )
-            .await?;
+        let trades = order_trades(&self.client, "/api/v3/myTrades", &symbol, exchange_id).await?;
         let mut fills = Vec::new();
-        for t in trades
-            .as_array()
-            .ok_or_else(|| ExchangeError::Decode("myTrades".into()))?
-        {
+        for t in &trades {
             let id = trade_id(t)?;
             if self.open[idx].seen_trades.contains(&id) {
                 continue;
@@ -312,6 +302,63 @@ pub(super) fn executed_qty(status: &Value) -> Result<Decimal, ExchangeError> {
 }
 
 /// Binance's id of a `myTrades` entry; unique per symbol.
+/// Most trades one `myTrades` / `userTrades` call returns (`limit` max).
+const TRADES_PAGE: usize = 1000;
+/// Pages read for one order before giving up (50,000 trades).
+const MAX_TRADE_PAGES: usize = 50;
+
+/// Every trade of order `order_id` on `symbol` from the trades endpoint
+/// `path` (`/api/v3/myTrades`, `/fapi/v1/userTrades`). One call answers
+/// at most [`TRADES_PAGE`] trades; a full answer may hide more, so the
+/// order is then read again from its oldest trade (`fromId` 0, ascending)
+/// page by page until a short page. Binance's spot docs list `orderId` +
+/// `fromId`; the futures docs don't say (unverified there: a refusal is an
+/// error, which stops the run instead of leaving the order unsettled).
+pub(super) async fn order_trades(
+    client: &SignedClient,
+    path: &str,
+    symbol: &str,
+    order_id: i64,
+) -> Result<Vec<Value>, ExchangeError> {
+    let page = |from: Option<i64>| {
+        let mut q = vec![
+            ("symbol", symbol.to_owned()),
+            ("orderId", order_id.to_string()),
+            ("limit", TRADES_PAGE.to_string()),
+        ];
+        if let Some(f) = from {
+            q.push(("fromId", f.to_string()));
+        }
+        async move {
+            match client.signed(Method::Get, path, &q).await? {
+                Value::Array(a) => Ok(a),
+                _ => Err(ExchangeError::Decode(format!("{path}: not a list"))),
+            }
+        }
+    };
+    let first = page(None).await?;
+    if first.len() < TRADES_PAGE {
+        return Ok(first);
+    }
+    let mut all = Vec::new();
+    let mut from = 0;
+    for _ in 0..MAX_TRADE_PAGES {
+        let got = page(Some(from)).await?;
+        let full = got.len() >= TRADES_PAGE;
+        for t in got {
+            from = from.max(trade_id(&t)? + 1);
+            all.push(t);
+        }
+        if !full {
+            return Ok(all);
+        }
+    }
+    Err(ExchangeError::Decode(format!(
+        "{path}: order {order_id} has more than {} trades",
+        TRADES_PAGE * MAX_TRADE_PAGES
+    )))
+}
+
 pub(super) fn trade_id(t: &Value) -> Result<i64, ExchangeError> {
     t["id"]
         .as_i64()
@@ -702,6 +749,43 @@ mod tests {
             "quoteQty":"0","commission":"{commission}","commissionAsset":"{asset}","time":3600000,
             "isBuyer":{buyer},"isMaker":false,"isBestMatch":true}}"#
         )
+    }
+
+    /// An order with more trades than one call answers: the full first
+    /// answer is read again from the oldest trade, page by page (fromId
+    /// = last id + 1) until a short page; every trade comes back once.
+    #[tokio::test]
+    async fn an_order_with_over_a_page_of_trades_is_read_whole() {
+        let t = FakeTransport::default();
+        let client = SignedClient::new(
+            "https://testnet.binance.vision",
+            Box::new(t.clone()),
+            Credentials::new("test-key", SECRET),
+            Box::new(FixedClock(1_700_000_000_000)),
+        );
+        let page = |ids: std::ops::Range<i64>| {
+            format!(
+                "[{}]",
+                ids.map(|i| trade(i, "100", "0.001", "0", "USDT", false))
+                    .collect::<Vec<_>>()
+                    .join(",")
+            )
+        };
+        // Most recent 1000 first (ids 1500..2500), then from the oldest.
+        t.reply(200, &page(1500..2500));
+        t.reply(200, &page(10..1010));
+        t.reply(200, &page(1010..2010));
+        t.reply(200, &page(2010..2500));
+        let got = order_trades(&client, "/api/v3/myTrades", "BTCUSDT", 28)
+            .await
+            .unwrap();
+        let ids: Vec<i64> = got.iter().map(|t| trade_id(t).unwrap()).collect();
+        assert_eq!(ids, (10..2500).collect::<Vec<_>>());
+        let sent = t.sent();
+        let from: Vec<Option<&str>> = sent.iter().map(|r| param(&r.query, "fromId")).collect();
+        assert_eq!(from, [None, Some("0"), Some("1010"), Some("2010")]);
+        assert!(sent.iter().all(|r| param(&r.query, "orderId") == Some("28")
+            && param(&r.query, "limit") == Some("1000")));
     }
 
     /// The owner-confirmed paper scenario, replayed as a Binance round

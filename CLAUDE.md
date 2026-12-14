@@ -520,7 +520,10 @@ by signed `GET /api/v3/account` + `canTrade`, bad key = error before first candl
    traits for no-network tests). Orders carry run tag + our `OrderId`
    as `newClientOrderId` (`tb<start-ms base36>-o-N`: unique across runs);
    status/cancel by Binance `orderId` from submit ack, never client id; quote budget → `quoteOrderQty` (rounded toward zero,
-   8 dp). `settle` polls open/cancelling orders' status + `myTrades`;
+   8 dp). `settle` polls open/cancelling orders' status + `myTrades`
+   (`broker::order_trades`, shared with reconcile + USDⓈ-M: a full 1000 answer →
+   re-read from `fromId` 0 with `orderId`, page by page, ≤ 50 pages; futures
+   combo undocumented: refusal = error);
    order dropped only when terminal AND trades sum to `executedQty`.
    Which: `binance::user_stream` (WebSocket API
    `userDataStream.subscribe.signature`, HMAC ok; listenKey = HTTP 410)

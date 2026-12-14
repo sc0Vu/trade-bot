@@ -491,19 +491,11 @@ impl UsdmBroker {
                 ],
             )
             .await?;
-        let trades = self
-            .client
-            .signed(
-                Method::Get,
-                "/fapi/v1/userTrades",
-                &[("symbol", symbol), ("orderId", venue_id.to_string())],
-            )
-            .await?;
+        let trades =
+            super::broker::order_trades(&self.client, "/fapi/v1/userTrades", &symbol, venue_id)
+                .await?;
         let mut fills = Vec::new();
-        for t in trades
-            .as_array()
-            .ok_or_else(|| ExchangeError::Decode("userTrades".into()))?
-        {
+        for t in &trades {
             let id = trade_id(t)?;
             if self.open[idx].seen_trades.contains(&id) {
                 continue;
@@ -930,25 +922,15 @@ pub async fn reconcile(
             .map_err(|e| ExchangeError::Decode(e.to_string()))?;
         let mut settled = false;
         for _ in 0..10 {
-            let trades = client
-                .signed(
-                    Method::Get,
-                    "/fapi/v1/userTrades",
-                    &[
-                        ("symbol", symbol.clone()),
-                        ("orderId", venue_id.to_string()),
-                    ],
-                )
-                .await?;
-            let trades = trades
-                .as_array()
-                .ok_or_else(|| ExchangeError::Decode("userTrades".into()))?;
+            let trades =
+                super::broker::order_trades(client, "/fapi/v1/userTrades", &symbol, venue_id)
+                    .await?;
             let qty: Decimal = trades
                 .iter()
                 .filter_map(|t| t["qty"].as_str().and_then(|q| Decimal::from_str(q).ok()))
                 .sum();
             if is_terminal(&status) && qty == executed_qty(&status)? {
-                for t in trades {
+                for t in &trades {
                     let fill = trade_to_fill(inst, &oid, t)?;
                     if books
                         .record_venue_fill(
