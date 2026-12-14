@@ -951,6 +951,11 @@ struct BacktestArgs {
     /// notes printed).
     #[arg(long, value_delimiter = ',')]
     indicators: Vec<String>,
+    /// A rate series (`tbill_3m`, `fed_funds`, …: see `--indicators`) to
+    /// report Sharpe over, besides Sharpe over zero: what the strategy
+    /// earned beyond idle cash in bills. Cached like `--indicators`.
+    #[arg(long)]
+    risk_free: Option<String>,
     /// Candles of history kept per instrument for the strategy. As many
     /// cached bars before `--from` are replayed first as warm-up (history,
     /// no decisions), as `run` does before trading.
@@ -1184,7 +1189,25 @@ async fn backtest_report(
             max_drawdown: d,
         }),
     };
-    let report = run_backtest(&provider, strategy.as_mut(), params, &config).await?;
+    let mut report = run_backtest(&provider, strategy.as_mut(), params, &config).await?;
+    if let Some(key) = &a.risk_free {
+        notes.extend(
+            macro_data::fetch_missing(
+                &macro_data::Sources::default(),
+                &a.data_dir,
+                std::slice::from_ref(key),
+            )
+            .await?,
+        );
+        let rf = macro_data::risk_free(&a.data_dir, key)?;
+        report = report.with_risk_free(&rf);
+        if report.excess_sharpe.is_none() {
+            notes.push(format!(
+                "note: {key}: no rate at the run's start (or too few returns): \
+                 no Sharpe over it"
+            ));
+        }
+    }
     Ok((report, notes))
 }
 
@@ -1726,6 +1749,21 @@ mod tests {
             .await
             .unwrap_err();
         assert!(format!("{e:#}").contains("unknown indicator"), "{e:#}");
+
+        // --risk-free: the same run, Sharpe also over the cached bill rate
+        // (lower: the bill's return comes off every step); a non-rate
+        // series is refused.
+        cache("tbill_3m", (-10..12).map(|d| (d, dec!(5))).collect());
+        let mut rf = args("vix,sp500");
+        rf.risk_free = Some("tbill_3m".into());
+        let (over, _) = backtest_report(&rf, p()).await.unwrap();
+        assert_eq!(over.sharpe, calm.sharpe);
+        assert_eq!(over.risk_free.as_deref(), Some("tbill_3m"));
+        assert!(over.excess_sharpe.unwrap() < over.sharpe.unwrap());
+        assert!(over.to_string().contains("sharpe over tbill_3m"), "{over}");
+        rf.risk_free = Some("vix".into());
+        let e = backtest_report(&rf, p()).await.unwrap_err();
+        assert!(format!("{e:#}").contains("not a rate"), "{e:#}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

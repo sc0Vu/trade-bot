@@ -805,6 +805,28 @@ fn vs_average(rows: &[(String, Decimal)], n: usize, points: usize) -> Vec<(Strin
     out
 }
 
+/// The cached series `key`, a rate in percent, as the report's risk-free
+/// rate (`backtest --risk-free`). Nothing cached: an error.
+pub(crate) fn risk_free(data_dir: &Path, key: &str) -> anyhow::Result<backtest::RiskFree> {
+    let ind = Indicator::from_key(key).with_context(|| format!("unknown series {key:?}"))?;
+    anyhow::ensure!(
+        ind.unit() == "%",
+        "{key} is not a rate in percent: pick one of fed_funds, tbill_3m, ust_2y, ust_10y"
+    );
+    let daily = read_cache(data_dir, ind)?
+        .into_iter()
+        .map(|(d, v)| Ok((crate::date::parse(&d)?, v)))
+        .collect::<anyhow::Result<Vec<_>>>()?;
+    anyhow::ensure!(
+        !daily.is_empty(),
+        "{key}: nothing cached (trade-bot fetch-macro)"
+    );
+    Ok(backtest::RiskFree {
+        name: key.to_owned(),
+        daily,
+    })
+}
+
 /// When the value of `ind` for `day` (UTC midnight) counts as known, by
 /// its source's release (module docs), 00:00 UTC. The one rule for
 /// backtest replay ([`events`]) and live delivery (`crate::macro_live`).

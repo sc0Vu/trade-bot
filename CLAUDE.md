@@ -935,6 +935,11 @@ by signed `GET /api/v3/account` + `canTrade`, bad key = error before first candl
    instrument's quote; other-quoted orders refused) = report start. Closed trade = sell; win = realized
    delta > 0. Sharpe = mean/sample-sd of per-bar equity returns × √(steps/yr
    of the equity curve itself: steps over span; 24/7 1h = 8760, daily stocks ~252), rf 0; `None` if < 2 returns or zero sd.
+   `Report::with_risk_free(RiskFree)` → `excess_sharpe` (return − rate% at step
+   start × step/365 d; CLI `--risk-free <rate key>`, `macro_data::risk_free`, cache
+   fetched once if missing); `sortino` (downside dev √(Σ min(r,0)²/n)); `exposure`
+   (steps ending with a position ≥ min_notional); `fees` (all fees in quote;
+   slippage is inside prices).
    `cli backtest --slippage-bps` (and `make backtest SLIPPAGE_BPS=`) required,
    no default: market order never fills at price decision saw; silent 0 hides cost.
 5. **User strategies** — implement `Strategy`, self-register via `inventory`.

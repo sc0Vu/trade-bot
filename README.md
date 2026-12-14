@@ -498,8 +498,12 @@ its open orders, but positions stay open on Binance, where they can still
 be liquidated.
 
 The report gives final equity, realized P&L, lowest cash, maximum drawdown,
-fill and closed-trade counts, win rate, Sharpe ratio and rejected signals,
-all as exact decimals. The fill model is stated, not hidden; see
+fill and closed-trade counts, win rate, Sharpe and Sortino ratios, time in
+the market, fees paid and rejected signals, all as exact decimals. Sharpe
+is measured over a zero rate. `--risk-free tbill_3m` adds Sharpe over the
+3-month T-bill rate, which is what cash earned instead (about 5% in
+2023–24). That shows whether a strategy beat simply holding bills, and not
+only whether it beat zero. The fill model is stated, not hidden; see
 [doc/architecture.md](doc/architecture.md#backtest-fill-model). Two
 approximations to keep in mind: instrument filters are today's, not
 historical (on old, low prices today's coarser tick makes taker fills

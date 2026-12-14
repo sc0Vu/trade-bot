@@ -61,6 +61,25 @@ pub struct Report {
     /// intraday: the hours the market trades). `None` with fewer than two
     /// returns, zero volatility or no span.
     pub sharpe: Option<Decimal>,
+    /// [`sharpe`](Self::sharpe) of the returns in excess of a risk-free
+    /// rate ([`Report::with_risk_free`]): what the strategy earned over
+    /// idle cash in a bill. `None` until a rate is applied, or when the
+    /// rate's history doesn't reach the run's start.
+    pub excess_sharpe: Option<Decimal>,
+    /// The risk-free series `excess_sharpe` was computed against.
+    pub risk_free: Option<String>,
+    /// Like `sharpe`, over the downside deviation only (√(Σ min(r, 0)² /
+    /// n)): volatility from gains isn't counted as risk. `None` with no
+    /// losing step.
+    pub sortino: Option<Decimal>,
+    /// Share of the equity curve's steps that ended holding a position
+    /// worth at least the instrument's minimum notional at that close
+    /// (dust doesn't count); `None` without steps.
+    pub exposure: Option<Decimal>,
+    /// Every fee paid, in quote: quote fees as charged, base fees at their
+    /// fill price, third-asset fees at the value the broker gave. Slippage
+    /// isn't in it: it is inside the fill prices.
+    pub fees: Notional,
     pub rejected_signals: usize,
     /// The earn assumption the run was valued with, if any.
     pub earn: Option<EarnModel>,
@@ -140,6 +159,7 @@ impl Report {
             closed: 0,
             wins: 0,
             funding: Notional::ZERO,
+            fees: Notional::ZERO,
         };
         let mut funding: Vec<(bot_core::Timestamp, &InstrumentId, Decimal, Price)> = events
             .iter()
@@ -158,6 +178,7 @@ impl Report {
         let mut fills = run.fills.iter().peekable();
         let mut equity = Vec::new();
         let mut curve = Vec::new();
+        let mut exposed = 0usize;
         let mut interest = Notional::ZERO;
         let mut prev: Option<bot_core::Timestamp> = None;
         let mut i = 0;
@@ -189,6 +210,9 @@ impl Report {
             }
             equity.push(ledger.equity(&by_id) + interest);
             curve.push(t);
+            if ledger.exposed(&by_id) {
+                exposed += 1;
+            }
         }
         // Fills after the last candle can't happen (fills need a candle),
         // but apply any so the ledger is complete.
@@ -213,6 +237,12 @@ impl Report {
             closed_trades: ledger.closed,
             win_rate,
             sharpe: sharpe(&equity, &curve),
+            excess_sharpe: None,
+            risk_free: None,
+            sortino: sortino(&equity, &curve),
+            exposure: (!equity.is_empty())
+                .then(|| Decimal::from(exposed) / Decimal::from(equity.len())),
+            fees: ledger.fees,
             rejected_signals: run.rejections.len(),
             earn,
             earn_interest: interest,
@@ -231,9 +261,24 @@ struct Ledger {
     closed: usize,
     wins: usize,
     funding: Notional,
+    fees: Notional,
 }
 
 impl Ledger {
+    /// Holding anything worth its instrument's minimum notional at the
+    /// last marks (dust is cash).
+    fn exposed(&self, by_id: &HashMap<&InstrumentId, &Instrument>) -> bool {
+        self.positions
+            .iter()
+            .any(|(id, p)| match (by_id.get(id), self.marks.get(id)) {
+                (Some(inst), Some(mark)) if !p.is_flat() => {
+                    inst.notional(bot_core::Qty::new(p.qty().get().abs()), *mark)
+                        >= inst.min_notional
+                }
+                _ => false,
+            })
+    }
+
     fn fund(&mut self, id: &InstrumentId, rate: Decimal, mark: Price) {
         if let Some(p) = self.positions.get_mut(id) {
             let paid = p.apply_funding(rate, mark);
@@ -243,6 +288,11 @@ impl Ledger {
     }
 
     fn apply(&mut self, f: &Fill, inst: &Instrument) {
+        self.fees += match &f.fee {
+            Fee::Quote(n) => *n,
+            Fee::Base(q) => inst.notional(*q, f.price),
+            Fee::Other { value, .. } => value.unwrap_or(Notional::ZERO),
+        };
         if inst.is_margined() {
             let pos = self
                 .positions
@@ -340,12 +390,18 @@ fn steps_per_year(curve: &[bot_core::Timestamp]) -> Option<Decimal> {
         .then(|| Decimal::from(curve.len() - 1) * Decimal::from(YEAR_MS) / Decimal::from(span))
 }
 
-fn sharpe(equity: &[Notional], curve: &[bot_core::Timestamp]) -> Option<Decimal> {
-    let returns: Vec<Decimal> = equity
+/// Per-step simple returns of `equity` (a step from zero or less is
+/// skipped: no return defined).
+fn returns(equity: &[Notional]) -> Vec<Decimal> {
+    equity
         .windows(2)
         .filter(|w| w[0].is_positive())
         .map(|w| w[1] / w[0] - Decimal::ONE)
-        .collect();
+        .collect()
+}
+
+/// Mean over sample sd of `returns`, × √(steps per year of `curve`).
+fn annualized_ratio(returns: &[Decimal], curve: &[bot_core::Timestamp]) -> Option<Decimal> {
     if returns.len() < 2 {
         return None;
     }
@@ -361,6 +417,75 @@ fn sharpe(equity: &[Notional], curve: &[bot_core::Timestamp]) -> Option<Decimal>
         return None;
     }
     Some(mean / sd * steps_per_year(curve)?.sqrt()?)
+}
+
+fn sharpe(equity: &[Notional], curve: &[bot_core::Timestamp]) -> Option<Decimal> {
+    annualized_ratio(&returns(equity), curve)
+}
+
+/// Mean return over the downside deviation √(Σ min(r, 0)² / n), ×
+/// √(steps per year).
+fn sortino(equity: &[Notional], curve: &[bot_core::Timestamp]) -> Option<Decimal> {
+    let r = returns(equity);
+    if r.len() < 2 {
+        return None;
+    }
+    let n = Decimal::from(r.len());
+    let mean = r.iter().sum::<Decimal>() / n;
+    let down = r
+        .iter()
+        .map(|x| (*x).min(Decimal::ZERO) * (*x).min(Decimal::ZERO))
+        .sum::<Decimal>()
+        / n;
+    let dd = down.sqrt()?;
+    if dd.is_zero() {
+        return None;
+    }
+    Some(mean / dd * steps_per_year(curve)?.sqrt()?)
+}
+
+/// A risk-free rate's history: annual rates in percent (as FRED's
+/// `DTB3` publishes them), by the UTC day they describe, oldest first.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RiskFree {
+    /// Shown with the result (`tbill_3m`).
+    pub name: String,
+    pub daily: Vec<(bot_core::Timestamp, Decimal)>,
+}
+
+impl RiskFree {
+    /// The rate in force at `t`: the newest day at or before it. A report,
+    /// not a decision: the day's own rate, no publication delay.
+    fn at(&self, t: bot_core::Timestamp) -> Option<Decimal> {
+        let i = self.daily.partition_point(|(d, _)| *d <= t);
+        i.checked_sub(1).map(|i| self.daily[i].1)
+    }
+}
+
+impl Report {
+    /// Adds [`excess_sharpe`](Self::excess_sharpe) against `rf`: each
+    /// step's return less the rate in force at its start, simple, for its
+    /// length (rate% / 100 × step / 365 days). `None` when `rf` has no
+    /// rate at the curve's start.
+    pub fn with_risk_free(mut self, rf: &RiskFree) -> Self {
+        self.risk_free = Some(rf.name.clone());
+        let curve: Vec<bot_core::Timestamp> = self.equity_curve.iter().map(|c| c.0).collect();
+        let mut excess = Vec::new();
+        for w in self.equity_curve.windows(2) {
+            let ((t0, e0), (t1, e1)) = (w[0], w[1]);
+            if !e0.is_positive() {
+                continue;
+            }
+            let Some(rate) = rf.at(t0) else {
+                self.excess_sharpe = None;
+                return self;
+            };
+            let years = Decimal::from(t1.as_millis() - t0.as_millis()) / Decimal::from(YEAR_MS);
+            excess.push(e1 / e0 - Decimal::ONE - rate / Decimal::ONE_HUNDRED * years);
+        }
+        self.excess_sharpe = annualized_ratio(&excess, &curve);
+        self
+    }
 }
 
 impl fmt::Display for Report {
@@ -390,12 +515,18 @@ impl fmt::Display for Report {
             "win rate         {}",
             self.win_rate.map_or("n/a".into(), pct)
         )?;
+        let ratio = |r: Option<Decimal>| r.map_or("n/a".into(), |s| s.round_dp(4).to_string());
+        writeln!(f, "sharpe (ann.)    {}", ratio(self.sharpe))?;
+        if let Some(rf) = &self.risk_free {
+            writeln!(f, "sharpe over {rf}  {}", ratio(self.excess_sharpe))?;
+        }
+        writeln!(f, "sortino (ann.)   {}", ratio(self.sortino))?;
         writeln!(
             f,
-            "sharpe (ann.)    {}",
-            self.sharpe
-                .map_or("n/a".into(), |s| s.round_dp(4).to_string())
+            "time in market   {}",
+            self.exposure.map_or("n/a".into(), pct)
         )?;
+        writeln!(f, "fees paid        {}", self.fees.get().round_dp(8))?;
         write!(f, "rejected signals {}", self.rejected_signals)?;
         if !self.funding.is_zero() {
             write!(f, "\nfunding          {}", self.funding.get().round_dp(8))?;
@@ -485,6 +616,28 @@ mod tests {
         assert_eq!(r.closed_trades, 1);
         assert_eq!(r.win_rate, Some(dec!(1)));
         assert_eq!(r.sharpe.unwrap().round_dp(6), SHARPE);
+        // Fees 0.5 + 0.6; holding at c1 and c2 of 4 closes.
+        assert_eq!(r.fees, Notional::new(dec!(1.1)));
+        assert_eq!(r.exposure, Some(dec!(0.5)));
+        // Downside deviation √((100/1049.5)² / 3) = 0.0550119…; mean over it
+        // × √8760 = 63.269167 (Python decimal, 40 digits).
+        assert_eq!(r.sortino.unwrap().round_dp(6), dec!(63.269167));
+        assert_eq!((r.excess_sharpe, r.risk_free.as_deref()), (None, None));
+        // A bill at 8.76% costs 0.00001 an hour: mean 0.0371775010819…
+        // over the same sd × √8760 = 27.449623.
+        let rf = RiskFree {
+            name: "tbill_3m".into(),
+            daily: vec![(bot_core::Timestamp::from_millis(0), dec!(8.76))],
+        };
+        let with = r.clone().with_risk_free(&rf);
+        assert_eq!(with.excess_sharpe.unwrap().round_dp(6), dec!(27.449623));
+        assert_eq!(with.risk_free.as_deref(), Some("tbill_3m"));
+        // A rate history starting after the run can't price its start.
+        let late = RiskFree {
+            daily: vec![(bot_core::Timestamp::from_millis(HOUR), dec!(8.76))],
+            ..rf
+        };
+        assert_eq!(r.with_risk_free(&late).excess_sharpe, None);
     }
 
     /// Annualizing counts the bars the curve really has: 24/7 hourly =

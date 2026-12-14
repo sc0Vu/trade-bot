@@ -627,6 +627,7 @@ async fn run_backtest(
             cfd: false,
             clearance: None,
             indicators: r.indicators.clone(),
+            risk_free: None,
         })
     };
     if r.symbols.is_empty() {
@@ -1181,6 +1182,11 @@ mod tests {
             closed_trades: 2,
             win_rate: Some(dec!(0.5)),
             sharpe: None,
+            excess_sharpe: None,
+            risk_free: None,
+            sortino: None,
+            exposure: None,
+            fees: Notional::ZERO,
             rejected_signals: 0,
             earn: None,
             earn_interest: Notional::ZERO,

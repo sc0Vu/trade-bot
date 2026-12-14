@@ -368,7 +368,16 @@ All figures are exact decimals:
 - **Sharpe** is the mean over the sample standard deviation of per-bar
   equity returns, times √(bars per year), counted from the equity curve's own bars over its span (24/7 markets: 8760 at 1h; daily stocks, closed weekends and holidays: about 252), with a
   zero risk-free rate. It is `None` with fewer than two returns or zero
-  deviation.
+  deviation. `Report::with_risk_free` (CLI `--risk-free tbill_3m`, any
+  cached rate series in percent) adds Sharpe of the returns less the rate
+  in force at each step's start, for the step's length. The report is not a
+  decision, so the day's own rate is used, with no publication delay.
+- **Sortino** is the same ratio over the downside deviation √(Σ min(r, 0)² /
+  n), so gains don't count as risk. **Time in market** is the share of
+  equity steps that ended holding a position worth at least the minimum
+  notional (dust counts as cash). **Fees paid** sums every fee in quote:
+  base fees at the fill price, third-asset fees at their given value.
+  Slippage isn't included, because it is already inside the fill prices.
 
 Regression tests (`crates/backtest/tests/ratio_hop*.rs`, `sma_trend.rs`)
 replay small hand-built fixtures and assert values worked out by hand, so a

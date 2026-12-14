@@ -664,6 +664,7 @@ mod tests {
                 perp_fee: dec!(0.0005),
                 history_len: 20,
                 indicators: Vec::new(),
+                risk_free: None,
                 data_dir: dir.clone(),
                 leverage: None,
                 margin: MarginArg::Isolated,
