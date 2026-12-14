@@ -344,9 +344,11 @@ async fn run_inner<P: Provider + ?Sized>(
             metrics::counter!(m::KILL_SWITCH).increment(1);
             run.killed = Some(reason);
         }
-        if run.killed.is_some() && run.close_everything(&ctx, config).await? {
+        // Ended by the kill switch: still observed (the last fills and the
+        // state after them are saved), then the loop stops.
+        let finished = run.killed.is_some() && run.close_everything(&ctx, config).await?;
+        if finished {
             run.report.killed = run.killed.take();
-            break;
         }
 
         if let Some(o) = observer.as_deref_mut() {
@@ -371,6 +373,9 @@ async fn run_inner<P: Provider + ?Sized>(
                 indicators: ctx.latest_indicators().into_iter().cloned().collect(),
                 new_fills: run.report.fills[first_fill..].to_vec(),
             });
+        }
+        if finished {
+            break;
         }
     }
 
@@ -1547,9 +1552,22 @@ mod tests {
             }),
             ..config()
         };
-        let r = run(&provider, s.as_mut(), params.clone(), &config)
-            .await
-            .unwrap();
+        let mut keep = Keep(Vec::new());
+        let r = run_observed(
+            &provider,
+            s.as_mut(),
+            params.clone(),
+            &config,
+            &mut keep,
+            None,
+        )
+        .await
+        .unwrap();
+        // The event that ended the run is observed too: its fill (the
+        // close-out at c5's open) is in the last snapshot.
+        let last = keep.0.last().expect("snapshots");
+        assert_eq!((last.events, last.fills), (6, 2));
+        assert_eq!(last.new_fills.len(), 1);
         let got: Vec<(i64, bot_core::Side, Qty, Decimal)> = r
             .fills
             .iter()

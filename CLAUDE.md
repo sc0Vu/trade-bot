@@ -385,7 +385,7 @@ max_drawdown }>`, `[engine] kill_drawdown` + `kill_capital`, backtest
 capital + Σ whitelist (realized + `Instrument::notional`(qty, last close) −
 basis); peak from capital; equity ≤ peak·(1 − dd) → tripped: strategy muted
 (no hooks), every instrument closed like the delisting exit
-(`close_instrument`, shared), once all flat/dust and idle → loop ends,
+(`close_instrument`, shared), once all flat/dust and idle → loop ends (that event still observed: snapshot + state),
 `RunReport.killed` / `Report.killed` (printed); metric
 `tradebot_kill_switch_total`, alert `KillSwitchTripped`. `run`: trip →
 `KillSwitchTripped` error (exit non-zero) + marker
