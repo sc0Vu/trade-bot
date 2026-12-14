@@ -1484,6 +1484,12 @@ pub async fn reconcile(
 /// not in the history is left alone: [`account_matches`] then refuses the
 /// start, as before. Positions opened outside stay refused: they aren't
 /// the bot's to sell.
+///
+/// A partial close by the bot is booked under the child position eToro
+/// split off (`close-<order>-<child>`), so units are counted against the
+/// parent ([`super::audit::parents`], from the same history): else a
+/// parent later closed whole would look partly open, and its last close
+/// would be booked a second time.
 async fn record_outside_closes(
     api: &dyn EtoroApi,
     instruments: &[(Instrument, i64)],
@@ -1492,36 +1498,53 @@ async fn record_outside_closes(
     now_ms: i64,
 ) -> Result<Vec<Fill>, ExchangeError> {
     let trades = books.all_trades().await?;
-    let mut gone: Vec<(&Instrument, i64, Decimal)> = Vec::new();
-    for (inst, etoro_id) in instruments {
-        let mut units: std::collections::BTreeMap<i64, Decimal> = Default::default();
-        for t in trades.iter().filter(|t| t.fill.instrument == inst.id) {
-            let Some(pid) = t
-                .venue_trade_id
-                .as_deref()
-                .and_then(super::audit::position_of)
-            else {
-                continue;
-            };
-            let u = units.entry(pid).or_default();
-            match t.fill.side {
-                Side::Buy => *u += t.fill.qty.get(),
-                Side::Sell => *u -= t.fill.qty.get(),
-            }
-        }
-        for (pid, u) in units {
-            let open = positions
+    // Books' units per position no longer in the account; `rows` = the
+    // trade history, to count partial closes against their parent.
+    let gone_with = |rows: &[super::audit::HistoryRow]| {
+        let mut gone: Vec<(&Instrument, i64, Decimal)> = Vec::new();
+        for (inst, etoro_id) in instruments {
+            let ours: Vec<_> = trades
                 .iter()
-                .any(|p| p.position_id == pid && p.etoro_id == *etoro_id);
-            if u > Decimal::ZERO && !open {
-                gone.push((inst, pid, u));
+                .filter(|t| t.fill.instrument == inst.id)
+                .collect();
+            let parent = super::audit::parents(
+                ours.iter().filter_map(|t| t.venue_trade_id.as_deref()),
+                rows,
+            );
+            let mut units: std::collections::BTreeMap<i64, Decimal> = Default::default();
+            for t in &ours {
+                let Some(pid) = t
+                    .venue_trade_id
+                    .as_deref()
+                    .and_then(super::audit::position_of)
+                else {
+                    continue;
+                };
+                let u = units
+                    .entry(parent.get(&pid).copied().unwrap_or(pid))
+                    .or_default();
+                match t.fill.side {
+                    Side::Buy => *u += t.fill.qty.get(),
+                    Side::Sell => *u -= t.fill.qty.get(),
+                }
+            }
+            for (pid, u) in units {
+                let open = positions
+                    .iter()
+                    .any(|p| p.position_id == pid && p.etoro_id == *etoro_id);
+                if u > Decimal::ZERO && !open {
+                    gone.push((inst, pid, u));
+                }
             }
         }
-    }
-    if gone.is_empty() {
+        gone
+    };
+    // The history is read only when something looks closed outside.
+    if gone_with(&[]).is_empty() {
         return Ok(Vec::new());
     }
     let history = trade_history(api, now_ms - HISTORY_WINDOW_MS, now_ms).await?;
+    let gone = gone_with(&super::audit::parse_history(&history)?);
     let mut out = Vec::new();
     for (inst, pid, held) in gone {
         let Some((rate, units, ts)) = parse_history_close(&history, pid)? else {
@@ -1869,6 +1892,58 @@ mod tests {
         .await
         .unwrap_err();
         assert!(e.to_string().contains("closed outside the bot"), "{e}");
+    }
+
+    /// Demo 2026-12-14: 0.000638 bought (position 3656727263), half sold
+    /// by the bot (eToro books it as child 3656727277, history
+    /// `parentPositionId` 0, same opening `orderId`), the rest sold whole.
+    /// The account has none of it: everything is booked, nothing is
+    /// "closed outside" (before the fix the parent's tally was 0.000319
+    /// and that close was booked a second time).
+    #[tokio::test]
+    async fn reconcile_counts_a_partial_close_against_its_parent() {
+        use storage::{AuditLog, HoldingRepository, Ledger};
+        let db = TempDb::new().await;
+        for (side, qty, venue) in [
+            (Side::Buy, dec!(0.000638), "open-400198687-3656727263"),
+            (Side::Sell, dec!(0.000319), "close-400202914-3656727277"),
+            (Side::Sell, dec!(0.000319), "close-400206521-3656727263"),
+        ] {
+            let f = Fill::new(FillSpec {
+                order_id: OrderId::new("o-1").unwrap(),
+                instrument: btc().id.clone(),
+                side,
+                qty: Qty::new(qty),
+                price: Price::new(dec!(47000)),
+                fee: Fee::Quote(Notional::ZERO),
+                liquidity: Liquidity::Taker,
+                ts: Timestamp::from_millis(1_000),
+            })
+            .unwrap();
+            db.store
+                .record_venue_fill(&f, &btc(), venue, "tbrun-o-1")
+                .await
+                .unwrap();
+        }
+        let fake = Fake::default();
+        fake.reply(200, r#"{"clientPortfolio":{"positions":[],"credit":1}}"#);
+        fake.reply(
+            200,
+            r#"[{"positionId":3656727263,"parentPositionId":0,"orderId":400198687,"instrumentId":100000,"closeRate":46993.7,"units":0.000319,"closeTimestamp":"2026-12-14T08:36:23.69Z"},
+                {"positionId":3656727277,"parentPositionId":0,"orderId":400198687,"instrumentId":100000,"closeRate":46982.28,"units":0.000319,"closeTimestamp":"2026-12-14T08:36:08.903Z"}]"#,
+        );
+        let got = reconcile(
+            &fake,
+            &[(btc(), 100000)],
+            db.store.as_ref(),
+            std::time::Duration::ZERO,
+        )
+        .await
+        .unwrap();
+        assert!(got.is_empty(), "{got:?}");
+        let h = db.store.get_holding(&btc().id).await.unwrap().unwrap();
+        assert!(h.qty().get().is_zero());
+        assert_eq!(db.store.all_trades().await.unwrap().len(), 3);
     }
 
     /// The demo round trip of 2026-11-18, replayed: $20 buys 0.000314 @

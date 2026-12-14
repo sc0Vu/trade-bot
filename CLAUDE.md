@@ -740,7 +740,9 @@ by signed `GET /api/v3/account` + `canTrade`, bad key = error before first candl
    then polled to the end; TP rows cleared if the position is open, else
    recorded from history; positions in books but not in the account
    (closed outside: app, stop loss) booked from trade history (sell at
-   closeRate, fee 0, warn, venue id `close-0-<pos>`, client `outside-<pos>`,
+   closeRate, fee 0, warn, venue id `close-0-<pos>`, client `outside-<pos>`;
+   units per position count a partial close's child against its parent,
+   as the audit does: `audit::parents`,
    → recovered fills; not in history → stays a mismatch);
    then books ≠ account real units → refuse start
    (more: closed outside, not in history; less: opened outside / split).

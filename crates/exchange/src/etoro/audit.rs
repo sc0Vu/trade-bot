@@ -290,7 +290,7 @@ async fn positions_at(
 /// `parentPositionId` to an opened one, else by its opening order to the
 /// one position the books opened under that order. `venue_ids` = the
 /// instrument's stored eToro ids.
-fn parents<'a>(
+pub(crate) fn parents<'a>(
     venue_ids: impl Iterator<Item = &'a str>,
     history: &[HistoryRow],
 ) -> BTreeMap<i64, i64> {
@@ -319,7 +319,7 @@ fn parents<'a>(
 }
 
 /// One closed position in eToro's trade history.
-struct HistoryRow {
+pub(crate) struct HistoryRow {
     position_id: i64,
     parent_position_id: i64,
     /// The order that opened the position (a child keeps its parent's).
@@ -329,7 +329,7 @@ struct HistoryRow {
 }
 
 /// The trade history's rows (numbers read exactly, never through `f64`).
-fn parse_history(body: &str) -> Result<Vec<HistoryRow>, ExchangeError> {
+pub(crate) fn parse_history(body: &str) -> Result<Vec<HistoryRow>, ExchangeError> {
     #[derive(serde::Deserialize)]
     #[serde(rename_all = "camelCase")]
     struct Row<'a> {
