@@ -2,7 +2,8 @@
 //! replays from the cache (`crate::macro_data::events`), delivered live.
 //!
 //! The same lookahead rule holds in both (invariants 2 and 3). A value of
-//! day D counts as known at D + [`KNOWN_AFTER_DAYS`] days, 00:00 UTC. The
+//! day D counts as known at [`macro_data::known_at`] (D + 2 days, 00:00
+//! UTC; the weekly stress index D + 7). The
 //! backtest puts it in the stream at that time, before a bar closing at
 //! the same instant; here it goes out just before the first market event
 //! stamped at or after that time, so the strategy sees it at the same
@@ -21,7 +22,7 @@
 //! the strategy keeps the values it has and checks their age, as it must
 //! in a backtest whose data ends.
 
-use crate::macro_data::{self, Indicator, KNOWN_AFTER_DAYS, Sources};
+use crate::macro_data::{self, Indicator, Sources};
 use async_trait::async_trait;
 use bot_core::{
     AssetClass, Decimal, IndicatorSpec, IndicatorValue, Instrument, MarketEvent, SeriesId,
@@ -90,7 +91,11 @@ impl Queue {
         if self.delivered.get(&(series.clone(), day)) == Some(&value) {
             return;
         }
-        let known = Timestamp::from_millis(day.as_millis() + KNOWN_AFTER_DAYS * DAY_MS);
+        // Every series a run polls is an `Indicator` (its key is the id).
+        let known = match Indicator::from_key(&series.to_string()) {
+            Some(ind) => macro_data::known_at(ind, day),
+            None => Timestamp::from_millis(day.as_millis() + macro_data::KNOWN_AFTER_DAYS * DAY_MS),
+        };
         self.pending.insert((known, series.clone(), day), value);
     }
 
@@ -444,6 +449,22 @@ mod tests {
                 (None, t0 + 3 * HOUR),
             ]
         );
+    }
+
+    /// A run releases the weekly stress index by the backtest's rule:
+    /// day 1's value not at day 7, at day 8 (vix: day 3).
+    #[test]
+    fn the_weekly_stress_index_waits_a_week_live_too() {
+        let mut q = Queue::new(5);
+        q.offer(&"stlfsi".parse().unwrap(), day(1), dec!(0.5));
+        q.offer(&vix(), day(1), dec!(20));
+        let at = |d: i64| Timestamp::from_millis(d * DAY_MS);
+        let got = q.release(at(7), None).unwrap();
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].series.to_string(), "vix");
+        let got = q.release(at(8), None).unwrap();
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].series.to_string(), "stlfsi");
     }
 
     /// One release carrying more days of a series than the context keeps

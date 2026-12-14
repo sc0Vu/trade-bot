@@ -142,7 +142,9 @@ backtest trades on news no live run had), while late only delays a
 reaction. A run with `[indicators] series` gets them through
 `cli::macro_live`: a feed wrapper over any provider that downloads the
 series every `poll_minutes` into the same cache and releases day D just
-before the first market event at or after D + 2 days 00:00 UTC (ties go
+before the first market event at or after its known time (D + 2 days
+00:00 UTC; the weekly `stlfsi`, posted five or six days after the Friday
+it is dated by, D + 7; one function, `macro_data::known_at`, for both) (ties go
 to the indicator, as in the backtest's merge), so live and backtest show
 the strategy the same value at the same decision. A value downloaded
 after that time goes out before the next event, stamped with the previous

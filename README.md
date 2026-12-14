@@ -710,7 +710,8 @@ it needs.
 A run receives them too: list them in the config and the bot downloads
 them every `poll_minutes` (default 60) into the same cache, handing each
 value to the strategy at the same moment a backtest would (day D at the
-first market event from D + 2 days, 00:00 UTC; one that turns up later
+first market event from D + 2 days, 00:00 UTC, the weekly stress index
+D + 7; one that turns up later
 arrives with the next event). The cached history goes out before the
 first decision, so a restart sees what a backtest would. A failed download
 is a warning; the strategy should check the age of what it has.
@@ -745,8 +746,11 @@ time. "D + 1, 00:00 UTC" would hand a strategy values before they were
 out. The two ways to be wrong are not equal: stamping too early lets the
 backtest trade on news no live run had yet, which makes it look better
 than it can be; stamping too late only delays a reaction by up to a day,
-which costs a little. So the rule errs late. A backtest prints this as a
-note for every series it replays.
+which costs a little. So the rule errs late. The weekly St. Louis Fed
+stress index (`stlfsi`) is the exception: FRED dates each value by the
+Friday ending its week and posts it the next Wednesday (Thursday in a
+holiday week), so it counts as known at **D + 7 days**. A backtest prints
+the delay as a note for every series it replays.
 
 CNN's Fear & Greed index is not included: its endpoint refuses
 non-browser clients.

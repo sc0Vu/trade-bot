@@ -15,7 +15,15 @@
 //! strategy values before they were out. Erring late costs a strategy up
 //! to a day of timeliness; erring early would make the backtest better
 //! than any live run could be. A run receives them by the same rule
-//! (`crate::macro_live`).
+//! (`crate::macro_live`), through the same function ([`known_at`]).
+//!
+//! The weekly stress index is the exception ([`Indicator::known_after_days`]):
+//! FRED dates each `STLFSI4` value by the Friday ending its week and posts
+//! it the next Wednesday, 9:00 US Central (Thursday in a holiday week;
+//! release calendar 2026, read 2026-12-14: the 2026-12-04 value went up
+//! 2026-12-09 11:42 CST). So its day D is taken as known at D + 7 days,
+//! 00:00 UTC, after the latest posting; two days would have handed a
+//! backtest each week's value about four days before it existed.
 //!
 //! History (checked 2026-12-06): Cboe serves VIX from 1990-01-02; FRED
 //! serves `SP500` for the last 10 years and the ICE spread for the last 3
@@ -49,9 +57,11 @@ use std::time::{Duration, UNIX_EPOCH};
 pub(crate) const HISTORY_POINTS: usize = 260;
 /// Trading days in the S&P 500's moving average.
 pub(crate) const SMA_DAYS: usize = 200;
-/// Days after the day it describes at which a value is taken as known in
-/// a backtest (module docs: why 2).
+/// Days after the day it describes at which a daily value is taken as
+/// known (module docs: why 2).
 pub(crate) const KNOWN_AFTER_DAYS: i64 = 2;
+/// The same for the weekly `STLFSI4` (module docs: why 7).
+pub(crate) const STLFSI_KNOWN_AFTER_DAYS: i64 = 7;
 const DAY_MS: i64 = 86_400_000;
 /// A series whose newest value is older than this at `--to` is noted:
 /// late bars decide on a stale reading.
@@ -88,6 +98,15 @@ impl Indicator {
         Indicator::Baa10y,
         Indicator::Stlfsi,
     ];
+
+    /// Days after the day a value describes at which it counts as known
+    /// (module docs): the source's publication delay, rounded late.
+    pub(crate) fn known_after_days(self) -> i64 {
+        match self {
+            Indicator::Stlfsi => STLFSI_KNOWN_AFTER_DAYS,
+            _ => KNOWN_AFTER_DAYS,
+        }
+    }
 
     /// The indicator named `key` (the cache stem: `vix`, `sp500`, …).
     pub(crate) fn from_key(key: &str) -> Option<Indicator> {
@@ -625,10 +644,17 @@ fn vs_average(rows: &[(String, Decimal)], n: usize, points: usize) -> Vec<(Strin
     out
 }
 
+/// When the value of `ind` for `day` counts as known: day +
+/// [`Indicator::known_after_days`], 00:00 UTC. The one rule for backtest
+/// replay ([`events`]) and live delivery (`crate::macro_live`).
+pub(crate) fn known_at(ind: Indicator, day: bot_core::Timestamp) -> bot_core::Timestamp {
+    bot_core::Timestamp::from_millis(day.as_millis() + ind.known_after_days() * DAY_MS)
+}
+
 /// The cached series named by `keys` as `MarketEvent::Indicator`s for a
 /// backtest ending before `to`: raw values (an index level, not its
 /// distance from an average: the strategy computes what it needs), each
-/// known at its day + [`KNOWN_AFTER_DAYS`] (module docs), those known
+/// known at [`known_at`] (module docs), those known
 /// before `to` only. Earlier ones are all delivered: the context keeps
 /// the newest `history_len`, so the first decisions see a full history.
 /// Plus a note per series (the assumed delay; a stand-in; a series ending
@@ -657,8 +683,7 @@ pub(crate) fn events(
         let mut n = 0;
         for (d, value) in rows {
             let day = crate::date::parse(&d)?;
-            let known_at =
-                bot_core::Timestamp::from_millis(day.as_millis() + KNOWN_AFTER_DAYS * DAY_MS);
+            let known_at = known_at(ind, day);
             if known_at >= to {
                 break;
             }
@@ -674,8 +699,9 @@ pub(crate) fn events(
             n += 1;
         }
         notes.push(format!(
-            "note: {key}: {n} values replayed, each taken as known {KNOWN_AFTER_DAYS} days after \
-             the day it describes, 00:00 UTC (an assumed publication delay)"
+            "note: {key}: {n} values replayed, each taken as known {} days after \
+             the day it describes, 00:00 UTC (an assumed publication delay)",
+            ind.known_after_days()
         ));
         if matches!(ind, Indicator::Nasdaq | Indicator::Baa10y) {
             notes.push(format!(
@@ -892,6 +918,34 @@ pub(crate) mod tests {
         assert!(r[0].fetched_at.is_some());
         // Nothing cached: empty, no error.
         assert!(r[1].value.is_none() && r[1].error.is_none() && r[1].fetched_at.is_none());
+    }
+
+    /// The weekly stress index: FRED posted the value of Friday 2026-12-04
+    /// on Wednesday 12-09 11:42 CST (17:42 UTC); in a holiday week it goes
+    /// up Thursday. Known at Friday 12-11 00:00 UTC: after both. Replayed
+    /// before `to` = 12-11 00:00: absent (the old 2-day rule gave 12-06).
+    #[test]
+    fn the_weekly_stress_index_is_known_a_week_after_its_friday() {
+        let ts = |s: &str| crate::date::parse(s).unwrap();
+        let posted = ts("2026-12-09").as_millis() + (17 * 60 + 42) * 60_000;
+        let holiday_posting = ts("2026-12-10").as_millis() + 15 * 3_600_000;
+        let known = known_at(Indicator::Stlfsi, ts("2026-12-04"));
+        assert_eq!(known, ts("2026-12-11"));
+        assert!(known.as_millis() > posted && known.as_millis() > holiday_posting);
+        assert_eq!(known_at(Indicator::Vix, ts("2026-12-04")), ts("2026-12-06"));
+
+        let d = temp("events-stlfsi");
+        merge(
+            &d,
+            Indicator::Stlfsi,
+            vec![("2026-12-04".into(), dec!(-0.4519))],
+        )
+        .unwrap();
+        let (before, _) = events(&d, &["stlfsi".into()], ts("2026-12-11")).unwrap();
+        assert!(before.is_empty());
+        let (after, notes) = events(&d, &["stlfsi".into()], ts("2026-12-12")).unwrap();
+        assert_eq!(after.len(), 1);
+        assert!(notes[0].contains("known 7 days after"), "{notes:?}");
     }
 
     /// VIX days 2026-12-01..03 → known 12-03, 12-04, 12-05 00:00 UTC;

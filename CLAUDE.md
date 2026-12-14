@@ -330,11 +330,13 @@ printed, cached ones never refreshed → reruns offline/repeatable;
 // console field too; lookahead check gets them): raw cached values, known_at
 // = day + 2 d 00:00 UTC (sources record no publication time; Cboe posts US
 // evening, FRED next US morning → D+1 early; early = backtest trades unknown
-// news, late = ≤ 1 d slower → err late), note per series. Live: config
+// news, late = ≤ 1 d slower → err late; weekly stlfsi = day + 7 d: dated
+// Friday, FRED posts Wed 9:00 CT / Thu in holiday weeks, calendar read
+// 2026-12-14; `macro_data::known_at`, shared with live), note per series. Live: config
 // `[indicators] series, poll_minutes (60, ≥ 5), data_dir` → `cli::macro_live::
 // WithIndicators` wraps every run's provider (feed only): poller downloads into
 // the cache (failure = warning), whole cache queued before the first event; day D
-// released just before the first event with ts ≥ D + 2 d (tie → indicator first,
+// released just before the first event with ts ≥ known_at (tie → indicator first,
 // as backtest merge), late/revised → before the next event stamped with the
 // previous event's ts; per release only the newest history_len days per series;
 // unchanged re-download dropped. Log: one info line per live batch,
