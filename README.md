@@ -925,16 +925,33 @@ holidays not): `--slippage-bps` in regular hours, `--slippage-extended-bps`
 pre/after-market (4:00–9:30, 16:00–20:00), `--slippage-overnight-bps` at
 night and on weekends (`[paper] slippage_extended_bps` /
 `slippage_overnight_bps` in a run config; `make backtest
-SLIPPAGE_OVERNIGHT_BPS=10`). Provisional, from a few readings: 5 by day,
-10 overnight; quotes are being logged to measure them per hour.
+SLIPPAGE_OVERNIGHT_BPS=10`).
+
+Measured on the demo account's quotes, read every 15 minutes, 2026-12-07
+to 12-14. A quote counts only if eToro had priced it within the last 5
+minutes. The figures are half the median spread, in bps, so they compare
+directly with a slippage rate:
+
+| | regular | extended | overnight |
+|---|---|---|---|
+| SPY, QQQ | 0.2 | 0.55 | 0.6 |
+| AAPL, NVDA | 0.6–0.8 | 2.4–3.4 | 4–7 |
+| MSFT | 1.0 | 5.1 | 7.6 |
+| readings per symbol | 410 | 65 | 9 |
+
+The p90 spread is about 1.5× the median. The `.RTH` symbols quote the
+same spreads as the plain ones during regular hours. So 5 bps in regular
+hours is conservative for these large names; it is what the examples
+use. About 5 extended and 8 overnight covers the single stocks. The
+overnight figures rest on 9 readings each.
 Daily bars of the plain symbol run midnight to midnight UTC (19:00 New
 York), and their volume figures are unreliable. eToro also lists
 `AAPL.24-7` with weekend prices; the bot hasn't been checked against it.
 
-Known eToro issue (2026-12-07, demo): eToro's close-position endpoint
-refuses every request ("ExternalOperationData should be not null",
-a field its docs don't list), so the bot's sells fail until eToro fixes
-it; buys work. Only USD-priced instruments are
+eToro's close-position endpoint refused every request on 2026-12-07
+("ExternalOperationData should be not null", a field its docs don't
+list) and worked again from 12-08. A whole close and a partial close were
+both checked on demo on 12-14. Only USD-priced instruments are
 supported (a London or Tokyo stock is refused). On a real account US
 stocks need a W-8BEN on file with eToro; declare it with `[etoro]
 w8ben_signed = true`, or the bot refuses them at start.
