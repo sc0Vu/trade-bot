@@ -23,6 +23,10 @@
 //! a long, ask for a short) when one newer than the last bar is in, else
 //! at the last close.
 //!
+//! The page is installable as an app ([`app`]: `/app.webmanifest` and its
+//! icons, outside the token check like the page). Browsers install only
+//! from a secure origin: loopback, or HTTPS in front of a public listen.
+//!
 //! Quotes are display only: the strategy never sees them (they are not a
 //! `MarketEvent`), so they can't open a lookahead or a backtest/live gap.
 //!
@@ -46,6 +50,8 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use storage::{HoldingRepository, JournalOrder, OrderJournal, OrderStatus, TradeRepository};
 use tokio::sync::watch;
+
+pub mod app;
 
 /// Most rows one `/orders` or `/trades` request may ask for.
 pub const MAX_LIMIT: u64 = 500;
@@ -124,7 +130,9 @@ fn router(state: ApiState) -> Router {
     // The page carries no data (it fetches the routes above, with the
     // token), so it is served outside the token check.
     let page = if state.dashboard {
-        Router::new().route("/", get(|| async { Html(DASHBOARD) }))
+        Router::new()
+            .route("/", get(|| async { Html(DASHBOARD) }))
+            .merge(app::routes("trade-bot dashboard", "dashboard"))
     } else {
         Router::new()
     };
@@ -627,6 +635,13 @@ mod tests {
         assert!(html.contains("/events") && html.contains("/trades?limit="));
         let data = reqwest::get(format!("{base}/status")).await.unwrap();
         assert_eq!(data.status().as_u16(), 401);
+        assert!(html.contains(r#"<link rel="manifest" href="/app.webmanifest">"#));
+        let (code, manifest) = get(&format!("{base}/app.webmanifest")).await;
+        assert_eq!(code, 200);
+        assert_eq!(manifest["name"], "trade-bot dashboard");
+        let icon = reqwest::get(format!("{base}/icon-512.png")).await.unwrap();
+        assert_eq!(icon.status().as_u16(), 200);
+        assert_eq!(icon.headers()["content-type"], "image/png");
     }
 
     /// Without it, `/` doesn't exist.

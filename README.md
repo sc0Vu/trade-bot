@@ -812,6 +812,9 @@ the price they would close at between bars; elsewhere at the last close.
 How the page works: [doc/architecture.md](doc/architecture.md#dashboard-how-the-page-stays-current). It is
 read-only like the API behind it (nothing on it can place or cancel an
 order), loopback by default, and asks for the token when one is set.
+It installs as an app (*Install* in Chrome or Edge,
+*Add to Dock* in Safari); browsers install only from loopback or HTTPS,
+so reach a remote dashboard through an SSH tunnel to install it.
 ### eToro
 
 `exchange.venue = "etoro"` trades through eToro's API: `run --paper` on

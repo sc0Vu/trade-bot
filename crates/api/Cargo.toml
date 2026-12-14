@@ -12,6 +12,7 @@ bot-core.workspace = true
 engine.workspace = true
 futures-util.workspace = true
 serde.workspace = true
+serde_json.workspace = true
 storage.workspace = true
 tokio = { workspace = true, features = ["net", "sync"] }
 tracing.workspace = true
@@ -20,4 +21,3 @@ tracing.workspace = true
 reqwest = { workspace = true, features = ["json"] }
 rust_decimal.workspace = true
 rust_decimal_macros.workspace = true
-serde_json.workspace = true

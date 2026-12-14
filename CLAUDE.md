@@ -1564,7 +1564,7 @@ Not finished until all hold — per task, not at end:
   unless `allow_public`, money gauges (position qty, cost basis, realized
   P&L) only with `include_money`; exporter failure = warning, never stops
   trading. `[api] dashboard` (needs enabled): `api` serves `dashboard.html` (embedded) at
-  `/`, outside the token layer (page holds no data; asks for the token on 401,
+  `/` (+ `api::app` manifest/icons: installable), outside the token layer (page holds no data; asks for the token on 401,
   sessionStorage), follows `/events` (SSE over the `watch` channel: status now + each
   snapshot, latest only, ends with the run; read via fetch so the token stays in the
   header), re-reads /trades /orders when fills/working orders change; value / P&L computed in
