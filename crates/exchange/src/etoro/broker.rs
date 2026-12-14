@@ -521,7 +521,18 @@ impl EtoroBroker {
         Paths(self.api.account())
     }
 
-    /// Journals then sends one venue order.
+    /// Journals then sends one venue order. eToro's answer decides what
+    /// the journal row and the run make of a failure:
+    /// - 401/403: the key can't trade: nothing placed, the run stops
+    ///   (`Credentials`);
+    /// - 429 (after the client's waits): nothing placed, the run stops;
+    /// - any other 4xx: eToro refused this order (amount under its
+    ///   minimum, no funds): nothing placed, a rejection the strategy
+    ///   handles (`Rejected`, the body logged), the run goes on;
+    /// - 5xx or a transport failure: the order may have been placed, and
+    ///   eToro can't be asked by request id: the row stays pending and the
+    ///   run stops; reconcile closes it, and books ≠ account refuses the
+    ///   next start if it was placed (a person decides).
     async fn send(
         &mut self,
         client_id: &str,
@@ -537,16 +548,30 @@ impl EtoroBroker {
             LegKind::TakeProfit { .. } => self.api.patch(Pool::Info, path, body).await?,
             _ => self.api.post(Pool::Trading, path, body).await?,
         };
-        let text = match ok(path, reply) {
-            Ok(t) => t,
-            Err(e) => {
-                // An HTTP 4xx is a refusal: nothing was placed.
+        let text = match reply.status {
+            200..=299 => reply.body,
+            401 | 403 => {
                 self.books.mark_closed(client_id).await?;
-                return Err(ExchangeError::Venue {
-                    code: 400,
-                    msg: e.to_string(),
-                });
+                return Err(ExchangeError::Credentials(format!(
+                    "eToro refused the key on {path}: HTTP {}: {}",
+                    reply.status, reply.body
+                )));
             }
+            429 => {
+                self.books.mark_closed(client_id).await?;
+                return Err(ok(path, reply).unwrap_err());
+            }
+            400..=499 => {
+                self.books.mark_closed(client_id).await?;
+                tracing::warn!(
+                    client_order_id = client_id,
+                    status = reply.status,
+                    body = %reply.body,
+                    "eToro refused the order"
+                );
+                return Err(ExchangeError::Rejected("eToro refused the order"));
+            }
+            _ => return Err(ok(path, reply).unwrap_err()),
         };
         let v: serde_json::Value =
             serde_json::from_str(&text).map_err(|e| decode(format!("order ack: {e}")))?;
@@ -2015,6 +2040,41 @@ mod tests {
         let p = b.position(&btc().id);
         assert!(p.is_flat());
         assert_eq!(p.realized_pnl().get(), dec!(-0.39248272));
+        assert!(b.open_orders().is_empty());
+    }
+
+    /// What an HTTP failure on submit leaves: a 4xx refusal is a
+    /// rejection (row closed, run goes on), a refused key stops the run
+    /// (row closed: nothing placed), a 5xx stops it with the row still
+    /// pending (the order may exist; reconcile decides).
+    #[tokio::test]
+    async fn submit_failures_split_by_what_etoro_answered() {
+        use storage::OrderJournal;
+        let db = TempDb::new().await;
+        let fake = Fake::default();
+        fake.reply(400, r#"{"errorCode":720,"errorMessage":"amount too low"}"#);
+        fake.reply(403, r#"{"errorCode":"InsufficientPermissions"}"#);
+        fake.reply(503, "upstream unavailable");
+        let mut b = EtoroBroker::open(
+            Box::new(fake),
+            vec![(btc(), 100000)],
+            "tbrun".into(),
+            db.store.clone(),
+        )
+        .await
+        .unwrap();
+        let buy = |id: &str| order(id, Side::Buy, Size::Quote(Notional::new(dec!(20))));
+        let e = b.submit(buy("o-1")).await.unwrap_err();
+        assert!(e.is_order_rejection(), "{e}");
+        assert!(db.store.unfinished_orders().await.unwrap().is_empty());
+        let e = b.submit(buy("o-2")).await.unwrap_err();
+        assert!(matches!(e, ExchangeError::Credentials(_)), "{e}");
+        assert!(db.store.unfinished_orders().await.unwrap().is_empty());
+        let e = b.submit(buy("o-3")).await.unwrap_err();
+        assert!(!e.is_order_rejection(), "{e}");
+        let left = db.store.unfinished_orders().await.unwrap();
+        assert_eq!(left.len(), 1);
+        assert_eq!(left[0].client_order_id, "tbrun-o-3");
         assert!(b.open_orders().is_empty());
     }
 

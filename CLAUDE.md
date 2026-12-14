@@ -739,7 +739,10 @@ by signed `GET /api/v3/account` + `canTrade`, bad key = error before first candl
    invalid (2026-11-18), so bars stay on REST (quotes would differ from
    the bid-side history candles). REST transport failures retried ×3
    (0.5 s, 1 s) with the same `x-request-id` (eToro's idempotency key);
-   HTTP answers never retried. Journal: each venue order a row (`<tag>-
+   HTTP answers never retried. Order sent, HTTP failure: 401/403 =
+   `Credentials` (row closed, run stops), 429 = run stops (row closed),
+   other 4xx = rejection (row closed, body at warn, run goes on), 5xx =
+   row left pending, run stops (may be placed; reconcile decides). Journal: each venue order a row (`<tag>-
    o-N`, closes `.c<k>`, take-profits `.t<k>` with id = position), fills by
    `open-<order>-<pos>` / `close-<order>-<pos>`. Reconcile (start + exit):
    rows without id closed (can't look up); opens waiting (11, 12) cancelled
