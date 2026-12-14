@@ -108,7 +108,7 @@ async fn warmup_takes_the_last_bars_before_the_start() {
         history_len: 10,
         ..Default::default()
     };
-    let r = run_backtest(&all, s.as_mut(), params, &config, Interval::H1)
+    let r = run_backtest(&all, s.as_mut(), params, &config)
         .await
         .unwrap();
     // buy_and_hold decides on its first candle (t3, not a warm-up bar) and

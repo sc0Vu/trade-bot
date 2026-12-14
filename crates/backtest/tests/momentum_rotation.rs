@@ -78,7 +78,7 @@ async fn engine_run() -> RunReport {
 async fn report() -> Report {
     let p = params();
     let mut s = strategy::build("momentum_rotation", &p).unwrap();
-    run_backtest(&provider(), s.as_mut(), p, &config(), Interval::H1)
+    run_backtest(&provider(), s.as_mut(), p, &config())
         .await
         .unwrap()
 }
@@ -190,15 +190,9 @@ async fn report_matches_the_hand_worked_run() {
 async fn buys_beyond_the_balance_are_refused() {
     let p = params();
     let mut s = strategy::build("momentum_rotation", &p).unwrap();
-    let r = run_backtest(
-        &provider_with(dec!(990)),
-        s.as_mut(),
-        p,
-        &config(),
-        Interval::H1,
-    )
-    .await
-    .unwrap();
+    let r = run_backtest(&provider_with(dec!(990)), s.as_mut(), p, &config())
+        .await
+        .unwrap();
     assert_eq!(r.fills, 0);
     assert_eq!(r.rejected_signals, 4);
     assert_eq!(r.final_equity, Notional::new(dec!(990)));

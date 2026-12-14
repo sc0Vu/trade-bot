@@ -119,7 +119,7 @@ async fn buys_on_schedule_until_max_buys() {
 
     let p = params();
     let mut s = strategy::build("dca", &p).unwrap();
-    let report = run_backtest(&provider(), s.as_mut(), p, &config(), Interval::H1)
+    let report = run_backtest(&provider(), s.as_mut(), p, &config())
         .await
         .unwrap();
     assert_eq!(report.fills, 3);

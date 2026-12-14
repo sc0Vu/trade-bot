@@ -1,5 +1,4 @@
 use crate::{BacktestProvider, Report};
-use bot_core::Interval;
 use engine::{EngineConfig, EngineError};
 use strategy::{Params, Strategy};
 use thiserror::Error;
@@ -12,14 +11,12 @@ pub enum BacktestError {
 
 /// Runs `strategy` over the provider's candles through the shared engine
 /// loop and reports the result. The provider's initial cash is both the
-/// broker's balance and the report's starting equity; `interval`
-/// annualizes Sharpe.
+/// broker's balance and the report's starting equity.
 pub async fn run_backtest(
     provider: &BacktestProvider,
     strategy: &mut dyn Strategy,
     params: Params,
     config: &EngineConfig,
-    interval: Interval,
 ) -> Result<Report, BacktestError> {
     let run = engine::run(provider, strategy, params, config).await?;
     Ok(Report::compute_full(
@@ -28,7 +25,6 @@ pub async fn run_backtest(
         provider.events(),
         provider.instruments(),
         provider.initial_cash(),
-        interval,
         provider.earn(),
     ))
 }
@@ -73,7 +69,7 @@ mod tests {
             history_len: 10,
             ..Default::default()
         };
-        let r = run_backtest(&provider, s.as_mut(), params, &config, Interval::H1)
+        let r = run_backtest(&provider, s.as_mut(), params, &config)
             .await
             .unwrap();
         assert_eq!(r.fills, 1);
@@ -179,7 +175,7 @@ mod tests {
             history_len: 10,
             ..Default::default()
         };
-        let r = run_backtest(&provider, &mut s, params, &config, Interval::H1)
+        let r = run_backtest(&provider, &mut s, params, &config)
             .await
             .unwrap();
         assert_eq!(r.fills, 1);
@@ -222,15 +218,9 @@ mod tests {
             history_len: 10,
             ..Default::default()
         };
-        let r = run_backtest(
-            &provider,
-            &mut Shorter,
-            Params::default(),
-            &config,
-            Interval::H1,
-        )
-        .await
-        .unwrap();
+        let r = run_backtest(&provider, &mut Shorter, Params::default(), &config)
+            .await
+            .unwrap();
         assert_eq!(r.fills, 3, "two shorts and the close-out");
         assert_eq!(r.final_equity, Notional::new(dec!(889.175)));
     }
@@ -341,7 +331,6 @@ mod tests {
             provider.events(),
             provider.instruments(),
             provider.initial_cash(),
-            Interval::H1,
             None,
         );
         assert_eq!(r.final_equity, Notional::new(dec!(1000)));
@@ -449,7 +438,6 @@ mod tests {
             provider.events(),
             provider.instruments(),
             provider.initial_cash(),
-            Interval::H1,
             None,
         );
         assert_eq!(r.final_equity, Notional::new(dec!(318.182)));
@@ -658,7 +646,7 @@ mod tests {
             history_len: 10,
             ..Default::default()
         };
-        let report = run_backtest(&provider, &mut s, Params::default(), &config, Interval::H1)
+        let report = run_backtest(&provider, &mut s, Params::default(), &config)
             .await
             .unwrap();
         assert_eq!(report.initial_cash, Notional::new(dec!(2000)));

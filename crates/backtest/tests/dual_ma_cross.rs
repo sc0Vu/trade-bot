@@ -72,7 +72,7 @@ async fn engine_run() -> RunReport {
 async fn report() -> Report {
     let p = params();
     let mut s = strategy::build("dual_ma_cross", &p).unwrap();
-    run_backtest(&provider(), s.as_mut(), p, &config(), Interval::H1)
+    run_backtest(&provider(), s.as_mut(), p, &config())
         .await
         .unwrap()
 }

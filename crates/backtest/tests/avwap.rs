@@ -106,7 +106,7 @@ async fn buys_above_the_anchored_vwap_and_sells_below() {
 
     let p = params();
     let mut s = strategy::build("avwap", &p).unwrap();
-    let report = run_backtest(&provider(), s.as_mut(), p, &config(), Interval::H1)
+    let report = run_backtest(&provider(), s.as_mut(), p, &config())
         .await
         .unwrap();
     assert_eq!(report.final_equity, Notional::new(dec!(938.471823021)));

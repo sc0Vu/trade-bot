@@ -164,7 +164,7 @@ async fn buys_low_sells_one_level_up_and_buys_again() {
 
     let p = params();
     let mut s = strategy::build("grid", &p).unwrap();
-    let report = run_backtest(&provider(), s.as_mut(), p, &config(), Interval::H1)
+    let report = run_backtest(&provider(), s.as_mut(), p, &config())
         .await
         .unwrap();
     assert_eq!(report.final_equity, Notional::new(dec!(1004.499629)));

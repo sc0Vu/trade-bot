@@ -18,8 +18,8 @@
 //! is any fill that shrinks the position, liquidations included.
 
 use bot_core::{
-    Candle, Decimal, Fee, Fill, Instrument, InstrumentId, Interval, MarketEvent, Notional,
-    Position, Price, Side,
+    Candle, Decimal, Fee, Fill, Instrument, InstrumentId, MarketEvent, Notional, Position, Price,
+    Side,
 };
 use engine::RunReport;
 use rust_decimal::MathematicalOps;
@@ -97,9 +97,8 @@ impl Report {
         candles: &[Candle],
         instruments: &[Instrument],
         initial_cash: Notional,
-        interval: Interval,
     ) -> Self {
-        Self::compute_with_earn(run, candles, instruments, initial_cash, interval, None)
+        Self::compute_with_earn(run, candles, instruments, initial_cash, None)
     }
 
     /// [`compute`](Self::compute), plus interest on the share of cash kept
@@ -112,10 +111,9 @@ impl Report {
         candles: &[Candle],
         instruments: &[Instrument],
         initial_cash: Notional,
-        interval: Interval,
         earn: Option<EarnModel>,
     ) -> Self {
-        Self::compute_full(run, candles, &[], instruments, initial_cash, interval, earn)
+        Self::compute_full(run, candles, &[], instruments, initial_cash, earn)
     }
 
     /// [`compute_with_earn`](Self::compute_with_earn) with the run's other
@@ -127,7 +125,6 @@ impl Report {
         events: &[MarketEvent],
         instruments: &[Instrument],
         initial_cash: Notional,
-        _interval: Interval,
         earn: Option<EarnModel>,
     ) -> Self {
         let by_id: HashMap<&InstrumentId, &Instrument> =
@@ -476,13 +473,7 @@ mod tests {
             positions: vec![],
             ..Default::default()
         };
-        let r = Report::compute(
-            &run,
-            &candles,
-            &[btcusdt()],
-            Notional::new(dec!(1000)),
-            Interval::H1,
-        );
+        let r = Report::compute(&run, &candles, &[btcusdt()], Notional::new(dec!(1000)));
 
         assert_eq!(r.final_equity, Notional::new(dec!(1098.9)));
         assert_eq!(r.realized_pnl, Notional::new(dec!(98.9)));
@@ -547,7 +538,6 @@ mod tests {
             &candles,
             &[btcusdt()],
             Notional::new(dec!(1000)),
-            Interval::H1,
         );
         assert_eq!(r.final_equity, Notional::new(dec!(1000)));
         assert_eq!(r.min_cash, Notional::new(dec!(1000)));
@@ -568,13 +558,7 @@ mod tests {
             fills: vec![fill(Side::Buy, dec!(20), dec!(100), dec!(0), HOUR)],
             ..RunReport::default()
         };
-        let r = Report::compute(
-            &run,
-            &candles,
-            &[btcusdt()],
-            Notional::new(dec!(1000)),
-            Interval::H1,
-        );
+        let r = Report::compute(&run, &candles, &[btcusdt()], Notional::new(dec!(1000)));
         assert_eq!(r.min_cash, Notional::new(dec!(-1000)));
     }
 
@@ -596,13 +580,7 @@ mod tests {
             ],
             ..RunReport::default()
         };
-        let r = Report::compute(
-            &run,
-            &candles,
-            &[btcusdt()],
-            Notional::new(dec!(1000)),
-            Interval::H1,
-        );
+        let r = Report::compute(&run, &candles, &[btcusdt()], Notional::new(dec!(1000)));
         assert_eq!(r.min_cash, Notional::ZERO);
         assert_eq!(r.final_equity, Notional::new(dec!(1000)));
     }
@@ -621,13 +599,7 @@ mod tests {
             ],
             ..RunReport::default()
         };
-        let r = Report::compute(
-            &run,
-            &candles,
-            &[btcusdt()],
-            Notional::new(dec!(1000)),
-            Interval::H1,
-        );
+        let r = Report::compute(&run, &candles, &[btcusdt()], Notional::new(dec!(1000)));
         assert_eq!(r.closed_trades, 2);
         assert_eq!(r.win_rate, Some(dec!(0.5)));
         assert_eq!(r.realized_pnl, Notional::ZERO);
@@ -651,7 +623,6 @@ mod tests {
             &candles,
             &[btcusdt()],
             Notional::new(dec!(1000)),
-            Interval::H1,
             Some(earn),
         );
         assert_eq!(r.earn_interest, Notional::new(dec!(0.002)));
@@ -676,7 +647,6 @@ mod tests {
             &candles,
             &[btcusdt()],
             Notional::new(dec!(1000)),
-            Interval::H1,
         );
         assert_eq!(plain.final_equity, Notional::new(dec!(1000)));
         assert!(!plain.to_string().contains("earn"));
@@ -724,7 +694,6 @@ mod tests {
             &events,
             &[perp],
             Notional::new(dec!(10000)),
-            Interval::H1,
             None,
         );
         assert_eq!(r.final_equity, Notional::new(dec!(10973.45)));

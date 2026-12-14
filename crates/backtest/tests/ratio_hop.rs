@@ -58,7 +58,7 @@ async fn run(freefall_pct: &str) -> Report {
         history_len: 10,
         ..Default::default()
     };
-    run_backtest(&provider, s.as_mut(), params, &config, Interval::H1)
+    run_backtest(&provider, s.as_mut(), params, &config)
         .await
         .unwrap()
 }

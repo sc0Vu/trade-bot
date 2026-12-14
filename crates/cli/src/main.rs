@@ -1182,7 +1182,7 @@ async fn backtest_report(
             max_drawdown: d,
         }),
     };
-    let report = run_backtest(&provider, strategy.as_mut(), params, &config, a.interval).await?;
+    let report = run_backtest(&provider, strategy.as_mut(), params, &config).await?;
     Ok((report, notes))
 }
 
