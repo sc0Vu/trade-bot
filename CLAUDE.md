@@ -1435,8 +1435,9 @@ data/          downloaded klines, per-network run dbs (gitignored)
                macOS arm64/x86_64, windows x86_64; `cli --features vendored-tls,rhai`
                (static OpenSSL + script strategies; archive ships `strategies/`);
                archives `trade_bot_<os>_<arch>.<version>.tar.gz` (windows `.zip`;
-               os linux|darwin|windows, arch amd64|arm64) + SHA256SUMS on a GitHub
-               release), pages.yml
+               os linux|darwin|windows, arch amd64|arm64) + macOS `TradeBot.app`
+               (`trade_bot_darwin_<arch>.<version>.app.zip`, `deploy/app/`) +
+               SHA256SUMS on a GitHub release), pages.yml
                (site/ → GitHub Pages sc0vu.github.io/trade-bot on push to main)
 site/          static project page (one index.html, no build; install.sh,
                vps-setup.sh served from it, shellchecked in CI); strategy table and
@@ -1447,6 +1448,10 @@ Dockerfile     debian + rustup (toolchain pin), system libssl, `--features rhai`
 render.yaml    worker, frankfurt (Binance 451s US IPs), disk /app/data (books survive;
                no overlapping instances), maxShutdownDelaySeconds 120 (close-out)
 deploy/        service/ (systemd + launchd templates for `trade-bot service`);
+               app/ (TradeBot.app: `launch.sh` starts `console --app` in
+               ~/trade-bot (TRADE_BOT_HOME), examples from the bundle;
+               Info.plist, `build-macos-app.sh`, `make-icon.py` → api's icons;
+               ad-hoc signed only);
                vps/ (user guide + cloud-init.yaml → `site/vps-setup.sh`: any
                provider, root once: user `trade-bot`, SSH keys copied (KEYS_FROM,
                options stripped), install.sh, enable-linger, ~/bot; never keys,

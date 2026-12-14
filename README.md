@@ -585,6 +585,18 @@ Safari's *File > Add to Dock* (macOS 14+), gives it a Dock or Start-menu
 icon. An installed console is a window onto `trade-bot console`, so it
 works only while that runs (`--app` starts it for you).
 
+On macOS each release also has `TradeBot.app`
+(`trade_bot_darwin_<arch>.<version>.app.zip`): unzip it, move it to
+Applications, open it. It runs `trade-bot console --app` with
+`~/trade-bot` (or `TRADE_BOT_HOME`) as its working folder: `data/`
+(run `trade-bot fetch-data` there, or point it at your cache) and
+`strategies/` (the bundled scripts copied in on first start, never
+overwritten); example params come from the bundle. Log:
+`~/Library/Logs/trade-bot-console.log`. It is signed ad hoc, not by an
+Apple developer ID, so the first open of a downloaded copy is refused:
+*System Settings > Privacy & Security > Open Anyway*, or
+`xattr -dr com.apple.quarantine /Applications/TradeBot.app`.
+
 - **Backtest indicators**: the form's *Indicators* field (e.g.
   `vix,nasdaq`) replays those series, as `--indicators` does (missing
   ones downloaded once), in
@@ -1179,7 +1191,10 @@ image and starts it once, on every push and pull request. Pushing a tag `vX.Y.Z`
 statically through the `vendored-tls` feature), smoke-tests each binary,
 and publishes the archives with `SHA256SUMS` as a GitHub release:
 `trade_bot_<os>_<arch>.<version>.tar.gz` (`linux_amd64`, `linux_arm64`,
-`darwin_arm64`, `darwin_amd64`; Windows as `trade_bot_windows_amd64.<version>.zip`).
+`darwin_arm64`, `darwin_amd64`; Windows as `trade_bot_windows_amd64.<version>.zip`),
+plus `TradeBot.app` per macOS arch as `trade_bot_darwin_<arch>.<version>.app.zip`
+(`deploy/app/build-macos-app.sh`: launcher script, binary, icon, scripts,
+examples; signed ad hoc, checked and started once in CI).
 *Run workflow* on the Release action builds the archives without
 publishing.
 `pages.yml` publishes `site/` (a single static page) to
