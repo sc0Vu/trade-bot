@@ -494,7 +494,9 @@ than adding an asset class beside it:
 - **Backtest** replays cached funding and mark-price bars; the report
   books realized P&L and funding as cash and values open positions at
   qty · close − basis.
-- **Live** (`UsdmBroker`, `[perp] fills = "venue"`): checks one-way mode,
+- **Live** (`UsdmBroker`, `[perp] fills = "venue"`): checks one-way mode
+  and single-asset margin (Multi-Assets mode refused: the margin model
+  holds the quote asset only),
   sets margin type and leverage at start, stops through the algo-order
   service, and compares its books with Binance's position on every bar,
   stopping the run if they disagree and nothing of ours explains it.
@@ -1055,7 +1057,8 @@ and perpetual futures.
   that already exist as `MarketEvent` variants.
 - **Perpetual futures** (USDⓈ-M) are built: backtest, paper and venue
   orders, tested on Binance's demo exchange, not yet with real money (see
-  above). Coin-margined contracts and hedge mode are not supported.
+  above). Coin-margined contracts, hedge mode and Multi-Assets margin are not
+  supported.
 - **eToro stocks** are traded as the real asset (above). CFD shorts are
   backtest and local paper only (`[etoro] cfd`: live eToro prices, fills
   by the backtest's CFD model, nothing sent); no CFD orders, no leverage.

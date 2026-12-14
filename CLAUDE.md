@@ -233,8 +233,8 @@ Orders (`binance::usdm_live`, `[perp] fills = "venue"`; default "local" =
 paper above): `UsdmProvider` on `exchange.network`'s futures host (live
 fapi / demo-fapi / testnet.binancefuture.com; ws `/market` path on each;
 testnet and demo = same book), gated like spot (`--paper` = testnet/demo,
-real money = all three locks). Startup: `prepare` (one-way mode required,
-never switched; marginType, `-4046` ok; leverage, Binance's echo must
+real money = all three locks). Startup: `prepare` (one-way mode and single-asset margin required
+(`/fapi/v1/multiAssetsMargin`, demo 2026-12-14), never switched; marginType, `-4046` ok; leverage, Binance's echo must
 match), `reconcile` (journal rows: find, cancel, wait, record, close;
 `tb…` orphans refused / `--cancel-orphans`; `align` over 7 days). `UsdmBroker`:
 `POST /fapi/v1/order` MARKET/LIMIT; stops → `POST /fapi/v1/algoOrder`

@@ -484,7 +484,8 @@ wallet lives in memory, so every run starts flat. See
 `[perp] fills = "venue"` sends the orders to `exchange.network`'s futures
 exchange instead: `--paper` on testnet or demo (fake money), real money only
 with the same three locks as spot. At start the bot checks the account is
-in one-way mode (it never switches it), sets each symbol's margin type and
+in one-way mode with single-asset margin (it refuses Multi-Assets mode
+and never switches either), sets each symbol's margin type and
 leverage, and reconciles its books (`data/<network>-usdm.db`). Binance is
 the truth for the position: every bar the bot compares it with its books,
 and adopts trades it didn't place (a liquidation, auto-deleverage or a
@@ -1150,7 +1151,7 @@ deploy/       Prometheus, Alertmanager, Loki + Alloy, Grafana (compose) and aler
 ## Known limitations
 
 - Live trading: Binance spot, and Binance USDⓈ-M perpetuals (one-way mode,
-  market and limit orders; not yet run with real money). eToro: the real
+  single-asset margin, market and limit orders; not yet run with real money). eToro: the real
   asset, long only, USD-priced instruments, market orders plus
   market-if-touched buys and take-profit sells (demo-tested; not yet run
   with real money). MAX is paper only; options are planned but not

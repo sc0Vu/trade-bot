@@ -6,7 +6,10 @@
 //! schema change) record which orders and fills are this bot's.
 //!
 //! - **Account setup** ([`prepare`], at startup): one-way position mode is
-//!   required (hedge mode refused); each symbol's margin type and leverage
+//!   required (hedge mode refused), and so is single-asset margin
+//!   (Multi-Assets mode refused: the paper model and the liquidation
+//!   price assume a wallet in the quote asset alone; with other assets as
+//!   collateral the venue would liquidate elsewhere); each symbol's margin type and leverage
 //!   are set to the run's (`-4046` "no need to change" is fine; Binance
 //!   refuses a margin-type change while a position or order is open).
 //! - **Orders**: `POST /fapi/v1/order`, `newClientOrderId` = run tag + our
@@ -95,9 +98,9 @@ pub fn rest_url(network: Network) -> &'static str {
     }
 }
 
-/// Sets the account up for this run: one-way mode (checked, never
-/// switched: that would touch positions of other software), then `mode`
-/// and `leverage` on every symbol.
+/// Sets the account up for this run: one-way mode and single-asset margin
+/// (checked, never switched: that would touch positions of other
+/// software), then `mode` and `leverage` on every symbol.
 pub async fn prepare(
     client: &SignedClient,
     instruments: &[Instrument],
@@ -110,6 +113,16 @@ pub async fn prepare(
     if dual["dualSidePosition"].as_bool() != Some(false) {
         return Err(ExchangeError::Credentials(
             "the futures account is in hedge mode; switch it to one-way mode".into(),
+        ));
+    }
+    let multi = client
+        .signed(Method::Get, "/fapi/v1/multiAssetsMargin", &[])
+        .await?;
+    if multi["multiAssetsMargin"].as_bool() != Some(false) {
+        return Err(ExchangeError::Credentials(
+            "the futures account is in Multi-Assets margin mode; switch it to \
+             single-asset mode (the bot models a wallet in the quote asset only)"
+                .into(),
         ));
     }
     let margin_type = match mode {
@@ -1611,8 +1624,10 @@ mod tests {
         assert_eq!(param(&del.query, "algoId"), Some("7"));
     }
 
-    /// Hedge mode is refused; "no need to change" margin type is fine;
-    /// the leverage Binance confirms must be the one asked.
+    /// Hedge mode and Multi-Assets mode are refused (demo replies,
+    /// 2026-12-14: `{"multiAssetsMargin":false }`); "no need to change"
+    /// margin type is fine; the leverage Binance confirms must be the one
+    /// asked.
     #[tokio::test]
     async fn prepare_checks_one_way_mode_and_sets_margin_and_leverage() {
         let t = FakeTransport::default();
@@ -1623,7 +1638,17 @@ mod tests {
                 .is_err()
         );
         let t = FakeTransport::default();
+        t.reply(200, r#"{"dualSidePosition":false }"#);
+        t.reply(200, r#"{"multiAssetsMargin":true }"#);
+        let err = prepare(&client(&t), &[btc()], 3, MarginMode::Isolated)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("Multi-Assets"), "{err}");
+        assert_eq!(t.sent().len(), 2, "nothing set before the refusal");
+        let t = FakeTransport::default();
         t.reply(200, r#"{"dualSidePosition":false}"#);
+        t.reply(200, r#"{"multiAssetsMargin":false }"#);
         t.reply(
             400,
             r#"{"code":-4046,"msg":"No need to change margin type."}"#,
@@ -1636,10 +1661,12 @@ mod tests {
             .await
             .unwrap();
         let sent = t.sent();
-        assert_eq!(param(&sent[1].query, "marginType"), Some("CROSSED"));
-        assert_eq!(param(&sent[2].query, "leverage"), Some("3"));
+        assert_eq!(sent[1].path, "/fapi/v1/multiAssetsMargin");
+        assert_eq!(param(&sent[2].query, "marginType"), Some("CROSSED"));
+        assert_eq!(param(&sent[3].query, "leverage"), Some("3"));
         let t = FakeTransport::default();
         t.reply(200, r#"{"dualSidePosition":false}"#);
+        t.reply(200, r#"{"multiAssetsMargin":false}"#);
         t.reply(200, r#"{"code":200,"msg":"success"}"#);
         t.reply(200, r#"{"leverage":20}"#);
         assert!(
