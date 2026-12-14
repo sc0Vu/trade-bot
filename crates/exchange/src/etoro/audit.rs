@@ -13,10 +13,17 @@
 //! Closes: each position the books closed whole must be in eToro's trade
 //! history (`.../trade[/demo]/history?minDate=`, from the day before the
 //! oldest stored close, every page; eToro keeps a year, so older closes
-//! are a note) with the units the books closed (a partial close's
-//! rows matched by `parentPositionId` too); a close price that differs is a
+//! are a note) with the units the books closed; a close price that differs is a
 //! note (the books keep the stream's average price when they saw it). One
 //! read of the portfolio, one of the history; nothing written.
+//!
+//! A partial close splits the position: eToro closes the deducted units
+//! as a new child position and the parent keeps the rest, and the close
+//! order names the child, so the books record that close under the
+//! child's id. The audit counts it against the parent: the child's
+//! history row names its parent (`parentPositionId`), or (seen on demo
+//! 2026-12-14, `parentPositionId` 0) shares the opening order (`orderId`)
+//! the books recorded the parent's open under (`open-<order>-<parent>`).
 //!
 //! Close fees can't be checked: only the private feed reports one. The
 //! trade history's `fees` is 0 and its `netProfit` is the price gain
@@ -84,6 +91,14 @@ async fn positions_at(
     let mut out = Vec::new();
     for (inst, etoro_id) in instruments {
         let id = Some(&inst.id);
+        let parent = parents(
+            trades
+                .iter()
+                .filter(|t| t.fill.instrument == inst.id)
+                .filter_map(|t| t.venue_trade_id.as_deref()),
+            &history,
+        );
+        let owner = |pid: i64| parent.get(&pid).copied().unwrap_or(pid);
         let mut books: BTreeMap<i64, Decimal> = BTreeMap::new();
         let mut closes: BTreeMap<i64, Vec<&LoggedTrade>> = BTreeMap::new();
         for t in trades.iter().filter(|t| t.fill.instrument == inst.id) {
@@ -97,6 +112,7 @@ async fn positions_at(
                 ));
                 continue;
             };
+            let position = owner(position);
             let units = books.entry(position).or_default();
             match t.fill.side {
                 Side::Buy => *units += t.fill.qty.get(),
@@ -195,7 +211,7 @@ async fn positions_at(
             }
             let rows: Vec<&HistoryRow> = history
                 .iter()
-                .filter(|r| r.position_id == *pid || r.parent_position_id == *pid)
+                .filter(|r| owner(r.position_id) == *pid)
                 .collect();
             let books_units: Decimal = fills.iter().map(|t| t.fill.qty.get()).sum();
             let their_units: Decimal = rows.iter().map(|r| r.units).sum();
@@ -269,10 +285,45 @@ async fn positions_at(
     Ok(out)
 }
 
+/// Child → parent for the partial closes in `history` (module docs):
+/// each row whose position the books never opened, linked by
+/// `parentPositionId` to an opened one, else by its opening order to the
+/// one position the books opened under that order. `venue_ids` = the
+/// instrument's stored eToro ids.
+fn parents<'a>(
+    venue_ids: impl Iterator<Item = &'a str>,
+    history: &[HistoryRow],
+) -> BTreeMap<i64, i64> {
+    let mut by_order: BTreeMap<i64, Vec<i64>> = BTreeMap::new();
+    for v in venue_ids {
+        if let Some((order, pid)) = open_of(v) {
+            by_order.entry(order).or_default().push(pid);
+        }
+    }
+    let opened = |pid: i64| by_order.values().any(|ps| ps.contains(&pid));
+    history
+        .iter()
+        .filter(|r| !opened(r.position_id))
+        .filter_map(|r| {
+            let parent = if r.parent_position_id != 0 && opened(r.parent_position_id) {
+                r.parent_position_id
+            } else {
+                match by_order.get(&r.order_id).map(Vec::as_slice) {
+                    Some([only]) => *only,
+                    _ => return None,
+                }
+            };
+            Some((r.position_id, parent))
+        })
+        .collect()
+}
+
 /// One closed position in eToro's trade history.
 struct HistoryRow {
     position_id: i64,
     parent_position_id: i64,
+    /// The order that opened the position (a child keeps its parent's).
+    order_id: i64,
     units: Decimal,
     close_rate: Decimal,
 }
@@ -285,6 +336,8 @@ fn parse_history(body: &str) -> Result<Vec<HistoryRow>, ExchangeError> {
         position_id: i64,
         #[serde(default)]
         parent_position_id: i64,
+        #[serde(default)]
+        order_id: i64,
         #[serde(borrow)]
         units: &'a serde_json::value::RawValue,
         #[serde(borrow)]
@@ -297,11 +350,18 @@ fn parse_history(body: &str) -> Result<Vec<HistoryRow>, ExchangeError> {
             Ok(HistoryRow {
                 position_id: r.position_id,
                 parent_position_id: r.parent_position_id,
+                order_id: r.order_id,
                 units: crate::max::public::raw_decimal(r.units, "units")?,
                 close_rate: crate::max::public::raw_decimal(r.close_rate, "closeRate")?,
             })
         })
         .collect()
+}
+
+/// The opening order and position of a stored open, `open-<order>-<position>`.
+fn open_of(venue_id: &str) -> Option<(i64, i64)> {
+    let (order, pid) = venue_id.strip_prefix("open-")?.rsplit_once('-')?;
+    Some((order.parse().ok()?, pid.parse().ok()?))
 }
 
 /// The position a stored eToro fill belongs to: the last `-` field of
@@ -629,8 +689,85 @@ mod tests {
         assert!(later.iter().all(|f| f.level != Level::Error), "{lines:#?}");
     }
 
+    /// Demo 2026-12-14: position 3656727263 opened by order 400198687
+    /// (0.000638); half closed by order 400202914, which eToro reports as
+    /// child 3656727277 (history: `parentPositionId` 0, same `orderId`);
+    /// the rest closed by 400206521. Real ids and units. Mid-way the
+    /// books' parent holds what the account holds; at the end both closes
+    /// count against the parent and match the history.
+    #[tokio::test]
+    async fn a_partial_close_under_a_child_id_counts_against_its_parent() {
+        let db = TempDb::new().await;
+        let s = &db.store;
+        let inst = btc();
+        let history_rows = [
+            r#"{"closeRate":46982.28,"closeTimestamp":"2026-12-14T08:36:08.903Z","positionId":3656727277,"instrumentId":100000,"isBuy":true,"leverage":1,"orderId":400198687,"parentPositionId":0,"fees":0.0,"units":0.000319}"#,
+            r#"{"closeRate":46993.7,"closeTimestamp":"2026-12-14T08:36:23.69Z","positionId":3656727263,"instrumentId":100000,"isBuy":true,"leverage":1,"orderId":400198687,"parentPositionId":0,"fees":0.0,"units":0.000319}"#,
+        ];
+        for (side, qty, venue) in [
+            (Side::Buy, dec!(0.000638), "open-400198687-3656727263"),
+            (Side::Sell, dec!(0.000319), "close-400202914-3656727277"),
+        ] {
+            s.record_venue_fill(&fill(side, qty), &inst, venue, "tb1-o-1")
+                .await
+                .unwrap();
+        }
+        let check = |pnl: &'static str, history: String| {
+            let s = s.clone();
+            async move {
+                positions_at(
+                    &Pnl(pnl.into(), Some(history)),
+                    &[(btc(), 100000)],
+                    &s.all_trades().await.unwrap(),
+                    &s.list_holdings().await.unwrap(),
+                    NOW,
+                )
+                .await
+                .unwrap()
+            }
+        };
+        let mid = check(
+            r#"{"clientPortfolio":{"positions":[{"positionID":3656727263,"openDateTime":"2026-12-14T08:35:50.003Z","instrumentID":100000,"isBuy":true,"leverage":1,"units":0.000319,"settlementTypeID":1}],"credit":1}}"#,
+            format!("[{}]", history_rows[0]),
+        )
+        .await;
+        let lines: Vec<String> = mid.iter().map(|f| f.to_string()).collect();
+        assert!(mid.iter().all(|f| f.level != Level::Error), "{lines:#?}");
+        assert!(
+            mid.iter()
+                .any(|f| f.text.contains("1 open position(s) match")),
+            "{lines:#?}"
+        );
+
+        s.record_venue_fill(
+            &fill(Side::Sell, dec!(0.000319)),
+            &inst,
+            "close-400206521-3656727263",
+            "tb1-o-2",
+        )
+        .await
+        .unwrap();
+        let end = check(
+            r#"{"clientPortfolio":{"positions":[],"credit":1}}"#,
+            format!("[{}]", history_rows.join(",")),
+        )
+        .await;
+        let lines: Vec<String> = end.iter().map(|f| f.to_string()).collect();
+        assert!(end.iter().all(|f| f.level != Level::Error), "{lines:#?}");
+        assert!(
+            end.iter()
+                .any(|f| f.text.contains("1 closed position(s) match")),
+            "{lines:#?}"
+        );
+    }
+
     #[test]
     fn position_ids_are_read_from_venue_ids() {
+        assert_eq!(
+            open_of("open-394898072-3644945509"),
+            Some((394898072, 3644945509))
+        );
+        assert_eq!(open_of("close-1-2"), None);
         assert_eq!(position_of("open-394898072-3644945509"), Some(3644945509));
         assert_eq!(position_of("close-0-7"), Some(7));
         assert_eq!(position_of("venue-7"), None);

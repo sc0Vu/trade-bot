@@ -841,7 +841,9 @@ by signed `GET /api/v3/account` + `canTrade`, bad key = error before first candl
    `trade[/demo]/history?minDate=` (day before oldest close; every page,
    `pageSize` 500: eToro's default page is 20; window ≤ 364 days,
    `broker::trade_history`, older closes = note) with same
-   units (rows by `positionId` or `parentPositionId`), price differs = note;
+   units (rows by `positionId`; a partial close = child position, counted
+   against its parent via `parentPositionId`, else the shared opening
+   `orderId` = books' `open-<order>-<parent>`: demo 2026-12-14), price differs = note;
    close fees uncheckable (history `fees` 0, `netProfit` = price gain only,
    20 demo closes 2026-12-03) → closes booked with fee 0 = note.
    Any error → exit 1. Checked on demo 2026-12-03 (5 spot dbs, eToro, USDⓈ-M after an 8-min
