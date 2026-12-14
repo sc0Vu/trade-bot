@@ -363,7 +363,7 @@ All figures are exact decimals:
 - **A closed trade** is a sell, and it counts as a win if its realized P&L
   is positive.
 - **Sharpe** is the mean over the sample standard deviation of per-bar
-  equity returns, times √(bars per year) (24/7 markets: 8760 at 1h), with a
+  equity returns, times √(bars per year), counted from the equity curve's own bars over its span (24/7 markets: 8760 at 1h; daily stocks, closed weekends and holidays: about 252), with a
   zero risk-free rate. It is `None` with fewer than two returns or zero
   deviation.
 

@@ -55,8 +55,11 @@ pub struct Report {
     /// closed.
     pub win_rate: Option<Decimal>,
     /// Annualized Sharpe of per-bar equity returns, risk-free rate 0,
-    /// sample standard deviation, 24/7 year (8760 bars at 1h). `None` with
-    /// fewer than two returns or zero volatility.
+    /// sample standard deviation, × √(returns per year), counted from the
+    /// equity curve itself: its steps over its span in 365-day years
+    /// (24/7 at 1h: 8760; daily stock bars, closed weekends: ~252; RTH
+    /// intraday: the hours the market trades). `None` with fewer than two
+    /// returns, zero volatility or no span.
     pub sharpe: Option<Decimal>,
     pub rejected_signals: usize,
     /// The earn assumption the run was valued with, if any.
@@ -124,7 +127,7 @@ impl Report {
         events: &[MarketEvent],
         instruments: &[Instrument],
         initial_cash: Notional,
-        interval: Interval,
+        _interval: Interval,
         earn: Option<EarnModel>,
     ) -> Self {
         let by_id: HashMap<&InstrumentId, &Instrument> =
@@ -212,7 +215,7 @@ impl Report {
             fills: run.fills.len(),
             closed_trades: ledger.closed,
             win_rate,
-            sharpe: sharpe(&equity, interval),
+            sharpe: sharpe(&equity, &curve),
             rejected_signals: run.rejections.len(),
             earn,
             earn_interest: interest,
@@ -329,12 +332,18 @@ fn max_drawdown(initial: Notional, equity: &[Notional]) -> Decimal {
     worst
 }
 
-/// Bars per 365-day year for a market that never closes.
-fn bars_per_year(interval: Interval) -> Decimal {
-    Decimal::from(365 * 86_400_000_i64) / Decimal::from(interval.as_millis())
+/// Equity samples per 365-day year: steps of `curve` over its span. A
+/// market that never closes gives one per bar interval; one that closes
+/// (stocks: nights, weekends) only the bars it really has, so its Sharpe
+/// isn't scaled as if it traded around the clock.
+fn steps_per_year(curve: &[bot_core::Timestamp]) -> Option<Decimal> {
+    let (first, last) = (curve.first()?, curve.last()?);
+    let span = last.as_millis() - first.as_millis();
+    (span > 0)
+        .then(|| Decimal::from(curve.len() - 1) * Decimal::from(YEAR_MS) / Decimal::from(span))
 }
 
-fn sharpe(equity: &[Notional], interval: Interval) -> Option<Decimal> {
+fn sharpe(equity: &[Notional], curve: &[bot_core::Timestamp]) -> Option<Decimal> {
     let returns: Vec<Decimal> = equity
         .windows(2)
         .filter(|w| w[0].is_positive())
@@ -354,7 +363,7 @@ fn sharpe(equity: &[Notional], interval: Interval) -> Option<Decimal> {
     if sd.is_zero() {
         return None;
     }
-    Some(mean / sd * bars_per_year(interval).sqrt()?)
+    Some(mean / sd * steps_per_year(curve)?.sqrt()?)
 }
 
 impl fmt::Display for Report {
@@ -485,6 +494,41 @@ mod tests {
         assert_eq!(r.closed_trades, 1);
         assert_eq!(r.win_rate, Some(dec!(1)));
         assert_eq!(r.sharpe.unwrap().round_dp(6), SHARPE);
+    }
+
+    /// Annualizing counts the bars the curve really has: 24/7 hourly =
+    /// 8760 a year (the old fixed rule, unchanged); daily bars Mon–Fri,
+    /// Mon 1 → Fri 12 (10 closes, 9 steps over 11 days) = 9·365/11 =
+    /// 298.63… a year, not 365. Same returns → Sharpe scaled by
+    /// √(298.63/365).
+    #[test]
+    fn sharpe_is_annualized_by_the_bars_the_market_has() {
+        use bot_core::Timestamp;
+        const DAY: i64 = 86_400_000;
+        let hourly: Vec<Timestamp> = (0..4).map(|h| Timestamp::from_millis(h * HOUR)).collect();
+        assert_eq!(steps_per_year(&hourly), Some(dec!(8760)));
+        let weekdays: Vec<Timestamp> = [0, 1, 2, 3, 4, 7, 8, 9, 10, 11]
+            .iter()
+            .map(|d| Timestamp::from_millis(d * DAY))
+            .collect();
+        assert_eq!(
+            steps_per_year(&weekdays),
+            Some(dec!(9) * dec!(365) / dec!(11))
+        );
+        assert_eq!(steps_per_year(&weekdays[..1]), None);
+        let equity: Vec<Notional> = [
+            "100", "101", "99", "102", "103", "101", "104", "103", "105", "106",
+        ]
+        .iter()
+        .map(|e| Notional::new(e.parse().unwrap()))
+        .collect();
+        let daily_247: Vec<Timestamp> = (0..10).map(|d| Timestamp::from_millis(d * DAY)).collect();
+        let (s5, s7) = (
+            sharpe(&equity, &weekdays).unwrap(),
+            sharpe(&equity, &daily_247).unwrap(),
+        );
+        let want = (dec!(9) / dec!(11)).sqrt().unwrap();
+        assert_eq!((s5 / s7).round_dp(12), want.round_dp(12));
     }
 
     /// See `report_on_known_input`: mean 0.0371875010819..., sample sd

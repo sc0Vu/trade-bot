@@ -933,8 +933,8 @@ by signed `GET /api/v3/account` + `canTrade`, bad key = error before first candl
    initial cash, holdings marked not sold: approximation), train → test gap.
    `BacktestProvider` takes `initial_cash` = PaperBroker balance (first
    instrument's quote; other-quoted orders refused) = report start. Closed trade = sell; win = realized
-   delta > 0. Sharpe = mean/sample-sd of per-bar equity returns × √(bars/yr,
-   24/7: 8760 at 1h), rf 0; `None` if < 2 returns or zero sd.
+   delta > 0. Sharpe = mean/sample-sd of per-bar equity returns × √(steps/yr
+   of the equity curve itself: steps over span; 24/7 1h = 8760, daily stocks ~252), rf 0; `None` if < 2 returns or zero sd.
    `cli backtest --slippage-bps` (and `make backtest SLIPPAGE_BPS=`) required,
    no default: market order never fills at price decision saw; silent 0 hides cost.
 5. **User strategies** — implement `Strategy`, self-register via `inventory`.
