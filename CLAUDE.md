@@ -526,7 +526,9 @@ by signed `GET /api/v3/account` + `canTrade`, bad key = error before first candl
    8 dp). `settle` polls open/cancelling orders' status + `myTrades`
    (`broker::order_trades`, shared with reconcile + USDⓈ-M: a full 1000 answer →
    re-read from `fromId` 0 with `orderId`, page by page, ≤ 50 pages; futures
-   combo undocumented: refusal = error);
+   ignore `fromId` beside `orderId` (demo 2026-12-14) → `/fapi/v1/order` times,
+   symbol trades from `startTime` = creation then `fromId` alone, own kept, until
+   past `updateTime`);
    order dropped only when terminal AND trades sum to `executedQty`.
    Which: `binance::user_stream` (WebSocket API
    `userDataStream.subscribe.signature`, HMAC ok; listenKey = HTTP 410)

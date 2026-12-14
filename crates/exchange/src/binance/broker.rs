@@ -309,11 +309,14 @@ const MAX_TRADE_PAGES: usize = 50;
 
 /// Every trade of order `order_id` on `symbol` from the trades endpoint
 /// `path` (`/api/v3/myTrades`, `/fapi/v1/userTrades`). One call answers
-/// at most [`TRADES_PAGE`] trades; a full answer may hide more, so the
-/// order is then read again from its oldest trade (`fromId` 0, ascending)
-/// page by page until a short page. Binance's spot docs list `orderId` +
-/// `fromId`; the futures docs don't say (unverified there: a refusal is an
-/// error, which stops the run instead of leaving the order unsettled).
+/// at most [`TRADES_PAGE`] trades; a full answer may hide more. Spot then
+/// reads the order again from its oldest trade (`orderId` + `fromId`,
+/// ascending) page by page until a short page. Futures ignore `fromId`
+/// next to `orderId` (demo, 2026-12-14: asked from past an order's last
+/// trade, both its trades came back; spot answered none), so there the
+/// order's times are read (`/fapi/v1/order`) and the account's trades on
+/// the symbol walked from its creation (`startTime`, then `fromId` alone),
+/// keeping this order's, until past its last update or a short page.
 pub(super) async fn order_trades(
     client: &SignedClient,
     path: &str,
@@ -340,6 +343,9 @@ pub(super) async fn order_trades(
     if first.len() < TRADES_PAGE {
         return Ok(first);
     }
+    if path.starts_with("/fapi/") {
+        return futures_order_trades(client, symbol, order_id).await;
+    }
     let mut all = Vec::new();
     let mut from = 0;
     for _ in 0..MAX_TRADE_PAGES {
@@ -355,6 +361,65 @@ pub(super) async fn order_trades(
     }
     Err(ExchangeError::Decode(format!(
         "{path}: order {order_id} has more than {} trades",
+        TRADES_PAGE * MAX_TRADE_PAGES
+    )))
+}
+
+/// [`order_trades`] on futures past one answer: the symbol's trades from
+/// the order's creation, by id, this order's kept.
+async fn futures_order_trades(
+    client: &SignedClient,
+    symbol: &str,
+    order_id: i64,
+) -> Result<Vec<Value>, ExchangeError> {
+    let order = client
+        .signed(
+            Method::Get,
+            "/fapi/v1/order",
+            &[
+                ("symbol", symbol.to_owned()),
+                ("orderId", order_id.to_string()),
+            ],
+        )
+        .await?;
+    let time = |k: &str| {
+        order[k]
+            .as_i64()
+            .ok_or_else(|| ExchangeError::Decode(format!("futures order {k}")))
+    };
+    let (created, updated) = (time("time")?, time("updateTime")?);
+    let mut q = vec![("startTime", created.to_string())];
+    let mut mine = Vec::new();
+    for _ in 0..MAX_TRADE_PAGES {
+        let mut params = vec![
+            ("symbol", symbol.to_owned()),
+            ("limit", TRADES_PAGE.to_string()),
+        ];
+        params.extend(q.iter().cloned());
+        let got = match client
+            .signed(Method::Get, "/fapi/v1/userTrades", &params)
+            .await?
+        {
+            Value::Array(a) => a,
+            _ => return Err(ExchangeError::Decode("userTrades: not a list".into())),
+        };
+        let full = got.len() >= TRADES_PAGE;
+        let mut last = None;
+        let mut past = false;
+        for t in got {
+            last = Some(trade_id(&t)?);
+            past |= t["time"].as_i64().is_some_and(|ms| ms > updated);
+            if t["orderId"].as_i64() == Some(order_id) {
+                mine.push(t);
+            }
+        }
+        match last {
+            Some(id) if full && !past => q = vec![("fromId", (id + 1).to_string())],
+            _ => return Ok(mine),
+        }
+    }
+    Err(ExchangeError::Decode(format!(
+        "/fapi/v1/userTrades: order {order_id}'s trades not found within {} trades",
         TRADES_PAGE * MAX_TRADE_PAGES
     )))
 }
@@ -786,6 +851,53 @@ mod tests {
         assert_eq!(from, [None, Some("0"), Some("1010"), Some("2010")]);
         assert!(sent.iter().all(|r| param(&r.query, "orderId") == Some("28")
             && param(&r.query, "limit") == Some("1000")));
+    }
+
+    /// Futures past one answer: the order's times, then the symbol's
+    /// trades from its creation (startTime, then fromId alone: futures
+    /// ignore fromId next to orderId), other orders' trades dropped,
+    /// stopping at a trade after the order's last update.
+    #[tokio::test]
+    async fn a_futures_order_over_a_page_is_walked_by_symbol() {
+        let t = FakeTransport::default();
+        let client = SignedClient::new(
+            "https://testnet.binancefuture.com",
+            Box::new(t.clone()),
+            Credentials::new("test-key", SECRET),
+            Box::new(FixedClock(1_700_000_000_000)),
+        );
+        let row = |id: i64, order: i64, time: i64| {
+            format!(r#"{{"id":{id},"orderId":{order},"time":{time}}}"#)
+        };
+        let page = |rows: Vec<String>| format!("[{}]", rows.join(","));
+        // The orderId answer: full (its content is not used further).
+        t.reply(200, &page((0..1000).map(|i| row(i, 28, 5_000)).collect()));
+        t.reply(200, r#"{"orderId":28,"time":1000,"updateTime":9000}"#);
+        // From creation: 1000 rows, every other one ours.
+        t.reply(
+            200,
+            &page(
+                (0..1000)
+                    .map(|i| row(10 + i, if i % 2 == 0 { 28 } else { 7 }, 2_000))
+                    .collect(),
+            ),
+        );
+        // Next: 1000 more; the last one is after the order's update.
+        let mut next: Vec<String> = (0..999).map(|i| row(1010 + i, 28, 3_000)).collect();
+        next.push(row(2009, 7, 9_001));
+        t.reply(200, &page(next));
+        let got = order_trades(&client, "/fapi/v1/userTrades", "BTCUSDT", 28)
+            .await
+            .unwrap();
+        assert_eq!(got.len(), 500 + 999);
+        assert!(got.iter().all(|x| x["orderId"] == 28));
+        let sent = t.sent();
+        assert_eq!(sent[1].path, "/fapi/v1/order");
+        assert_eq!(param(&sent[2].query, "startTime"), Some("1000"));
+        assert_eq!(param(&sent[2].query, "orderId"), None);
+        assert_eq!(param(&sent[3].query, "fromId"), Some("1010"));
+        assert_eq!(param(&sent[3].query, "orderId"), None);
+        assert_eq!(sent.len(), 4);
     }
 
     /// The owner-confirmed paper scenario, replayed as a Binance round
