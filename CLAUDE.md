@@ -701,7 +701,8 @@ by signed `GET /api/v3/account` + `canTrade`, bad key = error before first candl
    no bar for 14 h), newest 5 closed bars, only the newest new one per
    instrument as Candle (older caught-up ones Backfill); closed market = no
    bar, not a stall; late bar older than delivered = dropped; failing >
-   max_outage = error). `EtoroBroker` (via `EtoroApi`, testable): accepts
+   max_outage = error; a failed poll retried after 5 s doubling to 60 s,
+   never later than the next boundary, warn once per streak). `EtoroBroker` (via `EtoroApi`, testable): accepts
    what `TouchFillModel::accepts` does (backtest = live); buy = open
    position (real, 1x), market, limit ≥ last close → market (an `mit`
    above the market waits for a rise, like a buy-stop: demo 2026-11-18),

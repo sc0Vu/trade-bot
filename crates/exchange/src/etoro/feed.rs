@@ -40,6 +40,10 @@ pub struct EtoroFeed {
     queue: VecDeque<MarketEvent>,
     warmed: bool,
     failing_since: Option<Instant>,
+    /// Failed polls in a row: the next is retried after [`retry_after`],
+    /// not at the next boundary.
+    failures: u32,
+    streak: crate::streak::FailureStreak,
 }
 
 impl EtoroFeed {
@@ -62,6 +66,8 @@ impl EtoroFeed {
             queue: VecDeque::new(),
             warmed: false,
             failing_since: None,
+            failures: 0,
+            streak: crate::streak::FailureStreak::default(),
         }
     }
 
@@ -121,6 +127,31 @@ fn next_poll_at(now: i64, bar: i64, lag: Duration) -> i64 {
     (now.div_euclid(bar) + 1) * bar + i64::try_from(lag.as_millis()).unwrap_or(0)
 }
 
+/// First retry after a failed poll; doubled each failure up to
+/// [`RETRY_MAX`].
+const RETRY_FIRST: Duration = Duration::from_secs(5);
+const RETRY_MAX: Duration = Duration::from_secs(60);
+
+/// Wait before retry `failures` (≥ 1) of a failed poll: 5 s, 10 s, … 60 s.
+fn retry_after(failures: u32) -> Duration {
+    RETRY_FIRST
+        .saturating_mul(1 << failures.saturating_sub(1).min(4))
+        .min(RETRY_MAX)
+}
+
+/// When to poll after `now` (ms): after `failures` failed polls, the retry
+/// or the next boundary, whichever is first (a failure must not cost a
+/// whole bar: on daily bars that lost the day, and `max_outage` meant a
+/// day); else the next boundary.
+fn poll_target(now: i64, bar: i64, lag: Duration, failures: u32) -> i64 {
+    let boundary = next_poll_at(now, bar, lag);
+    if failures == 0 {
+        return boundary;
+    }
+    let retry = now + i64::try_from(retry_after(failures).as_millis()).unwrap_or(i64::MAX);
+    retry.min(boundary)
+}
+
 /// How long to sleep next while waiting for `target` (ms); `None` once due.
 fn wait_step(now: i64, target: i64) -> Option<Duration> {
     let left = u64::try_from(target - now).ok().filter(|l| *l > 0)?;
@@ -151,13 +182,17 @@ impl MarketData for EtoroFeed {
             // awake (macOS), so a laptop asleep overnight polled hours or
             // days late (2026-11-20: a daily run saw no bar for 14 h). After
             // a sleep this polls at once and catches up.
-            let target = next_poll_at(now_ms(), self.interval.as_millis(), self.lag);
+            let target = poll_target(now_ms(), self.interval.as_millis(), self.lag, self.failures);
             while let Some(step) = wait_step(now_ms(), target) {
                 tokio::time::sleep(step).await;
             }
             match self.poll(POLL_BARS).await {
                 Ok(bars) => {
                     self.failing_since = None;
+                    self.failures = 0;
+                    if let Some(n) = self.streak.ok() {
+                        tracing::info!(failures = n, "eToro market data back");
+                    }
                     self.take(bars, false);
                 }
                 Err(e) => {
@@ -168,7 +203,12 @@ impl MarketData for EtoroFeed {
                             self.max_outage
                         )));
                     }
-                    tracing::warn!(error = %e, "eToro poll failed; retrying at the next bar");
+                    self.failures = self.failures.saturating_add(1);
+                    if self.streak.fail() {
+                        tracing::warn!(error = %e, "eToro poll failed; retrying");
+                    } else {
+                        tracing::debug!(error = %e, failures = self.failures, "eToro poll still failing");
+                    }
                 }
             }
         }
@@ -681,6 +721,24 @@ mod tests {
         .map(|(s, i, c)| ((*s).to_owned(), *i, *c))
         .collect();
         assert_eq!(kinds, want);
+    }
+
+    /// A failed poll on daily bars is retried within seconds (5, 10, …,
+    /// 60 s), not at the next day's boundary; a retry never waits past
+    /// the boundary itself.
+    #[test]
+    fn a_failed_poll_is_retried_before_the_next_bar() {
+        const DAY: i64 = 86_400_000;
+        let lag = Duration::from_secs(5);
+        let failed_at = 3 * DAY + 5_000;
+        assert_eq!(poll_target(failed_at, DAY, lag, 0), 4 * DAY + 5_000);
+        assert_eq!(poll_target(failed_at, DAY, lag, 1), failed_at + 5_000);
+        assert_eq!(poll_target(failed_at, DAY, lag, 2), failed_at + 10_000);
+        assert_eq!(poll_target(failed_at, DAY, lag, 5), failed_at + 60_000);
+        assert_eq!(poll_target(failed_at, DAY, lag, 40), failed_at + 60_000);
+        let minute = 60_000;
+        let late = 10 * minute + 30_000;
+        assert_eq!(poll_target(late, minute, lag, 5), 11 * minute + 5_000);
     }
 
     /// Daily bars: at 20:01 the next poll is 00:00:05 the next day. Waiting
