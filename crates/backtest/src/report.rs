@@ -444,6 +444,71 @@ fn sortino(equity: &[Notional], curve: &[bot_core::Timestamp]) -> Option<Decimal
     Some(mean / dd * steps_per_year(curve)?.sqrt()?)
 }
 
+/// How a run moved with a benchmark run ([`Report::versus`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Relative {
+    /// cov(s, b) / var(b): the run's return per unit of the benchmark's.
+    /// Near 1 with correlation near 1 = the benchmark, repackaged.
+    pub beta: Decimal,
+    /// cov(s, b) / (sd(s)·sd(b)), in [−1, 1]. Both rounded to 12 places.
+    pub correlation: Decimal,
+    /// Returns compared.
+    pub steps: usize,
+}
+
+impl Report {
+    /// Beta and correlation of this run's per-step returns against
+    /// `benchmark`'s, over the close times both equity curves have (a
+    /// return = from one shared time to the next). `None` with fewer than
+    /// two such returns, or either side constant.
+    pub fn versus(&self, benchmark: &Report) -> Option<Relative> {
+        let theirs: HashMap<bot_core::Timestamp, Notional> =
+            benchmark.equity_curve.iter().copied().collect();
+        let both: Vec<(Notional, Notional)> = self
+            .equity_curve
+            .iter()
+            .filter_map(|(t, e)| theirs.get(t).map(|b| (*e, *b)))
+            .collect();
+        let pairs: Vec<(Decimal, Decimal)> = both
+            .windows(2)
+            .filter(|w| w[0].0.is_positive() && w[0].1.is_positive())
+            .map(|w| {
+                (
+                    w[1].0 / w[0].0 - Decimal::ONE,
+                    w[1].1 / w[0].1 - Decimal::ONE,
+                )
+            })
+            .collect();
+        if pairs.len() < 2 {
+            return None;
+        }
+        let n = Decimal::from(pairs.len());
+        let (ms, mb) = (
+            pairs.iter().map(|p| p.0).sum::<Decimal>() / n,
+            pairs.iter().map(|p| p.1).sum::<Decimal>() / n,
+        );
+        let (mut cov, mut vs, mut vb) = (Decimal::ZERO, Decimal::ZERO, Decimal::ZERO);
+        for (s, b) in &pairs {
+            cov += (*s - ms) * (*b - mb);
+            vs += (*s - ms) * (*s - ms);
+            vb += (*b - mb) * (*b - mb);
+        }
+        if vs.is_zero() || vb.is_zero() {
+            return None;
+        }
+        // Rounded to 12 places: Decimal division leaves noise in the 28th
+        // digit, which once put a perfect correlation above 1.
+        let correlation = (cov / (vs * vb).sqrt()?)
+            .round_dp(12)
+            .clamp(-Decimal::ONE, Decimal::ONE);
+        Some(Relative {
+            beta: (cov / vb).round_dp(12),
+            correlation,
+            steps: pairs.len(),
+        })
+    }
+}
+
 /// A risk-free rate's history: annual rates in percent (as FRED's
 /// `DTB3` publishes them), by the UTC day they describe, oldest first.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -697,6 +762,64 @@ mod tests {
         assert_eq!(r.max_drawdown, Decimal::ZERO);
         assert_eq!(r.win_rate, None);
         assert_eq!(r.sharpe, None);
+    }
+
+    /// Benchmark returns +10%, −10%, +10%. A run doubling each (+20, −20,
+    /// +20) has beta 2, correlation 1; one mirroring it beta −1,
+    /// correlation −1; one going +10, 0, +10 deviates from its mean by
+    /// exactly half the benchmark's deviations: beta 0.5, correlation 1.
+    /// A close time the benchmark lacks is skipped, not interpolated.
+    #[test]
+    fn versus_a_benchmark_is_beta_and_correlation_of_returns() {
+        let id = btcusdt().id.clone();
+        let flat = Report::compute(
+            &RunReport::default(),
+            &[candle(&id, 0, ["1", "1", "1", "1"])],
+            &[btcusdt()],
+            Notional::new(dec!(100)),
+        );
+        let curve = |points: &[(i64, Decimal)]| Report {
+            equity_curve: points
+                .iter()
+                .map(|(t, e)| (bot_core::Timestamp::from_millis(*t), Notional::new(*e)))
+                .collect(),
+            ..flat.clone()
+        };
+        let bench = curve(&[
+            (0, dec!(100)),
+            (1, dec!(110)),
+            (2, dec!(99)),
+            (3, dec!(108.9)),
+        ]);
+        let double = curve(&[
+            (0, dec!(100)),
+            (1, dec!(120)),
+            (2, dec!(96)),
+            (3, dec!(115.2)),
+        ]);
+        let r = double.versus(&bench).unwrap();
+        assert_eq!((r.beta, r.correlation, r.steps), (dec!(2), dec!(1), 3));
+        let mirror = curve(&[
+            (0, dec!(100)),
+            (1, dec!(90)),
+            (2, dec!(99)),
+            (3, dec!(89.1)),
+        ]);
+        let r = mirror.versus(&bench).unwrap();
+        assert_eq!((r.beta, r.correlation), (dec!(-1), dec!(-1)));
+        let half = curve(&[
+            (0, dec!(100)),
+            (1, dec!(110)),
+            (2, dec!(110)),
+            (5, dec!(1)),
+            (3, dec!(121)),
+        ]);
+        let r = half.versus(&bench).unwrap();
+        assert_eq!((r.beta, r.correlation, r.steps), (dec!(0.5), dec!(1), 3));
+        assert_eq!(
+            bench.versus(&curve(&[(0, dec!(100)), (1, dec!(110))])),
+            None
+        );
     }
 
     /// Buying 20 @ 100 with 1000 cash spends 2000: cash -1000. The ledger

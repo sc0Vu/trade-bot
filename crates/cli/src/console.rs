@@ -576,6 +576,9 @@ struct Outcome {
     /// Share of the run spent holding a position, %.
     exposure_pct: Option<String>,
     fees: String,
+    /// Against the benchmark run (strategy column only).
+    beta: Option<String>,
+    correlation: Option<String>,
     fills: usize,
     closed_trades: usize,
     win_rate_pct: Option<String>,
@@ -647,7 +650,7 @@ async fn run_backtest(
     let (report, notes) = backtest_report(&main, params)
         .await
         .map_err(|e| bad(format!("{e:#}")))?;
-    let strategy = outcome(&report, notes);
+    let mut strategy = outcome(&report, notes);
     let (benchmark, benchmark_error) = match &r.benchmark {
         None => (None, None),
         Some(sym) => {
@@ -664,7 +667,13 @@ async fn run_backtest(
             match Params::from_toml(&text) {
                 Err(e) => (None, Some(e.to_string())),
                 Ok(p) => match backtest_report(&b, p).await {
-                    Ok((rep, notes)) => (Some(outcome(&rep, notes)), None),
+                    Ok((rep, notes)) => {
+                        if let Some(rel) = report.versus(&rep) {
+                            strategy.beta = Some(format!("{:.2}", rel.beta));
+                            strategy.correlation = Some(format!("{:.2}", rel.correlation));
+                        }
+                        (Some(outcome(&rep, notes)), None)
+                    }
                     Err(e) => (None, Some(format!("{e:#}"))),
                 },
             }
@@ -906,6 +915,8 @@ fn outcome(r: &backtest::Report, notes: Vec<String>) -> Outcome {
         sortino: r.sortino.map(|s| format!("{s:.2}")),
         exposure_pct: r.exposure.map(|x| format!("{:.1}", x * hundred)),
         fees: format!("{:.2}", r.fees.get()),
+        beta: None,
+        correlation: None,
         fills: r.fills,
         closed_trades: r.closed_trades,
         win_rate_pct: r.win_rate.map(|w| format!("{:.1}", w * hundred)),

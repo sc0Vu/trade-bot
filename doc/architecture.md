@@ -1042,7 +1042,10 @@ the same function, and the benchmark is the `buy_and_hold` strategy on
 the same dates and costs. So a result on the page is the CLI's result.
 Both columns also show Sortino, time in market, fees paid and Sharpe
 over a rate series (`tbill_3m` by default; empty means Sharpe over zero
-only), the same figures as `backtest --risk-free`.
+only), the same figures as `backtest --risk-free`. The strategy column
+adds beta and correlation of its per-step returns against the benchmark's
+(`Report::versus`, over the close times both curves share). Beta near 1
+with correlation near 1 means the strategy is the benchmark with costs.
 
 It reads no keys and places no orders. Since it can write
 `strategies/*.rhai`, which a later run would execute, it accepts only
