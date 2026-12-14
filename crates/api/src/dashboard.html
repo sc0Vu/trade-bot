@@ -221,6 +221,15 @@ const IND_ABOUT = {
   nasdaq: "Nasdaq Composite daily close (index level); read like the S&P 500 against its 200-day average, swings wider.",
   baa10y: "Baa corporate yield over the 10-year Treasury, %. About 2–2.5 in normal years, over 3 credit stress (near 6 in late 2008).",
   stlfsi: "St. Louis Fed Financial Stress Index (weekly): 0 = average stress since 1994. Below 0 calmer than usual, above 1 clearly elevated.",
+  fed_funds: "Effective fed funds rate, %: the overnight rate set by the Fed's target range; moves in steps at Fed meetings.",
+  tbill_3m: "3-month Treasury bill yield, %: what idle cash earns with almost no risk (about 5 in 2023–24, near 0 in 2009–15).",
+  ust_2y: "2-year Treasury yield, %: the market's expected Fed rate over two years.",
+  ust_10y: "10-year Treasury yield, %: the long rate valuations key off.",
+  curve_10y2y: "10-year minus 2-year yield, points. Below 0 (inverted) has preceded US recessions, usually by a year or more, with false alarms.",
+  curve_10y3m: "10-year minus 3-month yield, points: the Fed's preferred inversion measure.",
+  real_10y: "10-year TIPS (real) yield, %: high real yields make assets without a yield costlier to hold.",
+  breakeven_10y: "10-year breakeven inflation, %: about 2–2.5 anchored, above 3 inflation worry.",
+  usd_broad: "Broad US dollar index (Jan 2006 = 100), released weekly: a rising dollar tightens conditions worldwide.",
 };
 const series = (id) => (td) => {
   td.className = "l"; td.textContent = id;

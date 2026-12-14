@@ -164,7 +164,10 @@ delist_exit_hours = 24
 # next event. A failed download is a warning: the strategy sees the newest
 # value it has and should check its age.
 [indicators]
-# series = ["vix", "sp500"]   # vix, sp500, hy_oas, nasdaq, baa10y, stlfsi
+# series = ["vix", "sp500"]   # vix, sp500, hy_oas, nasdaq, baa10y, stlfsi;
+#                               rates: fed_funds, tbill_3m, ust_2y, ust_10y,
+#                               curve_10y2y, curve_10y3m, real_10y,
+#                               breakeven_10y, usd_broad
 # poll_minutes = 60           # time between downloads (>= 5)
 # Logs one info line per batch released ("indicator values released");
 # each value only at debug: [log] level = "info,cli::macro_live=debug".

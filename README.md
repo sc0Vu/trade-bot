@@ -752,6 +752,32 @@ Friday ending its week and posts it the next Wednesday (Thursday in a
 holiday week), so it counts as known at **D + 7 days**. A backtest prints
 the delay as a note for every series it replays.
 
+**Rates.** Nine more FRED series, all with full histories:
+
+| key | FRED | from |
+|---|---|---|
+| `fed_funds` (effective fed funds) | DFF | 1954 |
+| `tbill_3m` (3-month T-bill) | DTB3 | 1954 |
+| `ust_2y` (2-year Treasury) | DGS2 | 1976 |
+| `ust_10y` (10-year Treasury) | DGS10 | 1962 |
+| `curve_10y2y` (10-year minus 2-year) | T10Y2Y | 1976 |
+| `curve_10y3m` (10-year minus 3-month) | T10Y3M | 1982 |
+| `real_10y` (10-year TIPS) | DFII10 | 2003 |
+| `breakeven_10y` (10-year breakeven inflation) | T10YIE | 2003 |
+| `usd_broad` (broad dollar index) | DTWEXBGS | 2006 |
+
+The Fed posts the rates the business day after the day they describe, so
+Friday's value appears on Monday. Each value therefore counts as known 2
+days after the next weekday, 00:00 UTC. That is a day late in a normal
+week and still after the posting when that weekday is a holiday. The
+dollar index comes out weekly on Mondays, so a value counts as known 2
+days after the Monday that follows its week. These rates are market
+prices and are never revised. Monthly figures (CPI, payrolls) are left
+out: they are revised after first release, and using them without each
+release's first-printed numbers would leak later knowledge into the past.
+As trading signals, the rates offer few episodes to test on: about one
+curve inversion and one hiking cycle since 2018.
+
 CNN's Fear & Greed index is not included: its endpoint refuses
 non-browser clients.
 

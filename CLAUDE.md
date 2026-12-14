@@ -1406,7 +1406,11 @@ crates/
                (`macro_data`: VIX (Cboe CSV), S&P 500 vs 200-day mean (FRED SP500, 10 y
                served), HY OAS (FRED BAMLH0A0HYM2, 3 y served); long stand-ins (licence
                cuts leave no crisis to test on): nasdaq (NASDAQCOM 1971, shown vs 200-day
-               mean), baa10y (BAA10Y 1986), stlfsi (STLFSI4 weekly 1993); Stooq refused
+               mean), baa10y (BAA10Y 1986), stlfsi (STLFSI4 weekly 1993); rates (full
+               history): fed_funds DFF, tbill_3m DTB3, ust_2y DGS2, ust_10y DGS10,
+               curve_10y2y T10Y2Y, curve_10y3m T10Y3M, real_10y DFII10, breakeven_10y
+               T10YIE (H.15: known = next weekday + 2 d), usd_broad DTWEXBGS (H.10 weekly
+               Monday: known = following Monday + 2 d), `macro_data::Release`; Stooq refused
                (JS bot check); keyless; cache stamped by described day → to strategies
                only via backtest replay with the D + 2 d rule (see Indicator above); cache `data/macro/<key>.csv` keeps rolled-out rows, download
                wins per date; header checked; CNN Fear & Greed refused (blocks non-browsers))

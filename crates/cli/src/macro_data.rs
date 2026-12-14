@@ -17,13 +17,26 @@
 //! than any live run could be. A run receives them by the same rule
 //! (`crate::macro_live`), through the same function ([`known_at`]).
 //!
-//! The weekly stress index is the exception ([`Indicator::known_after_days`]):
+//! The weekly stress index is the exception (`Indicator::release`):
 //! FRED dates each `STLFSI4` value by the Friday ending its week and posts
 //! it the next Wednesday, 9:00 US Central (Thursday in a holiday week;
 //! release calendar 2026, read 2026-12-14: the 2026-12-04 value went up
 //! 2026-12-09 11:42 CST). So its day D is taken as known at D + 7 days,
 //! 00:00 UTC, after the latest posting; two days would have handed a
 //! backtest each week's value about four days before it existed.
+//!
+//! Rates (FRED, from the Fed's H.15 release: `DFF`, `DTB3`, `DGS2`,
+//! `DGS10`, `DFII10`, and FRED's spreads of them `T10Y2Y`, `T10Y3M`,
+//! `T10YIE`) are posted the business day after the day they describe,
+//! mid-afternoon US time, so Friday's value appears on Monday (checked
+//! 2026-12-14, a Monday: `DGS10` ended at Thursday). Their day D is taken
+//! as known 2 days after the next weekday after D, 00:00 UTC: a day late
+//! in an ordinary week, still after the posting when that weekday is a
+//! holiday. The broad dollar index (`DTWEXBGS`, H.10) is released weekly
+//! on Monday for the week before: D is known 2 days after the Monday
+//! following D's week. Full histories, no licence window (checked
+//! 2026-12-14: from 1954 for fed funds and the 3-month bill, 1962 10-year,
+//! 1976 2-year, 2003 real yield and breakeven, 2006 dollar index).
 //!
 //! History (checked 2026-12-06): Cboe serves VIX from 1990-01-02; FRED
 //! serves `SP500` for the last 10 years and the ICE spread for the last 3
@@ -87,24 +100,81 @@ pub(crate) enum Indicator {
     Baa10y,
     /// St. Louis Fed Financial Stress Index, weekly (0 = normal).
     Stlfsi,
+    /// Effective federal funds rate, % (H.15, daily incl. weekends).
+    FedFunds,
+    /// 3-month Treasury bill, secondary market, % (H.15).
+    Tbill3m,
+    /// 2-year Treasury constant maturity, % (H.15).
+    Ust2y,
+    /// 10-year Treasury constant maturity, % (H.15).
+    Ust10y,
+    /// 10-year minus 2-year Treasury, percentage points.
+    Curve10y2y,
+    /// 10-year minus 3-month Treasury, percentage points.
+    Curve10y3m,
+    /// 10-year inflation-indexed (TIPS) yield, % (H.15).
+    Real10y,
+    /// 10-year breakeven inflation (nominal − TIPS), %.
+    Breakeven10y,
+    /// Nominal broad US dollar index (H.10, released weekly).
+    UsdBroad,
+}
+
+/// When a source publishes the value of day D (module docs).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Release {
+    /// D + n days, 00:00 UTC.
+    DaysAfter(i64),
+    /// The Fed's H.15: 2 days after the first weekday after D.
+    NextBusinessDay,
+    /// The Fed's H.10: 2 days after the Monday following D's week.
+    WeeklyMonday,
 }
 
 impl Indicator {
-    pub(crate) const ALL: [Indicator; 6] = [
+    pub(crate) const ALL: [Indicator; 15] = [
         Indicator::Vix,
         Indicator::Sp500,
         Indicator::HyOas,
         Indicator::Nasdaq,
         Indicator::Baa10y,
         Indicator::Stlfsi,
+        Indicator::FedFunds,
+        Indicator::Tbill3m,
+        Indicator::Ust2y,
+        Indicator::Ust10y,
+        Indicator::Curve10y2y,
+        Indicator::Curve10y3m,
+        Indicator::Real10y,
+        Indicator::Breakeven10y,
+        Indicator::UsdBroad,
     ];
 
-    /// Days after the day a value describes at which it counts as known
-    /// (module docs): the source's publication delay, rounded late.
-    pub(crate) fn known_after_days(self) -> i64 {
+    /// When the source publishes a value (module docs), rounded late.
+    fn release(self) -> Release {
         match self {
-            Indicator::Stlfsi => STLFSI_KNOWN_AFTER_DAYS,
-            _ => KNOWN_AFTER_DAYS,
+            Indicator::Stlfsi => Release::DaysAfter(STLFSI_KNOWN_AFTER_DAYS),
+            Indicator::FedFunds
+            | Indicator::Tbill3m
+            | Indicator::Ust2y
+            | Indicator::Ust10y
+            | Indicator::Curve10y2y
+            | Indicator::Curve10y3m
+            | Indicator::Real10y
+            | Indicator::Breakeven10y => Release::NextBusinessDay,
+            Indicator::UsdBroad => Release::WeeklyMonday,
+            _ => Release::DaysAfter(KNOWN_AFTER_DAYS),
+        }
+    }
+
+    /// The assumed delay in words, for the backtest's note.
+    fn release_text(self) -> String {
+        match self.release() {
+            Release::DaysAfter(n) => format!("{n} days after the day it describes"),
+            Release::NextBusinessDay => {
+                "2 days after the first weekday after the day it describes".into()
+            }
+            Release::WeeklyMonday => "2 days after the Monday following its week".into(),
         }
     }
 
@@ -122,6 +192,15 @@ impl Indicator {
             Indicator::Nasdaq => Some("NASDAQCOM"),
             Indicator::Baa10y => Some("BAA10Y"),
             Indicator::Stlfsi => Some("STLFSI4"),
+            Indicator::FedFunds => Some("DFF"),
+            Indicator::Tbill3m => Some("DTB3"),
+            Indicator::Ust2y => Some("DGS2"),
+            Indicator::Ust10y => Some("DGS10"),
+            Indicator::Curve10y2y => Some("T10Y2Y"),
+            Indicator::Curve10y3m => Some("T10Y3M"),
+            Indicator::Real10y => Some("DFII10"),
+            Indicator::Breakeven10y => Some("T10YIE"),
+            Indicator::UsdBroad => Some("DTWEXBGS"),
         }
     }
 
@@ -140,6 +219,15 @@ impl Indicator {
             Indicator::Nasdaq => "nasdaq",
             Indicator::Baa10y => "baa10y",
             Indicator::Stlfsi => "stlfsi",
+            Indicator::FedFunds => "fed_funds",
+            Indicator::Tbill3m => "tbill_3m",
+            Indicator::Ust2y => "ust_2y",
+            Indicator::Ust10y => "ust_10y",
+            Indicator::Curve10y2y => "curve_10y2y",
+            Indicator::Curve10y3m => "curve_10y3m",
+            Indicator::Real10y => "real_10y",
+            Indicator::Breakeven10y => "breakeven_10y",
+            Indicator::UsdBroad => "usd_broad",
         }
     }
 
@@ -151,6 +239,15 @@ impl Indicator {
             Indicator::Nasdaq => "Nasdaq Composite vs 200-day average",
             Indicator::Baa10y => "Baa corporate spread over 10-year Treasury",
             Indicator::Stlfsi => "St. Louis Fed Financial Stress Index",
+            Indicator::FedFunds => "Effective fed funds rate",
+            Indicator::Tbill3m => "3-month Treasury bill",
+            Indicator::Ust2y => "2-year Treasury yield",
+            Indicator::Ust10y => "10-year Treasury yield",
+            Indicator::Curve10y2y => "Yield curve, 10-year minus 2-year",
+            Indicator::Curve10y3m => "Yield curve, 10-year minus 3-month",
+            Indicator::Real10y => "10-year real yield (TIPS)",
+            Indicator::Breakeven10y => "10-year breakeven inflation",
+            Indicator::UsdBroad => "Broad US dollar index",
         }
     }
 
@@ -161,6 +258,14 @@ impl Indicator {
             Indicator::Sp500 | Indicator::Nasdaq => "% vs average",
             Indicator::HyOas | Indicator::Baa10y => "%",
             Indicator::Stlfsi => "index (0 = normal)",
+            Indicator::FedFunds
+            | Indicator::Tbill3m
+            | Indicator::Ust2y
+            | Indicator::Ust10y
+            | Indicator::Real10y
+            | Indicator::Breakeven10y => "%",
+            Indicator::Curve10y2y | Indicator::Curve10y3m => "points",
+            Indicator::UsdBroad => "index (Jan 2006 = 100)",
         }
     }
 
@@ -203,6 +308,53 @@ impl Indicator {
                  0 = average stress since 1994. Below 0 calmer than usual, above \
                  0 more stressed, above 1 clearly elevated."
             }
+            Indicator::FedFunds => {
+                "The overnight rate banks lend reserves at, set by the Fed's \
+                 target range: the price of cash. Moves in steps at Fed \
+                 meetings; cuts usually come when growth weakens."
+            }
+            Indicator::Tbill3m => {
+                "Yield of 3-month Treasury bills: what idle cash earns with \
+                 almost no risk. A strategy holding cash forgoes this, so it is \
+                 the bar any return should clear (about 5% in 2023–24, near 0 \
+                 in 2009–15 and 2020–21)."
+            }
+            Indicator::Ust2y => {
+                "2-year Treasury yield: where the market expects the Fed's rate \
+                 over the next two years. Falls ahead of cuts, rises ahead of \
+                 hikes."
+            }
+            Indicator::Ust10y => {
+                "10-year Treasury yield: the long-term rate mortgages and \
+                 company valuations key off. Rising fast tends to weigh on \
+                 long-duration assets (tech, growth)."
+            }
+            Indicator::Curve10y2y => {
+                "10-year minus 2-year yield. Below 0 (inverted) has preceded \
+                 every US recession since the 1970s, usually by a year or more, \
+                 with false alarms; the recession often starts after it turns \
+                 back up. Few episodes: weak evidence for timing trades."
+            }
+            Indicator::Curve10y3m => {
+                "10-year minus 3-month yield: the Fed's preferred inversion \
+                 measure, read like 10y−2y. Inverted from late 2022 into 2024 \
+                 without a recession by then."
+            }
+            Indicator::Real10y => {
+                "10-year yield after expected inflation (TIPS). High real \
+                 yields make holding anything without a yield (gold, \
+                 crypto, cash-burning firms) costlier; below 0 in 2020–21."
+            }
+            Indicator::Breakeven10y => {
+                "Inflation the bond market expects over 10 years (nominal \
+                 minus TIPS yield). About 2–2.5% is anchored; above 3% \
+                 inflation worry, below 1.5% deflation worry."
+            }
+            Indicator::UsdBroad => {
+                "The dollar against a trade-weighted basket of currencies. A \
+                 rising dollar tightens conditions worldwide and has tended to \
+                 weigh on commodities and crypto. Released weekly."
+            }
         }
     }
 
@@ -214,6 +366,15 @@ impl Indicator {
             Indicator::Nasdaq => "FRED NASDAQCOM (stands in for the S&P 500 before 2016)",
             Indicator::Baa10y => "FRED BAA10Y (stands in for the high-yield spread before 2023)",
             Indicator::Stlfsi => "FRED STLFSI4 (weekly)",
+            Indicator::FedFunds => "FRED DFF (Fed H.15)",
+            Indicator::Tbill3m => "FRED DTB3 (Fed H.15)",
+            Indicator::Ust2y => "FRED DGS2 (Fed H.15)",
+            Indicator::Ust10y => "FRED DGS10 (Fed H.15)",
+            Indicator::Curve10y2y => "FRED T10Y2Y",
+            Indicator::Curve10y3m => "FRED T10Y3M",
+            Indicator::Real10y => "FRED DFII10 (Fed H.15)",
+            Indicator::Breakeven10y => "FRED T10YIE",
+            Indicator::UsdBroad => "FRED DTWEXBGS (Fed H.10, weekly)",
         }
     }
 
@@ -644,11 +805,25 @@ fn vs_average(rows: &[(String, Decimal)], n: usize, points: usize) -> Vec<(Strin
     out
 }
 
-/// When the value of `ind` for `day` counts as known: day +
-/// [`Indicator::known_after_days`], 00:00 UTC. The one rule for backtest
-/// replay ([`events`]) and live delivery (`crate::macro_live`).
+/// When the value of `ind` for `day` (UTC midnight) counts as known, by
+/// its source's release (module docs), 00:00 UTC. The one rule for
+/// backtest replay ([`events`]) and live delivery (`crate::macro_live`).
 pub(crate) fn known_at(ind: Indicator, day: bot_core::Timestamp) -> bot_core::Timestamp {
-    bot_core::Timestamp::from_millis(day.as_millis() + ind.known_after_days() * DAY_MS)
+    let d = day.as_millis().div_euclid(DAY_MS);
+    // Monday = 0 (1970-01-01 was a Thursday).
+    let weekday = |d: i64| (d + 3).rem_euclid(7);
+    let known = match ind.release() {
+        Release::DaysAfter(n) => d + n,
+        Release::NextBusinessDay => {
+            let mut next = d + 1;
+            while weekday(next) >= 5 {
+                next += 1;
+            }
+            next + 2
+        }
+        Release::WeeklyMonday => d + (7 - weekday(d)) + 2,
+    };
+    bot_core::Timestamp::from_millis(known * DAY_MS)
 }
 
 /// The cached series named by `keys` as `MarketEvent::Indicator`s for a
@@ -699,9 +874,9 @@ pub(crate) fn events(
             n += 1;
         }
         notes.push(format!(
-            "note: {key}: {n} values replayed, each taken as known {} days after \
-             the day it describes, 00:00 UTC (an assumed publication delay)",
-            ind.known_after_days()
+            "note: {key}: {n} values replayed, each taken as known {}, 00:00 UTC \
+             (an assumed publication delay)",
+            ind.release_text()
         ));
         if matches!(ind, Indicator::Nasdaq | Indicator::Baa10y) {
             notes.push(format!(
@@ -948,6 +1123,54 @@ pub(crate) mod tests {
         assert!(notes[0].contains("known 7 days after"), "{notes:?}");
     }
 
+    /// Fed releases, from FRED on Monday 2026-12-14: `DGS10` ended at
+    /// Thursday 12-10 (Friday's value comes Monday afternoon), the weekly
+    /// dollar index at Friday 12-04 (posted Monday 12-07). Each value is
+    /// known only after its posting, also when a Monday holiday delays it
+    /// a day.
+    #[test]
+    fn fed_rates_are_known_after_their_release() {
+        let ts = |s: &str| crate::date::parse(s).unwrap();
+        let h = 3_600_000;
+        // H.15: Thursday → Sunday (posted Fri ~21:15 UTC); Friday and the
+        // weekend → Wednesday (posted Mon; Tue in a Monday-holiday week).
+        assert_eq!(
+            known_at(Indicator::Ust10y, ts("2026-12-10")),
+            ts("2026-12-13")
+        );
+        for d in ["2026-12-11", "2026-12-12", "2026-12-13"] {
+            assert_eq!(
+                known_at(Indicator::FedFunds, ts(d)),
+                ts("2026-12-16"),
+                "{d}"
+            );
+        }
+        let holiday_monday_posting = ts("2026-12-15").as_millis() + 22 * h;
+        assert!(
+            known_at(Indicator::Tbill3m, ts("2026-12-11")).as_millis() > holiday_monday_posting
+        );
+        // H.10: the week Mon 11-30 .. Fri 12-04 posted Mon 12-07 → Wed 12-09.
+        for d in ["2026-11-30", "2026-12-01", "2026-12-04"] {
+            assert_eq!(
+                known_at(Indicator::UsdBroad, ts(d)),
+                ts("2026-12-09"),
+                "{d}"
+            );
+        }
+        assert_eq!(
+            known_at(Indicator::UsdBroad, ts("2026-12-07")),
+            ts("2026-12-16")
+        );
+        assert_eq!(
+            Indicator::from_key("curve_10y2y"),
+            Some(Indicator::Curve10y2y)
+        );
+        assert_eq!(
+            Indicator::UsdBroad.url(&Sources::default()),
+            "https://fred.stlouisfed.org/graph/fredgraph.csv?id=DTWEXBGS"
+        );
+    }
+
     /// VIX days 2026-12-01..03 → known 12-03, 12-04, 12-05 00:00 UTC;
     /// `to` = 12-05 keeps the first two. A wrong key or an empty cache is
     /// an error; a series ending long before `to` is warned about.
@@ -1035,7 +1258,16 @@ pub(crate) mod tests {
                 ("hy_oas", true),
                 ("nasdaq", false),
                 ("baa10y", false),
-                ("stlfsi", false)
+                ("stlfsi", false),
+                ("fed_funds", false),
+                ("tbill_3m", false),
+                ("ust_2y", false),
+                ("ust_10y", false),
+                ("curve_10y2y", false),
+                ("curve_10y3m", false),
+                ("real_10y", false),
+                ("breakeven_10y", false),
+                ("usd_broad", false)
             ]
         );
         assert_eq!(Indicator::from_key("baa10y"), Some(Indicator::Baa10y));

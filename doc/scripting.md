@@ -142,7 +142,9 @@ earlier. Two rules for using them:
   have had. A run gets them from its config's `[indicators] series`,
   downloaded during the run and released by the same rule; without that
   section a script that requires them never buys. Series: `vix sp500
-  hy_oas nasdaq baa10y stlfsi` (raw values: an index level, a percent).
+  hy_oas nasdaq baa10y stlfsi`, rates `fed_funds tbill_3m ust_2y ust_10y
+  curve_10y2y curve_10y3m real_10y breakeven_10y usd_broad` (raw values:
+  an index level, a percent).
 
 `strategies/regime_trend.rhai` is the worked example: `sma_trend`, but no
 buys and the holding sold while VIX is above `vix_max` or the S&P 500 is

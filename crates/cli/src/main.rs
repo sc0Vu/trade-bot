@@ -943,10 +943,12 @@ struct BacktestArgs {
     #[arg(long, default_value = "0.0005", value_parser = parse_decimal)]
     perp_fee: Decimal,
     /// Market-wide series to replay (`vix,sp500,hy_oas,nasdaq,baa10y,stlfsi`,
-    /// cached by `fetch-macro`; one not cached yet is downloaded once,
-    /// a cached one never refreshed), read by strategies through
-    /// `ctx.indicator`. Each value is taken as known 2 days after the day
-    /// it describes (an assumed publication delay; see the notes printed).
+    /// rates `fed_funds,tbill_3m,ust_2y,ust_10y,curve_10y2y,curve_10y3m,
+    /// real_10y,breakeven_10y,usd_broad`; cached by `fetch-macro`; one not
+    /// cached yet is downloaded once, a cached one never refreshed), read
+    /// by strategies through `ctx.indicator`. Each value is taken as known
+    /// after its source publishes it (an assumed delay per series; see the
+    /// notes printed).
     #[arg(long, value_delimiter = ',')]
     indicators: Vec<String>,
     /// Candles of history kept per instrument for the strategy. As many

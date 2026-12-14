@@ -83,7 +83,9 @@ pub struct Config {
 #[serde(deny_unknown_fields)]
 pub struct IndicatorsSection {
     /// Series keys (`vix`, `sp500`, `hy_oas`, `nasdaq`, `baa10y`,
-    /// `stlfsi`); empty = none.
+    /// `stlfsi`, rates `fed_funds`, `tbill_3m`, `ust_2y`, `ust_10y`,
+    /// `curve_10y2y`, `curve_10y3m`, `real_10y`, `breakeven_10y`,
+    /// `usd_broad`); empty = none.
     #[serde(default)]
     pub series: Vec<String>,
     /// Minutes between downloads from Cboe / FRED (default 60, at least

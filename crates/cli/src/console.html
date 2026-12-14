@@ -158,7 +158,7 @@
     </div>
     <div class="row">
       <div><label for="macro_in" title="Cached by fetch-macro; each value known 2 days after its day">Indicators
-        (<code>vix,sp500,hy_oas,nasdaq,baa10y,stlfsi</code>; empty = none)</label>
+        (<code>vix,sp500,hy_oas,nasdaq,baa10y,stlfsi</code>, rates <code>fed_funds,tbill_3m,ust_2y,ust_10y,curve_10y2y,curve_10y3m,real_10y,breakeven_10y,usd_broad</code>; empty = none)</label>
         <input id="macro_in" placeholder="e.g. vix,nasdaq" spellcheck="false"></div>
     </div>
     <label for="bench">Benchmark: buy and hold</label>
@@ -490,6 +490,9 @@ const MACRO_DEFAULTS = {
   nasdaq: { bad: "below", warn: "0", alert: "-5" },
   baa10y: { bad: "above", warn: "3", alert: "4" },
   stlfsi: { bad: "above", warn: "0", alert: "1" },
+  curve_10y2y: { bad: "below", warn: "0.25", alert: "0" },
+  curve_10y3m: { bad: "below", warn: "0.25", alert: "0" },
+  breakeven_10y: { bad: "above", warn: "2.75", alert: "3" },
 };
 const STALE_MS = 12 * 3600 * 1000;
 let macroData = [];
