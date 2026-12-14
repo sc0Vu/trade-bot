@@ -91,7 +91,8 @@ curl -fsSL https://sc0vu.github.io/trade-bot/install.sh | sh
 ```
 
 The script is [`site/install.sh`](site/install.sh); `VERSION=0.5.0` pins a
-release, `INSTALL_DIR` / `SHARE_DIR` move it. Or by hand: prebuilt
+release, `INSTALL_DIR` / `SHARE_DIR` move it, `APP=1` adds the macOS
+[app](#console-web). Or by hand: prebuilt
 binaries for Linux (x86_64, arm64; glibc 2.35+), macOS (Apple
 silicon, Intel) and Windows (x86_64) are on the
 [releases page](https://github.com/sc0Vu/trade-bot/releases). Each archive
@@ -588,7 +589,9 @@ works only while that runs (`--app` starts it for you).
 
 On macOS each release also has `TradeBot.app`
 (`trade_bot_darwin_universal.<version>.app.zip`, Apple silicon and
-Intel): unzip it, move it to Applications, open it. It runs `trade-bot console --app` with
+Intel): unzip it, move it to Applications, open it, or let the installer
+do it (`curl -fsSL https://sc0vu.github.io/trade-bot/install.sh | APP=1 sh`:
+checksum-verified, into `~/Applications`, `APP_DIR` moves it). It runs `trade-bot console --app` with
 `~/trade-bot` (or `TRADE_BOT_HOME`) as its working folder: `data/`
 (run `trade-bot fetch-data` there, or point it at your cache) and
 `strategies/` (the bundled scripts copied in on first start, never
@@ -596,7 +599,8 @@ overwritten); example params come from the bundle. Log:
 `~/Library/Logs/trade-bot-console.log`. It is signed ad hoc, not by an
 Apple developer ID, so the first open of a downloaded copy is refused:
 *System Settings > Privacy & Security > Open Anyway*, or
-`xattr -dr com.apple.quarantine /Applications/TradeBot.app`.
+`xattr -dr com.apple.quarantine /Applications/TradeBot.app` (the
+installer's copy isn't quarantined).
 
 - **Backtest indicators**: the form's *Indicators* field (e.g.
   `vix,nasdaq`) replays those series, as `--indicators` does (missing
