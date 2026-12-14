@@ -1438,7 +1438,8 @@ data/          downloaded klines, per-network run dbs (gitignored)
                (static OpenSSL + script strategies; archive ships `strategies/`);
                archives `trade_bot_<os>_<arch>.<version>.tar.gz` (windows `.zip`;
                os linux|darwin|windows, arch amd64|arm64) + macOS `TradeBot.app`
-               (`trade_bot_darwin_<arch>.<version>.app.zip`, `deploy/app/`) +
+               (`trade_bot_darwin_universal.<version>.app.zip`: job `macos-app` lipos
+               the two darwin archives' binaries; `deploy/app/`) +
                SHA256SUMS on a GitHub release), pages.yml
                (site/ → GitHub Pages sc0vu.github.io/trade-bot on push to main)
 site/          static project page (one index.html, no build; install.sh,

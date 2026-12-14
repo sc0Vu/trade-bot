@@ -1,6 +1,6 @@
 #!/bin/sh
-# Builds TradeBot.app around a built `trade-bot` binary (macOS only:
-# sips, iconutil, codesign, ditto).
+# Builds TradeBot.app around a built `trade-bot` binary, one arch or
+# universal (macOS only: sips, iconutil, codesign, ditto).
 #
 #   deploy/app/build-macos-app.sh <binary> <version> <out.zip>
 #
@@ -36,6 +36,9 @@ for size in 16 32 128 256 512; do
 done
 iconutil -c icns "$icons" -o "$app/Contents/Resources/AppIcon.icns"
 
+# The binary first (a lipo'd universal one carries no bundle signature),
+# then the bundle around it.
+codesign --force --sign - "$app/Contents/MacOS/trade-bot"
 codesign --force --deep --sign - "$app"
 ditto -c -k --keepParent "$app" "$out"
 echo "built $out"

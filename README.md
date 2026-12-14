@@ -587,8 +587,8 @@ icon. An installed console is a window onto `trade-bot console`, so it
 works only while that runs (`--app` starts it for you).
 
 On macOS each release also has `TradeBot.app`
-(`trade_bot_darwin_<arch>.<version>.app.zip`): unzip it, move it to
-Applications, open it. It runs `trade-bot console --app` with
+(`trade_bot_darwin_universal.<version>.app.zip`, Apple silicon and
+Intel): unzip it, move it to Applications, open it. It runs `trade-bot console --app` with
 `~/trade-bot` (or `TRADE_BOT_HOME`) as its working folder: `data/`
 (run `trade-bot fetch-data` there, or point it at your cache) and
 `strategies/` (the bundled scripts copied in on first start, never
@@ -1193,9 +1193,10 @@ statically through the `vendored-tls` feature), smoke-tests each binary,
 and publishes the archives with `SHA256SUMS` as a GitHub release:
 `trade_bot_<os>_<arch>.<version>.tar.gz` (`linux_amd64`, `linux_arm64`,
 `darwin_arm64`, `darwin_amd64`; Windows as `trade_bot_windows_amd64.<version>.zip`),
-plus `TradeBot.app` per macOS arch as `trade_bot_darwin_<arch>.<version>.app.zip`
-(`deploy/app/build-macos-app.sh`: launcher script, binary, icon, scripts,
-examples; signed ad hoc, checked and started once in CI).
+plus `TradeBot.app` as `trade_bot_darwin_universal.<version>.app.zip` (job
+`macos-app`: the two macOS archives' binaries joined by `lipo`, then
+`deploy/app/build-macos-app.sh`: launcher script, binary, icon, scripts,
+examples; signed ad hoc; unpacked, verified and started as both arches in CI).
 *Run workflow* on the Release action builds the archives without
 publishing.
 `pages.yml` publishes `site/` (a single static page) to

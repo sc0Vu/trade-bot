@@ -4,11 +4,12 @@
 #   trade_bot_linux_amd64.0.1.0.tar.gz    trade_bot_darwin_arm64.0.1.0.tar.gz
 #   trade_bot_linux_arm64.0.1.0.tar.gz    trade_bot_darwin_amd64.0.1.0.tar.gz
 #   trade_bot_windows_amd64.0.1.0.zip     SHA256SUMS
-#   trade_bot_darwin_arm64.0.1.0.app.zip  trade_bot_darwin_amd64.0.1.0.app.zip
+#   trade_bot_darwin_universal.0.1.0.app.zip
 #
 # (`<os>_<arch>`, then the workspace version without the `v`.) The
-# `.app.zip` files hold TradeBot.app: the console in its own window
-# (deploy/app/), signed ad hoc only.
+# `.app.zip` holds TradeBot.app, the console in its own window
+# (deploy/app/): one bundle for Apple silicon and Intel (the two macOS
+# binaries joined by lipo), signed ad hoc only.
 #
 #   git tag v0.1.0 && git push origin v0.1.0   # build + release
 #   Actions > Release > Run workflow           # build only (artifacts)
@@ -102,28 +103,54 @@ jobs:
           [[ "${{ matrix.target }}" == *windows* ]] && exe=".exe"
           "target/${{ matrix.target }}/release/cli$exe" --version
 
-      - name: macOS app
-        if: contains(matrix.target, 'apple-darwin')
-        shell: bash
-        run: |
-          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
-          deploy/app/build-macos-app.sh "target/${{ matrix.target }}/release/cli" "$version" \
-            "dist/trade_bot_${{ matrix.platform }}.${version}.app.zip"
-          ditto -x -k "dist/trade_bot_${{ matrix.platform }}.${version}.app.zip" "$RUNNER_TEMP/app"
-          codesign --verify --deep --strict "$RUNNER_TEMP/app/TradeBot.app"
-          "$RUNNER_TEMP/app/TradeBot.app/Contents/MacOS/trade-bot" --version
-
       - uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.target }}
-          path: |
-            dist/${{ steps.package.outputs.file }}
-            dist/*.app.zip
+          path: dist/${{ steps.package.outputs.file }}
+          if-no-files-found: error
+
+  # TradeBot.app around a universal binary: the two macOS builds' binaries
+  # (from their archives, exactly what is released) joined by lipo.
+  macos-app:
+    name: macOS app (universal)
+    needs: build
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/download-artifact@v5
+        with:
+          pattern: "*-apple-darwin"
+          path: archives
+          merge-multiple: true
+      - name: Build TradeBot.app
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          for arch in arm64 amd64; do
+            tar -xzf "archives/trade_bot_darwin_${arch}.${version}.tar.gz" -C "$RUNNER_TEMP"
+          done
+          lipo -create -output "$RUNNER_TEMP/trade-bot" \
+            "$RUNNER_TEMP/trade_bot_darwin_arm64.${version}/trade-bot" \
+            "$RUNNER_TEMP/trade_bot_darwin_amd64.${version}/trade-bot"
+          lipo "$RUNNER_TEMP/trade-bot" -verify_arch arm64 x86_64
+          mkdir -p dist
+          out="dist/trade_bot_darwin_universal.${version}.app.zip"
+          deploy/app/build-macos-app.sh "$RUNNER_TEMP/trade-bot" "$version" "$out"
+          # What a user gets: unpacks, signature holds, both halves start
+          # (Intel through Rosetta).
+          ditto -x -k "$out" "$RUNNER_TEMP/app"
+          bin="$RUNNER_TEMP/app/TradeBot.app/Contents/MacOS/trade-bot"
+          codesign --verify --deep --strict "$RUNNER_TEMP/app/TradeBot.app"
+          arch -arm64 "$bin" --version
+          arch -x86_64 "$bin" --version
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos-app
+          path: dist/*.app.zip
           if-no-files-found: error
 
   release:
     name: publish release
-    needs: build
+    needs: [build, macos-app]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-24.04
     permissions:
