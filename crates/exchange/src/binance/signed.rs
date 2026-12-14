@@ -434,6 +434,12 @@ impl SignedClient {
             .map(|(_, text)| text)
     }
 
+    /// The venue's time as this client stamps requests (local clock plus
+    /// the measured offset), in ms.
+    pub fn now_millis(&self) -> i64 {
+        self.clock.now_millis() + self.offset_ms
+    }
+
     fn signed_request(&self, method: Method, path: &str, params: &[(&str, String)]) -> HttpRequest {
         let mut all = params.to_vec();
         all.push(("recvWindow", self.recv_window_ms.to_string()));

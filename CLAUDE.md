@@ -247,7 +247,8 @@ event → `/fapi/v1/income` FUNDING_FEE since last read (first: 7 days back if
 held, else run start) → `Ledger::record_funding` (table `funding`, migration
 6, unique (instrument, tranId), folded into holding realized via
 `Position::credit`); each Candle `align`:
-`/fapi/v3/positionRisk` vs books, differ → `userTrades` since run start, trades
+`/fapi/v3/positionRisk` vs books, differ → `userTrades` since run start (7-day
+windows up to now, venue max; ≤ 3 months back; full answer continued), trades
 not from a working order of ours adopted (`venue-<orderId>`, warn:
 liquidation/ADL/manual — bot needs its symbols to itself), still differ with
 nothing working → run stops. BNB fee → error (turn off fee burn). Futures

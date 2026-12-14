@@ -239,6 +239,65 @@ pub(crate) async fn venue_qty(
     Ok(total)
 }
 
+/// `userTrades` answers at most this span per call (Binance docs, read
+/// 2026-12-14: "The time between startTime and endTime cannot be longer
+/// than 7 days").
+const TRADES_WINDOW_MS: i64 = 7 * 86_400_000;
+/// …and only "querying trade in the past 3 months".
+const TRADES_HORIZON_MS: i64 = 90 * 86_400_000;
+
+/// Every trade on `symbol` from `since` (clamped to the venue's 3-month
+/// horizon) up to `now`, by id: 7-day windows in turn; a full answer
+/// (1000) is continued from its newest trade's time within the window
+/// (repeats dropped by id).
+async fn trades_since(
+    client: &SignedClient,
+    symbol: &str,
+    since: Timestamp,
+    now: i64,
+) -> Result<Vec<Value>, ExchangeError> {
+    const PAGE: usize = 1000;
+    let mut start = since.as_millis().max(now - TRADES_HORIZON_MS);
+    let mut out = std::collections::BTreeMap::new();
+    while start <= now {
+        let end = (start + TRADES_WINDOW_MS - 1).min(now);
+        let got = client
+            .signed(
+                Method::Get,
+                "/fapi/v1/userTrades",
+                &[
+                    ("symbol", symbol.to_owned()),
+                    ("startTime", start.to_string()),
+                    ("endTime", end.to_string()),
+                    ("limit", PAGE.to_string()),
+                ],
+            )
+            .await?;
+        let got = got
+            .as_array()
+            .ok_or_else(|| ExchangeError::Decode("userTrades".into()))?;
+        let mut newest = start;
+        for t in got {
+            newest = newest.max(
+                t["time"]
+                    .as_i64()
+                    .ok_or_else(|| ExchangeError::Decode("userTrades time".into()))?,
+            );
+            out.insert(trade_id(t)?, t.clone());
+        }
+        start = if got.len() < PAGE {
+            end + 1
+        } else if newest > start {
+            newest
+        } else {
+            return Err(ExchangeError::Decode(format!(
+                "userTrades: over {PAGE} trades of {symbol} in one millisecond"
+            )));
+        };
+    }
+    Ok(out.into_values().collect())
+}
+
 /// Brings the books' position on `inst` in line with the venue's (module
 /// docs): adopts trades since `since` that aren't from an order in
 /// `working` and aren't recorded yet. Returns the adopted fills and the
@@ -256,23 +315,16 @@ pub async fn align(
     if venue == held.qty().get() {
         return Ok((Vec::new(), held));
     }
-    let trades = client
-        .signed(
-            Method::Get,
-            "/fapi/v1/userTrades",
-            &[
-                ("symbol", inst.id.symbol().to_string()),
-                ("startTime", since.as_millis().to_string()),
-                ("limit", "1000".to_owned()),
-            ],
-        )
-        .await?;
+    let trades = trades_since(
+        client,
+        inst.id.symbol().as_str(),
+        since,
+        client.now_millis(),
+    )
+    .await?;
     let mut position = held;
     let mut adopted = Vec::new();
-    for t in trades
-        .as_array()
-        .ok_or_else(|| ExchangeError::Decode("userTrades".into()))?
-    {
+    for t in &trades {
         let order = order_id_of(t)?;
         if working.contains(&order) {
             continue; // ours: its poll reports it
@@ -1326,6 +1378,9 @@ mod tests {
         .unwrap()
     }
 
+    /// An hour before the test clock (1_700_000_000_000).
+    const RUN_START: i64 = 1_699_996_400_000;
+
     fn client(t: &FakeTransport) -> SignedClient {
         SignedClient::new(
             TESTNET_URL,
@@ -1341,7 +1396,7 @@ mod tests {
             vec![btc()],
             "tbrun".into(),
             db.store.clone(),
-            Timestamp::from_millis(1_000),
+            Timestamp::from_millis(RUN_START),
         )
         .await
         .unwrap()
@@ -1437,7 +1492,10 @@ mod tests {
         assert_eq!(fills.len(), 1);
         let income = t.sent().last().unwrap().clone();
         assert_eq!(income.path, "/fapi/v1/income");
-        assert_eq!(param(&income.query, "startTime"), Some("1000"));
+        assert_eq!(
+            param(&income.query, "startTime"),
+            Some(RUN_START.to_string().as_str())
+        );
         let p = b.position(&btc().id);
         assert_eq!(
             (p.qty().get(), p.cost_basis().get(), p.realized_pnl().get()),
@@ -1459,7 +1517,7 @@ mod tests {
         again.settle(&funding).await.unwrap();
         assert_eq!(
             param(&t.sent().last().unwrap().query, "startTime"),
-            Some(&*(1_000 - 7 * 86_400_000_i64).to_string())
+            Some(&*(RUN_START - 7 * 86_400_000_i64).to_string())
         );
         assert_eq!(again.position(&btc().id).realized_pnl().get(), dec!(-17.9));
     }
@@ -1498,13 +1556,77 @@ mod tests {
         assert_eq!(fills.len(), 1);
         assert_eq!(fills[0].order_id.as_str(), "venue-999");
         let user_trades = t.sent().last().unwrap().clone();
-        assert_eq!(param(&user_trades.query, "startTime"), Some("1000"));
+        assert_eq!(
+            param(&user_trades.query, "startTime"),
+            Some(RUN_START.to_string().as_str())
+        );
         let p = b.position(&btc().id);
         assert!(p.is_flat());
         assert_eq!(p.realized_pnl().get(), dec!(-2055));
         t.reply(200, r#"[{"symbol":"BTCUSDT","positionAmt":"0.5"}]"#);
         t.reply(200, r#"[]"#);
         assert!(b.settle(&candle("31000")).await.is_err());
+    }
+
+    /// A run 20 days old: trades are read in 7-day windows from its start
+    /// (the venue answers no wider span), the last window ending now; a
+    /// full window (1000) goes on from its newest trade's time, a repeat
+    /// counted once. A start past the 3-month horizon is clamped to it.
+    #[tokio::test]
+    async fn trades_since_walks_seven_day_windows_up_to_now() {
+        let t = FakeTransport::default();
+        let c = client(&t);
+        let now = 1_700_000_000_000;
+        let day = 86_400_000;
+        let since = now - 20 * day;
+        let row = |id: i64, time: i64| {
+            format!(
+                r#"{{"id":{id},"orderId":1,"time":{time},"side":"BUY","price":"1","qty":"1","commission":"0","commissionAsset":"USDT"}}"#
+            )
+        };
+        let full: Vec<String> = (0..1000).map(|i| row(i, since + i)).collect();
+        t.reply(200, &format!("[{}]", full.join(",")));
+        t.reply(
+            200,
+            &format!("[{},{}]", row(999, since + 999), row(1000, since + day)),
+        );
+        t.reply(200, "[]");
+        t.reply(200, &format!("[{}]", row(5000, now - day)));
+        let got = trades_since(&c, "BTCUSDT", Timestamp::from_millis(since), now)
+            .await
+            .unwrap();
+        assert_eq!(got.len(), 1002);
+        let span: Vec<(i64, i64)> = t
+            .sent()
+            .iter()
+            .map(|r| {
+                let p = |k| param(&r.query, k).unwrap().parse::<i64>().unwrap();
+                (p("startTime"), p("endTime"))
+            })
+            .collect();
+        let w = 7 * day;
+        assert_eq!(
+            span,
+            [
+                (since, since + w - 1),
+                (since + 999, since + 999 + w - 1),
+                (since + 999 + w, since + 999 + 2 * w - 1),
+                (since + 999 + 2 * w, now),
+            ]
+        );
+        let t2 = FakeTransport::default();
+        // 90 days = 13 windows of 7.
+        for _ in 0..13 {
+            t2.reply(200, "[]");
+        }
+        trades_since(&client(&t2), "BTCUSDT", Timestamp::from_millis(0), now)
+            .await
+            .unwrap();
+        assert_eq!(
+            param(&t2.sent()[0].query, "startTime"),
+            Some((now - 90 * day).to_string().as_str())
+        );
+        assert_eq!(t2.sent().len(), 13);
     }
 
     /// A quote budget before any close is refused without a request.
