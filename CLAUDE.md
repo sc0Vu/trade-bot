@@ -1439,7 +1439,8 @@ crates/
                catalog / scripts get+put / example params / check / lookahead
                (`check_lookahead`) / restart (`check_restart`; both 10 cuts,
                decision bars only, `meaningful` flag) / backtest via
-               `backtest_report` (= `backtest` command) + buy_and_hold benchmark;
+               `backtest_report` (= `backtest` command) + buy_and_hold benchmark
+               (both with `risk_free`, page default `tbill_3m`: sortino, exposure, fees, excess Sharpe);
                guard: Host = own loopback addr, Origin same, writes JSON only;
                installable (PWA: `api::app` manifest + icons, shared with the
                dashboard; no service worker); `--app` = `console::window`

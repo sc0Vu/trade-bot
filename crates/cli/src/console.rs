@@ -557,6 +557,10 @@ struct BacktestRequest {
     /// Market-wide series to replay (`backtest --indicators`).
     #[serde(default)]
     indicators: Vec<String>,
+    /// Rate series for Sharpe over it (`backtest --risk-free`), applied to
+    /// the benchmark too; `None`: over zero only.
+    #[serde(default)]
+    risk_free: Option<String>,
 }
 
 /// One run's figures for the page; money and ratios as exact strings.
@@ -566,6 +570,12 @@ struct Outcome {
     return_pct: String,
     max_drawdown_pct: String,
     sharpe: Option<String>,
+    /// Sharpe over the requested risk-free rate, if one was.
+    excess_sharpe: Option<String>,
+    sortino: Option<String>,
+    /// Share of the run spent holding a position, %.
+    exposure_pct: Option<String>,
+    fees: String,
     fills: usize,
     closed_trades: usize,
     win_rate_pct: Option<String>,
@@ -627,7 +637,7 @@ async fn run_backtest(
             cfd: false,
             clearance: None,
             indicators: r.indicators.clone(),
-            risk_free: None,
+            risk_free: r.risk_free.clone().filter(|k| !k.trim().is_empty()),
         })
     };
     if r.symbols.is_empty() {
@@ -892,6 +902,10 @@ fn outcome(r: &backtest::Report, notes: Vec<String>) -> Outcome {
         return_pct: format!("{ret:.2}"),
         max_drawdown_pct: format!("{:.2}", r.max_drawdown * hundred),
         sharpe: r.sharpe.map(|s| format!("{s:.2}")),
+        excess_sharpe: r.excess_sharpe.map(|s| format!("{s:.2}")),
+        sortino: r.sortino.map(|s| format!("{s:.2}")),
+        exposure_pct: r.exposure.map(|x| format!("{:.1}", x * hundred)),
+        fees: format!("{:.2}", r.fees.get()),
         fills: r.fills,
         closed_trades: r.closed_trades,
         win_rate_pct: r.win_rate.map(|w| format!("{:.1}", w * hundred)),
@@ -1200,6 +1214,11 @@ mod tests {
             ("25.00", "10.00")
         );
         assert_eq!(o.win_rate_pct.as_deref(), Some("50.0"));
+        assert_eq!(o.fees, "0.00");
+        assert_eq!(
+            (o.sortino, o.excess_sharpe, o.exposure_pct),
+            (None, None, None)
+        );
         assert_eq!(o.curve.len(), 1668);
         assert_eq!(o.curve.first().unwrap().0, 0);
         assert_eq!(o.curve.last().unwrap().0, 4999);

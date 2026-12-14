@@ -160,6 +160,8 @@
       <div><label for="macro_in" title="Cached by fetch-macro; each value known 2 days after its day">Indicators
         (<code>vix,sp500,hy_oas,nasdaq,baa10y,stlfsi</code>, rates <code>fed_funds,tbill_3m,ust_2y,ust_10y,curve_10y2y,curve_10y3m,real_10y,breakeven_10y,usd_broad</code>; empty = none)</label>
         <input id="macro_in" placeholder="e.g. vix,nasdaq" spellcheck="false"></div>
+      <div><label for="rf_in" title="Sharpe of the returns less this rate (cached like the indicators): what idle cash in bills earned instead">Sharpe also over</label>
+        <input id="rf_in" value="tbill_3m" placeholder="empty = over zero only" spellcheck="false"></div>
     </div>
     <label for="bench">Benchmark: buy and hold</label>
     <select id="bench"></select>
@@ -387,6 +389,7 @@ async function run() {
     history_len: parseInt($("hist").value, 10) || 500,
     benchmark: $("bench").value || null,
     indicators: macroKeys(),
+    risk_free: $("rf_in").value.trim() || null,
   });
   if (!body.slippage_bps) { setStatus($("runstatus"), "Set slippage: a market order never fills at the price it saw.", "err"); return; }
   $("run").disabled = true;
@@ -441,6 +444,9 @@ function show(r) {
   const rows = [
     ["Final equity", "final_equity"], ["Return", "return_pct", "%"],
     ["Max drawdown", "max_drawdown_pct", "%"], ["Sharpe (ann.)", "sharpe"],
+    ["Sharpe over " + ($("rf_in").value.trim() || "rate"), "excess_sharpe"],
+    ["Sortino (ann.)", "sortino"], ["Time in market", "exposure_pct", "%"],
+    ["Fees paid", "fees"],
     ["Fills", "fills"], ["Closed trades", "closed_trades"],
     ["Win rate", "win_rate_pct", "%"], ["Rejected signals", "rejected_signals"],
   ];

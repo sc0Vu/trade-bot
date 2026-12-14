@@ -1040,6 +1040,9 @@ strategies and backtesting them. It adds no second backtester: requests
 become the same arguments the `backtest` command takes and run through
 the same function, and the benchmark is the `buy_and_hold` strategy on
 the same dates and costs. So a result on the page is the CLI's result.
+Both columns also show Sortino, time in market, fees paid and Sharpe
+over a rate series (`tbill_3m` by default; empty means Sharpe over zero
+only), the same figures as `backtest --risk-free`.
 
 It reads no keys and places no orders. Since it can write
 `strategies/*.rhai`, which a later run would execute, it accepts only
