@@ -126,3 +126,5 @@ jobs:
           path: dist/*.app.zip
           retention-days: 14
           if-no-files-found: error
+          # Already a zip / tar.gz: zipping it again only costs time.
+          compression-level: 0

@@ -108,6 +108,8 @@ jobs:
           name: ${{ matrix.target }}
           path: dist/${{ steps.package.outputs.file }}
           if-no-files-found: error
+          # Already a zip / tar.gz: zipping it again only costs time.
+          compression-level: 0
 
   # TradeBot.app around a universal binary: the two macOS builds' binaries
   # (from their archives, exactly what is released) joined by lipo.
@@ -147,6 +149,8 @@ jobs:
           name: macos-app
           path: dist/*.app.zip
           if-no-files-found: error
+          # Already a zip / tar.gz: zipping it again only costs time.
+          compression-level: 0
 
   release:
     name: publish release
