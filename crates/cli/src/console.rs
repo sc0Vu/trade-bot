@@ -4,10 +4,13 @@
 //! nothing written, no key asked). It also shows the market indicators of
 //! [`crate::macro_data`] (`/api/macro`, refreshed from their public sources
 //! by `/api/macro/refresh`); thresholds and colours live in the browser.
+//! *My bots* ([`bots`]) reads the user's running bots' own APIs and adds
+//! up their P&L.
 //!
 //! Self-hosted and single-user: it listens on loopback only (reach it from
 //! elsewhere through an SSH tunnel), reads no secret and places no order.
-//! What it can change is `strategies/*.rhai`, so it guards against other
+//! What it can change is `strategies/*.rhai` and its bot list
+//! (`<data_dir>/bots.json`: which addresses it asks), so it guards against other
 //! web pages in the same browser: a request must name this server as its
 //! `Host` (a DNS-rebinding page can't), an `Origin`, when sent, must be
 //! this server, and every write is `application/json` (a cross-site form
@@ -43,6 +46,7 @@ use std::time::Duration;
 use strategy::Params;
 use tokio::sync::{Mutex, watch};
 
+mod bots;
 mod window;
 
 /// The page: one static file, no external scripts.
@@ -249,6 +253,8 @@ fn router(console: Console) -> Router {
         .route("/api/macro", get(macro_readings))
         .route("/api/macro/refresh", post(macro_refresh))
         .route("/api/alive", get(alive))
+        .route("/api/bots", get(bots::overview))
+        .route("/api/bots/list", get(bots::get_list).put(bots::put_list))
         .merge(api::app::routes(APP_NAME, "console"))
         .layer(middleware::from_fn_with_state(console.clone(), guard))
         .with_state(console)
@@ -987,6 +993,13 @@ mod tests {
     use axum::http::HeaderValue;
     use bot_core::{Notional, Timestamp};
     use rust_decimal_macros::dec;
+
+    /// A console whose data dir is `data_dir` itself.
+    pub(super) fn console_at_data(data_dir: &Path) -> Console {
+        let mut c = console(data_dir);
+        c.data_dir = data_dir.to_owned();
+        c
+    }
 
     fn console(dir: &Path) -> Console {
         Console::new(

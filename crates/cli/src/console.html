@@ -99,12 +99,19 @@
   .tile .limits { display: grid; grid-template-columns: 1.4fr 1fr 1fr; gap: 6px; margin-top: 6px; }
   .tile .limits label { margin: 0 0 2px; }
   .tile .limits input, .tile .limits select { padding: 3px 6px; font-size: 12.5px; }
+  #botstable td, #botstable th { white-space: nowrap; }
+  #botstable td.err { color: var(--bad); white-space: normal; text-align: left; }
+  #botstable tr.total td { font-weight: 600; border-top: 2px solid var(--line); }
+  .pos { color: var(--good); } .neg { color: var(--bad); }
+  .botrow { display: grid; grid-template-columns: 1fr 2fr 1.4fr auto; gap: 6px; margin-top: 6px; align-items: end; }
+  .botrow label { margin: 0 0 2px; }
+  ul.kills { margin: 10px 0 0; padding-left: 18px; color: var(--bad); font-size: 12.5px; }
 </style>
 </head>
 <body>
 <header>
   <h1>trade-bot console</h1>
-  <span>local only · market indicators, backtests, script editing and run configs · places no orders · never asks for keys</span>
+  <span>local only · your bots, market indicators, backtests, script editing and run configs · places no orders · never asks for keys</span>
 </header>
 <main>
   <section class="wide" id="macro">
@@ -116,6 +123,26 @@
       posts the next day). Thresholds are yours, kept in this browser; the defaults are common rules of thumb,
       not calibrated. Sources: Cboe, FRED (S&amp;P 500 10 years, high-yield spread 3 years served:
       their licences; Nasdaq, Baa spread and the stress index are longer stand-ins for backtests).</p>
+  </section>
+
+  <section class="wide" id="bots">
+    <h2>My bots</h2>
+    <table id="botstable"><thead><tr><th>Bot</th><th>Strategy · network</th><th>Last event</th>
+      <th>Positions</th><th>Value</th><th>Unrealized</th><th>Realized</th></tr></thead><tbody></tbody></table>
+    <ul class="kills" id="kills"></ul>
+    <div class="bar"><button id="botsrefresh">Refresh</button><button id="botsedit">Edit list</button>
+      <span id="botsstatus" class="status"></span></div>
+    <div id="botsform" class="hidden">
+      <div id="botrows"></div>
+      <div class="bar"><button id="botadd">Add a bot</button><button id="botsave" class="primary">Save list</button></div>
+      <p class="fine">Each bot's address is its <code>[api] listen</code> (turn <code>[api]</code> on in its config).
+        A bot that needs a token: name the env var holding it here; the console reads the token from its own
+        environment when it asks, and never stores it.</p>
+    </div>
+    <p class="fine">Read from each bot's own read-only API every 15 s while this page is open. P&amp;L only (a
+      bot's books know its fills, not its cash): unrealized at the live quote when newer than the last bar,
+      else the last close; totals per currency. Bots that aren't running show as unreachable; a tripped kill
+      switch on this machine is listed in red.</p>
   </section>
 
   <section>
@@ -707,6 +734,102 @@ async function cfgToBacktest() {
 
 $("cfgnext").addEventListener("click", cfgNext);
 $("cfgin").addEventListener("keydown", (e) => { if (e.key === "Enter") { e.preventDefault(); cfgNext(); } });
+// --- My bots: each bot's API read by the console, P&L per currency.
+const money = (v) => v == null ? "–" : Number(v).toLocaleString(undefined, { maximumFractionDigits: 2 });
+function cell(tr, text, cls) {
+  const td = document.createElement("td"); td.textContent = text;
+  if (cls) td.className = cls;
+  tr.appendChild(td); return td;
+}
+function signedCell(tr, v, cur) {
+  const n = Number(v);
+  cell(tr, v == null ? "–" : money(v) + " " + cur, n > 0 ? "pos" : n < 0 ? "neg" : "");
+}
+function ago(ms) {
+  if (ms == null) return "none yet";
+  const s = Math.max(0, (Date.now() - ms) / 1000);
+  return s < 120 ? Math.round(s) + " s ago" : s < 7200 ? Math.round(s / 60) + " min ago"
+    : s < 172800 ? Math.round(s / 3600) + " h ago" : Math.round(s / 86400) + " d ago";
+}
+function renderBots(o) {
+  const tb = $("botstable").tBodies[0]; tb.innerHTML = "";
+  for (const b of o.bots) {
+    const tr = document.createElement("tr"); tr.title = b.url;
+    cell(tr, b.name);
+    if (b.error) { const td = cell(tr, b.error, "err"); td.colSpan = 6; tb.appendChild(tr); continue; }
+    cell(tr, `${b.strategy} · ${b.network}`);
+    cell(tr, ago(b.at));
+    const held = b.positions.filter((p) => Number(p.qty) !== 0);
+    cell(tr, held.length ? held.map((p) => `${p.instrument.split(":")[1]} ${p.qty}`).join(", ") : "flat");
+    const cur = b.totals.map((t) => t.currency);
+    if (b.totals.length <= 1) {
+      const t = b.totals[0] || { currency: "", value: 0, unrealized: 0, realized: 0 };
+      cell(tr, money(t.value) + " " + t.currency); signedCell(tr, t.unrealized, t.currency); signedCell(tr, t.realized, t.currency);
+    } else { cell(tr, cur.join(" + ")); cell(tr, "see totals"); cell(tr, ""); }
+    tb.appendChild(tr);
+  }
+  for (const t of o.totals) {
+    const tr = document.createElement("tr"); tr.className = "total";
+    cell(tr, "Total " + t.currency); cell(tr, ""); cell(tr, "");
+    cell(tr, t.unmarked ? `${t.unmarked} without a price yet` : "");
+    cell(tr, money(t.value) + " " + t.currency); signedCell(tr, t.unrealized, t.currency); signedCell(tr, t.realized, t.currency);
+    tb.appendChild(tr);
+  }
+  if (!o.bots.length) {
+    const tr = document.createElement("tr"); const td = cell(tr, "No bots listed: Edit list to add one."); td.colSpan = 7; tb.appendChild(tr);
+  }
+  $("kills").innerHTML = "";
+  for (const k of o.kill_switches) {
+    const li = document.createElement("li");
+    li.textContent = `kill switch tripped: ${k.bot} — ${k.text} (review, then run --clear-kill-switch)`;
+    $("kills").appendChild(li);
+  }
+}
+async function botsLoad() {
+  try {
+    renderBots(await api("/api/bots"));
+    setStatus($("botsstatus"), "updated " + new Date().toLocaleTimeString(), "ok");
+  } catch (e) { setStatus($("botsstatus"), e.message, "err"); }
+}
+function botRow(b = { name: "", url: "http://127.0.0.1:8080", token_env: "" }) {
+  const row = document.createElement("div"); row.className = "botrow";
+  for (const [k, label, ph] of [["name", "Name", "trend"], ["url", "API address", "http://127.0.0.1:8080"],
+                                ["token_env", "Token env var (optional)", "TRADEBOT_TOKEN_TREND"]]) {
+    const d = document.createElement("div");
+    const l = document.createElement("label"); l.textContent = label;
+    const i = document.createElement("input"); i.dataset.k = k; i.placeholder = ph; i.value = b[k] || ""; i.spellcheck = false;
+    d.append(l, i); row.appendChild(d);
+  }
+  const rm = document.createElement("button"); rm.textContent = "Remove"; rm.addEventListener("click", () => row.remove());
+  row.appendChild(rm);
+  $("botrows").appendChild(row);
+}
+async function botsEdit() {
+  const open = $("botsform").classList.toggle("hidden") === false;
+  if (!open) return;
+  $("botrows").innerHTML = "";
+  try { for (const b of await api("/api/bots/list")) botRow(b); } catch (e) { setStatus($("botsstatus"), e.message, "err"); }
+}
+async function botsSave() {
+  const list = [...$("botrows").children].map((row) => {
+    const v = (k) => row.querySelector(`input[data-k="${k}"]`).value.trim();
+    const b = { name: v("name"), url: v("url") };
+    if (v("token_env")) b.token_env = v("token_env");
+    return b;
+  });
+  try {
+    await api("/api/bots/list", { method: "PUT", body: list });
+    $("botsform").classList.add("hidden");
+    await botsLoad();
+  } catch (e) { setStatus($("botsstatus"), e.message, "err"); }
+}
+$("botsrefresh").addEventListener("click", botsLoad);
+$("botsedit").addEventListener("click", botsEdit);
+$("botadd").addEventListener("click", () => botRow());
+$("botsave").addEventListener("click", botsSave);
+botsLoad();
+setInterval(() => { if (document.visibilityState === "visible") botsLoad(); }, 15000);
+
 $("cfgback").addEventListener("click", () => { cfgAnswers.pop(); cfgStep(); });
 $("cfgreset").addEventListener("click", () => { cfgAnswers = []; cfgStep(); });
 $("cfgedit").addEventListener("click", () => { cfgAnswers.pop(); cfgStep(); });

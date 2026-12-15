@@ -1047,6 +1047,23 @@ adds beta and correlation of its per-step returns against the benchmark's
 (`Report::versus`, over the close times both curves share). Beta near 1
 with correlation near 1 means the strategy is the benchmark with costs.
 
+Its *My bots* view (`console::bots`, `GET /api/bots`) reads every bot in
+`<data_dir>/bots.json` (written only through `PUT /api/bots/list`, checked
+first). For each bot the console asks `/status`, `/positions` and
+`/quotes` on the server side, since a page can't read another origin.
+Only bots on that list are asked, and only with GETs, so the page can't
+use the console to reach any other address.
+- **Tokens:** a token comes from an env var the entry names; it is never
+  stored.
+- **P&L:** a bot's books hold its fills but not its cash, so the view sums
+  P&L, not equity. Unrealized = qty × mark − cost basis. The mark is the
+  bot's live bid (long) or ask (short) when that quote is newer than its
+  last bar, else the last close.
+- **Totals:** per quote currency, taken from the venue (eToro is USD) or
+  the symbol's suffix. There is no conversion rate.
+- **Kill switches:** tripped markers under `<data_dir>/kill-switch/` are
+  listed.
+
 It reads no keys and places no orders. Since it can write
 `strategies/*.rhai`, which a later run would execute, it accepts only
 requests from its own page: the `Host` must be its loopback address (a

@@ -1436,6 +1436,11 @@ crates/
                written only once it loads + route + build ok,
                paper only (never live network/mode), no keys asked)
                (`console`: axum on loopback only, page `console.html` embedded;
+               My bots (`console::bots`): `<data_dir>/bots.json` {name, url base, token_env}
+               (PUT checked; only listed bots asked, GET /status /positions /quotes server side,
+               3 s timeout, token from the named env var, never stored) → per bot P&L (qty·mark −
+               basis; mark = quote if newer than last bar, else close), totals per quote currency
+               (venue/suffix, no FX), tripped kill markers; page refreshes every 15 s;
                catalog / scripts get+put / example params / check / lookahead
                (`check_lookahead`) / restart (`check_restart`; both 10 cuts,
                decision bars only, `meaningful` flag) / backtest via
@@ -1448,7 +1453,7 @@ crates/
                (Chrome/Edge/Brave/Chromium `--app=`, else default browser) +
                stop when no page holds `/api/alive` (SSE) for 30 s (first: 120 s);
                port busy with a console (manifest name) → new window only;
-               writes only `<scripts_dir>/<[a-z0-9_]{1,64}>.rhai`; one backtest at
+               writes only `<scripts_dir>/<[a-z0-9_]{1,64}>.rhai` and `<data_dir>/bots.json`; one backtest at
                a time; no keys, no orders; `Report.equity_curve` for the chart;
                run config: POST `/api/config/step` {answers} = `wizard::step`:
                replays answers through `wizard::build` (shared with `config init`;

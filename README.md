@@ -573,14 +573,29 @@ plain symbols (`AAPL`, `SPY`) go back to 2018 daily.
 
 ## Console (web)
 
-A local web page for watching market indicators, writing script
-strategies, backtesting any strategy against buy-and-hold, and writing a
-run config:
+A local web page for watching your bots and market indicators, writing
+script strategies, backtesting any strategy against buy-and-hold, and
+writing a run config:
 
 ```sh
 cargo run -p cli --features rhai -- console   # release binaries: trade-bot console
 # open http://127.0.0.1:9186/
 ```
+
+**My bots** puts every running bot on one page, whatever its venue. Turn
+on `[api]` in each bot's config, giving each its own `listen` port, then add
+the bots under *Edit list* with a name and that address. The console reads
+each bot's read-only API every 15 seconds and shows:
+- its strategy and network, and its last event;
+- what it holds, with value, unrealized and realized P&L;
+- totals per quote currency (USDT, USD and TWD aren't added together).
+
+A bot that isn't running shows as unreachable. A tripped kill switch on
+this machine is listed in red. A bot's books know its fills but not its
+cash, so the view shows P&L, not account equity. A bot behind a token
+(`TRADEBOT_API_TOKEN` on a server) needs the name of an env var holding
+that token. The console reads the token from its own environment and
+never writes it to disk.
 
 **As an app.** `trade-bot console --app` opens the console in its own
 window (Chrome, Edge, Brave or Chromium in app mode, else your default
