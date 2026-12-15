@@ -59,3 +59,43 @@ costs) adds one more exit, not a better one. Of 2,240 trading days in
 the window, VIX was above VIX3M on 193, and on 125 of those VIX was
 already above 25. The 68 extra risk-off days cost 3.6 points of return
 and saved no drawdown.
+
+### More measurements (2026-12-15, not shipped as examples)
+
+**ETFs on eToro, VIX term structure.** SPY and QQQ daily (24/5 bars),
+2019-01-01 to 2026-12-01, $9,000 per entry of $10,000, fee 0.02%, 5 bps:
+
+| | SPY | QQQ |
+|---|---|---|
+| buy and hold | 27,766 (dd 31.3%, Sharpe 0.82) | 40,389 (34.2%, 0.89) |
+| sma_trend 50 | 16,014 (15.1%, 0.75) | 19,868 (14.8%, 0.88) |
+| regime_trend | 14,251 (13.8%, 0.65) | 16,034 (15.3%, 0.67) |
+| regime_trend + term gate | 13,906 (13.9%, 0.61) | 15,844 (14.7%, 0.67) |
+| hold unless VIX/VIX3M > 1.1 | 24,526 (20.4%, 1.01) | 29,098 (28.1%, 0.98) |
+
+The last row looks like an edge but is two episodes (February 2020 and
+April 2025) and the best of three thresholds tried. Checked on the
+Nasdaq Composite from 2009 (close to close, outside the engine, 5 bps
+per switch): over 2009–2017 every threshold (0.9–1.2) trails holding,
+and none cuts the worst drawdown (36%, the slow 2022 fall, when the curve
+barely inverted). No edge.
+
+**Crypto Fear & Greed on BTC.** BTCUSDT 4h, 2018-03-01 to 2026-12-01,
+$1,000 per entry of $3,000, fee 0.1%, 5 bps. Contrarian (buy at or below
+a fear level, sell at or above a greed level) trails buy and hold in
+every setting tried: 2,428–5,135 against 7,748. Reading it as momentum
+(long only while the index is at or above 60) gives 6,788 (dd 13.5%,
+Sharpe 0.99) against sma_trend 300's 9,789 (27.3%, 0.94). The index is
+built largely from price momentum and volatility, so it mostly repeats
+the trend rule. Walk-forward (365/90 days, Sharpe, 31 windows), picks
+chained:
+
+| | Grid | Picks | Median |
+|---|---|---|---|
+| F&G momentum + trend filter | min_fng {40, 50, 60, 70} × trend {120, 300} bars | +221.6% | +112.5%* |
+| F&G contrarian | buy_below {10, 20, 30} × sell_above {50, 75, 90} | +16.3% | +3.7% |
+| sma_trend | sma_period {60, 120, 300, 600} | +276.4% | +269.7% |
+
+\* The grid also held a trend period of 1, which never buys, so this
+median is too low. Compare the picks: adding the index to the trend
+rule cost 55 points out of sample. No edge.

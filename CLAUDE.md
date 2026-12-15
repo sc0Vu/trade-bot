@@ -480,7 +480,11 @@ missing / older than max_age_days = risk-off → no buys, sell): tests =
 sma_trend fills while calm, none without data, out while risk-off/stale,
 term gate shut on inverted / missing vix3m, lookahead with events. Term
 gate (`rhai-regime_trend-term`, 1.0) same window: +23.6% (dd 20.3%) vs
-+27.2%: no edge. Examples
++27.2%: no edge. 2026-12-15 (macro README): eToro SPY/QQQ 2019–26 term gate
+trails trend and hold; hold-unless-VIX/VIX3M>1.1 = 2 episodes, Nasdaq
+2009–17 all thresholds trail hold. Crypto F&G on BTC 4h 2018–26: contrarian
+< hold always; momentum reading ≈ trend rule (index built from momentum),
+walk-forward picks +221.6% vs sma_trend +276.4%: no edge either. Examples
 `config/examples/macro/params/` (`venue_examples_load` covers them: script
 path from repo root, rhai skipped without feature), `make macro-data` /
 `macro-backtest`. Measured 2026-12-07 BTC 4h 2018–Dec 2026, 1000/entry of
