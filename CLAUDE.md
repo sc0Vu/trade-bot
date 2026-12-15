@@ -1417,7 +1417,11 @@ crates/
                history): fed_funds DFF, tbill_3m DTB3, ust_2y DGS2, ust_10y DGS10,
                curve_10y2y T10Y2Y, curve_10y3m T10Y3M, real_10y DFII10, breakeven_10y
                T10YIE (H.15: known = next weekday + 2 d), usd_broad DTWEXBGS (H.10 weekly
-               Monday: known = following Monday + 2 d), `macro_data::Release`; Stooq refused
+               Monday: known = following Monday + 2 d); vix3m (Cboe VIX3M 2009, page shows
+               VIX/VIX3M), crypto_fng (alternative.me 2018, known D + 1), stablecoins
+               (DefiLlama totalCirculatingUSD peggedUSD, $bn, JSON number read as text, revised
+               by source), net_liquidity (FRED WALCL − WTREGEN − RRPONTSYD at or before, $bn,
+               weekly Wed, known D + 3), `macro_data::Release`; Cboe base cdn-api.cboe.com; Stooq refused
                (JS bot check); keyless; cache stamped by described day → to strategies
                only via backtest replay with the D + 2 d rule (see Indicator above); cache `data/macro/<key>.csv` keeps rolled-out rows, download
                wins per date; header checked; CNN Fear & Greed refused (blocks non-browsers))

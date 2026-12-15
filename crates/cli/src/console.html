@@ -106,6 +106,7 @@
   .botrow { display: grid; grid-template-columns: 1fr 2fr 1.4fr auto; gap: 6px; margin-top: 6px; align-items: end; }
   .botrow label { margin: 0 0 2px; }
   ul.kills { margin: 10px 0 0; padding-left: 18px; color: var(--bad); font-size: 12.5px; }
+  label code { overflow-wrap: anywhere; }
 </style>
 </head>
 <body>
@@ -119,10 +120,13 @@
     <div class="tiles" id="tiles"></div>
     <div class="bar"><button id="macrorefresh">Refresh</button><span id="macrostatus" class="status"></span></div>
     <p class="fine">Shown here for you; strategies get them only in a backtest (the form's Indicators
-      field), each known 2 days after the day it describes. Each value here is the day it describes (FRED
-      posts the next day). Thresholds are yours, kept in this browser; the defaults are common rules of thumb,
-      not calibrated. Sources: Cboe, FRED (S&amp;P 500 10 years, high-yield spread 3 years served:
-      their licences; Nasdaq, Baa spread and the stress index are longer stand-ins for backtests).</p>
+      field) or a run's <code>[indicators]</code>, each once its source has published it (1 to 7 days after the
+      day it describes, per series: the backtest notes say which). Each value here is the day it describes.
+      Thresholds are yours, kept in this browser; the defaults are common rules of thumb, not calibrated.
+      Sources: Cboe, FRED (S&amp;P 500 10 years, high-yield spread 3 years served: their licences; Nasdaq, Baa
+      spread and the stress index are longer stand-ins for backtests), Crypto Fear &amp; Greed Index by
+      <a href="https://alternative.me/crypto/fear-and-greed-index/" rel="noopener">alternative.me</a>,
+      stablecoin supply by DefiLlama.</p>
   </section>
 
   <section class="wide" id="bots">
@@ -184,8 +188,8 @@
       <div><label for="hist">History bars</label><input id="hist" value="500"></div>
     </div>
     <div class="row">
-      <div><label for="macro_in" title="Cached by fetch-macro; each value known 2 days after its day">Indicators
-        (<code>vix,sp500,hy_oas,nasdaq,baa10y,stlfsi</code>, rates <code>fed_funds,tbill_3m,ust_2y,ust_10y,curve_10y2y,curve_10y3m,real_10y,breakeven_10y,usd_broad</code>; empty = none)</label>
+      <div><label for="macro_in" title="Cached by fetch-macro; each value known once its source published it (1–7 days, per series)">Indicators
+        (<code>vix,sp500,hy_oas,nasdaq,baa10y,stlfsi</code>, rates <code>fed_funds,tbill_3m,ust_2y,ust_10y,curve_10y2y,curve_10y3m,real_10y,breakeven_10y,usd_broad</code>, <code>vix3m,crypto_fng,stablecoins,net_liquidity</code>; empty = none)</label>
         <input id="macro_in" placeholder="e.g. vix,nasdaq" spellcheck="false"></div>
       <div><label for="rf_in" title="Sharpe of the returns less this rate (cached like the indicators): what idle cash in bills earned instead">Sharpe also over</label>
         <input id="rf_in" value="tbill_3m" placeholder="empty = over zero only" spellcheck="false"></div>
@@ -527,6 +531,8 @@ const MACRO_DEFAULTS = {
   curve_10y2y: { bad: "below", warn: "0.25", alert: "0" },
   curve_10y3m: { bad: "below", warn: "0.25", alert: "0" },
   breakeven_10y: { bad: "above", warn: "2.75", alert: "3" },
+  vix3m: { bad: "above", warn: "0.95", alert: "1" },
+  crypto_fng: { bad: "below", warn: "25", alert: "10" },
 };
 const STALE_MS = 12 * 3600 * 1000;
 let macroData = [];

@@ -633,10 +633,7 @@ mod tests {
                 every: Duration::from_secs(3600),
                 data_dir: dir.clone(),
                 keep: 4,
-                sources: Sources {
-                    cboe: "http://127.0.0.1:9".into(),
-                    fred: "http://127.0.0.1:9".into(),
-                },
+                sources: Sources::at("http://127.0.0.1:9"),
             }),
         );
         let mut b = Reads::default();

@@ -1264,10 +1264,7 @@ mod tests {
         let d = temp("macro");
         let mut c = console(&d);
         let base = format!("http://{addr}");
-        c.macro_sources = Arc::new(crate::macro_data::Sources {
-            cboe: base.clone(),
-            fred: base,
-        });
+        c.macro_sources = Arc::new(crate::macro_data::Sources::at(&base));
 
         let Json(before) = macro_readings(State(c.clone())).await;
         assert!(

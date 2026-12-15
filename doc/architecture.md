@@ -146,7 +146,9 @@ before the first market event at or after its known time (D + 2 days
 00:00 UTC; the weekly `stlfsi`, posted five or six days after the Friday
 it is dated by, D + 7; the Fed's daily rates (H.15, posted the next
 business day), 2 days after the next weekday; the weekly dollar index (H.10,
-Mondays), 2 days after the following Monday; one function,
+Mondays), 2 days after the following Monday; Crypto Fear & Greed,
+published just after 00:00 UTC on its own day, D + 1; net liquidity
+(Wednesday levels of the H.4.1, out Thursday or Friday), D + 3; one function,
 `macro_data::known_at`, for both) (ties go
 to the indicator, as in the backtest's merge), so live and backtest show
 the strategy the same value at the same decision. A value downloaded

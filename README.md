@@ -797,6 +797,26 @@ release's first-printed numbers would leak later knowledge into the past.
 As trading signals, the rates offer few episodes to test on: about one
 curve inversion and one hiking cycle since 2018.
 
+**Stress, crypto sentiment and liquidity.** Four more series:
+
+| key | what | source | from | known |
+|---|---|---|---|---|
+| `vix3m` | 3-month VIX (the page shows VIX / VIX3M: above 1 = inverted, near-term stress) | Cboe | 2009 | D + 2 |
+| `crypto_fng` | Crypto Fear & Greed, 0–100 | alternative.me | 2018 | D + 1 |
+| `stablecoins` | USD stablecoins outstanding, $ billion | DefiLlama | 2017 | D + 2 |
+| `net_liquidity` | Fed balance sheet − Treasury account − reverse repo, $ billion, weekly | FRED WALCL, WTREGEN, RRPONTSYD | 2003 | D + 3 |
+
+Strategies get raw values: for the term structure a script divides `vix`
+by `vix3m` itself. Fear & Greed is published just after 00:00 UTC on the
+day it is stamped with, so D + 1 is the earliest safe time. Net liquidity
+uses Wednesday levels from the Fed's Thursday-afternoon release (Friday
+in a holiday week), so it counts as known on Saturday. DefiLlama
+sometimes corrects past stablecoin values. A backtest uses the history as
+it reads today, so it can differ slightly from what a live run would have
+seen then. These are context and regime filters. Few stress episodes
+fall inside their histories, so any edge they appear to give rests on a
+handful of events.
+
 CNN's Fear & Greed index is not included: its endpoint refuses
 non-browser clients.
 

@@ -167,7 +167,9 @@ delist_exit_hours = 24
 # series = ["vix", "sp500"]   # vix, sp500, hy_oas, nasdaq, baa10y, stlfsi;
 #                               rates: fed_funds, tbill_3m, ust_2y, ust_10y,
 #                               curve_10y2y, curve_10y3m, real_10y,
-#                               breakeven_10y, usd_broad
+#                               breakeven_10y, usd_broad;
+#                               vix3m, crypto_fng, stablecoins,
+#                               net_liquidity
 # poll_minutes = 60           # time between downloads (>= 5)
 # Logs one info line per batch released ("indicator values released");
 # each value only at debug: [log] level = "info,cli::macro_live=debug".

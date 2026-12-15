@@ -944,7 +944,8 @@ struct BacktestArgs {
     perp_fee: Decimal,
     /// Market-wide series to replay (`vix,sp500,hy_oas,nasdaq,baa10y,stlfsi`,
     /// rates `fed_funds,tbill_3m,ust_2y,ust_10y,curve_10y2y,curve_10y3m,
-    /// real_10y,breakeven_10y,usd_broad`; cached by `fetch-macro`; one not
+    /// real_10y,breakeven_10y,usd_broad`, and `vix3m,crypto_fng,stablecoins,
+    /// net_liquidity`; cached by `fetch-macro`; one not
     /// cached yet is downloaded once, a cached one never refreshed), read
     /// by strategies through `ctx.indicator`. Each value is taken as known
     /// after its source publishes it (an assumed delay per series; see the

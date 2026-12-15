@@ -230,6 +230,10 @@ const IND_ABOUT = {
   real_10y: "10-year TIPS (real) yield, %: high real yields make assets without a yield costlier to hold.",
   breakeven_10y: "10-year breakeven inflation, %: about 2–2.5 anchored, above 3 inflation worry.",
   usd_broad: "Broad US dollar index (Jan 2006 = 100), released weekly: a rising dollar tightens conditions worldwide.",
+  vix3m: "Cboe 3-month volatility index (VIX3M) level. VIX / VIX3M above 1 (inverted term structure) = near-term stress.",
+  crypto_fng: "Crypto Fear & Greed (alternative.me), 0 = extreme fear, 100 = extreme greed; often read contrarian.",
+  stablecoins: "USD stablecoins outstanding, $ billion (DefiLlama): growing = money arriving in crypto.",
+  net_liquidity: "Fed balance sheet − Treasury account − reverse repo, $ billion, weekly: reserves left in markets.",
 };
 const series = (id) => (td) => {
   td.className = "l"; td.textContent = id;

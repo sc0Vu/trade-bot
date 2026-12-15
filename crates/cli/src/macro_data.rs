@@ -38,6 +38,23 @@
 //! 2026-12-14: from 1954 for fed funds and the 3-month bill, 1962 10-year,
 //! 1976 2-year, 2003 real yield and breakeven, 2006 dollar index).
 //!
+//! Four more (added 2026-12-15, formats read that day):
+//! - `vix3m`: Cboe's 3-month VIX (`VIX3M_History.csv`, from 2009),
+//!   cached raw, shown as VIX / VIX3M (above 1 = inverted, near-term
+//!   stress); D + 2 like VIX.
+//! - `crypto_fng`: alternative.me's Crypto Fear & Greed (`/fng/?limit=0`,
+//!   daily from 2018-02, values as text, stamped by Unix day), published
+//!   just after 00:00 UTC of its own day (`time_until_update`): D + 1.
+//!   Their terms ask for attribution: the console's page names them.
+//! - `stablecoins`: DefiLlama's USD-pegged total (`stablecoincharts/all`,
+//!   from 2017-11), a JSON number read from its text, never a float, in
+//!   $ billions; D + 2. DefiLlama corrects past values now and then, so a
+//!   backtest sees today's history, not what was known then (small).
+//! - `net_liquidity`: FRED `WALCL` − `WTREGEN` (Wednesday levels, $
+//!   millions, H.4.1) − `RRPONTSYD` (newest at or before, $ billions), in $
+//!   billions, weekly from 2003. H.4.1 is out Thursday 16:30 ET (Friday in
+//!   a holiday week): D + 3, a Saturday.
+//!
 //! History (checked 2026-12-06): Cboe serves VIX from 1990-01-02; FRED
 //! serves `SP500` for the last 10 years and the ICE spread for the last 3
 //! (their licenses). The cache keeps every row it has seen, so it grows
@@ -118,7 +135,22 @@ pub(crate) enum Indicator {
     Breakeven10y,
     /// Nominal broad US dollar index (H.10, released weekly).
     UsdBroad,
+    /// Cboe 3-month volatility index, daily close; shown as VIX / VIX3M
+    /// (the term structure).
+    Vix3m,
+    /// alternative.me Crypto Fear & Greed Index, 0–100, daily.
+    CryptoFng,
+    /// USD-pegged stablecoins outstanding (DefiLlama), $ billions, daily.
+    Stablecoins,
+    /// Fed balance sheet − Treasury General Account − overnight reverse
+    /// repo, $ billions, weekly (Wednesday levels).
+    NetLiquidity,
 }
+
+/// The FRED series [`Indicator::NetLiquidity`] is built from: total
+/// assets (millions), the Treasury's account (millions), both Wednesday
+/// levels from the H.4.1; overnight reverse repo (billions, daily).
+const NET_LIQUIDITY_PARTS: [&str; 3] = ["WALCL", "WTREGEN", "RRPONTSYD"];
 
 /// When a source publishes the value of day D (module docs).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -132,7 +164,7 @@ enum Release {
 }
 
 impl Indicator {
-    pub(crate) const ALL: [Indicator; 15] = [
+    pub(crate) const ALL: [Indicator; 19] = [
         Indicator::Vix,
         Indicator::Sp500,
         Indicator::HyOas,
@@ -148,6 +180,10 @@ impl Indicator {
         Indicator::Real10y,
         Indicator::Breakeven10y,
         Indicator::UsdBroad,
+        Indicator::Vix3m,
+        Indicator::CryptoFng,
+        Indicator::Stablecoins,
+        Indicator::NetLiquidity,
     ];
 
     /// When the source publishes a value (module docs), rounded late.
@@ -163,6 +199,12 @@ impl Indicator {
             | Indicator::Real10y
             | Indicator::Breakeven10y => Release::NextBusinessDay,
             Indicator::UsdBroad => Release::WeeklyMonday,
+            // Published just after 00:00 UTC of the day it is stamped
+            // with (`time_until_update`, checked 2026-12-15).
+            Indicator::CryptoFng => Release::DaysAfter(1),
+            // H.4.1: Thursday 16:30 ET for the Wednesday, Friday in a
+            // holiday week: Saturday 00:00 UTC is after either.
+            Indicator::NetLiquidity => Release::DaysAfter(3),
             _ => Release::DaysAfter(KNOWN_AFTER_DAYS),
         }
     }
@@ -170,6 +212,7 @@ impl Indicator {
     /// The assumed delay in words, for the backtest's note.
     fn release_text(self) -> String {
         match self.release() {
+            Release::DaysAfter(1) => "1 day after the day it describes".into(),
             Release::DaysAfter(n) => format!("{n} days after the day it describes"),
             Release::NextBusinessDay => {
                 "2 days after the first weekday after the day it describes".into()
@@ -183,10 +226,14 @@ impl Indicator {
         Self::ALL.into_iter().find(|i| i.key() == key)
     }
 
-    /// FRED's id for the series, if it comes from FRED.
+    /// FRED's id for the series, if it is one FRED series.
     fn fred_id(self) -> Option<&'static str> {
         match self {
-            Indicator::Vix => None,
+            Indicator::Vix
+            | Indicator::Vix3m
+            | Indicator::CryptoFng
+            | Indicator::Stablecoins
+            | Indicator::NetLiquidity => None,
             Indicator::Sp500 => Some("SP500"),
             Indicator::HyOas => Some("BAMLH0A0HYM2"),
             Indicator::Nasdaq => Some("NASDAQCOM"),
@@ -228,6 +275,10 @@ impl Indicator {
             Indicator::Real10y => "real_10y",
             Indicator::Breakeven10y => "breakeven_10y",
             Indicator::UsdBroad => "usd_broad",
+            Indicator::Vix3m => "vix3m",
+            Indicator::CryptoFng => "crypto_fng",
+            Indicator::Stablecoins => "stablecoins",
+            Indicator::NetLiquidity => "net_liquidity",
         }
     }
 
@@ -248,6 +299,10 @@ impl Indicator {
             Indicator::Real10y => "10-year real yield (TIPS)",
             Indicator::Breakeven10y => "10-year breakeven inflation",
             Indicator::UsdBroad => "Broad US dollar index",
+            Indicator::Vix3m => "VIX term structure (VIX / VIX3M)",
+            Indicator::CryptoFng => "Crypto Fear & Greed",
+            Indicator::Stablecoins => "Stablecoin supply (USD-pegged)",
+            Indicator::NetLiquidity => "Fed net liquidity",
         }
     }
 
@@ -266,6 +321,9 @@ impl Indicator {
             | Indicator::Breakeven10y => "%",
             Indicator::Curve10y2y | Indicator::Curve10y3m => "points",
             Indicator::UsdBroad => "index (Jan 2006 = 100)",
+            Indicator::Vix3m => "ratio",
+            Indicator::CryptoFng => "0–100",
+            Indicator::Stablecoins | Indicator::NetLiquidity => "$ billion",
         }
     }
 
@@ -355,6 +413,35 @@ impl Indicator {
                  rising dollar tightens conditions worldwide and has tended to \
                  weigh on commodities and crypto. Released weekly."
             }
+            Indicator::Vix3m => {
+                "1-month expected volatility (VIX) over 3-month (VIX3M). \
+                 Normally below 1: calm markets price more risk further out. \
+                 Above 1 (inverted) = traders pay up for protection now, a \
+                 stress sign (2008, 2011, 2015, 2018, 2020, 2022); it usually \
+                 flips back within weeks. Strategies get the VIX3M level and \
+                 divide vix by it themselves."
+            }
+            Indicator::CryptoFng => {
+                "Crypto sentiment from Bitcoin volatility, momentum and volume, \
+                 social media, Bitcoin dominance and search trends: 0 = extreme \
+                 fear, 100 = extreme greed. Often read contrarian: extreme fear \
+                 came near the 2020 and 2022 lows, greed near tops, but either \
+                 can last for weeks. Source: alternative.me."
+            }
+            Indicator::Stablecoins => {
+                "Dollars parked inside crypto as USD stablecoins (USDT, USDC, \
+                 …). Growing = new money arriving that can buy coins; shrinking \
+                 (2022) = money leaving. A slow liquidity gauge, not a timing \
+                 signal. DefiLlama corrects past values now and then, so old \
+                 readings can shift slightly."
+            }
+            Indicator::NetLiquidity => {
+                "The Fed's balance sheet minus the Treasury's cash account and \
+                 overnight reverse repos: the reserves actually left in markets. \
+                 Rose with risk assets in 2020–21, fell through the 2022 \
+                 tightening. A popular crypto macro gauge; the link is loose \
+                 and argued. Weekly (Wednesday levels, out Thursday)."
+            }
         }
     }
 
@@ -375,30 +462,44 @@ impl Indicator {
             Indicator::Real10y => "FRED DFII10 (Fed H.15)",
             Indicator::Breakeven10y => "FRED T10YIE",
             Indicator::UsdBroad => "FRED DTWEXBGS (Fed H.10, weekly)",
+            Indicator::Vix3m => "Cboe VIX3M_History.csv",
+            Indicator::CryptoFng => "alternative.me Crypto Fear & Greed Index",
+            Indicator::Stablecoins => "DefiLlama stablecoins (totalCirculatingUSD)",
+            Indicator::NetLiquidity => {
+                "FRED WALCL − WTREGEN − RRPONTSYD (Fed H.4.1, NY Fed; weekly)"
+            }
         }
     }
 
-    fn url(self, s: &Sources) -> String {
+    /// What to download, in the order [`Indicator::parse`] reads them.
+    fn urls(self, s: &Sources) -> Vec<String> {
+        let fred = |id: &str| format!("{}/graph/fredgraph.csv?id={id}", s.fred);
+        let cboe = |file: &str| format!("{}/api/global/us_indices/daily_prices/{file}", s.cboe);
         match self {
-            Indicator::Vix => format!(
-                "{}/api/global/us_indices/daily_prices/VIX_History.csv",
-                s.cboe
-            ),
-            _ => format!(
-                "{}/graph/fredgraph.csv?id={}",
-                s.fred,
-                self.fred_id().unwrap_or_default()
-            ),
+            Indicator::Vix => vec![cboe("VIX_History.csv")],
+            Indicator::Vix3m => vec![cboe("VIX3M_History.csv")],
+            Indicator::CryptoFng => vec![format!("{}/fng/?limit=0&format=json", s.alternative)],
+            Indicator::Stablecoins => vec![format!("{}/stablecoincharts/all", s.llama)],
+            Indicator::NetLiquidity => NET_LIQUIDITY_PARTS.iter().map(|id| fred(id)).collect(),
+            _ => vec![fred(self.fred_id().unwrap_or_default())],
         }
     }
 
-    /// The downloaded file's rows as (YYYY-MM-DD, value). A header that
-    /// isn't the expected one is an error: a changed format must not be
-    /// read as numbers from the wrong column.
-    fn parse(self, body: &str) -> anyhow::Result<Vec<(String, Decimal)>> {
+    /// The downloaded files' rows as (YYYY-MM-DD, value). A header or
+    /// shape that isn't the expected one is an error: a changed format
+    /// must not be read as numbers from the wrong column.
+    fn parse(self, bodies: &[String]) -> anyhow::Result<Vec<(String, Decimal)>> {
+        let body = |i: usize| bodies.get(i).map_or("", String::as_str);
         match self {
-            Indicator::Vix => parse_cboe(body),
-            _ => parse_fred(body, self.fred_id().unwrap_or_default()),
+            Indicator::Vix | Indicator::Vix3m => parse_cboe(body(0)),
+            Indicator::CryptoFng => parse_fng(body(0)),
+            Indicator::Stablecoins => parse_stablecoins(body(0)),
+            Indicator::NetLiquidity => net_liquidity(
+                &parse_fred(body(0), NET_LIQUIDITY_PARTS[0])?,
+                &parse_fred(body(1), NET_LIQUIDITY_PARTS[1])?,
+                &parse_fred(body(2), NET_LIQUIDITY_PARTS[2])?,
+            ),
+            _ => parse_fred(body(0), self.fred_id().unwrap_or_default()),
         }
     }
 }
@@ -408,13 +509,33 @@ impl Indicator {
 pub(crate) struct Sources {
     pub(crate) cboe: String,
     pub(crate) fred: String,
+    /// The Crypto Fear & Greed API.
+    pub(crate) alternative: String,
+    /// DefiLlama's stablecoin API.
+    pub(crate) llama: String,
+}
+
+impl Sources {
+    /// Every source at one base (tests: a local server).
+    #[cfg(test)]
+    pub(crate) fn at(base: &str) -> Self {
+        Self {
+            cboe: base.into(),
+            fred: base.into(),
+            alternative: base.into(),
+            llama: base.into(),
+        }
+    }
 }
 
 impl Default for Sources {
     fn default() -> Self {
         Self {
-            cboe: "https://cdn.cboe.com".into(),
+            // cdn.cboe.com redirects here (307, 2026-12-15).
+            cboe: "https://cdn-api.cboe.com".into(),
             fred: "https://fred.stlouisfed.org".into(),
+            alternative: "https://api.alternative.me".into(),
+            llama: "https://stablecoins.llama.fi".into(),
         }
     }
 }
@@ -492,6 +613,95 @@ fn parse_fred(body: &str, id: &str) -> anyhow::Result<Vec<(String, Decimal)>> {
             day(date).with_context(row)?,
             number(value).with_context(row)?,
         ));
+    }
+    Ok(out)
+}
+
+/// UTC day of a Unix time in seconds given as text (or a JSON number).
+fn unix_day(v: &serde_json::Value) -> anyhow::Result<String> {
+    let secs = match v {
+        serde_json::Value::String(s) => s.parse::<i64>().ok(),
+        serde_json::Value::Number(n) => n.as_i64(),
+        _ => None,
+    }
+    .with_context(|| format!("timestamp {v}: want Unix seconds"))?;
+    let ms = secs
+        .checked_mul(1000)
+        .with_context(|| format!("timestamp {secs}"))?;
+    Ok(crate::date::format(bot_core::Timestamp::from_millis(ms))[..10].to_owned())
+}
+
+/// alternative.me `/fng/`: `{"data": [{"value": "25", "timestamp":
+/// "<unix s>", …}], "metadata": {"error": null}}`, newest first.
+fn parse_fng(body: &str) -> anyhow::Result<Vec<(String, Decimal)>> {
+    let v: serde_json::Value = serde_json::from_str(body).context("Fear & Greed: not JSON")?;
+    if let Some(e) = v["metadata"]["error"].as_str() {
+        bail!("Fear & Greed API error: {e}");
+    }
+    let rows = v["data"].as_array().context("Fear & Greed: no data list")?;
+    let mut out = Vec::with_capacity(rows.len());
+    for r in rows {
+        let value = r["value"]
+            .as_str()
+            .with_context(|| format!("Fear & Greed row {r}: value not text"))?;
+        out.push((unix_day(&r["timestamp"])?, number(value)?));
+    }
+    out.sort();
+    Ok(out)
+}
+
+/// DefiLlama `stablecoincharts/all`: `[{"date": "<unix s>",
+/// "totalCirculatingUSD": {"peggedUSD": 1.2e11, …}}, …]`. The USD-pegged
+/// total, read from its JSON text (never through a float), in billions.
+fn parse_stablecoins(body: &str) -> anyhow::Result<Vec<(String, Decimal)>> {
+    #[derive(serde::Deserialize)]
+    struct Point<'a> {
+        date: serde_json::Value,
+        #[serde(rename = "totalCirculatingUSD", borrow)]
+        total: BTreeMap<&'a str, &'a serde_json::value::RawValue>,
+    }
+    let points: Vec<Point> = serde_json::from_str(body).context("stablecoins: unexpected JSON")?;
+    let billion = Decimal::from(1_000_000_000);
+    let mut out = Vec::with_capacity(points.len());
+    for p in points {
+        let day = unix_day(&p.date)?;
+        let Some(raw) = p.total.get("peggedUSD") else {
+            bail!("stablecoins {day}: no peggedUSD total");
+        };
+        let text = raw.get();
+        let usd = Decimal::from_str(text)
+            .or_else(|_| Decimal::from_scientific(text))
+            .map_err(|e| anyhow::anyhow!("stablecoins {day}: {text:?}: {e}"))?;
+        out.push((day, (usd / billion).normalize()));
+    }
+    Ok(out)
+}
+
+/// Net liquidity per Wednesday of `walcl` (millions): minus the Treasury
+/// account of the same day (millions; a day without one is skipped) and
+/// the newest reverse-repo value at or before it (billions; none yet:
+/// skipped), in billions.
+fn net_liquidity(
+    walcl: &[(String, Decimal)],
+    tga: &[(String, Decimal)],
+    rrp: &[(String, Decimal)],
+) -> anyhow::Result<Vec<(String, Decimal)>> {
+    let tga: BTreeMap<&str, Decimal> = tga.iter().map(|(d, v)| (d.as_str(), *v)).collect();
+    let rrp: BTreeMap<&str, Decimal> = rrp.iter().map(|(d, v)| (d.as_str(), *v)).collect();
+    let thousand = Decimal::from(1000);
+    let out: Vec<(String, Decimal)> = walcl
+        .iter()
+        .filter_map(|(d, assets)| {
+            let account = tga.get(d.as_str())?;
+            let (_, repo) = rrp.range(..=d.as_str()).next_back()?;
+            Some((
+                d.clone(),
+                ((*assets - *account) / thousand - *repo).normalize(),
+            ))
+        })
+        .collect();
+    if out.is_empty() {
+        bail!("net liquidity: no Wednesday with all three parts");
     }
     Ok(out)
 }
@@ -601,16 +811,19 @@ pub(crate) async fn fetch(
     data_dir: &Path,
     ind: Indicator,
 ) -> anyhow::Result<Update> {
-    let url = ind.url(sources);
-    let res = http.get(&url).send().await.with_context(|| url.clone())?;
-    let status = res.status();
-    if !status.is_success() {
-        bail!("{url}: HTTP {status}");
+    let urls = ind.urls(sources);
+    let mut bodies = Vec::with_capacity(urls.len());
+    for url in &urls {
+        let res = http.get(url).send().await.with_context(|| url.clone())?;
+        let status = res.status();
+        if !status.is_success() {
+            bail!("{url}: HTTP {status}");
+        }
+        bodies.push(res.text().await.with_context(|| url.clone())?);
     }
-    let body = res.text().await.with_context(|| url.clone())?;
-    let rows = ind.parse(&body)?;
+    let rows = ind.parse(&bodies)?;
     if rows.is_empty() {
-        bail!("{url}: no observations");
+        bail!("{}: no observations", urls.join(", "));
     }
     merge(data_dir, ind, rows)
 }
@@ -759,6 +972,29 @@ fn reading(data_dir: &Path, ind: Indicator) -> Reading {
             }
             s
         }
+        Indicator::Vix3m => {
+            let vix = read_cache(data_dir, Indicator::Vix).unwrap_or_default();
+            let s = vix_term(&vix, &rows, HISTORY_POINTS);
+            match (s.last(), rows.last()) {
+                (Some((d, _)), Some(_)) => {
+                    let three = rows.iter().rev().find(|(day, _)| day == d).map(|(_, v)| *v);
+                    if let (Some(one), Some(three)) = (vix.get(d), three) {
+                        r.detail = Some(format!("VIX {one}, VIX3M {three}"));
+                    }
+                }
+                (None, Some(_)) => {
+                    r.detail = Some("refresh VIX too: the ratio needs both".into());
+                }
+                _ => {}
+            }
+            s
+        }
+        // Dollar amounts to one decimal on the page (the cache stays exact).
+        Indicator::Stablecoins | Indicator::NetLiquidity => rows
+            [rows.len().saturating_sub(HISTORY_POINTS)..]
+            .iter()
+            .map(|(d, v)| (d.clone(), v.round_dp(1)))
+            .collect(),
         _ => rows[rows.len().saturating_sub(HISTORY_POINTS)..].to_vec(),
     };
     if let Some((d, v)) = series.last() {
@@ -770,6 +1006,23 @@ fn reading(data_dir: &Path, ind: Indicator) -> Reading {
         .map(|(d, v)| (d, v.to_string()))
         .collect();
     r
+}
+
+/// VIX / VIX3M to 3 dp on the days both have, the newest `points`.
+fn vix_term(
+    vix: &BTreeMap<String, Decimal>,
+    vix3m: &[(String, Decimal)],
+    points: usize,
+) -> Vec<(String, Decimal)> {
+    let both: Vec<(String, Decimal)> = vix3m
+        .iter()
+        .filter(|(_, three)| !three.is_zero())
+        .filter_map(|(d, three)| {
+            vix.get(d)
+                .map(|one| (d.clone(), (*one / *three).round_dp(3)))
+        })
+        .collect();
+    both[both.len().saturating_sub(points)..].to_vec()
 }
 
 /// Mean of the newest `n` values; `None` with fewer.
@@ -1150,6 +1403,102 @@ pub(crate) mod tests {
     /// dollar index at Friday 12-04 (posted Monday 12-07). Each value is
     /// known only after its posting, also when a Monday holiday delays it
     /// a day.
+    /// The API's shape (2026-12-15), newest first: sorted oldest first,
+    /// stamped by UTC day.
+    #[test]
+    fn fear_and_greed_is_read_by_utc_day() {
+        let body = r#"{"name":"Fear and Greed Index","data":[
+            {"value":"5","value_classification":"Extreme Fear","timestamp":"1797292800","time_until_update":"65648"},
+            {"value":"30","value_classification":"Fear","timestamp":"1517443200"}],
+            "metadata":{"error":null}}"#;
+        assert_eq!(
+            parse_fng(body).unwrap(),
+            vec![
+                ("2018-02-01".to_string(), dec!(30)),
+                ("2026-12-15".to_string(), dec!(5)),
+            ]
+        );
+        let err = r#"{"data":[],"metadata":{"error":"limit"}}"#;
+        assert!(parse_fng(err).unwrap_err().to_string().contains("limit"));
+    }
+
+    /// USD-pegged total in billions, exact from the JSON text: the real
+    /// first row (110,105 → 0.000110105) and a fractional one
+    /// (280,817,311,680.59 → 280.81731168059); other pegs ignored.
+    #[test]
+    fn stablecoin_supply_is_exact_and_in_billions() {
+        let body = r#"[{"date":"1511913600","totalCirculating":{"peggedUSD":109970},"totalCirculatingUSD":{"peggedUSD":110105}},
+            {"date":"1797292800","totalCirculatingUSD":{"peggedUSD":280817311680.59,"peggedEUR":1.5e8}}]"#;
+        assert_eq!(
+            parse_stablecoins(body).unwrap(),
+            vec![
+                ("2017-11-29".to_string(), dec!(0.000110105)),
+                ("2026-12-15".to_string(), dec!(280.81731168059)),
+            ]
+        );
+        assert!(parse_stablecoins(r#"[{"date":"1","totalCirculatingUSD":{}}]"#).is_err());
+    }
+
+    /// 2026-12-09 from FRED's files that day: WALCL 6,743,107 and WTREGEN
+    /// 867,519 (millions), RRP 0.329 on 12-08 (billions, no Wednesday
+    /// value: the newest before) → 6,743.107 − 867.519 − 0.329 =
+    /// 5,875.259. A Wednesday without a Treasury value, or before any
+    /// repo value, is skipped.
+    #[test]
+    fn net_liquidity_combines_the_three_parts_in_billions() {
+        let rows = |r: &[(&str, Decimal)]| -> Vec<(String, Decimal)> {
+            r.iter().map(|(d, v)| ((*d).to_string(), *v)).collect()
+        };
+        let walcl = rows(&[
+            ("2002-12-18", dec!(719542)),
+            ("2026-12-02", dec!(6737773)),
+            ("2026-12-09", dec!(6743107)),
+        ]);
+        let tga = rows(&[("2002-12-18", dec!(5959)), ("2026-12-09", dec!(867519))]);
+        let rrp = rows(&[("2003-02-07", dec!(2.5)), ("2026-12-08", dec!(0.329))]);
+        assert_eq!(
+            net_liquidity(&walcl, &tga, &rrp).unwrap(),
+            vec![("2026-12-09".to_string(), dec!(5875.259))]
+        );
+        assert!(net_liquidity(&walcl[..1], &tga, &rrp).is_err());
+    }
+
+    /// The term structure is VIX / VIX3M on the days both have, to 3 dp:
+    /// 2026-12-14 VIX 21.67 over VIX3M 25.06 = 0.86472… → 0.865.
+    #[test]
+    fn vix_term_is_the_ratio_on_shared_days() {
+        let vix = BTreeMap::from([
+            ("2026-12-11".to_string(), dec!(30)),
+            ("2026-12-14".to_string(), dec!(21.67)),
+        ]);
+        let three = vec![
+            ("2026-12-10".to_string(), dec!(20)),
+            ("2026-12-11".to_string(), dec!(24)),
+            ("2026-12-14".to_string(), dec!(25.06)),
+        ];
+        assert_eq!(
+            vix_term(&vix, &three, 260),
+            vec![
+                ("2026-12-11".to_string(), dec!(1.25)),
+                ("2026-12-14".to_string(), dec!(0.865)),
+            ]
+        );
+    }
+
+    /// Fear & Greed stamped D (published just after D 00:00 UTC) is known
+    /// D + 1; net liquidity for Wednesday D (H.4.1 Thursday afternoon, or
+    /// Friday) on Saturday D + 3; VIX3M and stablecoins D + 2.
+    #[test]
+    fn the_new_series_are_known_after_their_release() {
+        let at = |ind, d: &str| {
+            crate::date::format(known_at(ind, crate::date::parse(d).unwrap()))[..10].to_owned()
+        };
+        assert_eq!(at(Indicator::CryptoFng, "2026-12-15"), "2026-12-16");
+        assert_eq!(at(Indicator::NetLiquidity, "2026-12-09"), "2026-12-12");
+        assert_eq!(at(Indicator::Vix3m, "2026-12-14"), "2026-12-16");
+        assert_eq!(at(Indicator::Stablecoins, "2026-12-14"), "2026-12-16");
+    }
+
     #[test]
     fn fed_rates_are_known_after_their_release() {
         let ts = |s: &str| crate::date::parse(s).unwrap();
@@ -1188,8 +1537,8 @@ pub(crate) mod tests {
             Some(Indicator::Curve10y2y)
         );
         assert_eq!(
-            Indicator::UsdBroad.url(&Sources::default()),
-            "https://fred.stlouisfed.org/graph/fredgraph.csv?id=DTWEXBGS"
+            Indicator::UsdBroad.urls(&Sources::default()),
+            ["https://fred.stlouisfed.org/graph/fredgraph.csv?id=DTWEXBGS"]
         );
     }
 
@@ -1263,14 +1612,7 @@ pub(crate) mod tests {
         tokio::spawn(async move { axum::serve(listener, app).await });
         let base = format!("http://{addr}");
         let d = temp("fetch");
-        let out = fetch_all(
-            &Sources {
-                cboe: base.clone(),
-                fred: base,
-            },
-            &d,
-        )
-        .await;
+        let out = fetch_all(&Sources::at(&base), &d).await;
         let keys: Vec<_> = out.iter().map(|(i, r)| (i.key(), r.is_ok())).collect();
         assert_eq!(
             keys,
@@ -1289,14 +1631,18 @@ pub(crate) mod tests {
                 ("curve_10y3m", false),
                 ("real_10y", false),
                 ("breakeven_10y", false),
-                ("usd_broad", false)
+                ("usd_broad", false),
+                ("vix3m", false),
+                ("crypto_fng", false),
+                ("stablecoins", false),
+                ("net_liquidity", false),
             ]
         );
         assert_eq!(Indicator::from_key("baa10y"), Some(Indicator::Baa10y));
         assert_eq!(Indicator::from_key("VIX"), None);
         assert_eq!(
-            Indicator::Stlfsi.url(&Sources::default()),
-            "https://fred.stlouisfed.org/graph/fredgraph.csv?id=STLFSI4"
+            Indicator::Stlfsi.urls(&Sources::default()),
+            ["https://fred.stlouisfed.org/graph/fredgraph.csv?id=STLFSI4"]
         );
         assert!(format!("{:#}", out[1].1.as_ref().unwrap_err()).contains("404"));
         assert_eq!(read_cache(&d, Indicator::Vix).unwrap().len(), 2);
@@ -1311,10 +1657,7 @@ pub(crate) mod tests {
             &BTreeMap::from([("2026-01-02".to_string(), dec!(99))]),
         )
         .unwrap();
-        let src = Sources {
-            cboe: format!("http://{addr}"),
-            fred: format!("http://{addr}"),
-        };
+        let src = Sources::at(&format!("http://{addr}"));
         let keys = |k: &[&str]| k.iter().map(|s| s.to_string()).collect::<Vec<_>>();
         let notes = fetch_missing(&src, &e, &keys(&["vix", "hy_oas", "hy_oas"]))
             .await
