@@ -1,0 +1,341 @@
+//! Checks for `site/results.json`, the measured results the project page's
+//! Results tab shows (`site/results.html`). A published number must say how
+//! to get it again, so for every result:
+//! - it compares at least one strategy row with at least one benchmark row;
+//! - each row's return agrees with its own final and starting equity;
+//! - each command parses with this binary's own command line, and each
+//!   `make` target exists;
+//! - each row's strategy builds with its params (inline or a committed
+//!   file), symbols qualified as `backtest --params` does;
+//! - files it points to exist.
+//!
+//! Test-only: the page itself is static and reads the JSON in the browser.
+
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+use std::str::FromStr;
+
+use bot_core::VenueId;
+use clap::Parser;
+use rust_decimal::{Decimal, RoundingStrategy};
+use serde::Deserialize;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Page {
+    updated: String,
+    about: String,
+    results: Vec<Entry>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Entry {
+    id: String,
+    title: String,
+    question: String,
+    measured: String,
+    market: String,
+    window: [String; 2],
+    method: String,
+    costs: String,
+    sizing: String,
+    rows: Vec<Row>,
+    verdict: String,
+    finding: String,
+    #[serde(default)]
+    how: Option<String>,
+    #[serde(default)]
+    setup: Vec<String>,
+    source: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Row {
+    name: String,
+    role: String,
+    #[serde(default, rename = "final")]
+    final_equity: Option<String>,
+    #[serde(default)]
+    start: Option<String>,
+    #[serde(default)]
+    return_pct: Option<String>,
+    #[serde(default)]
+    max_drawdown_pct: Option<String>,
+    #[serde(default)]
+    sharpe: Option<String>,
+    #[serde(default)]
+    note: Option<String>,
+    #[serde(default)]
+    strategy: Option<String>,
+    #[serde(default)]
+    params: Option<String>,
+    #[serde(default)]
+    params_file: Option<String>,
+    #[serde(default)]
+    command: Option<String>,
+}
+
+fn root() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
+}
+
+fn page() -> Page {
+    let text = std::fs::read_to_string(root().join("site/results.json")).unwrap();
+    serde_json::from_str(&text).unwrap()
+}
+
+/// `YYYY`, `YYYY-MM` or `YYYY-MM-DD` with plausible fields.
+fn is_date(s: &str) -> bool {
+    let parts: Vec<&str> = s.split('-').collect();
+    let num = |p: &str, len: usize, lo: u32, hi: u32| {
+        p.len() == len && p.parse::<u32>().is_ok_and(|n| (lo..=hi).contains(&n))
+    };
+    match parts.as_slice() {
+        [y] => num(y, 4, 1970, 2100),
+        [y, m] => num(y, 4, 1970, 2100) && num(m, 2, 1, 12),
+        [y, m, d] => num(y, 4, 1970, 2100) && num(m, 2, 1, 12) && num(d, 2, 1, 31),
+        _ => false,
+    }
+}
+
+fn decimal(s: &str, what: &str) -> Decimal {
+    Decimal::from_str(s.trim_start_matches('+')).unwrap_or_else(|e| panic!("{what} {s:?}: {e}"))
+}
+
+/// The venue a command trades on, as `backtest` reads `--venue`.
+fn venue_of(command: &str) -> VenueId {
+    let words: Vec<&str> = command.split_whitespace().collect();
+    let venue = words
+        .iter()
+        .position(|w| *w == "--venue")
+        .map_or("binance", |i| words[i + 1]);
+    venue.parse().unwrap()
+}
+
+/// Bare symbols a params table names, as `backtest --params` collects them.
+fn bare_symbols(v: &toml::Value, out: &mut Vec<String>) {
+    let symbol = |s: &str| {
+        !s.is_empty()
+            && s.chars().any(|c| c.is_ascii_uppercase())
+            && s.chars()
+                .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '.')
+    };
+    match v {
+        toml::Value::String(s) if symbol(s) => out.push(s.clone()),
+        toml::Value::Array(a) => a.iter().for_each(|x| bare_symbols(x, out)),
+        toml::Value::Table(t) => t.iter().for_each(|(k, x)| {
+            if symbol(k) {
+                out.push(k.clone());
+            }
+            bare_symbols(x, out);
+        }),
+        _ => {}
+    }
+}
+
+/// Builds `strategy` with `table` as a backtest on `venue` would: a sweep
+/// grid's first combination, the script path from the repo root, bare
+/// symbols qualified on the venue.
+fn build(strategy: &str, mut table: toml::Table, venue: &VenueId, what: &str) {
+    if let Some(toml::Value::Table(grid)) = table.remove("sweep") {
+        for (k, v) in grid {
+            let toml::Value::Array(values) = v else {
+                panic!("{what}: sweep key {k} is not a list");
+            };
+            table.insert(k, values.into_iter().next().unwrap());
+        }
+    }
+    if let Some(toml::Value::String(script)) = table.get_mut("script") {
+        let path = root().join(&*script);
+        assert!(path.is_file(), "{what}: script {script} missing");
+        *script = path.display().to_string();
+    }
+    let mut bare = Vec::new();
+    for (k, v) in &table {
+        if k != "script" {
+            bare_symbols(v, &mut bare);
+        }
+    }
+    let universe = crate::symbols::qualify(&bare, venue).unwrap();
+    crate::symbols::qualify_params(&mut table, &universe)
+        .unwrap_or_else(|e| panic!("{what}: {e:#}"));
+    strategy::build(strategy, &strategy::Params::new(table))
+        .unwrap_or_else(|e| panic!("{what}: {e}"));
+}
+
+/// A `trade-bot …` command parses as this binary would read it; a
+/// `make …` command names a target the Makefile has.
+fn check_command(command: &str, what: &str) {
+    if let Some(rest) = command.strip_prefix("make ") {
+        let target = rest.split_whitespace().next().unwrap();
+        let makefile = std::fs::read_to_string(root().join("Makefile")).unwrap();
+        assert!(
+            makefile
+                .lines()
+                .any(|l| l.starts_with(&format!("{target}:"))),
+            "{what}: no make target {target}"
+        );
+    } else if command.starts_with("trade-bot ") {
+        crate::Cli::try_parse_from(command.split_whitespace())
+            .unwrap_or_else(|e| panic!("{what}: {command}\n{e}"));
+    } else if let Some(script) = command.strip_prefix("python3 ") {
+        let file = script.split_whitespace().next().unwrap();
+        assert!(root().join(file).is_file(), "{what}: {file} missing");
+    } else {
+        panic!("{what}: a command starts with trade-bot, make or python3: {command}");
+    }
+}
+
+#[test]
+fn every_published_result_is_complete_and_reproducible() {
+    let page = page();
+    assert!(is_date(&page.updated) && page.updated.len() == 10);
+    assert!(!page.about.is_empty());
+    assert!(page.results.len() >= 10, "{} results", page.results.len());
+    let mut ids = HashSet::new();
+    let mut built = 0;
+    for e in &page.results {
+        let what = e.id.as_str();
+        assert!(ids.insert(e.id.clone()), "{what}: id used twice");
+        assert!(
+            e.id.chars()
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-'),
+            "{what}: id is lowercase-kebab"
+        );
+        for text in [
+            &e.title,
+            &e.question,
+            &e.market,
+            &e.costs,
+            &e.sizing,
+            &e.finding,
+        ] {
+            assert!(!text.trim().is_empty(), "{what}: empty field");
+        }
+        assert!(
+            is_date(&e.measured) && e.measured.len() == 10,
+            "{what}: measured"
+        );
+        assert!(e.measured <= page.updated, "{what}: measured after update");
+        let [from, to] = &e.window;
+        assert!(is_date(from) && is_date(to), "{what}: window");
+        assert!(from < to, "{what}: window runs backwards");
+        assert!(
+            to.as_str() <= e.measured.as_str(),
+            "{what}: window ends after it was measured"
+        );
+        assert!(
+            ["backtest", "walk-forward", "outside-engine"].contains(&e.method.as_str()),
+            "{what}: method {}",
+            e.method
+        );
+        assert!(
+            ["no-edge", "risk-only", "inconclusive", "edge"].contains(&e.verdict.as_str()),
+            "{what}: verdict {}",
+            e.verdict
+        );
+        assert!(
+            root().join(&e.source).is_file(),
+            "{what}: source {}",
+            e.source
+        );
+        for c in &e.setup {
+            check_command(c, what);
+        }
+
+        let roles: HashSet<&str> = e.rows.iter().map(|r| r.role.as_str()).collect();
+        assert!(
+            roles.contains("strategy") && roles.contains("benchmark"),
+            "{what}: needs a strategy and a benchmark row"
+        );
+        let mut reproducible = false;
+        for r in &e.rows {
+            let what = format!("{what} / {}", r.name);
+            assert!(
+                ["strategy", "benchmark"].contains(&r.role.as_str()),
+                "{what}: role {}",
+                r.role
+            );
+            let ret = decimal(r.return_pct.as_deref().expect("return_pct"), "return");
+            assert!(
+                r.return_pct.as_deref().unwrap().starts_with(['+', '-']),
+                "{what}: return carries its sign"
+            );
+            match (&r.final_equity, &r.start) {
+                (Some(f), Some(s)) => {
+                    let derived = ((decimal(f, "final") / decimal(s, "start") - Decimal::ONE)
+                        * Decimal::ONE_HUNDRED)
+                        .round_dp_with_strategy(1, RoundingStrategy::MidpointNearestEven);
+                    assert_eq!(derived, ret, "{what}: return vs final / start");
+                }
+                (None, None) => {}
+                _ => panic!("{what}: final and start go together"),
+            }
+            if let Some(dd) = &r.max_drawdown_pct {
+                let dd = decimal(dd, "drawdown");
+                assert!(
+                    dd >= Decimal::ZERO && dd <= Decimal::ONE_HUNDRED,
+                    "{what}: drawdown"
+                );
+            }
+            if let Some(s) = &r.sharpe {
+                decimal(s, "sharpe");
+            }
+            if let Some(n) = &r.note {
+                assert!(!n.trim().is_empty());
+            }
+            if let Some(command) = &r.command {
+                check_command(command, &what);
+                reproducible = true;
+            }
+            let table: Option<toml::Table> = match (&r.params, &r.params_file) {
+                (Some(_), Some(_)) => panic!("{what}: params or params_file, not both"),
+                (Some(p), None) => Some(p.parse().unwrap_or_else(|e| panic!("{what}: {e}"))),
+                (None, Some(f)) => Some(
+                    std::fs::read_to_string(root().join(f))
+                        .unwrap_or_else(|e| panic!("{what}: {f}: {e}"))
+                        .parse()
+                        .unwrap_or_else(|e| panic!("{what}: {f}: {e}")),
+                ),
+                (None, None) => None,
+            };
+            match (&r.strategy, table) {
+                (Some(s), Some(table)) => {
+                    assert!(r.command.is_some(), "{what}: params without a command");
+                    // Script strategies exist only in builds with their feature.
+                    if strategy::names().contains(&s.as_str()) {
+                        let venue = venue_of(r.command.as_deref().unwrap());
+                        build(s, table, &venue, &what);
+                        built += 1;
+                    } else {
+                        assert!(
+                            ["rhai", "lua"].contains(&s.as_str()),
+                            "{what}: no strategy {s}"
+                        );
+                    }
+                }
+                (None, None) => {}
+                _ => panic!("{what}: strategy and params go together"),
+            }
+        }
+        if e.method == "outside-engine" || !reproducible {
+            assert!(
+                e.how.as_deref().is_some_and(|h| !h.trim().is_empty()),
+                "{what}: say how it was measured"
+            );
+        }
+    }
+    assert!(built >= 10, "only {built} rows built");
+}
+
+/// The Results page and the main page link to each other.
+#[test]
+fn the_results_page_is_linked_both_ways() {
+    let index = std::fs::read_to_string(root().join("site/index.html")).unwrap();
+    let results = std::fs::read_to_string(root().join("site/results.html")).unwrap();
+    assert!(index.contains("href=\"results.html\""));
+    assert!(results.contains("href=\"./\"") || results.contains("href=\"index.html\""));
+    assert!(results.contains("results.json"));
+}

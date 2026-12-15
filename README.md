@@ -408,6 +408,14 @@ approximates one continuous run. At most `--max-combos` (200)
 combinations: each costs two backtests per window, and more of them make
 a lucky fit likelier.
 
+Everything measured so far, kept whether or not it worked (none has
+shown an edge after costs yet), is on the project page's
+[Results](https://sc0vu.github.io/trade-bot/results.html) tab, each with
+its benchmark, costs and the commands to reproduce it. The data is
+`site/results.json`; a test parses every command with this binary and
+builds every strategy with its params, so an entry can't rot silently.
+Scripts behind results no example covers are in `research/`.
+
 `--earn-ratio 0.1` holds 10% of the cash back, as a live run sweeping that
 share into Binance Simple Earn would (a strategy sees the same refusals);
 `--earn-apr 0.04` values its interest at an assumed 4% a year. Binance's

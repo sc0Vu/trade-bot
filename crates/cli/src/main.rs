@@ -16,6 +16,8 @@ mod macro_live;
 mod paper_books;
 mod preflight;
 mod quotes;
+#[cfg(test)]
+mod results_page;
 mod service;
 mod shutdown;
 mod state;

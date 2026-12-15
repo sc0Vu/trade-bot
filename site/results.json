@@ -1,0 +1,804 @@
+{
+ "updated": "2026-12-15",
+ "about": "Every measured result, kept whether or not it worked. Backtests are a stated fill model's output under the costs shown, never verified against live trading, and not financial advice.",
+ "results": [
+  {
+   "id": "fng-btc",
+   "title": "Crypto Fear & Greed on BTC",
+   "question": "Does buying fear and selling greed, or holding only while the crowd is greedy, beat holding or a plain trend rule?",
+   "measured": "2026-12-15",
+   "market": "Binance BTCUSDT spot, 4h bars",
+   "window": [
+    "2018-03-01",
+    "2026-12-01"
+   ],
+   "method": "backtest",
+   "costs": "fee 0.1%, slippage 5 bps",
+   "sizing": "$1,000 per entry out of $3,000 (losses never block a buy)",
+   "rows": [
+    {
+     "name": "buy and hold",
+     "role": "benchmark",
+     "final": "7747.52",
+     "start": "3000",
+     "return_pct": "+158.3",
+     "max_drawdown_pct": "59.13",
+     "sharpe": "0.49",
+     "strategy": "buy_and_hold",
+     "params": "coin = \"BTCUSDT\"\nquote_amount = \"1000\"\nfee = \"0.001\"\nslippage_bps = \"5\"\n",
+     "command": "trade-bot backtest --venue binance --strategy buy_and_hold --symbol BTCUSDT --interval 4h --from 2018-03-01 --to 2026-12-01 --initial-cash 3000 --fee 0.001 --slippage-bps 5 --history-len 300 --params p.toml"
+    },
+    {
+     "name": "sma_trend, 300 bars (50 days)",
+     "role": "benchmark",
+     "final": "9788.62",
+     "start": "3000",
+     "return_pct": "+226.3",
+     "max_drawdown_pct": "27.31",
+     "sharpe": "0.94",
+     "strategy": "sma_trend",
+     "params": "coin = \"BTCUSDT\"\nsma_period = 300\nband_pct = \"0\"\nquote_amount = \"1000\"\nfee = \"0.001\"\nslippage_bps = \"5\"\n",
+     "command": "trade-bot backtest --venue binance --strategy sma_trend --symbol BTCUSDT --interval 4h --from 2018-03-01 --to 2026-12-01 --initial-cash 3000 --fee 0.001 --slippage-bps 5 --history-len 300 --params p.toml"
+    },
+    {
+     "name": "long while index ≥ 60",
+     "role": "strategy",
+     "final": "6788.09",
+     "start": "3000",
+     "return_pct": "+126.3",
+     "max_drawdown_pct": "13.53",
+     "sharpe": "0.99",
+     "strategy": "rhai",
+     "params": "script = \"research/fng.rhai\"\ncoin = \"BTCUSDT\"\nquote_amount = \"1000\"\nmax_age_days = 3\nbuy_below = 100\nsell_above = 101\nmin_fng = 60\n",
+     "command": "trade-bot backtest --venue binance --strategy rhai --symbol BTCUSDT --interval 4h --from 2018-03-01 --to 2026-12-01 --initial-cash 3000 --fee 0.001 --slippage-bps 5 --history-len 300 --params p.toml --indicators crypto_fng"
+    },
+    {
+     "name": "buy ≤ 20, sell ≥ 90 (contrarian)",
+     "role": "strategy",
+     "final": "5134.90",
+     "start": "3000",
+     "return_pct": "+71.2",
+     "max_drawdown_pct": "28.53",
+     "sharpe": "0.56",
+     "strategy": "rhai",
+     "params": "script = \"research/fng.rhai\"\ncoin = \"BTCUSDT\"\nquote_amount = \"1000\"\nmax_age_days = 3\nbuy_below = 20\nsell_above = 90\n",
+     "command": "trade-bot backtest --venue binance --strategy rhai --symbol BTCUSDT --interval 4h --from 2018-03-01 --to 2026-12-01 --initial-cash 3000 --fee 0.001 --slippage-bps 5 --history-len 300 --params p.toml --indicators crypto_fng"
+    },
+    {
+     "name": "buy ≤ 20, sell ≥ 75 (contrarian)",
+     "role": "strategy",
+     "final": "3624.68",
+     "start": "3000",
+     "return_pct": "+20.8",
+     "max_drawdown_pct": "28.53",
+     "sharpe": "0.24",
+     "strategy": "rhai",
+     "params": "script = \"research/fng.rhai\"\ncoin = \"BTCUSDT\"\nquote_amount = \"1000\"\nmax_age_days = 3\nbuy_below = 20\nsell_above = 75\n",
+     "command": "trade-bot backtest --venue binance --strategy rhai --symbol BTCUSDT --interval 4h --from 2018-03-01 --to 2026-12-01 --initial-cash 3000 --fee 0.001 --slippage-bps 5 --history-len 300 --params p.toml --indicators crypto_fng"
+    }
+   ],
+   "verdict": "no-edge",
+   "finding": "Contrarian use trails holding in every setting tried. Read as momentum, the index cuts drawdown, but it is built largely from BTC's own momentum and volatility, so it mostly repeats the trend rule, which earned more. Settings picked on this same data flatter it; see the walk-forward entry.",
+   "setup": [
+    "trade-bot fetch-macro",
+    "trade-bot fetch-data --symbol BTCUSDT --interval 4h --from 2017-09-07"
+   ],
+   "source": "config/examples/macro/README.md"
+  },
+  {
+   "id": "fng-btc-walk-forward",
+   "title": "Crypto Fear & Greed on BTC, tuned out of sample",
+   "question": "Chosen on each past year and scored on the 90 days after, does the index add anything to the trend rule?",
+   "measured": "2026-12-15",
+   "market": "Binance BTCUSDT spot, 4h bars",
+   "window": [
+    "2018-03-01",
+    "2026-12-01"
+   ],
+   "method": "walk-forward",
+   "costs": "fee 0.1%, slippage 5 bps",
+   "sizing": "$1,000 per entry out of $3,000; 31 windows of 365 days' training, 90 days' test, best Sharpe picked",
+   "rows": [
+    {
+     "name": "sma_trend, picks chained",
+     "role": "benchmark",
+     "return_pct": "+276.4",
+     "note": "grid sma_period {60, 120, 300, 600}; median combination +269.7%",
+     "strategy": "sma_trend",
+     "params": "coin = \"BTCUSDT\"\nquote_amount = \"1000\"\nband_pct = \"0\"\nfee = \"0.001\"\nslippage_bps = \"5\"\n[sweep]\nsma_period = [60, 120, 300, 600]\n",
+     "command": "trade-bot sweep --venue binance --strategy sma_trend --params grid.toml --symbol BTCUSDT --interval 4h --from 2018-03-01 --to 2026-12-01 --initial-cash 3000 --fee 0.001 --slippage-bps 5 --history-len 700 --train-days 365 --test-days 90 --objective sharpe"
+    },
+    {
+     "name": "index ≥ min + trend filter, picks chained",
+     "role": "strategy",
+     "return_pct": "+221.6",
+     "note": "grid min_fng {40, 50, 60, 70} × trend_period {120, 300} bars",
+     "strategy": "rhai",
+     "params": "script = \"research/fng.rhai\"\ncoin = \"BTCUSDT\"\nquote_amount = \"1000\"\nmax_age_days = 3\nbuy_below = 100\nsell_above = 101\n[sweep]\nmin_fng = [40, 50, 60, 70]\ntrend_period = [120, 300]\n",
+     "command": "trade-bot sweep --venue binance --strategy rhai --params grid.toml --symbol BTCUSDT --interval 4h --from 2018-03-01 --to 2026-12-01 --initial-cash 3000 --fee 0.001 --slippage-bps 5 --history-len 700 --train-days 365 --test-days 90 --objective sharpe --indicators crypto_fng"
+    },
+    {
+     "name": "contrarian, picks chained",
+     "role": "strategy",
+     "return_pct": "+16.3",
+     "note": "grid buy_below {10, 20, 30} × sell_above {50, 75, 90}; median combination +3.7%",
+     "strategy": "rhai",
+     "params": "script = \"research/fng.rhai\"\ncoin = \"BTCUSDT\"\nquote_amount = \"1000\"\nmax_age_days = 3\n[sweep]\nbuy_below = [10, 20, 30]\nsell_above = [50, 75, 90]\n",
+     "command": "trade-bot sweep --venue binance --strategy rhai --params grid.toml --symbol BTCUSDT --interval 4h --from 2018-03-01 --to 2026-12-01 --initial-cash 3000 --fee 0.001 --slippage-bps 5 --history-len 700 --train-days 365 --test-days 90 --objective sharpe --indicators crypto_fng"
+    }
+   ],
+   "verdict": "no-edge",
+   "finding": "Adding the index to the trend rule cost 55 points out of sample; the contrarian picks barely moved. (Measured with a grid that also held a trend period of 1, which never buys; the picks never chose it, so they are unaffected.)",
+   "setup": [
+    "trade-bot fetch-macro",
+    "trade-bot fetch-data --symbol BTCUSDT --interval 4h --from 2017-09-07"
+   ],
+   "source": "config/examples/macro/README.md"
+  },
+  {
+   "id": "vix-term-etf",
+   "title": "VIX term structure on SPY and QQQ",
+   "question": "Does stepping aside while the VIX curve is inverted (near-term fear above 3-month) help an ETF holder?",
+   "measured": "2026-12-15",
+   "market": "eToro SPY and QQQ (24/5 session), daily bars",
+   "window": [
+    "2019-01-01",
+    "2026-12-01"
+   ],
+   "method": "backtest",
+   "costs": "fee 0.02% (eToro's $1 per order as a rate), slippage 5 bps",
+   "sizing": "$9,000 per entry out of $10,000",
+   "rows": [
+    {
+     "name": "SPY · buy and hold",
+     "role": "benchmark",
+     "final": "27765.59",
+     "start": "10000",
+     "return_pct": "+177.7",
+     "max_drawdown_pct": "31.25",
+     "sharpe": "0.82",
+     "strategy": "buy_and_hold",
+     "params": "coin = \"SPY\"\nquote_amount = \"9000\"\nfee = \"0.0002\"\nslippage_bps = \"5\"\n",
+     "command": "trade-bot backtest --venue etoro --strategy buy_and_hold --symbol SPY --interval 1d --from 2019-01-01 --to 2026-12-01 --initial-cash 10000 --fee 0.0002 --slippage-bps 5 --history-len 300 --params p.toml"
+    },
+    {
+     "name": "SPY · sma_trend 50",
+     "role": "benchmark",
+     "final": "16013.66",
+     "start": "10000",
+     "return_pct": "+60.1",
+     "max_drawdown_pct": "15.07",
+     "sharpe": "0.75",
+     "strategy": "sma_trend",
+     "params": "coin = \"SPY\"\nsma_period = 50\nband_pct = \"0\"\nquote_amount = \"9000\"\nfee = \"0.0002\"\nslippage_bps = \"5\"\n",
+     "command": "trade-bot backtest --venue etoro --strategy sma_trend --symbol SPY --interval 1d --from 2019-01-01 --to 2026-12-01 --initial-cash 10000 --fee 0.0002 --slippage-bps 5 --history-len 300 --params p.toml"
+    },
+    {
+     "name": "SPY · regime_trend (VIX ≤ 25, S&P above its 200-day mean)",
+     "role": "strategy",
+     "final": "14251.35",
+     "start": "10000",
+     "return_pct": "+42.5",
+     "max_drawdown_pct": "13.77",
+     "sharpe": "0.65",
+     "strategy": "rhai",
+     "params": "script = \"strategies/regime_trend.rhai\"\ncoin = \"SPY\"\nsma_period = 50\nquote_amount = \"9000\"\nvix_max = \"25\"\nsp500_days = 200\nmax_age_days = 6\nfee = \"0.0002\"\nslippage_bps = \"5\"\n",
+     "command": "trade-bot backtest --venue etoro --strategy rhai --symbol SPY --interval 1d --from 2019-01-01 --to 2026-12-01 --initial-cash 10000 --fee 0.0002 --slippage-bps 5 --history-len 300 --params p.toml --indicators vix,sp500"
+    },
+    {
+     "name": "SPY · regime_trend + VIX/VIX3M ≤ 1",
+     "role": "strategy",
+     "final": "13905.97",
+     "start": "10000",
+     "return_pct": "+39.1",
+     "max_drawdown_pct": "13.91",
+     "sharpe": "0.61",
+     "strategy": "rhai",
+     "params": "script = \"strategies/regime_trend.rhai\"\ncoin = \"SPY\"\nsma_period = 50\nquote_amount = \"9000\"\nvix_max = \"25\"\nvix_term_max = \"1\"\nsp500_days = 200\nmax_age_days = 6\nfee = \"0.0002\"\nslippage_bps = \"5\"\n",
+     "command": "trade-bot backtest --venue etoro --strategy rhai --symbol SPY --interval 1d --from 2019-01-01 --to 2026-12-01 --initial-cash 10000 --fee 0.0002 --slippage-bps 5 --history-len 300 --params p.toml --indicators vix,sp500,vix3m"
+    },
+    {
+     "name": "SPY · hold unless VIX/VIX3M > 1.1",
+     "role": "strategy",
+     "final": "24525.51",
+     "start": "10000",
+     "return_pct": "+145.3",
+     "max_drawdown_pct": "20.43",
+     "sharpe": "1.01",
+     "strategy": "rhai",
+     "params": "script = \"research/term_hold.rhai\"\ncoin = \"SPY\"\nquote_amount = \"9000\"\nterm_max = \"1.1\"\nmax_age_days = 6\n",
+     "command": "trade-bot backtest --venue etoro --strategy rhai --symbol SPY --interval 1d --from 2019-01-01 --to 2026-12-01 --initial-cash 10000 --fee 0.0002 --slippage-bps 5 --history-len 300 --params p.toml --indicators vix,vix3m"
+    },
+    {
+     "name": "QQQ · buy and hold",
+     "role": "benchmark",
+     "final": "40389.47",
+     "start": "10000",
+     "return_pct": "+303.9",
+     "max_drawdown_pct": "34.24",
+     "sharpe": "0.89",
+     "strategy": "buy_and_hold",
+     "params": "coin = \"QQQ\"\nquote_amount = \"9000\"\nfee = \"0.0002\"\nslippage_bps = \"5\"\n",
+     "command": "trade-bot backtest --venue etoro --strategy buy_and_hold --symbol QQQ --interval 1d --from 2019-01-01 --to 2026-12-01 --initial-cash 10000 --fee 0.0002 --slippage-bps 5 --history-len 300 --params p.toml"
+    },
+    {
+     "name": "QQQ · sma_trend 50",
+     "role": "benchmark",
+     "final": "19868.26",
+     "start": "10000",
+     "return_pct": "+98.7",
+     "max_drawdown_pct": "14.81",
+     "sharpe": "0.88",
+     "strategy": "sma_trend",
+     "params": "coin = \"QQQ\"\nsma_period = 50\nband_pct = \"0\"\nquote_amount = \"9000\"\nfee = \"0.0002\"\nslippage_bps = \"5\"\n",
+     "command": "trade-bot backtest --venue etoro --strategy sma_trend --symbol QQQ --interval 1d --from 2019-01-01 --to 2026-12-01 --initial-cash 10000 --fee 0.0002 --slippage-bps 5 --history-len 300 --params p.toml"
+    },
+    {
+     "name": "QQQ · regime_trend (VIX ≤ 25, S&P above its 200-day mean)",
+     "role": "strategy",
+     "final": "16033.51",
+     "start": "10000",
+     "return_pct": "+60.3",
+     "max_drawdown_pct": "15.32",
+     "sharpe": "0.67",
+     "strategy": "rhai",
+     "params": "script = \"strategies/regime_trend.rhai\"\ncoin = \"QQQ\"\nsma_period = 50\nquote_amount = \"9000\"\nvix_max = \"25\"\nsp500_days = 200\nmax_age_days = 6\nfee = \"0.0002\"\nslippage_bps = \"5\"\n",
+     "command": "trade-bot backtest --venue etoro --strategy rhai --symbol QQQ --interval 1d --from 2019-01-01 --to 2026-12-01 --initial-cash 10000 --fee 0.0002 --slippage-bps 5 --history-len 300 --params p.toml --indicators vix,sp500"
+    },
+    {
+     "name": "QQQ · regime_trend + VIX/VIX3M ≤ 1",
+     "role": "strategy",
+     "final": "15844.23",
+     "start": "10000",
+     "return_pct": "+58.4",
+     "max_drawdown_pct": "14.70",
+     "sharpe": "0.67",
+     "strategy": "rhai",
+     "params": "script = \"strategies/regime_trend.rhai\"\ncoin = \"QQQ\"\nsma_period = 50\nquote_amount = \"9000\"\nvix_max = \"25\"\nvix_term_max = \"1\"\nsp500_days = 200\nmax_age_days = 6\nfee = \"0.0002\"\nslippage_bps = \"5\"\n",
+     "command": "trade-bot backtest --venue etoro --strategy rhai --symbol QQQ --interval 1d --from 2019-01-01 --to 2026-12-01 --initial-cash 10000 --fee 0.0002 --slippage-bps 5 --history-len 300 --params p.toml --indicators vix,sp500,vix3m"
+    },
+    {
+     "name": "QQQ · hold unless VIX/VIX3M > 1.1",
+     "role": "strategy",
+     "final": "29097.91",
+     "start": "10000",
+     "return_pct": "+191.0",
+     "max_drawdown_pct": "28.14",
+     "sharpe": "0.98",
+     "strategy": "rhai",
+     "params": "script = \"research/term_hold.rhai\"\ncoin = \"QQQ\"\nquote_amount = \"9000\"\nterm_max = \"1.1\"\nmax_age_days = 6\n",
+     "command": "trade-bot backtest --venue etoro --strategy rhai --symbol QQQ --interval 1d --from 2019-01-01 --to 2026-12-01 --initial-cash 10000 --fee 0.0002 --slippage-bps 5 --history-len 300 --params p.toml --indicators vix,vix3m"
+    }
+   ],
+   "verdict": "no-edge",
+   "finding": "As a gate on the trend rule it only adds exits. Alone ('hold unless inverted beyond 1.1') it has the best Sharpe here, but that is two episodes (February 2020, April 2025) and the best of three thresholds tried on this data; the Nasdaq since 2009 contradicts it (next entry).",
+   "setup": [
+    "trade-bot fetch-macro",
+    "trade-bot fetch-data --venue etoro --symbol SPY,QQQ --interval 1d --from 2018-08-01"
+   ],
+   "source": "config/examples/macro/README.md"
+  },
+  {
+   "id": "vix-term-nasdaq",
+   "title": "VIX term structure on the Nasdaq since 2009",
+   "question": "Does the 'hold unless VIX/VIX3M is high' rule hold up over a longer history than eToro's?",
+   "measured": "2026-12-15",
+   "market": "Nasdaq Composite index (FRED), daily closes",
+   "window": [
+    "2009-10-01",
+    "2018-01-01"
+   ],
+   "method": "outside-engine",
+   "costs": "5 bps per switch, no fill model",
+   "sizing": "all in or all out, close to close; each VIX reading known 2 days after its day",
+   "rows": [
+    {
+     "name": "buy and hold",
+     "role": "benchmark",
+     "return_pct": "+235.5",
+     "max_drawdown_pct": "18.7",
+     "sharpe": "0.97"
+    },
+    {
+     "name": "hold unless ratio > 1.2",
+     "role": "strategy",
+     "return_pct": "+211.2",
+     "max_drawdown_pct": "22.4",
+     "sharpe": "0.92"
+    },
+    {
+     "name": "hold unless ratio > 1.1",
+     "role": "strategy",
+     "return_pct": "+185.6",
+     "max_drawdown_pct": "24.1",
+     "sharpe": "0.87"
+    },
+    {
+     "name": "hold unless ratio > 1.0",
+     "role": "strategy",
+     "return_pct": "+140.0",
+     "max_drawdown_pct": "23.0",
+     "sharpe": "0.84"
+    }
+   ],
+   "verdict": "no-edge",
+   "finding": "Over 2009–2017 every threshold from 0.9 to 1.2 trails holding. Over 2018–2026 high thresholds edge ahead (1.1: +279.6% against +249.4%) on the same two crashes, and none cuts the worst drawdown (36%, the slow 2022 fall, when the curve barely inverted).",
+   "how": "research/vix_term_nasdaq.py over the cached vix, vix3m and nasdaq series (prints both periods).",
+   "setup": [
+    "trade-bot fetch-macro",
+    "python3 research/vix_term_nasdaq.py"
+   ],
+   "source": "research/vix_term_nasdaq.py"
+  },
+  {
+   "id": "regime-trend-btc",
+   "title": "Trend on BTC gated by the US market regime",
+   "question": "Does sitting out while VIX is high or the S&P 500 is below its 200-day mean improve a BTC trend rule?",
+   "measured": "2026-12-15",
+   "market": "Binance BTCUSDT spot, 4h bars",
+   "window": [
+    "2018-01-01",
+    "2026-12-01"
+   ],
+   "method": "backtest",
+   "costs": "fee 0.1%, slippage 5 bps",
+   "sizing": "$1,000 per entry out of $3,000",
+   "rows": [
+    {
+     "name": "buy and hold",
+     "role": "benchmark",
+     "final": "6430.23",
+     "start": "3000",
+     "return_pct": "+114.3",
+     "max_drawdown_pct": "55.31",
+     "sharpe": "0.43",
+     "strategy": "buy_and_hold",
+     "params_file": "config/examples/macro/params/buy_and_hold-btc.toml",
+     "command": "make macro-backtest"
+    },
+    {
+     "name": "sma_trend 50, no gate",
+     "role": "benchmark",
+     "final": "4473.35",
+     "start": "3000",
+     "return_pct": "+49.1",
+     "max_drawdown_pct": "24.65",
+     "sharpe": "0.42",
+     "strategy": "sma_trend",
+     "params_file": "config/examples/macro/params/sma_trend-btc4h.toml",
+     "command": "make macro-backtest"
+    },
+    {
+     "name": "regime_trend (VIX ≤ 25, S&P above its 200-day mean)",
+     "role": "strategy",
+     "final": "3816.44",
+     "start": "3000",
+     "return_pct": "+27.2",
+     "max_drawdown_pct": "20.14",
+     "sharpe": "0.31",
+     "strategy": "rhai",
+     "params_file": "config/examples/macro/params/rhai-regime_trend.toml",
+     "command": "make macro-backtest"
+    },
+    {
+     "name": "regime_trend + VIX/VIX3M ≤ 1",
+     "role": "strategy",
+     "final": "3707.83",
+     "start": "3000",
+     "return_pct": "+23.6",
+     "max_drawdown_pct": "20.25",
+     "sharpe": "0.28",
+     "strategy": "rhai",
+     "params_file": "config/examples/macro/params/rhai-regime_trend-term.toml",
+     "command": "make macro-backtest"
+    }
+   ],
+   "verdict": "no-edge",
+   "finding": "The gate cost 22 points of return for 4.5 points less drawdown. The term-structure gate added 68 more risk-off days (of 193 inverted days, 125 already had VIX above 25) and saved nothing.",
+   "setup": [
+    "make macro-data"
+   ],
+   "source": "config/examples/macro/README.md"
+  },
+  {
+   "id": "regime-trend-btc-walk-forward",
+   "title": "Regime-gated BTC trend, tuned out of sample",
+   "question": "Tuned on each past year, does the gate beat the ungated rule tuned the same way?",
+   "measured": "2026-12-07",
+   "market": "Binance BTCUSDT spot, 4h bars",
+   "window": [
+    "2018-01-01",
+    "2026-12-01"
+   ],
+   "method": "walk-forward",
+   "costs": "fee 0.1%, slippage 5 bps",
+   "sizing": "$1,000 per entry out of $3,000; 32 windows of 365 days' training, 90 days' test, best Sharpe picked",
+   "rows": [
+    {
+     "name": "sma_trend, picks chained",
+     "role": "benchmark",
+     "return_pct": "+109.9",
+     "note": "grid sma_period {20, 50, 100}; median combination +63.8%; pick beat the median in 18 of 32",
+     "strategy": "sma_trend",
+     "params": "coin = \"BTCUSDT\"\nquote_amount = \"1000\"\nband_pct = \"0\"\nfee = \"0.001\"\nslippage_bps = \"5\"\n[sweep]\nsma_period = [20, 50, 100]\n",
+     "command": "trade-bot sweep --venue binance --strategy sma_trend --params grid.toml --symbol BTCUSDT --interval 4h --from 2018-01-01 --to 2026-12-01 --initial-cash 3000 --fee 0.001 --slippage-bps 5 --train-days 365 --test-days 90 --objective sharpe"
+    },
+    {
+     "name": "regime_trend, picks chained",
+     "role": "strategy",
+     "return_pct": "+83.0",
+     "note": "grid sma_period {20, 50, 100} × vix_max {20, 25, 30} × sp500_days {50, 200}; median +27.3%; beat the median in 20 of 32",
+     "strategy": "rhai",
+     "params": "script = \"strategies/regime_trend.rhai\"\ncoin = \"BTCUSDT\"\nquote_amount = \"1000\"\nmax_age_days = 6\nfee = \"0.001\"\nslippage_bps = \"5\"\n[sweep]\nsma_period = [20, 50, 100]\nvix_max = [\"20\", \"25\", \"30\"]\nsp500_days = [50, 200]\n",
+     "command": "trade-bot sweep --venue binance --strategy rhai --params grid.toml --symbol BTCUSDT --interval 4h --from 2018-01-01 --to 2026-12-01 --initial-cash 3000 --fee 0.001 --slippage-bps 5 --train-days 365 --test-days 90 --objective sharpe --indicators vix,sp500"
+    }
+   ],
+   "verdict": "no-edge",
+   "finding": "Tuned out of sample, the gate still trails the ungated rule. Picks favour sma_period 100 in both.",
+   "setup": [
+    "make macro-data"
+   ],
+   "source": "config/examples/macro/README.md"
+  },
+  {
+   "id": "sma-trend-btc-walk-forward",
+   "title": "Tuning the BTC trend rule",
+   "question": "Do sma_trend's best parameters on the past year carry into the next quarter?",
+   "measured": "2026-11-23",
+   "market": "Binance BTCUSDT spot, 4h bars",
+   "window": [
+    "2022-01-01",
+    "2026-11-01"
+   ],
+   "method": "walk-forward",
+   "costs": "fee 0.1% (the default), slippage 5 bps",
+   "sizing": "$900 per entry out of $1,000 (the default); 365 days' training, 90 days' test",
+   "rows": [
+    {
+     "name": "median combination, chained",
+     "role": "benchmark",
+     "return_pct": "+110"
+    },
+    {
+     "name": "picks, chained",
+     "role": "strategy",
+     "return_pct": "+106",
+     "note": "train windows' mean return +38.5%, test windows' +7.0%",
+     "strategy": "sma_trend",
+     "params": "coin = \"BTCUSDT\"\nquote_amount = \"900\"\nfee = \"0.001\"\nslippage_bps = \"5\"\n[sweep]\nsma_period = [20, 50, 100, 200]\nband_pct = [\"0\", \"0.01\", \"0.03\"]\n",
+     "command": "trade-bot sweep --strategy sma_trend --params grid.toml --symbol BTCUSDT --interval 4h --from 2022-01-01 --to 2026-11-01 --slippage-bps 5 --train-days 365 --test-days 90"
+    }
+   ],
+   "verdict": "no-edge",
+   "finding": "Choosing parameters on the past year did no better than picking the median combination: the fit doesn't carry forward.",
+   "setup": [
+    "trade-bot fetch-data --symbol BTCUSDT --interval 4h --from 2021-01-01"
+   ],
+   "source": "README.md"
+  },
+  {
+   "id": "turn-of-month-spy",
+   "title": "Turn of the month on SPY",
+   "question": "Does holding SPY only over the last days and first days of each month capture most of its return?",
+   "measured": "2026-12-15",
+   "market": "eToro SPY (24/5 session), daily bars",
+   "window": [
+    "2020-01-01",
+    "2026-12-01"
+   ],
+   "method": "backtest",
+   "costs": "fee 0.02%, slippage 5 bps",
+   "sizing": "$9,000 per entry out of $10,000",
+   "rows": [
+    {
+     "name": "buy and hold",
+     "role": "benchmark",
+     "final": "21714.70",
+     "start": "10000",
+     "return_pct": "+117.1",
+     "max_drawdown_pct": "30.58",
+     "sharpe": "0.71",
+     "strategy": "buy_and_hold",
+     "params": "coin = \"SPY\"\nquote_amount = \"9000\"\nfee = \"0.0002\"\nslippage_bps = \"5\"\n",
+     "command": "trade-bot backtest --venue etoro --strategy buy_and_hold --symbol SPY --interval 1d --from 2020-01-01 --to 2026-12-01 --initial-cash 10000 --fee 0.0002 --slippage-bps 5 --history-len 100 --params p.toml"
+    },
+    {
+     "name": "turn_of_month (last 2 days in, 3rd bar out)",
+     "role": "strategy",
+     "final": "12740.04",
+     "start": "10000",
+     "return_pct": "+27.4",
+     "max_drawdown_pct": "9.03",
+     "sharpe": "0.58",
+     "note": "in the market 16% of the time",
+     "strategy": "turn_of_month",
+     "params": "coin = \"SPY\"\nenter_days = 2\nhold_bars = 3\nquote_amount = \"9000\"\nfee = \"0.0002\"\nslippage_bps = \"5\"\n",
+     "command": "trade-bot backtest --venue etoro --strategy turn_of_month --symbol SPY --interval 1d --from 2020-01-01 --to 2026-12-01 --initial-cash 10000 --fee 0.0002 --slippage-bps 5 --history-len 100 --params p.toml"
+    }
+   ],
+   "verdict": "no-edge",
+   "finding": "Lower drawdown only because it is out of the market most of the time; return per unit of risk (Sharpe) is below holding, so no excess return.",
+   "setup": [
+    "trade-bot fetch-data --venue etoro --symbol SPY --interval 1d --from 2019-06-01"
+   ],
+   "source": "config/examples/turn_of_month.toml"
+  },
+  {
+   "id": "etoro-stock-examples",
+   "title": "The eToro stock examples",
+   "question": "Do the shipped stock examples beat holding SPY?",
+   "measured": "2026-12-15",
+   "market": "eToro regular-hours stocks and ETFs (.RTH), daily bars",
+   "window": [
+    "2024-01-01",
+    "2026-11-01"
+   ],
+   "method": "backtest",
+   "costs": "fee 0.02%, slippage 5 bps",
+   "sizing": "$10,000 cash; each example's own sizing",
+   "rows": [
+    {
+     "name": "buy and hold SPY.RTH",
+     "role": "benchmark",
+     "final": "15942.68",
+     "start": "10000",
+     "return_pct": "+59.4",
+     "max_drawdown_pct": "18.83",
+     "sharpe": "1.18",
+     "strategy": "buy_and_hold",
+     "params_file": "config/examples/etoro/params/buy_and_hold-spy.toml",
+     "command": "make etoro-stocks-backtest FROM=2024-01-01 TO=2026-11-01"
+    },
+    {
+     "name": "sma_trend on AAPL.RTH",
+     "role": "strategy",
+     "final": "12661.71",
+     "start": "10000",
+     "return_pct": "+26.6",
+     "max_drawdown_pct": "17.76",
+     "sharpe": "0.61",
+     "strategy": "sma_trend",
+     "params_file": "config/examples/etoro/params/sma_trend-aapl.toml",
+     "command": "make etoro-stocks-backtest FROM=2024-01-01 TO=2026-11-01"
+    },
+    {
+     "name": "top_k_momentum on AAPL, MSFT, AMZN, QQQ",
+     "role": "strategy",
+     "final": "13081.60",
+     "start": "10000",
+     "return_pct": "+30.8",
+     "max_drawdown_pct": "15.62",
+     "sharpe": "0.64",
+     "strategy": "top_k_momentum",
+     "params_file": "config/examples/etoro/params/top_k_momentum-stocks.toml",
+     "command": "make etoro-stocks-backtest FROM=2024-01-01 TO=2026-11-01"
+    }
+   ],
+   "verdict": "no-edge",
+   "finding": "Neither example beat holding SPY over this window. They are there to show the API, not to make money.",
+   "setup": [
+    "make etoro-stocks-data"
+   ],
+   "source": "config/examples/etoro/README.md"
+  },
+  {
+   "id": "tsmom-long-short-btc-perp",
+   "title": "Time-series momentum, long and short, on the BTC perpetual",
+   "question": "Does going long after a rising month and short after a falling one, sized by volatility, beat holding the perpetual?",
+   "measured": "2026-12-15",
+   "market": "Binance USDⓈ-M BTCUSDT perpetual, 4h bars, funding included",
+   "window": [
+    "2022-01-01",
+    "2026-07-01"
+   ],
+   "method": "backtest",
+   "costs": "fee 0.05%, slippage 2 bps, funding paid and received",
+   "sizing": "$1,000 wallet; strategy 2x isolated (up to 1x of capital per position), hold 1x",
+   "rows": [
+    {
+     "name": "buy and hold, 1x, 2022 – Jul 2026",
+     "role": "benchmark",
+     "final": "874.59",
+     "start": "1000",
+     "return_pct": "-12.5",
+     "max_drawdown_pct": "68.42",
+     "sharpe": "0.22",
+     "note": "paid $372.86 funding",
+     "strategy": "buy_and_hold",
+     "params": "coin = \"BTCUSDT\"\nquote_amount = \"990\"\nfee = \"0.0005\"\nslippage_bps = \"2\"\n",
+     "command": "trade-bot backtest --venue binance-usdm --strategy buy_and_hold --symbol BTCUSDT --interval 4h --from 2022-01-01 --to 2026-07-01 --initial-cash 1000 --fee 0.0005 --slippage-bps 2 --leverage 1 --margin isolated --params p.toml"
+    },
+    {
+     "name": "tsmom_long_short, 2022 – Jul 2026",
+     "role": "strategy",
+     "final": "2193.83",
+     "start": "1000",
+     "return_pct": "+119.4",
+     "max_drawdown_pct": "38.38",
+     "sharpe": "0.76",
+     "strategy": "tsmom_long_short",
+     "params": "coins = [\"BTCUSDT\"]\ncapital = \"1000\"\nlookback = 180\nvol_period = 42\ntarget_vol = \"0.5\"\nmax_weight = \"1\"\nband = \"0.2\"\nfee = \"0.0005\"\nslippage_bps = \"2\"\n",
+     "command": "trade-bot backtest --venue binance-usdm --strategy tsmom_long_short --symbol BTCUSDT --interval 4h --from 2022-01-01 --to 2026-07-01 --initial-cash 1000 --fee 0.0005 --slippage-bps 2 --leverage 2 --margin isolated --params p.toml"
+    },
+    {
+     "name": "buy and hold, 2022 only",
+     "role": "benchmark",
+     "final": "337.14",
+     "start": "1000",
+     "return_pct": "-66.3",
+     "max_drawdown_pct": "68.42",
+     "sharpe": "-1.46",
+     "strategy": "buy_and_hold",
+     "params": "coin = \"BTCUSDT\"\nquote_amount = \"990\"\nfee = \"0.0005\"\nslippage_bps = \"2\"\n",
+     "command": "trade-bot backtest --venue binance-usdm --strategy buy_and_hold --symbol BTCUSDT --interval 4h --from 2022-01-01 --to 2023-01-01 --initial-cash 1000 --fee 0.0005 --slippage-bps 2 --leverage 1 --margin isolated --params p.toml"
+    },
+    {
+     "name": "tsmom_long_short, 2022 only",
+     "role": "strategy",
+     "final": "1096.53",
+     "start": "1000",
+     "return_pct": "+9.7",
+     "max_drawdown_pct": "38.38",
+     "sharpe": "0.43",
+     "strategy": "tsmom_long_short",
+     "params": "coins = [\"BTCUSDT\"]\ncapital = \"1000\"\nlookback = 180\nvol_period = 42\ntarget_vol = \"0.5\"\nmax_weight = \"1\"\nband = \"0.2\"\nfee = \"0.0005\"\nslippage_bps = \"2\"\n",
+     "command": "trade-bot backtest --venue binance-usdm --strategy tsmom_long_short --symbol BTCUSDT --interval 4h --from 2022-01-01 --to 2023-01-01 --initial-cash 1000 --fee 0.0005 --slippage-bps 2 --leverage 2 --margin isolated --params p.toml"
+    },
+    {
+     "name": "buy and hold, 2023 – Jul 2026",
+     "role": "benchmark",
+     "final": "2509.88",
+     "start": "1000",
+     "return_pct": "+151.0",
+     "max_drawdown_pct": "61.82",
+     "sharpe": "0.77",
+     "strategy": "buy_and_hold",
+     "params": "coin = \"BTCUSDT\"\nquote_amount = \"990\"\nfee = \"0.0005\"\nslippage_bps = \"2\"\n",
+     "command": "trade-bot backtest --venue binance-usdm --strategy buy_and_hold --symbol BTCUSDT --interval 4h --from 2023-01-01 --to 2026-07-01 --initial-cash 1000 --fee 0.0005 --slippage-bps 2 --leverage 1 --margin isolated --params p.toml"
+    },
+    {
+     "name": "tsmom_long_short, 2023 – Jul 2026",
+     "role": "strategy",
+     "final": "2096.00",
+     "start": "1000",
+     "return_pct": "+109.6",
+     "max_drawdown_pct": "27.93",
+     "sharpe": "1.00",
+     "strategy": "tsmom_long_short",
+     "params": "coins = [\"BTCUSDT\"]\ncapital = \"1000\"\nlookback = 180\nvol_period = 42\ntarget_vol = \"0.5\"\nmax_weight = \"1\"\nband = \"0.2\"\nfee = \"0.0005\"\nslippage_bps = \"2\"\n",
+     "command": "trade-bot backtest --venue binance-usdm --strategy tsmom_long_short --symbol BTCUSDT --interval 4h --from 2023-01-01 --to 2026-07-01 --initial-cash 1000 --fee 0.0005 --slippage-bps 2 --leverage 2 --margin isolated --params p.toml"
+    }
+   ],
+   "verdict": "inconclusive",
+   "finding": "Better Sharpe and far smaller drawdown than holding in both halves; the full-period win comes from shorting the 2022 fall, and in the 2023–2026 rise it earned less than holding. One bear market, one parameter set, untuned: promising, not shown.",
+   "setup": [
+    "trade-bot fetch-data --venue binance-usdm --symbol BTCUSDT --interval 4h --from 2021-06-01"
+   ],
+   "source": "config/examples/tsmom_long_short.toml"
+  },
+  {
+   "id": "funding-carry-btc",
+   "title": "Cash-and-carry on BTC funding",
+   "question": "Does holding spot BTC against a short perpetual, collecting funding, beat Treasury bills?",
+   "measured": "2026-12-15",
+   "market": "Binance BTCUSDT spot + USDⓈ-M perpetual, 4h bars",
+   "window": [
+    "2022-01-01",
+    "2026-11-01"
+   ],
+   "method": "backtest",
+   "costs": "fee 0.1% spot, 0.05% futures, slippage 2 bps, funding",
+   "sizing": "$1,000 spot + $500 futures wallet at 2x; up to $950 per leg; in when a week's funding annualizes to 8%, out below 2%",
+   "rows": [
+    {
+     "name": "3-month Treasury bills",
+     "role": "benchmark",
+     "final": "1817.73",
+     "start": "1500",
+     "return_pct": "+21.2",
+     "note": "compounded daily from the cached tbill_3m series; not a backtest"
+    },
+    {
+     "name": "funding_carry",
+     "role": "strategy",
+     "final": "1601.37",
+     "start": "1500",
+     "return_pct": "+6.8",
+     "max_drawdown_pct": "1.09",
+     "sharpe": "1.88",
+     "note": "collected $140.35 funding; Sharpe over T-bills −3.64",
+     "strategy": "funding_carry",
+     "params": "spot = \"binance:BTCUSDT\"\nperp = \"binance-usdm:BTCUSDT\"\nnotional = \"950\"\nspot_capital = \"1000\"\nperp_capital = \"500\"\nleverage = 2\nwindow = 21\nenter_apr = \"0.08\"\nexit_apr = \"0.02\"\nmax_rise = \"0.3\"\nfee = \"0.001\"\nslippage_bps = \"2\"\n",
+     "command": "trade-bot backtest --venue binance --symbol BTCUSDT --perp-symbol BTCUSDT --strategy funding_carry --params p.toml --interval 4h --from 2022-01-01 --to 2026-11-01 --initial-cash 1000 --perp-cash 500 --leverage 2 --fee 0.001 --perp-fee 0.0005 --slippage-bps 2 --risk-free tbill_3m"
+    }
+   ],
+   "verdict": "no-edge",
+   "finding": "Smooth (1% drawdown) but it earned less than T-bills: funding paid ~7% a year of notional while in, but it was in only half the time, and rallies that end a hedge leave the gain in spot and the loss in the futures wallet.",
+   "setup": [
+    "trade-bot fetch-data --symbol BTCUSDT --interval 4h --from 2021-06-01",
+    "trade-bot fetch-data --venue binance-usdm --symbol BTCUSDT --interval 4h --from 2021-06-01",
+    "trade-bot fetch-macro"
+   ],
+   "source": "config/examples/funding_carry.toml"
+  },
+  {
+   "id": "long-short-momentum-etoro-cfd",
+   "title": "Long-short stock momentum as eToro CFDs",
+   "question": "Does going long the strongest large caps and short the weakest, market-neutral, make money after eToro's costs?",
+   "measured": "2026-11-28",
+   "market": "eToro stock CFDs at 1x, daily bars",
+   "window": [
+    "2022",
+    "2026"
+   ],
+   "method": "walk-forward",
+   "costs": "fee 0.15% per side, slippage 5 bps; dividends and overnight fees not modelled",
+   "sizing": "capital 6,000 of 10,000; 365 days' training, 90 days' test",
+   "rows": [
+    {
+     "name": "SPY buy and hold (29-name run's window)",
+     "role": "benchmark",
+     "return_pct": "+96"
+    },
+    {
+     "name": "29 large caps, picks chained (2023 – Sep 2026)",
+     "role": "strategy",
+     "return_pct": "+1.74",
+     "note": "median combination −10.06%; grid k {3, 6} × lookback {20, 60, 120, 240} × rebalance {5, 21}"
+    },
+    {
+     "name": "8 names, picks chained (2022 – 2026)",
+     "role": "strategy",
+     "return_pct": "+10.7",
+     "note": "AAPL, JPM, META, MSFT, UNH, V, XOM, QQQ; median −6.1%; pick beat the median in 9 of 19"
+    }
+   ],
+   "verdict": "no-edge",
+   "finding": "Weak and noisy on eight names, nothing on 29, while the market itself nearly doubled. The bot's CFD order step stays on hold.",
+   "how": "One-off sweeps (trade-bot sweep --venue etoro --cfd) whose exact grid files weren't kept; the numbers are as recorded at the time.",
+   "source": "README.md"
+  },
+  {
+   "id": "overnight-spy-perp",
+   "title": "Holding stock perpetuals only overnight",
+   "question": "Binance's SPY and QQQ perpetuals trade 24/7: does holding them only from the US close to the next open beat holding throughout?",
+   "measured": "2026-12-07",
+   "market": "Binance USDⓈ-M SPYUSDT and QQQUSDT, 1h bars",
+   "window": [
+    "2026-04",
+    "2026-12"
+   ],
+   "method": "outside-engine",
+   "costs": "taker 0.04% each way, funding",
+   "sizing": "all in overnight, flat during US hours",
+   "rows": [
+    {
+     "name": "SPY held throughout",
+     "role": "benchmark",
+     "return_pct": "+11.2"
+    },
+    {
+     "name": "SPY overnight only, after costs",
+     "role": "strategy",
+     "return_pct": "+4.7",
+     "note": "+18.0% before fees and funding"
+    },
+    {
+     "name": "QQQ held throughout",
+     "role": "benchmark",
+     "return_pct": "+11.9"
+    },
+    {
+     "name": "QQQ overnight only, after costs",
+     "role": "strategy",
+     "return_pct": "+4.2",
+     "note": "+20.1% before fees and funding"
+    }
+   ],
+   "verdict": "no-edge",
+   "finding": "Overnight returns beat the session before costs, but taker fees and funding on a daily round trip eat all of it; only maker fills at zero fee would keep the gap. 173 nights is weak evidence either way (t ≈ 2 for SPY, 1.3 for QQQ).",
+   "how": "One-off analysis over the cached hourly bars and funding, outside the engine; not kept.",
+   "source": "README.md"
+  }
+ ]
+}

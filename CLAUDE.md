@@ -1494,9 +1494,15 @@ data/          downloaded klines, per-network run dbs (gitignored)
                the two darwin archives' binaries; `deploy/app/`; install.sh `APP=1`) +
                SHA256SUMS on a GitHub release), pages.yml
                (site/ → GitHub Pages sc0vu.github.io/trade-bot on push to main)
-site/          static project page (one index.html, no build; install.sh,
+site/          static project page (index.html, no build; install.sh,
                vps-setup.sh served from it, shellchecked in CI); strategy table and
-               safety claims mirror README: keep in sync
+               safety claims mirror README: keep in sync. results.html renders
+               results.json (every measured result, no-edge ones kept: rows
+               strategy/benchmark, return = final/start checked, commands parsed by
+               `Cli`, params built per strategy: `cli::results_page` test) → new
+               measurement = add an entry there, not only prose
+research/      scripts behind published results no example covers (term_hold.rhai,
+               fng.rhai, vix_term_nasdaq.py); not strategies to run
 Dockerfile     debian + rustup (toolchain pin), system libssl, `--features rhai`
                (+ `strategies/` at /app/strategies); `run --paper` default,
                books in volume /app/data; live only via typed command (invariant 7)
