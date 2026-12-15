@@ -272,46 +272,53 @@ async fn income(
     };
     let horizon = now.as_millis() - INCOME_KEPT_MS;
     let mut venue: HashMap<String, (Decimal, i64)> = HashMap::new();
-    let mut start = first.as_millis().max(horizon);
+    let from = first.as_millis().max(horizon);
+    // How far each income type was read (all of it unless MAX_PAGES hit).
+    let mut start = i64::MAX;
     let mut out = Vec::new();
-    for page in 1..=MAX_PAGES {
-        let rows = client
-            .signed(
-                Method::Get,
-                "/fapi/v1/income",
-                &[
-                    ("symbol", inst.id.symbol().to_string()),
-                    ("incomeType", "FUNDING_FEE".to_owned()),
-                    ("startTime", start.to_string()),
-                    ("limit", "1000".to_owned()),
-                ],
-            )
-            .await?;
-        let rows = rows
-            .as_array()
-            .ok_or_else(|| ExchangeError::Decode("income".into()))?;
-        for r in rows {
-            let tran = r["tranId"]
-                .as_i64()
-                .ok_or_else(|| ExchangeError::Decode("income tranId".into()))?;
-            let time = r["time"]
-                .as_i64()
-                .ok_or_else(|| ExchangeError::Decode("income time".into()))?;
-            venue.insert(
-                tran.to_string(),
-                (dec(&r["income"], "income amount")?, time),
-            );
-            start = start.max(time + 1);
+    for (kind, prefix) in super::usdm_live::funding_income(client.base()) {
+        let mut at = from;
+        for page in 1..=MAX_PAGES {
+            let rows = client
+                .signed(
+                    Method::Get,
+                    "/fapi/v1/income",
+                    &[
+                        ("symbol", inst.id.symbol().to_string()),
+                        ("incomeType", (*kind).to_owned()),
+                        ("startTime", at.to_string()),
+                        ("limit", "1000".to_owned()),
+                    ],
+                )
+                .await?;
+            let rows = rows
+                .as_array()
+                .ok_or_else(|| ExchangeError::Decode("income".into()))?;
+            for r in rows {
+                let tran = r["tranId"]
+                    .as_i64()
+                    .ok_or_else(|| ExchangeError::Decode("income tranId".into()))?;
+                let time = r["time"]
+                    .as_i64()
+                    .ok_or_else(|| ExchangeError::Decode("income time".into()))?;
+                venue.insert(
+                    format!("{prefix}{tran}"),
+                    (dec(&r["income"], "income amount")?, time),
+                );
+                at = at.max(time + 1);
+            }
+            if rows.len() < 1000 {
+                at = i64::MAX;
+                break;
+            }
+            if page == MAX_PAGES {
+                out.push(Finding::note(
+                    id,
+                    format!("stopped reading {kind} after {} payments", venue.len()),
+                ));
+            }
         }
-        if rows.len() < 1000 {
-            break;
-        }
-        if page == MAX_PAGES {
-            out.push(Finding::note(
-                id,
-                format!("stopped reading funding after {} payments", venue.len()),
-            ));
-        }
+        start = start.min(at);
     }
     let mut matched = 0;
     let mut too_old = 0;
@@ -801,6 +808,7 @@ mod tests {
             r#"[{"id":5,"orderId":3,"side":"SELL","price":"100","qty":"2","commission":"0.08","commissionAsset":"USDT","time":1,"maker":false,"buyer":false}]"#,
         );
         t.reply(200, "[]"); // income: no funding yet
+        t.reply(200, "[]"); // nor special funding
         let found = usdm(
             &client(&t),
             std::slice::from_ref(&perp),
@@ -828,6 +836,7 @@ mod tests {
         );
         t.reply(200, "[]");
         t.reply(200, "[]");
+        t.reply(200, "[]"); // special funding
         let found = usdm(
             &client(&t),
             &[perp],
@@ -934,6 +943,8 @@ mod tests {
             paid("400", dec!(0.3), 1000),
             paid("501", dec!(6.1), 900_000_000),
             paid("502", dec!(-1), 900_000_100),
+            // An off-schedule settlement, its own id space.
+            paid("special-7", dec!(-0.25), 900_000_300),
         ];
         let t = FakeTransport::default();
         t.reply(
@@ -941,6 +952,10 @@ mod tests {
             r#"[{"symbol":"BTCUSDT","incomeType":"FUNDING_FEE","income":"6.10000000","asset":"USDT","time":900000000,"tranId":501},
                 {"symbol":"BTCUSDT","incomeType":"FUNDING_FEE","income":"-2","asset":"USDT","time":900000100,"tranId":502},
                 {"symbol":"BTCUSDT","incomeType":"FUNDING_FEE","income":"0.5","asset":"USDT","time":900000200,"tranId":503}]"#,
+        );
+        t.reply(
+            200,
+            r#"[{"symbol":"BTCUSDT","incomeType":"SPECIAL_FUNDING_FEE","income":"-0.25","asset":"USDT","time":900000300,"tranId":7}]"#,
         );
         let found = income(
             &client(&t),
@@ -973,12 +988,15 @@ mod tests {
             "{lines:#?}"
         );
         assert!(
-            has(Level::Ok, "1 stored funding payment(s) match"),
+            has(Level::Ok, "2 stored funding payment(s) match"),
             "{lines:#?}"
         );
         assert_eq!(found.len(), 4, "{lines:#?}");
         let q = &t.sent()[0].query;
         assert_eq!(param(q, "startTime"), Some("864000000"));
         assert_eq!(param(q, "incomeType"), Some("FUNDING_FEE"));
+        let q = &t.sent()[1].query;
+        assert_eq!(param(q, "incomeType"), Some("SPECIAL_FUNDING_FEE"));
+        assert_eq!(param(q, "startTime"), Some("864000000"));
     }
 }

@@ -703,7 +703,7 @@ stamped. Only GETs are sent. Keys come from the environment or, with
   Others are only counted. Journaled orders older than the oldest stored
   trade (the scan can't reach their trades) without stored trades are
   looked up by `orderId`, at most 200. USDⓈ-M funding is compared with
-  `/fapi/v1/income` (`FUNDING_FEE`) from the first trade: same amounts,
+  `/fapi/v1/income` (`FUNDING_FEE`, and `SPECIAL_FUNDING_FEE` for off-schedule settlements) from the first trade: same amounts,
   nothing on Binance missing from the books (the bot holds its symbols
   alone). Binance keeps about 90 days; older stored payments are a note.
 - `etoro::audit::positions`. Books units per position (Σ `open-…-<pos>` −

@@ -291,6 +291,11 @@ pub struct SignedClient {
 }
 
 impl SignedClient {
+    /// The REST host this client signs for (`https://fapi.binance.com`).
+    pub fn base(&self) -> &str {
+        &self.base
+    }
+
     pub fn new(
         base: impl Into<String>,
         transport: Box<dyn Transport>,

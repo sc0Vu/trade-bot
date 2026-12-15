@@ -364,6 +364,26 @@ struct LiveOrder {
     seen_qty: Qty,
 }
 
+/// The `/fapi/v1/income` types that are funding, each with the prefix its
+/// `tranId` is stored under (Binance keeps a `tranId` unique within its
+/// type only). `SPECIAL_FUNDING_FEE` (changelog 2026-09-10): a funding
+/// settlement outside the regular schedule (`fundingRate` `rateType`
+/// `Special`); a bot reading only `FUNDING_FEE` would miss it.
+pub(crate) const FUNDING_INCOME: [(&str, &str); 2] =
+    [("FUNDING_FEE", ""), ("SPECIAL_FUNDING_FEE", "special-")];
+
+/// The funding types to read from the host `base`. Demo and testnet time
+/// out on `SPECIAL_FUNDING_FEE` (`-1007`, every try, 2026-12-15) while
+/// answering `FUNDING_FEE`: asking there would stop every fake-money run
+/// at its first funding, so they get the regular type only.
+pub(crate) fn funding_income(base: &str) -> &'static [(&'static str, &'static str)] {
+    if base == DEMO_URL || base == TESTNET_URL {
+        &FUNDING_INCOME[..1]
+    } else {
+        &FUNDING_INCOME
+    }
+}
+
 /// See the module docs.
 pub struct UsdmBroker {
     client: SignedClient,
@@ -421,25 +441,41 @@ impl UsdmBroker {
     }
 
     /// Books the venue's funding payments on `id` since the last read
-    /// (`/fapi/v1/income`, `FUNDING_FEE`, weight 30), each once by its
-    /// `tranId`, into the position's realized P&L.
+    /// (`/fapi/v1/income`, each of [`funding_income`], weight 30 each),
+    /// each once by its stored id, into the position's realized P&L.
     async fn sync_funding(&mut self, id: &InstrumentId) -> Result<(), ExchangeError> {
         let inst = self.inst(id)?.clone();
         let from = self.funding_from.get(id).copied().unwrap_or(self.since);
-        let rows = self
-            .client
-            .signed(
-                Method::Get,
-                "/fapi/v1/income",
-                &[
-                    ("symbol", id.symbol().to_string()),
-                    ("incomeType", "FUNDING_FEE".to_owned()),
-                    ("startTime", from.as_millis().to_string()),
-                    ("limit", "1000".to_owned()),
-                ],
-            )
-            .await?;
         let mut newest = from;
+        for (kind, prefix) in funding_income(self.client.base()) {
+            let rows = self
+                .client
+                .signed(
+                    Method::Get,
+                    "/fapi/v1/income",
+                    &[
+                        ("symbol", id.symbol().to_string()),
+                        ("incomeType", (*kind).to_owned()),
+                        ("startTime", from.as_millis().to_string()),
+                        ("limit", "1000".to_owned()),
+                    ],
+                )
+                .await?;
+            newest = newest.max(self.book_funding(&inst, &rows, prefix).await?);
+        }
+        self.funding_from.insert(id.clone(), newest);
+        Ok(())
+    }
+
+    /// Books one `/fapi/v1/income` answer; the newest payment time.
+    async fn book_funding(
+        &mut self,
+        inst: &Instrument,
+        rows: &serde_json::Value,
+        prefix: &str,
+    ) -> Result<Timestamp, ExchangeError> {
+        let id = &inst.id;
+        let mut newest = Timestamp::from_millis(i64::MIN);
         for r in rows
             .as_array()
             .ok_or_else(|| ExchangeError::Decode("income".into()))?
@@ -465,14 +501,13 @@ impl UsdmBroker {
             newest = newest.max(ts);
             if let Some(p) = self
                 .books
-                .record_funding(id, &tran.to_string(), Notional::new(amount), ts)
+                .record_funding(id, &format!("{prefix}{tran}"), Notional::new(amount), ts)
                 .await?
             {
                 self.positions.insert(id.clone(), p);
             }
         }
-        self.funding_from.insert(id.clone(), newest);
-        Ok(())
+        Ok(newest)
     }
 
     /// Fills the startup reconcile recovered or adopted.
@@ -1378,12 +1413,23 @@ mod tests {
         .unwrap()
     }
 
+    /// Special funding is asked of the live host only: demo and testnet
+    /// time out on it (checked 2026-12-15), which would stop their runs.
+    #[test]
+    fn special_funding_is_read_on_the_live_host_only() {
+        let kinds = |base| -> Vec<&str> { funding_income(base).iter().map(|k| k.0).collect() };
+        assert_eq!(kinds(LIVE_URL), ["FUNDING_FEE", "SPECIAL_FUNDING_FEE"]);
+        assert_eq!(kinds(DEMO_URL), ["FUNDING_FEE"]);
+        assert_eq!(kinds(TESTNET_URL), ["FUNDING_FEE"]);
+    }
+
     /// An hour before the test clock (1_700_000_000_000).
     const RUN_START: i64 = 1_699_996_400_000;
 
+    /// On the live host: the one that serves every funding income type.
     fn client(t: &FakeTransport) -> SignedClient {
         SignedClient::new(
-            TESTNET_URL,
+            LIVE_URL,
             Box::new(t.clone()),
             Credentials::new("k", "s"),
             Box::new(FixedClock(1_700_000_000_000)),
@@ -1445,7 +1491,8 @@ mod tests {
     /// Market sell 2 from flat (fee 24 USDT): short 2 @ 30,000, entry
     /// notional −60,000, realized −24. At the funding event Binance's
     /// income history lists +6.1 (tranId 501, from the run's start: the
-    /// symbol was never held) → −17.9. A candle with Binance agreeing (−2)
+    /// symbol was never held) and a special settlement −1 (also tranId
+    /// 501, another type) → −18.9. A candle with Binance agreeing (−2)
     /// asks nothing more. A restart keeps both the short and the funding;
     /// re-reading the same income (7-day look-back, now that it is held)
     /// books nothing twice.
@@ -1488,10 +1535,20 @@ mod tests {
             200,
             r#"[{"symbol":"BTCUSDT","incomeType":"FUNDING_FEE","income":"6.10000000","asset":"USDT","time":6000,"info":"FUNDING_FEE","tranId":501,"tradeId":""}]"#,
         );
+        // An off-schedule settlement with the same tranId number: its own
+        // id space, booked apart.
+        t.reply(
+            200,
+            r#"[{"symbol":"BTCUSDT","incomeType":"SPECIAL_FUNDING_FEE","income":"-1","asset":"USDT","time":6001,"tranId":501}]"#,
+        );
         let fills = b.settle(&funding).await.unwrap();
         assert_eq!(fills.len(), 1);
         let income = t.sent().last().unwrap().clone();
         assert_eq!(income.path, "/fapi/v1/income");
+        assert_eq!(
+            param(&income.query, "incomeType"),
+            Some("SPECIAL_FUNDING_FEE")
+        );
         assert_eq!(
             param(&income.query, "startTime"),
             Some(RUN_START.to_string().as_str())
@@ -1499,7 +1556,7 @@ mod tests {
         let p = b.position(&btc().id);
         assert_eq!(
             (p.qty().get(), p.cost_basis().get(), p.realized_pnl().get()),
-            (dec!(-2), dec!(-60000), dec!(-17.9))
+            (dec!(-2), dec!(-60000), dec!(-18.9))
         );
         t.reply(200, r#"[{"symbol":"BTCUSDT","positionAmt":"-2.000"}]"#);
         assert!(b.settle(&candle("30100")).await.unwrap().is_empty());
@@ -1508,18 +1565,22 @@ mod tests {
         let p = again.position(&btc().id);
         assert_eq!(
             (p.qty().get(), p.realized_pnl().get()),
-            (dec!(-2), dec!(-17.9))
+            (dec!(-2), dec!(-18.9))
         );
         t.reply(
             200,
             r#"[{"symbol":"BTCUSDT","incomeType":"FUNDING_FEE","income":"6.10000000","asset":"USDT","time":6000,"tranId":501}]"#,
+        );
+        t.reply(
+            200,
+            r#"[{"symbol":"BTCUSDT","incomeType":"SPECIAL_FUNDING_FEE","income":"-1","asset":"USDT","time":6001,"tranId":501}]"#,
         );
         again.settle(&funding).await.unwrap();
         assert_eq!(
             param(&t.sent().last().unwrap().query, "startTime"),
             Some(&*(RUN_START - 7 * 86_400_000_i64).to_string())
         );
-        assert_eq!(again.position(&btc().id).realized_pnl().get(), dec!(-17.9));
+        assert_eq!(again.position(&btc().id).realized_pnl().get(), dec!(-18.9));
     }
 
     /// Short 2 @ 30,000 in the books; Binance now says flat and lists a

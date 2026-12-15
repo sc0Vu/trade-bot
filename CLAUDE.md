@@ -245,7 +245,7 @@ algo until `actualOrderId`, then as that order; reconcile + orphan scan check
 algo orders first / `openAlgoOrders`; checked on demo 2026-11-18),
 `Size::Quote` → base at last close (paper converts at fill: small diff);
 settle polls every working order (`order` + `userTrades?orderId`); Funding
-event → `/fapi/v1/income` FUNDING_FEE since last read (first: 7 days back if
+event → `/fapi/v1/income` FUNDING_FEE + SPECIAL_FUNDING_FEE (off-schedule, 2026-09; stored `special-<tranId>`; live host only: demo/testnet time out on it, `-1007`, 2026-12-15) since last read (first: 7 days back if
 held, else run start) → `Ledger::record_funding` (table `funding`, migration
 6, unique (instrument, tranId), folded into holding realized via
 `Position::credit`); each Candle `align`:
@@ -855,7 +855,7 @@ by signed `GET /api/v3/account` + `canTrade`, bad key = error before first candl
    asset+amount), trades of journaled/adopted orders must be stored, others
    counted; journaled orders without stored trades created ≤ oldest stored
    trade (all if none) looked up by `orderId` (≤ `MAX_ORDER_LOOKUPS` 200);
-   usdm funding vs `/fapi/v1/income` FUNDING_FEE from first trade/funding
+   usdm funding vs `/fapi/v1/income` FUNDING_FEE + SPECIAL_FUNDING_FEE from first trade/funding
    (horizon now − 90 d → older stored = note): amounts equal, venue
    payments all stored (bot owns symbol); `etoro::audit::positions`: units
    per position id (Σ open − Σ close of `open|close-<order>-<pos>`) =
