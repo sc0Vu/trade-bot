@@ -1284,8 +1284,10 @@ Commits are one logical change each, with Conventional Commit subjects.
 `CLAUDE.md` holds the full project rules.
 
 CI (`.github/workflows/ci.yml`) runs `make check`, validates the
-`deploy/` configs with each tool's own image, and builds the container
-image and starts it once, on every push and pull request. Pushing a tag `vX.Y.Z` that matches the workspace version runs
+`deploy/` configs with each tool's own image, builds the container
+image and starts it once, and builds `TradeBot.app` (universal, checked
+as the release checks it; the zip is the run's `TradeBot-app` artifact
+for 14 days), on every push and pull request. Pushing a tag `vX.Y.Z` that matches the workspace version runs
 `release.yml`: it builds every platform (Linux with OpenSSL linked
 statically through the `vendored-tls` feature), smoke-tests each binary,
 and publishes the archives with `SHA256SUMS` as a GitHub release:
@@ -1297,7 +1299,7 @@ plus `TradeBot.app` as `trade_bot_darwin_universal.<version>.app.zip` (job
 examples; signed ad hoc; unpacked, verified and started as both arches in CI).
 *Run workflow* on the Release action builds the archives without
 publishing.
-`pages.yml` publishes `site/` (a single static page) to
+`pages.yml` publishes `site/` (the project page and its Results page) to
 <https://sc0vu.github.io/trade-bot/> on every push to `main` that touches it.
 
 ## License

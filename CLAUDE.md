@@ -1484,7 +1484,8 @@ config/        config.example.toml (committed); *.local.toml (gitignored). Env (
                `etoro/`: venue examples (demo configs + `params/<strategy>-<what>.toml`),
                tested by `venue_examples_load` (not part of one-per-strategy)
 data/          downloaded klines, per-network run dbs (gitignored)
-.github/       ci.yml (`make check` + deploy configs via each tool's image), release.yml
+.github/       ci.yml (`make check` + deploy configs via each tool's image + container +
+               `macos-app`: universal TradeBot.app every push, artifact 14 d), release.yml
                (tag `v<workspace version>` → `trade-bot` for linux x86_64/arm64 gnu,
                macOS arm64/x86_64, windows x86_64; `cli --features vendored-tls,rhai`
                (static OpenSSL + script strategies; archive ships `strategies/`);

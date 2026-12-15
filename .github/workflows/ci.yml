@@ -85,3 +85,44 @@ jobs:
           out=$(docker run --rm -e BOT_CONFIG=/app/config/examples/sma_trend.toml trade-bot:ci 2>&1) && exit 1
           echo "$out"
           grep -q "BINANCE_API_KEY is not set" <<< "$out"
+
+  # TradeBot.app on every push, as the release builds it: both macOS
+  # binaries (Apple silicon native, Intel cross-compiled) joined by lipo,
+  # bundled by deploy/app/build-macos-app.sh, then checked the way a user
+  # gets it (unpacks, signature holds, both halves start). The zip is kept
+  # as a workflow artifact for 14 days: download it from the run's page.
+  macos-app:
+    name: macOS app (universal)
+    runs-on: macos-15
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v5
+      - run: rustup target add aarch64-apple-darwin x86_64-apple-darwin
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: macos-app
+      - name: Build both architectures
+        run: |
+          for target in aarch64-apple-darwin x86_64-apple-darwin; do
+            cargo build --release --locked -p cli --features vendored-tls,rhai,lua --target "$target"
+          done
+      - name: Build TradeBot.app
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          lipo -create -output "$RUNNER_TEMP/trade-bot" \
+            target/aarch64-apple-darwin/release/cli target/x86_64-apple-darwin/release/cli
+          lipo "$RUNNER_TEMP/trade-bot" -verify_arch arm64 x86_64
+          mkdir -p dist
+          out="dist/trade_bot_darwin_universal.${version}-${GITHUB_SHA::7}.app.zip"
+          deploy/app/build-macos-app.sh "$RUNNER_TEMP/trade-bot" "$version" "$out"
+          ditto -x -k "$out" "$RUNNER_TEMP/app"
+          bin="$RUNNER_TEMP/app/TradeBot.app/Contents/MacOS/trade-bot"
+          codesign --verify --deep --strict "$RUNNER_TEMP/app/TradeBot.app"
+          arch -arm64 "$bin" --version
+          arch -x86_64 "$bin" --version
+      - uses: actions/upload-artifact@v4
+        with:
+          name: TradeBot-app
+          path: dist/*.app.zip
+          retention-days: 14
+          if-no-files-found: error
