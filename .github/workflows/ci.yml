@@ -87,13 +87,17 @@ jobs:
           grep -q "BINANCE_API_KEY is not set" <<< "$out"
 
   # TradeBot.app on every push, as the release builds it: both macOS
-  # binaries (Apple silicon native, Intel cross-compiled) joined by lipo,
-  # bundled by deploy/app/build-macos-app.sh, then checked the way a user
-  # gets it (unpacks, signature holds, both halves start). The zip is kept
-  # as a workflow artifact for 14 days: download it from the run's page.
+  # binaries joined by lipo, bundled by deploy/app/build-macos-app.sh, then
+  # checked the way a user gets it (unpacks, signature holds, the halves
+  # this machine can run start). The zip is kept as a workflow artifact for
+  # 14 days: download it from the run's page.
+  # On an Intel runner: GitHub's Apple-silicon macOS pool is short (twice,
+  # 2026-12-07 and 12-15, a job sat 15 min unacquired, "capacity
+  # constraints"). Rust cross-compiles the arm64 half; Intel can't run it,
+  # so there its architecture is checked, not its start.
   macos-app:
     name: macOS app (universal)
-    runs-on: macos-15
+    runs-on: macos-15-intel
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v5
@@ -118,8 +122,13 @@ jobs:
           ditto -x -k "$out" "$RUNNER_TEMP/app"
           bin="$RUNNER_TEMP/app/TradeBot.app/Contents/MacOS/trade-bot"
           codesign --verify --deep --strict "$RUNNER_TEMP/app/TradeBot.app"
-          arch -arm64 "$bin" --version
+          lipo "$bin" -verify_arch arm64 x86_64
           arch -x86_64 "$bin" --version
+          if [ "$(sysctl -n hw.optional.arm64 2>/dev/null)" = 1 ]; then
+            arch -arm64 "$bin" --version
+          else
+            echo "Intel runner: arm64 half built and present, not started"
+          fi
       - uses: actions/upload-artifact@v4
         with:
           name: TradeBot-app
