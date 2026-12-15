@@ -150,9 +150,12 @@ earlier. Two rules for using them:
 `strategies/regime_trend.rhai` is the worked example: `sma_trend`, but no
 buys and the holding sold while VIX is above `vix_max` or the S&P 500 is
 below the mean of its last `sp500_days` values, or either is missing or
-older than `max_age_days`. Tests require it to fill exactly like
-`sma_trend` while calm, never buy without data, stay out while risk-off,
-and pass the lookahead check with its series rewritten after each cut.
+older than `max_age_days`. Optional `vix_term_max` (needs `vix3m`)
+adds a gate on the VIX term structure: risk-off while `vix / vix3m`
+is above it. Tests require it to fill exactly like `sma_trend` while
+calm, never buy without data, stay out while risk-off (the term gate
+too: inverted or missing VIX3M), and pass the lookahead check with its
+series rewritten after each cut.
 
 Measured 2026-12-07 (`make macro-backtest`, params in
 `config/examples/macro/`): BTC 4h 2018–2026, the gate returned +27.2%

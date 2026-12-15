@@ -322,8 +322,8 @@ history. That is fine for candle intervals, but don't expect native speed.
 Scripts can also read market-wide series (VIX, the S&P 500, the
 high-yield spread) with `ctx.indicator("vix")`, each visible only from
 when it was published. `strategies/regime_trend.rhai` gates `sma_trend`
-on them. `backtest --indicators vix,sp500` replays them, each known 2 days
-after the day it describes
+on them. `backtest --indicators vix,sp500` replays them, each known once
+its source has published it (1 to 7 days after the day it describes)
 ([Market indicators](#market-indicators)). A series not cached yet is
 downloaded on first use; one already cached is never refreshed by a
 backtest, so reruns stay offline and repeatable (`fetch-macro` updates

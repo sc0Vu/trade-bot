@@ -39,7 +39,7 @@ One complete, runnable config per built-in strategy:
 Venue- and topic-specific examples live in subdirectories: `etoro/` (US
 stocks and ETFs on eToro: demo-account configs, backtest params, and `make
 etoro-stocks-backtest`) and `macro/` (backtest params for strategies gated
-by VIX and the S&P 500: `make macro-data && make macro-backtest`).
+by VIX, the S&P 500 and the VIX term structure: `make macro-data && make macro-backtest`).
 
 Run one on paper (testnet by default; set `exchange.network = "demo"` for
 Demo Trading):

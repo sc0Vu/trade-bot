@@ -206,6 +206,45 @@ async fn regime_trend_fills_like_sma_trend_while_calm() {
     assert_eq!(gated, native);
 }
 
+/// The optional term-structure gate (`vix_term_max = "1"`): VIX 15 over
+/// VIX3M 20 (0.75, upward-sloping) leaves the gate open, so fills are
+/// sma_trend's; VIX3M 12 (VIX/VIX3M 1.25, inverted) every day closes it:
+/// no buy; the gate asked for but no VIX3M delivered: no buy either.
+#[tokio::test]
+async fn regime_trend_term_gate_closes_on_an_inverted_vix_curve() {
+    let candles = walk(2000);
+    let params = Params::from_toml(&format!(
+        "script = {REGIME:?}\ncoin = \"binance:BTCUSDT\"\nsma_period = 20\n\
+         vix_max = \"25\"\nvix_term_max = \"1\"\nsp500_days = 5\nmax_age_days = 5\n{COSTS}"
+    ))
+    .unwrap();
+    let base = || {
+        let mut e = daily("vix", -10..84, |_| dec!(15));
+        e.extend(rising_spx(-10..84));
+        e
+    };
+    let native = fills(
+        "sma_trend",
+        &Params::from_toml(&format!(
+            "coin = \"binance:BTCUSDT\"\nsma_period = 20\nband_pct = \"0\"\n{COSTS}"
+        ))
+        .unwrap(),
+        &candles,
+    )
+    .await;
+    let mut calm = base();
+    calm.extend(daily("vix3m", -10..84, |_| dec!(20)));
+    assert_eq!(fills_with("rhai", &params, &candles, calm).await, native);
+
+    let mut inverted = base();
+    inverted.extend(daily("vix3m", -10..84, |_| dec!(12)));
+    let none = fills_with("rhai", &params, &candles, inverted).await;
+    assert!(none.is_empty(), "{none:?}");
+
+    let missing = fills_with("rhai", &params, &candles, base()).await;
+    assert!(missing.is_empty(), "{missing:?}");
+}
+
 /// No series delivered: no buy, ever (missing data is risk-off).
 #[tokio::test]
 async fn regime_trend_never_buys_without_data() {

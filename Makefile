@@ -116,7 +116,8 @@ macro-data: ## Cache market indicators (Cboe, FRED) and BTC 4h klines for the ma
 # regime_trend (rhai script, VIX + S&P gate) vs the same trend rule and
 # buy-and-hold: same dates, $3,000, 1000 per entry, fee 0.1%, 5 bps.
 macro-backtest: ## Backtest the macro examples: regime-gated trend vs plain trend vs hold (MACRO_FROM, MACRO_TO)
-	@for ex in "rhai rhai-regime_trend --indicators=vix,sp500" "sma_trend sma_trend-btc4h" \
+	@for ex in "rhai rhai-regime_trend --indicators=vix,sp500" \
+	           "rhai rhai-regime_trend-term --indicators=vix,sp500,vix3m" "sma_trend sma_trend-btc4h" \
 	           "buy_and_hold buy_and_hold-btc"; do \
 		set -- $$ex; echo "== $$2 ($(MACRO_FROM) to $(MACRO_TO))"; \
 		cargo run -q --release -p cli --features rhai -- backtest --strategy $$1 --symbol BTCUSDT \

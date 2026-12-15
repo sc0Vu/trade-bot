@@ -475,9 +475,12 @@ release binaries + container `--features rhai,lua`.
 `ctx.indicator(series)` / `ctx.indicator_history(series, n)` → Indicator
 `series day value known_at` (Arc-shared, no copy per hook); example
 `strategies/regime_trend.rhai` (sma_trend band 0 gated: VIX ≤ vix_max and
-S&P ≥ mean of sp500_days values; missing / older than max_age_days =
-risk-off → no buys, sell): tests = sma_trend fills while calm, none without
-data, out while risk-off/stale, lookahead with events. Examples
+S&P ≥ mean of sp500_days values, optional vix_term_max: vix ≤ vix3m·max;
+missing / older than max_age_days = risk-off → no buys, sell): tests =
+sma_trend fills while calm, none without data, out while risk-off/stale,
+term gate shut on inverted / missing vix3m, lookahead with events. Term
+gate (`rhai-regime_trend-term`, 1.0) same window: +23.6% (dd 20.3%) vs
++27.2%: no edge. Examples
 `config/examples/macro/params/` (`venue_examples_load` covers them: script
 path from repo root, rhai skipped without feature), `make macro-data` /
 `macro-backtest`. Measured 2026-12-07 BTC 4h 2018–Dec 2026, 1000/entry of
