@@ -80,6 +80,58 @@ mod tests {
         assert_eq!(r.min_cash, Notional::new(dec!(0.00001)));
     }
 
+    /// buy_and_hold, 1,000 of 2,000, no fee or slippage, across a 4-for-1
+    /// split at 02:30 (inside c2). Bought 10 at c1's open 100. c2 opened
+    /// and closed at the old scale (a live bar delivered before eToro
+    /// switched): judged against c1's rescaled close 26 (old above 52), it
+    /// is marked at 104.4 / 4 = 26.1. Equity: c0 2,000; c1 1,000 + 10 ×
+    /// 104 = 2,040; c2 1,000 + 40 × 26.1 = 2,044; c3 1,000 + 40 × 26.5 =
+    /// 2,060. Unsplit, c3 would read 1,265 (a 38% crash that never was).
+    #[tokio::test]
+    async fn a_split_keeps_the_holdings_value() {
+        let id = btcusdt().id.clone();
+        let split = bot_core::Split::new(bot_core::SplitSpec {
+            instrument: id.clone(),
+            ratio: dec!(4),
+            at: bot_core::Timestamp::from_millis(2 * 3_600_000 + 1_800_000),
+        })
+        .unwrap();
+        let (provider, n) = BacktestProvider::new(
+            vec![btcusdt()],
+            vec![
+                candle(&id, 0, ["100", "100", "100", "100"]),
+                candle(&id, 1, ["100", "105", "99", "104"]),
+                candle(&id, 2, ["104", "106", "103", "104.4"]),
+                candle(&id, 3, ["26", "27", "25", "26.5"]),
+            ],
+            PaperConfig {
+                fees: RateFee::new(dec!(0), dec!(0), FeeAsset::Quote).unwrap(),
+                slippage: BpsSlippage::zero(),
+                initial_cash: Notional::new(dec!(2000)),
+            },
+        )
+        .with_splits(&[split]);
+        assert_eq!(n, 1);
+        let params = Params::from_toml(
+            "coin = \"binance:BTCUSDT\"\nquote_amount = \"1000\"\nfee = \"0\"\nslippage_bps = \"0\"",
+        )
+        .unwrap();
+        let mut s = strategy::build("buy_and_hold", &params).unwrap();
+        let config = EngineConfig {
+            whitelist: vec![id],
+            history_len: 10,
+            ..Default::default()
+        };
+        let r = run_backtest(&provider, s.as_mut(), params, &config)
+            .await
+            .unwrap();
+        let curve: Vec<Notional> = r.equity_curve.iter().map(|(_, e)| *e).collect();
+        let n = |v: &str| Notional::new(v.parse().unwrap());
+        assert_eq!(curve, vec![n("2000"), n("2040"), n("2044"), n("2060")]);
+        assert_eq!(r.final_equity, n("2060"));
+        assert_eq!(r.fills, 1);
+    }
+
     /// Records the strategy's view of realized P&L at each funding event,
     /// after the engine settled it.
     struct Watch {

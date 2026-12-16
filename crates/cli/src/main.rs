@@ -905,6 +905,10 @@ struct BacktestArgs {
     /// `config/delistings/<venue>.toml` when it exists.
     #[arg(long)]
     delistings: Option<PathBuf>,
+    /// Stock splits to replay (see `config/splits/`): default
+    /// `config/splits/<venue>.toml` when it exists.
+    #[arg(long)]
+    splits: Option<PathBuf>,
     /// A series that stops for longer than this many hours, or ends this
     /// long before `--to`, is cut there and delisted with no notice (a halt
     /// nobody announced; also keeps a reused symbol's later bars out).
@@ -1100,6 +1104,16 @@ async fn backtest_report(
         ),
         a.to,
     );
+    let split_file = a
+        .splits
+        .clone()
+        .unwrap_or_else(|| PathBuf::from(format!("config/splits/{}.toml", venue.as_str())));
+    if split_file.exists() {
+        let (p, _) = provider.with_splits(&backtest::read_splits(&split_file, &venue)?);
+        provider = p;
+    } else if a.splits.is_some() {
+        anyhow::bail!("no splits file at {}", split_file.display());
+    }
     if a.venue == Venue::Etoro {
         // eToro's resting limit is market-if-touched; IOC and stops refused.
         provider = provider.with_touch_fills();
@@ -1169,6 +1183,17 @@ async fn backtest_report(
                 "note: {instrument} delists at {} (known from {})",
                 date::format(*at),
                 date::format(*ts)
+            ));
+        }
+        if let MarketEvent::CorporateAction(bot_core::CorpAction::Split(s)) = e
+            && s.at >= a.from
+            && s.at < a.to
+        {
+            notes.push(format!(
+                "note: {} splits {} for 1 at {}: units and history rescaled, orders cancelled",
+                s.instrument,
+                s.ratio.normalize(),
+                date::format(s.at)
             ));
         }
     }

@@ -170,6 +170,25 @@ impl BacktestProvider {
         self
     }
 
+    /// Replays the splits of `list` that concern this universe at their
+    /// times, as a live run's split watch delivers them: the engine and
+    /// broker put positions, orders and history on the new scale (see
+    /// [`bot_core::Split`]). The cached bars stay as the venue served them.
+    /// Returns how many apply, for the run's notes.
+    pub fn with_splits(mut self, list: &[bot_core::Split]) -> (Self, usize) {
+        let mut n = 0;
+        for s in list {
+            if self.instruments.iter().any(|i| i.id == s.instrument) {
+                self.events.push(bot_core::MarketEvent::CorporateAction(
+                    bot_core::CorpAction::Split(s.clone()),
+                ));
+                n += 1;
+            }
+        }
+        self.events.sort_by_key(bot_core::MarketEvent::ts);
+        (self, n)
+    }
+
     /// Cuts each series at its first gap longer than `max_gap`, or at an
     /// end that comes more than `max_gap` before `to`, and delists it right
     /// there with no notice (see [`crate::cut_at_gaps`]). Warm-up and

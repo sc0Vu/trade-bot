@@ -104,6 +104,71 @@ pub fn read_delistings(path: &Path, venue: &VenueId) -> Result<Vec<Delisting>, D
         .collect()
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SplitFile {
+    #[serde(default)]
+    split: Vec<SplitEntry>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SplitEntry {
+    symbols: Vec<Symbol>,
+    /// Text, read exactly (`"10"`, `"0.1"`): never a float.
+    ratio: String,
+    at: toml::value::Datetime,
+    source: String,
+}
+
+/// Reads `path`, a TOML list of `[[split]]` tables (`symbols`: every
+/// symbol of the venue the split applies to, e.g. a stock and its
+/// regular-hours twin; `ratio` as text, units after per unit before; `at`
+/// as a UTC datetime, when the venue switched to the new scale; `source`),
+/// for `venue`: one [`Split`](bot_core::Split) per symbol. Shared by
+/// backtests and live runs (`config/splits/<venue>.toml`). A ratio that
+/// isn't exact positive text other than 1, a datetime not in UTC, no
+/// symbol or no source is an error: the file is evidence.
+pub fn read_splits(path: &Path, venue: &VenueId) -> Result<Vec<bot_core::Split>, DataError> {
+    let corrupt = |reason: String| DataError::Corrupt {
+        path: path.to_owned(),
+        line: 0,
+        reason,
+    };
+    let text = std::fs::read_to_string(path).map_err(|source| DataError::Io {
+        path: path.to_owned(),
+        source,
+    })?;
+    let file: SplitFile = toml::from_str(&text).map_err(|e| corrupt(e.message().to_owned()))?;
+    let mut out = Vec::new();
+    for e in file.split {
+        let name = e
+            .symbols
+            .first()
+            .map_or("?".to_owned(), ToString::to_string);
+        if e.symbols.is_empty() {
+            return Err(corrupt("a split names no symbol".to_owned()));
+        }
+        let at = utc_millis(&e.at)
+            .ok_or_else(|| corrupt(format!("{name}: at must be a UTC datetime")))?;
+        if e.source.trim().is_empty() {
+            return Err(corrupt(format!("{name}: no source")));
+        }
+        let ratio = bot_core::Decimal::from_str_exact(&e.ratio)
+            .map_err(|_| corrupt(format!("{name}: ratio must be exact text like \"10\"")))?;
+        for symbol in e.symbols {
+            let split = bot_core::Split::new(bot_core::SplitSpec {
+                instrument: InstrumentId::new(venue.clone(), symbol),
+                ratio,
+                at,
+            })
+            .map_err(|err| corrupt(format!("{name}: {err}")))?;
+            out.push(split);
+        }
+    }
+    Ok(out)
+}
+
 /// Milliseconds since the epoch of a TOML datetime with date, time and a
 /// `Z` (or +00:00) offset; `None` otherwise.
 fn utc_millis(d: &toml::value::Datetime) -> Option<Timestamp> {
@@ -232,6 +297,53 @@ mod tests {
             std::fs::write(&path, bad.clone()).unwrap();
             assert!(read_delistings(&path, &venue).is_err(), "{bad}");
         }
+    }
+
+    /// One `[[split]]` naming two symbols: a Split each, at 2024-06-07
+    /// 20:00 UTC (1,717,790,400,000 ms), ratio read exactly. No symbol,
+    /// a float or 1 as ratio, a local time, no source: refused.
+    #[test]
+    fn reads_splits_and_refuses_bad_entries() {
+        let dir = std::env::temp_dir().join(format!("tb-split-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("s.toml");
+        let venue: VenueId = "etoro".parse().unwrap();
+        let entry = |symbols: &str, ratio: &str, at: &str, source: &str| {
+            format!(
+                "[[split]]\nsymbols = {symbols}\nratio = {ratio}\nat = {at}\nsource = \"{source}\"\n"
+            )
+        };
+        let good = entry(
+            r#"["NVDA", "NVDA.RTH"]"#,
+            r#""10""#,
+            "2024-06-07T20:00:00Z",
+            "NVIDIA",
+        );
+        std::fs::write(&path, &good).unwrap();
+        let got = read_splits(&path, &venue).unwrap();
+        let ids: Vec<String> = got.iter().map(|s| s.instrument.to_string()).collect();
+        assert_eq!(ids, ["etoro:NVDA", "etoro:NVDA.RTH"]);
+        assert!(got.iter().all(|s| s.ratio == rust_decimal_macros::dec!(10)
+            && s.at == Timestamp::from_millis(1_717_790_400_000)));
+        for bad in [
+            entry("[]", r#""10""#, "2024-06-07T20:00:00Z", "x"),
+            entry(r#"["NVDA"]"#, "10.0", "2024-06-07T20:00:00Z", "x"),
+            entry(r#"["NVDA"]"#, r#""1""#, "2024-06-07T20:00:00Z", "x"),
+            entry(r#"["NVDA"]"#, r#""1e1""#, "2024-06-07T20:00:00Z", "x"),
+            entry(r#"["NVDA"]"#, r#""10""#, "2024-06-07T20:00:00+08:00", "x"),
+            entry(r#"["NVDA"]"#, r#""10""#, "2024-06-07T20:00:00Z", " "),
+        ] {
+            std::fs::write(&path, &bad).unwrap();
+            assert!(read_splits(&path, &venue).is_err(), "{bad}");
+        }
+    }
+
+    /// The committed eToro list loads, every entry a real split.
+    #[test]
+    fn the_committed_etoro_splits_load() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../config/splits/etoro.toml");
+        let got = read_splits(&path, &"etoro".parse().unwrap()).unwrap();
+        assert!(got.len() >= 10, "{}", got.len());
     }
 
     /// Bars 0..3, then a gap (next opens at 10h: 7h after bar 2 closes),

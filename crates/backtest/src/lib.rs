@@ -19,7 +19,7 @@ mod split;
 
 pub use data::{DataDir, DataError, FetchSummary, HistorySource, fetch};
 pub use feed::KlineFeed;
-pub use listing::{Delisting, cut_at_gaps, read_delistings};
+pub use listing::{Delisting, cut_at_gaps, read_delistings, read_splits};
 pub use lookahead::{
     BuildStrategy, LookaheadError, LookaheadReport, check_lookahead, check_lookahead_with_events,
 };

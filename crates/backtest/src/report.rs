@@ -160,6 +160,7 @@ impl Report {
             wins: 0,
             funding: Notional::ZERO,
             fees: Notional::ZERO,
+            applied: Vec::new(),
         };
         let mut funding: Vec<(bot_core::Timestamp, &InstrumentId, Decimal, Price)> = events
             .iter()
@@ -175,6 +176,17 @@ impl Report {
             .collect();
         funding.sort_by_key(|f| f.0);
         let mut funding = funding.into_iter().peekable();
+        // Splits: applied to the ledger's position at their time, before
+        // any fill after it (the broker did the same).
+        let mut splits: Vec<&bot_core::Split> = events
+            .iter()
+            .filter_map(|e| match e {
+                MarketEvent::CorporateAction(bot_core::CorpAction::Split(s)) => Some(s),
+                _ => None,
+            })
+            .collect();
+        splits.sort_by_key(|s| s.at);
+        let mut splits = splits.into_iter().peekable();
         let mut fills = run.fills.iter().peekable();
         let mut equity = Vec::new();
         let mut curve = Vec::new();
@@ -195,6 +207,9 @@ impl Report {
                 ledger.instant_done();
             }
             while let Some(f) = fills.next_if(|f| f.ts <= t) {
+                while let Some(s) = splits.next_if(|s| s.at <= f.ts) {
+                    ledger.split(s);
+                }
                 if let Some(inst) = by_id.get(&f.instrument) {
                     ledger.apply(f, inst);
                 }
@@ -202,10 +217,22 @@ impl Report {
                     ledger.instant_done();
                 }
             }
+            while let Some(s) = splits.next_if(|s| s.at <= t) {
+                ledger.split(s);
+            }
             while i < sorted.len() && sorted[i].close_time == t {
-                ledger
-                    .marks
-                    .insert(sorted[i].instrument.clone(), sorted[i].close);
+                let c = sorted[i];
+                // A bar opening before a split already applied (straddling
+                // it) is marked as the engine saw it: on the new scale,
+                // judged against the last mark.
+                let reference = ledger.marks.get(&c.instrument).copied();
+                let close = ledger
+                    .applied
+                    .iter()
+                    .filter(|s| c.open_time < s.at)
+                    .fold(c.clone(), |bar, s| s.adjust(&bar, reference))
+                    .close;
+                ledger.marks.insert(c.instrument.clone(), close);
                 i += 1;
             }
             equity.push(ledger.equity(&by_id) + interest);
@@ -262,9 +289,22 @@ struct Ledger {
     wins: usize,
     funding: Notional,
     fees: Notional,
+    /// Splits applied so far.
+    applied: Vec<bot_core::Split>,
 }
 
 impl Ledger {
+    /// Units × ratio, money unchanged; the last mark onto the new scale.
+    fn split(&mut self, s: &bot_core::Split) {
+        if let Some(p) = self.positions.get_mut(&s.instrument) {
+            p.apply_split(s.ratio);
+        }
+        if let Some(m) = self.marks.get_mut(&s.instrument) {
+            *m = Price::new(m.get() / s.ratio);
+        }
+        self.applied.push(s.clone());
+    }
+
     /// Holding anything worth its instrument's minimum notional at the
     /// last marks (dust is cash).
     fn exposed(&self, by_id: &HashMap<&InstrumentId, &Instrument>) -> bool {

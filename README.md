@@ -441,6 +441,14 @@ usually a split the history doesn't adjust for (eToro's isn't) or a bad
 print. Nothing is corrected, since real crashes move that much too, so
 check the series or pick a window without it.
 
+Stock splits are replayed from `config/splits/<venue>.toml` (`--splits`
+for another file; eToro's list is committed): at each split the
+position's units multiply by the ratio (cost unchanged), the strategy's
+open orders on the stock are cancelled, and its price history before the
+split is put on the new scale, so indicators see no crash that never
+happened. A note names each split replayed. A split the list doesn't have
+reads as a crash: add it.
+
 ### Perpetual futures (USDⓈ-M: backtest and paper)
 
 `--venue binance-usdm` backtests Binance USDⓈ-M linear perpetuals

@@ -937,6 +937,14 @@ by signed `GET /api/v3/account` + `canTrade`, bad key = error before first candl
    (needs ratio) → `Report::compute_with_earn` / `EarnModel`: simple interest
    on r·ledger cash between close times, added to equity (not cash), line
    "earn interest … assumed APR"; never measured (rates unpublished).
+   Splits (`backtest::read_splits`, shared with live): committed
+   `config/splits/<venue>.toml` `[[split]] symbols, ratio (text), at (UTC:
+   US close of the last old-scale session), source`; CLI `--splits` (default
+   that file if present) → `BacktestProvider::with_splits` events, note per
+   split in the window; `Report` ledger applies them (units × ratio, mark ÷
+   ratio, straddling bar marked via `Split::adjust`). eToro list: 10 US
+   splits 2020–24 (AAPL, NVDA ×2 checked on cached bars). Pinned: runner
+   `a_split_keeps_the_holdings_value`.
    Never inferred early from where data ends. `--delist-exit-hours`
    = engine exit. PaperBroker on Delisting: from `at` cancels the coin's
    orders, refuses new (as venue). Pinned by `tests/delisting.rs`.
@@ -1503,6 +1511,7 @@ migration/     SeaORM migrations
 strategies/    script strategies (`sma_trend.rhai`, `sma_trend.lua`: reference ports, tested vs built-in;
                `regime_trend.rhai`: indicator-gated example)
 config/        config.example.toml (committed); *.local.toml (gitignored). Env (BOT_*) overrides file.
+  splits/      `<venue>.toml`: stock splits replayed by backtests and live runs
   examples/    one runnable config per built-in (`<strategy>.toml`, paper/testnet), README
                `etoro/`: venue examples (demo configs + `params/<strategy>-<what>.toml`),
                tested by `venue_examples_load` (not part of one-per-strategy)

@@ -631,6 +631,7 @@ async fn run_backtest(
             slippage_extended_bps: None,
             slippage_overnight_bps: None,
             delistings: None,
+            splits: None,
             max_gap_hours: None,
             earn_ratio: None,
             earn_apr: None,

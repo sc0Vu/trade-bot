@@ -38,12 +38,15 @@ Things to know:
 
 - **eToro's price history is not split-adjusted, and around some splits it
   mixes both price scales.** NVDA closes at 1,205 on 2024-06-05 and 121
-  the next day (its 10-for-1 split); before AAPL's 2020 split, single days
-  sit at a quarter of the price and bounce back. A backtest reads such a
-  bar as a 75-90% crash, and the trades it causes are fiction. Check a
-  series before trusting it (a close-to-close move over 30% is the tell),
-  and pick a window without a split; that is why the stock examples use
-  AMZN.RTH (split in 2022, before `.RTH` history starts), not NVDA.RTH.
+  the next day (its 10-for-1 split). Backtests replay the splits listed in
+  [`config/splits/etoro.toml`](../../splits/etoro.toml): at each one the
+  position's units multiply, open orders are cancelled and the history
+  before it is rescaled, so NVDA held from 2020 to 2024 ends near its real
+  15× (without the list: a 50% loss). A split missing from the list still
+  reads as a 75-90% crash: add it (symbols, ratio, the US close before
+  split-adjusted trading, a source). Separately, single days before
+  AAPL's 2020 split sit at a quarter of the price and bounce back: bad
+  bars, not splits, left as they are and warned about (a move over 30%).
 
 - `.RTH` instruments trade regular US hours only and their history starts
   in mid-2023. The plain symbols (`AAPL`, `SPY`) trade eToro's 24/5
