@@ -40,10 +40,13 @@ jobs:
           # (vendored-tls), so the host's libssl version doesn't matter.
           - { target: x86_64-unknown-linux-gnu, os: ubuntu-22.04, platform: linux_amd64 }
           - { target: aarch64-unknown-linux-gnu, os: ubuntu-22.04-arm, platform: linux_arm64 }
-          # Both macOS builds on Apple silicon; Intel is a cross-compile
-          # (macOS TLS is the system's, nothing native to cross).
-          - { target: aarch64-apple-darwin, os: macos-15, platform: darwin_arm64 }
-          - { target: x86_64-apple-darwin, os: macos-15, platform: darwin_amd64 }
+          # Both macOS builds on Intel, arm64 cross-compiled (macOS TLS is the
+          # system's, nothing native to cross): GitHub's Apple-silicon pool
+          # left v0.5.0's arm64 build unacquired ("capacity constraints"),
+          # so nothing was published. The arm64 binary can't start on Intel;
+          # the smoke test checks its architecture instead.
+          - { target: aarch64-apple-darwin, os: macos-15-intel, platform: darwin_arm64 }
+          - { target: x86_64-apple-darwin, os: macos-15-intel, platform: darwin_amd64 }
           - { target: x86_64-pc-windows-msvc, os: windows-2022, platform: windows_amd64 }
     runs-on: ${{ matrix.os }}
     steps:
@@ -95,13 +98,19 @@ jobs:
           fi
 
       # Catches a binary that built but can't start on its own platform
-      # (missing dynamic library, wrong arch). Intel macOS runs under Rosetta.
+      # (missing dynamic library, wrong arch). arm64 macOS built on Intel
+      # can't run here: its architecture is checked instead.
       - name: Smoke test
         shell: bash
         run: |
           exe=""
           [[ "${{ matrix.target }}" == *windows* ]] && exe=".exe"
-          "target/${{ matrix.target }}/release/cli$exe" --version
+          bin="target/${{ matrix.target }}/release/cli$exe"
+          if [[ "${{ matrix.target }}" == aarch64-apple-darwin && "$(uname -m)" != arm64 ]]; then
+            lipo "$bin" -verify_arch arm64
+          else
+            "$bin" --version
+          fi
 
       - uses: actions/upload-artifact@v4
         with:
@@ -116,7 +125,7 @@ jobs:
   macos-app:
     name: macOS app (universal)
     needs: build
-    runs-on: macos-15
+    runs-on: macos-15-intel
     steps:
       - uses: actions/checkout@v5
       - uses: actions/download-artifact@v5
@@ -137,13 +146,16 @@ jobs:
           mkdir -p dist
           out="dist/trade_bot_darwin_universal.${version}.app.zip"
           deploy/app/build-macos-app.sh "$RUNNER_TEMP/trade-bot" "$version" "$out"
-          # What a user gets: unpacks, signature holds, both halves start
-          # (Intel through Rosetta).
+          # What a user gets: unpacks, signature holds, the halves this
+          # machine can run start (arm64 only on Apple silicon).
           ditto -x -k "$out" "$RUNNER_TEMP/app"
           bin="$RUNNER_TEMP/app/TradeBot.app/Contents/MacOS/trade-bot"
           codesign --verify --deep --strict "$RUNNER_TEMP/app/TradeBot.app"
-          arch -arm64 "$bin" --version
+          lipo "$bin" -verify_arch arm64 x86_64
           arch -x86_64 "$bin" --version
+          if [ "$(sysctl -n hw.optional.arm64 2>/dev/null)" = 1 ]; then
+            arch -arm64 "$bin" --version
+          fi
       - uses: actions/upload-artifact@v4
         with:
           name: macos-app

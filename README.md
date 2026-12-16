@@ -1299,7 +1299,9 @@ and publishes the archives with `SHA256SUMS` as a GitHub release:
 plus `TradeBot.app` as `trade_bot_darwin_universal.<version>.app.zip` (job
 `macos-app`: the two macOS archives' binaries joined by `lipo`, then
 `deploy/app/build-macos-app.sh`: launcher script, binary, icon, scripts,
-examples; signed ad hoc; unpacked, verified and started as both arches in CI).
+examples; signed ad hoc; unpacked, verified, Intel half started in CI. macOS
+builds run on Intel runners, arm64 cross-compiled and checked by architecture:
+GitHub's Apple-silicon pool left jobs unacquired).
 *Run workflow* on the Release action builds the archives without
 publishing.
 `pages.yml` publishes `site/` (the project page and its Results page) to
