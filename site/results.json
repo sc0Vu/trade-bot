@@ -1,5 +1,5 @@
 {
- "updated": "2026-12-15",
+ "updated": "2026-12-16",
  "about": "Every measured result, kept whether or not it worked. Backtests are a stated fill model's output under the costs shown, never verified against live trading, and not financial advice.",
  "results": [
   {
@@ -669,12 +669,68 @@
      "command": "trade-bot backtest --venue binance-usdm --strategy tsmom_long_short --symbol BTCUSDT --interval 4h --from 2023-01-01 --to 2026-07-01 --initial-cash 1000 --fee 0.0005 --slippage-bps 2 --leverage 2 --margin isolated --params p.toml"
     }
    ],
-   "verdict": "inconclusive",
-   "finding": "Better Sharpe and far smaller drawdown than holding in both halves; the full-period win comes from shorting the 2022 fall, and in the 2023–2026 rise it earned less than holding. One bear market, one parameter set, untuned: promising, not shown.",
+   "verdict": "no-edge",
+   "finding": "On BTC alone: better Sharpe and far smaller drawdown than holding in both halves; the full-period win comes from shorting the 2022 fall, and in the 2023–2026 rise it earned less than holding. Run on nine more coins with the same settings (next entry), BTC turned out to be a flattering case: no edge.",
    "setup": [
     "trade-bot fetch-data --venue binance-usdm --symbol BTCUSDT --interval 4h --from 2021-06-01"
    ],
    "source": "config/examples/tsmom_long_short.toml"
+  },
+  {
+   "id": "tsmom-long-short-ten-perps",
+   "title": "Time-series momentum, long and short, on ten perpetuals",
+   "question": "Does the BTC result hold on nine more coins it was never looked at on, with the same untuned settings?",
+   "measured": "2026-12-16",
+   "market": "Binance USDⓈ-M perpetuals: BTC, ETH, SOL, BNB, XRP, DOGE, ADA, AVAX, LINK, LTC; 4h bars, funding included",
+   "window": [
+    "2022-01-01",
+    "2026-11-01"
+   ],
+   "method": "backtest",
+   "costs": "fee 0.05%, slippage 2 bps, funding paid and received",
+   "sizing": "ten separate $1,000 accounts, one coin each, summed; strategy 2x isolated (up to 1x of capital per position), hold 1x",
+   "rows": [
+    {
+     "name": "hold each perp, 1x, 2022 – Nov 2026",
+     "role": "benchmark",
+     "final": "5418.22",
+     "start": "10000",
+     "return_pct": "-45.8",
+     "note": "ADA and AVAX liquidated"
+    },
+    {
+     "name": "tsmom_long_short, 2022 – Nov 2026",
+     "role": "strategy",
+     "final": "14816.44",
+     "start": "10000",
+     "return_pct": "+48.2",
+     "note": "Sharpe above holding on 6 of 10 coins"
+    },
+    {
+     "name": "hold each perp, 1x, 2023 – Nov 2026",
+     "role": "benchmark",
+     "final": "19793.24",
+     "start": "10000",
+     "return_pct": "+97.9"
+    },
+    {
+     "name": "tsmom_long_short, 2023 – Nov 2026",
+     "role": "strategy",
+     "final": "14142.20",
+     "start": "10000",
+     "return_pct": "+41.4",
+     "note": "Sharpe above holding on 5 of 10; XRP −85%, LTC −89%"
+    }
+   ],
+   "verdict": "no-edge",
+   "finding": "Across all ten it wins only because of 2022: shorting a crash year. From 2023 on, holding earned more and Sharpe is a coin flip (5 of 10). On XRP and LTC it lost most of its capital in both windows; the strategy then stops, because it sizes from its fixed capital rather than the shrunken wallet, so every new entry is refused for margin. One parameter set, never tuned; the coins are today's survivors, which flatters holding more than the strategy.",
+   "how": "research/tsmom_perps.sh runs both strategies on each coin and sums the ten accounts (per-coin equity, drawdown, Sharpe and refusals printed).",
+   "setup": [
+    "trade-bot fetch-data --venue binance-usdm --symbol BTCUSDT,ETHUSDT,SOLUSDT,BNBUSDT,XRPUSDT,DOGEUSDT,ADAUSDT,AVAXUSDT,LINKUSDT,LTCUSDT --interval 4h --from 2021-06-01",
+    "bash research/tsmom_perps.sh 2022-01-01 2026-11-01",
+    "bash research/tsmom_perps.sh 2023-01-01 2026-11-01"
+   ],
+   "source": "research/tsmom_perps.sh"
   },
   {
    "id": "funding-carry-btc",

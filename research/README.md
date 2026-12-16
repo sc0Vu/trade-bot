@@ -11,6 +11,7 @@ every one of them measured no edge.
 | `term_hold.rhai` | `vix-term-etf`: hold SPY / QQQ unless VIX / VIX3M is above a threshold |
 | `fng.rhai` | `fng-btc`, `fng-btc-walk-forward`: BTC on Crypto Fear & Greed |
 | `vix_term_nasdaq.py` | `vix-term-nasdaq`: the same term rule on the Nasdaq since 2009, outside the engine |
+| `tsmom_perps.sh` | `tsmom-long-short-ten-perps`: tsmom_long_short against holding on ten USDⓈ-M perpetuals |
 
 The `.rhai` files need a build with the `rhai` feature. Each result's
 params and commands are in `site/results.json`; a test builds every

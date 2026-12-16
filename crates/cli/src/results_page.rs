@@ -3,8 +3,8 @@
 //! to get it again, so for every result:
 //! - it compares at least one strategy row with at least one benchmark row;
 //! - each row's return agrees with its own final and starting equity;
-//! - each command parses with this binary's own command line, and each
-//!   `make` target exists;
+//! - each command parses with this binary's own command line, each `make`
+//!   target exists, and each `python3` / `bash` script is in `research/`;
 //! - each row's strategy builds with its params (inline or a committed
 //!   file), symbols qualified as `backtest --params` does;
 //! - files it points to exist.
@@ -180,11 +180,17 @@ fn check_command(command: &str, what: &str) {
     } else if command.starts_with("trade-bot ") {
         crate::Cli::try_parse_from(command.split_whitespace())
             .unwrap_or_else(|e| panic!("{what}: {command}\n{e}"));
-    } else if let Some(script) = command.strip_prefix("python3 ") {
+    } else if let Some(script) = command
+        .strip_prefix("python3 ")
+        .or_else(|| command.strip_prefix("bash "))
+    {
         let file = script.split_whitespace().next().unwrap();
-        assert!(root().join(file).is_file(), "{what}: {file} missing");
+        assert!(
+            file.starts_with("research/") && root().join(file).is_file(),
+            "{what}: {file} is not a committed research script"
+        );
     } else {
-        panic!("{what}: a command starts with trade-bot, make or python3: {command}");
+        panic!("{what}: a command starts with trade-bot, make, python3 or bash: {command}");
     }
 }
 

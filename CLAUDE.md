@@ -1280,7 +1280,10 @@ same-side resize only if |Δ| > `band`·|target|. Stateless. Sizes from
 `capital`, not wallet: 1x with capital = wallet → entries refused after
 losses (329 in 2022–26); example 2x. Measured BTC perp 4h 2022–Jul 2026
 2x: 2136 (dd 38%) vs hold 1x 997 (65%); 2022 1097 vs 369; 2023–26 2038
-vs 2852.
+vs 2852. Ten perps (BTC ETH SOL BNB XRP DOGE ADA AVAX LINK LTC, same
+params, `research/tsmom_perps.sh`, 2026-12-16): 10×1000 2022–Nov 2026
+14816 vs hold 5418, 2023–26 14142 vs 19793, Sharpe 5/10; XRP, LTC −85–89%
+then stuck (capital-sized entries refused for margin): no edge.
 
 `long_short_momentum` — cross-sectional momentum, market-neutral, ≥ 2 coins
 (one quote), 1 ≤ `k`, 2k ≤ coins. Only on bars with (close + 1 ms) / interval
