@@ -59,7 +59,7 @@ use crate::{Books, Broker, ExchangeError};
 use async_trait::async_trait;
 use bot_core::{
     Decimal, Fee, Fill, FillSpec, Instrument, InstrumentId, Liquidity, MarketEvent, Notional,
-    Order, OrderId, OrderKind, Position, Price, Qty, Side, Size, Timestamp,
+    Order, OrderId, OrderKind, Position, Price, Qty, Side, Size, Split, Timestamp,
 };
 use serde::Deserialize;
 use serde_json::value::RawValue;
@@ -452,6 +452,9 @@ pub struct EtoroBroker {
     account_check: bool,
     /// Close time last compared.
     checked_at: Option<bot_core::Timestamp>,
+    /// Known stock splits (`with_splits`): booked when delivered, and the
+    /// account check's grace around each.
+    splits: Vec<Split>,
 }
 
 /// Settles a triggered `mit` may go unmatched before it counts as ended
@@ -492,14 +495,23 @@ impl EtoroBroker {
             seen_orders: std::collections::HashSet::new(),
             account_check: false,
             checked_at: None,
+            splits: Vec::new(),
         })
+    }
+
+    /// The stock splits the run knows: the account check (and its
+    /// errors) allow for eToro adjusting the units at another moment
+    /// than the books (7 days either side of a split).
+    pub fn with_splits(mut self, splits: Vec<Split>) -> Self {
+        self.splits = splits;
+        self
     }
 
     /// Once per close time, while nothing of ours is working, compares
     /// each instrument's books with the account's units and stops the run
-    /// (an error) when they differ: a stock split or other corporate action
-    /// (eToro adjusts the units, the books can't), or positions opened or
-    /// closed outside the bot. Trading on would sell the wrong amount. One
+    /// (an error) when they differ: a stock split missing from the list
+    /// (`with_splits`; a listed one is booked) or other corporate action,
+    /// or positions opened or closed outside the bot. Trading on would sell the wrong amount. One
     /// portfolio read per close time.
     pub fn with_account_check(mut self) -> Self {
         self.account_check = true;
@@ -1225,6 +1237,20 @@ impl Broker for EtoroBroker {
         if let MarketEvent::Candle(c) = event {
             self.last_close.insert(c.instrument.clone(), c.close);
         }
+        if let MarketEvent::CorporateAction(bot_core::CorpAction::Split(s)) = event
+            && self.instruments.contains_key(&s.instrument)
+        {
+            // Idempotent: a split booked at start comes back as `None`.
+            if self.books.record_split(s).await?.is_some() {
+                tracing::info!(instrument = %s.instrument, ratio = %s.ratio, "split booked");
+            }
+            if let Some(p) = self.books.get_holding(&s.instrument).await? {
+                self.positions.insert(s.instrument.clone(), p);
+            }
+            if let Some(px) = self.last_close.get_mut(&s.instrument) {
+                *px = Price::new(px.get() / s.ratio);
+            }
+        }
         // One portfolio read serves every resting leg (take-profits, and
         // `mit`s that may have triggered).
         let resting = self.open.iter().any(|o| {
@@ -1276,7 +1302,7 @@ impl Broker for EtoroBroker {
                 .collect();
             for (id, etoro_id) in instruments {
                 let held = self.position(&id).qty().get();
-                account_matches(&id, held, etoro_id, &positions)?;
+                account_matches(&id, held, etoro_id, &positions, &self.splits, c.close_time)?;
             }
         }
         fills.sort_by_key(|f| f.ts);
@@ -1333,6 +1359,7 @@ pub async fn reconcile(
     instruments: &[(Instrument, i64)],
     books: &dyn Books,
     retry: std::time::Duration,
+    splits: &[Split],
 ) -> Result<Vec<Fill>, ExchangeError> {
     let paths = Paths(api.account());
     let by_id: HashMap<&InstrumentId, &Instrument> =
@@ -1495,7 +1522,14 @@ pub async fn reconcile(
             .get_holding(&inst.id)
             .await?
             .map_or(Decimal::ZERO, |p| p.qty().get());
-        account_matches(&inst.id, held, *etoro_id, &positions)?;
+        account_matches(
+            &inst.id,
+            held,
+            *etoro_id,
+            &positions,
+            splits,
+            Timestamp::from_millis(now_millis()),
+        )?;
     }
     Ok(recovered)
 }
@@ -1614,12 +1648,34 @@ pub(crate) fn account_matches(
     held: Decimal,
     etoro_id: i64,
     positions: &[EtoroPosition],
+    splits: &[Split],
+    now: Timestamp,
 ) -> Result<(), ExchangeError> {
     let venue: Decimal = positions
         .iter()
         .filter(|p| p.etoro_id == etoro_id)
         .map(|p| p.units)
         .sum();
+    // eToro adjusts the units at a moment of its own (overnight after the
+    // last old-scale session, we expect; unmeasured), the books at the
+    // split's time: within the grace, either side may be on the old scale.
+    let near = splits.iter().find(|s| {
+        s.instrument == *id
+            && (now.as_millis() - s.at.as_millis()).abs() <= SPLIT_GRACE_MS
+            && (held == venue * s.ratio || held * s.ratio == venue)
+    });
+    if held != venue
+        && let Some(s) = near
+    {
+        tracing::debug!(
+            instrument = %id,
+            books = %held,
+            account = %venue,
+            ratio = %s.ratio,
+            "books and account differ by a recent split: waiting for both to apply it"
+        );
+        return Ok(());
+    }
     if held > venue {
         return Err(decode(format!(
             "{id}: the books hold {held} but the eToro account only {venue}: \
@@ -1636,6 +1692,10 @@ pub(crate) fn account_matches(
     }
     Ok(())
 }
+
+/// How long around a split's time the books and the account may differ
+/// by exactly its ratio ([`account_matches`]): 7 days.
+const SPLIT_GRACE_MS: i64 = 7 * 24 * 3_600_000;
 
 #[cfg(test)]
 mod tests {
@@ -1874,6 +1934,7 @@ mod tests {
             &[(btc(), 100000)],
             db.store.as_ref(),
             std::time::Duration::ZERO,
+            &[],
         )
         .await
         .unwrap();
@@ -1893,7 +1954,8 @@ mod tests {
                 &again,
                 &[(btc(), 100000)],
                 db.store.as_ref(),
-                std::time::Duration::ZERO
+                std::time::Duration::ZERO,
+                &[]
             )
             .await
             .unwrap()
@@ -1913,6 +1975,7 @@ mod tests {
             &[(btc(), 100000)],
             db2.store.as_ref(),
             std::time::Duration::ZERO,
+            &[],
         )
         .await
         .unwrap_err();
@@ -1962,6 +2025,7 @@ mod tests {
             &[(btc(), 100000)],
             db.store.as_ref(),
             std::time::Duration::ZERO,
+            &[],
         )
         .await
         .unwrap();
@@ -2633,18 +2697,112 @@ mod tests {
         );
     }
 
+    /// The demo buy (0.000314 BTC) in the books, then a 2-for-1 split
+    /// after it is delivered (twice: booked once): books and broker hold
+    /// 0.000628. The next bar's account check passes while eToro still
+    /// shows 0.000314 (within the grace), and once it shows 0.000628.
+    #[tokio::test]
+    async fn a_delivered_split_is_booked_and_the_account_check_waits_for_etoro() {
+        let db = TempDb::new().await;
+        let fake = Fake::default();
+        fake.reply(200, OPEN_ACK);
+        fake.reply(200, LOOKUP_FILLED);
+        fake.reply(200, PNL);
+        fake.reply(
+            200,
+            &PNL.replace("\"units\":0.000314", "\"units\":0.000628"),
+        );
+        let split = |at| {
+            Split::new(bot_core::SplitSpec {
+                instrument: btc().id.clone(),
+                ratio: dec!(2),
+                at,
+            })
+            .unwrap()
+        };
+        let mut b = EtoroBroker::open(
+            Box::new(fake),
+            vec![(btc(), 100000)],
+            "tbrun".into(),
+            db.store.clone(),
+        )
+        .await
+        .unwrap()
+        .with_account_check();
+        b.submit(order(
+            "o-1",
+            Side::Buy,
+            Size::Quote(Notional::new(dec!(20))),
+        ))
+        .await
+        .unwrap();
+        let filled = b.settle(&bar_at(0)).await.unwrap();
+        let at = Timestamp::from_millis(filled[0].ts.as_millis() + 1);
+        b.splits = vec![split(at)];
+        let event = MarketEvent::CorporateAction(bot_core::CorpAction::Split(split(at)));
+        for _ in 0..2 {
+            assert!(b.settle(&event).await.unwrap().is_empty());
+            assert_eq!(b.position(&btc().id).qty().get(), dec!(0.000628));
+        }
+        let stored = storage::HoldingRepository::get_holding(db.store.as_ref(), &btc().id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored.qty().get(), dec!(0.000628));
+        let h = at.as_millis() / 3_600_000 + 1;
+        b.settle(&bar_at(h)).await.unwrap();
+        b.settle(&bar_at(h + 1)).await.unwrap();
+    }
+
     #[test]
     fn the_account_must_match_the_books_both_ways() {
         let id = btc().id.clone();
         let pos = parse_positions(PNL).unwrap();
-        assert!(account_matches(&id, dec!(0.000314), 100000, &pos).is_ok());
-        let more = account_matches(&id, dec!(0.0004), 100000, &pos).unwrap_err();
+        let t = Timestamp::from_millis(0);
+        assert!(account_matches(&id, dec!(0.000314), 100000, &pos, &[], t).is_ok());
+        let more = account_matches(&id, dec!(0.0004), 100000, &pos, &[], t).unwrap_err();
         assert!(more.to_string().contains("closed outside the bot"));
-        let less = account_matches(&id, dec!(0.0001), 100000, &pos).unwrap_err();
+        let less = account_matches(&id, dec!(0.0001), 100000, &pos, &[], t).unwrap_err();
         assert!(less.to_string().contains("opened outside the bot"));
         assert!(
-            account_matches(&id, dec!(0), 999, &pos).is_ok(),
+            account_matches(&id, dec!(0), 999, &pos, &[], t).is_ok(),
             "other instrument"
         );
+    }
+
+    /// The account holds 0.000314 (`PNL`). A 2-for-1 split at day 10:
+    /// books at 0.000628 (split booked, eToro not yet) or 0.000157
+    /// (eToro adjusted first) pass from 7 days before to 7 days after it;
+    /// 8 days after, or by another ratio, or for another instrument's
+    /// split, they stop the run as before.
+    #[test]
+    fn a_recent_split_may_leave_the_account_on_the_old_scale() {
+        let id = btc().id.clone();
+        let pos = parse_positions(PNL).unwrap();
+        let day = 86_400_000;
+        let split = |inst: &InstrumentId| {
+            Split::new(bot_core::SplitSpec {
+                instrument: inst.clone(),
+                ratio: dec!(2),
+                at: Timestamp::from_millis(10 * day),
+            })
+            .unwrap()
+        };
+        let s = [split(&id)];
+        let at = |d: i64| Timestamp::from_millis(d * day);
+        for (held, d) in [
+            (dec!(0.000628), 17),
+            (dec!(0.000157), 3),
+            (dec!(0.000628), 10),
+        ] {
+            assert!(
+                account_matches(&id, held, 100000, &pos, &s, at(d)).is_ok(),
+                "{held} {d}"
+            );
+        }
+        assert!(account_matches(&id, dec!(0.000628), 100000, &pos, &s, at(18)).is_err());
+        assert!(account_matches(&id, dec!(0.000942), 100000, &pos, &s, at(10)).is_err());
+        let other = [split(&"etoro:ETH".parse().unwrap())];
+        assert!(account_matches(&id, dec!(0.000628), 100000, &pos, &other, at(10)).is_err());
     }
 }

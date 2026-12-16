@@ -157,6 +157,11 @@ pub struct EtoroSection {
     /// "paper"`). The backtest's `--cfd` model on the run's bars.
     #[serde(default)]
     pub cfd: bool,
+    /// More stock splits than the list built in (`config/splits/
+    /// etoro.toml` format): one announced since this binary was built.
+    /// The run books each, and its bars and orders follow it.
+    #[serde(default)]
+    pub splits_file: Option<std::path::PathBuf>,
 }
 
 /// Where a USDⓈ-M run's orders fill.

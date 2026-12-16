@@ -119,6 +119,9 @@ limit_timeout = 3
 #                           # (shorts allowed, closed out at half the margin)
 #                           # on live eToro prices; needs [paper], paper mode
 #                           # only; nothing is sent to eToro
+# splits_file = "config/splits/new.toml"  # more stock splits than the list
+#                           # built in (config/splits/etoro.toml format): one
+#                           # announced since this release
 
 # The local paper broker, for venue = "max" (Binance paper runs use its
 # testnet or demo network instead). Same model as `backtest`: an order

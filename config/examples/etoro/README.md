@@ -44,7 +44,10 @@ Things to know:
   before it is rescaled, so NVDA held from 2020 to 2024 ends near its real
   15× (without the list: a 50% loss). A split missing from the list still
   reads as a 75-90% crash: add it (symbols, ratio, the US close before
-  split-adjusted trading, a source). Separately, single days before
+  split-adjusted trading, a source). Live runs read the same list (built
+  into the binary; `[etoro] splits_file` adds a newer one): the split
+  reaches the strategy as in a backtest and the books multiply the
+  holding once. Separately, single days before
   AAPL's 2020 split sit at a quarter of the price and bounce back: bad
   bars, not splits, left as they are and warned about (a move over 30%).
 

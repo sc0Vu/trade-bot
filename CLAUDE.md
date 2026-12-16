@@ -802,9 +802,17 @@ by signed `GET /api/v3/account` + `canTrade`, bad key = error before first candl
    observed, price 1e-8 assumed).
    History NOT split-adjusted, and mixes scales near splits (checked
    2026-11-18: NVDA 2024-06-06 1205 → 121; AAPL 2019-2020 single bars at
-   1/4 price; NVDA.RTH 2024-06-06): backtests across a split are wrong;
-   live books don't follow a split (corporate actions unmodelled): the
-   account check stops the run at the first idle bar after one. Examples avoid split windows (AMZN.RTH, not NVDA.RTH).
+   1/4 price; NVDA.RTH 2024-06-06): backtests replay `config/splits/`.
+   Live splits (`cli::splits`: `config/splits/etoro.toml` in cwd, else
+   the copy built in via `include_str!`, + `[etoro] splits_file`; in
+   `EtoroConfig.splits`): `exchange::split_watch::SplitWatch` (outermost
+   on `market_feed`, so CFD paper too) delivers each just before the first
+   event with ts ≥ at, drops those older than the first event; provider
+   `broker()` books splits at ≤ now before reconcile; `EtoroBroker::settle`
+   on a Split books it (idempotent), refreshes position, last close ÷
+   ratio; `account_matches` accepts books = account·ratio or ·1/ratio
+   within `SPLIT_GRACE_MS` (7 d) of a split (eToro's own adjust time
+   unmeasured). Unlisted split → account check stops the run. Examples avoid split windows (AMZN.RTH, not NVDA.RTH).
    `limitIOC` not used: on demo a buy limited 3% below the ask filled at the
    ask (2026-11-18). Stock orders cost $1 each on demo. Demo 2026-11-18: hand
    round trip + sma_trend 1m run (buy, sell, stop) → books = account to the

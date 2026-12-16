@@ -559,9 +559,17 @@ bars once they stop coming, so crypto keeps trading overnight. Reconcile at star
 cancels waiting orders, clears our take-profits, and refuses to start if
 the books and the account hold different units of an instrument. During
 the run the same comparison runs once per close time while nothing of
-ours is working, and a difference stops the run: a stock split (eToro
-adjusts the units, the books can't) or a position opened or closed by
-hand would otherwise be sold in the wrong amount. This is the eToro
+ours is working, and a difference stops the run: a stock split missing
+from the split list or a position opened or closed by hand would
+otherwise be sold in the wrong amount. Listed splits (`config/splits/
+etoro.toml`, built into the binary, plus `[etoro] splits_file`) reach a
+run through `exchange::split_watch::SplitWatch` (each just before the
+first event at or after it, as the backtest merges them; one older than
+the first bar isn't delivered). The broker books each with
+`Ledger::record_split` (also at start, before reconcile, for splits since
+the books' first trade), and the account check accepts books that differ
+from the account by exactly a split's ratio within 7 days of it, since
+eToro adjusts at a moment of its own. This is the eToro
 counterpart of the perpetuals' per-bar position check. Real US stocks need a W-8BEN
 declared in config. Backtests use `TouchFillModel` (above).
 

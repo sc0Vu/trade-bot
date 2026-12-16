@@ -449,6 +449,14 @@ split is put on the new scale, so indicators see no crash that never
 happened. A note names each split replayed. A split the list doesn't have
 reads as a crash: add it.
 
+eToro runs use the same list (built into the binary; the source tree's
+file wins when present, and `[etoro] splits_file` adds one announced
+since the release). The split reaches the strategy in time, exactly as in
+a backtest, and the books multiply the holding once (a run that starts
+after a split books it first). For seven days around a split, a holding
+that differs from the account by exactly its ratio is not an error,
+because eToro adjusts the units at a moment of its own.
+
 ### Perpetual futures (USDⓈ-M: backtest and paper)
 
 `--venue binance-usdm` backtests Binance USDⓈ-M linear perpetuals
@@ -941,7 +949,7 @@ after each interval boundary; a closed market simply produces none. Give
 the bot its symbols to itself: a sell closes the account's oldest
 positions on that symbol, so the bot refuses to start, and stops while
 running, when the account's units on a symbol differ from its books
-(positions opened by hand, or a stock split changing the units). A
+(positions opened by hand, or a stock split missing from the split list). A
 position of the bot's that you closed yourself (in the eToro app, or a
 stop loss) is the exception: the next start finds its close in eToro's
 trade history (the last year) and books the sale, fee unknown (0), with a
@@ -1277,12 +1285,13 @@ deploy/       Prometheus, Alertmanager, Loki + Alloy, Grafana (compose) and aler
   the buy costs, the buy is dropped unfilled (live: `-2010`).
 - BNB fees are valued at the BNB price in the trade's minute, an
   approximation, because Binance doesn't report its conversion rate.
-- Stock splits and other corporate actions are not handled. eToro's price
-  history is not split-adjusted (and mixes price scales around some
-  splits), so a backtest across a split is wrong. Live, eToro adjusts the
-  position's units and the books can't follow: the run stops at the next
-  bar (the books no longer match the account), and the position must be
-  sorted out by hand before restarting.
+- Stock splits are known only from a committed list (`config/splits/`),
+  not from the venue: a split missing from it reads as a crash in a
+  backtest and stops a live run (the books no longer match the account).
+  Dividends, spin-offs and other corporate actions are not handled. A
+  sell sent between a split and eToro applying it to the account would
+  use the wrong scale (unmeasured: we expect eToro to adjust before the
+  next session).
 - MySQL is supported by the storage layer but untested.
 - Rate limits use Binance's published values with 20% headroom; another
   program on the same IP is only noticed through Binance's usage header.

@@ -346,7 +346,8 @@ footer .wrap { display: flex; justify-content: space-between; gap: 16px; flex-wr
       <div class="card"><h3><span class="ico">?</span>Data checked, not trusted</h3>
         <p>Backtests warn about bars that jump over 30% (unadjusted splits, bad prints). Live runs compare their
           books with the account (eToro and Binance futures every bar, Binance spot once a minute while idle) and stop
-          if a split or a manual trade changed them.</p></div>
+          if a manual trade or an unlisted split changed them. Listed stock splits are replayed in backtests and
+          booked live.</p></div>
       <div class="card"><h3><span class="ico">⌂</span>A console that can't trade</h3>
         <p><code>trade-bot console</code> puts all your running bots on one page (holdings, P&amp;L per currency,
           tripped kill switches, read from each bot's read-only API), edits script strategies, checks them for lookahead and for surviving a

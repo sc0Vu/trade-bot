@@ -20,6 +20,7 @@ mod quotes;
 mod results_page;
 mod service;
 mod shutdown;
+mod splits;
 mod state;
 mod sweep;
 mod symbols;
@@ -613,6 +614,7 @@ async fn run_etoro(cfg: config::Config, network: Network) -> anyhow::Result<()> 
             warmup: cfg.engine.history_len,
             max_outage: Duration::from_secs(cfg.exchange.max_outage_secs),
             w8ben_signed: cfg.etoro.as_ref().is_some_and(|e| e.w8ben_signed),
+            splits: etoro_splits(&cfg)?,
         },
         cfg.whitelist.clone(),
         books.clone(),
@@ -675,6 +677,13 @@ async fn run_etoro(cfg: config::Config, network: Network) -> anyhow::Result<()> 
     tripped(killed)
 }
 
+/// The stock splits an eToro run knows: `config/splits/etoro.toml` (or
+/// the built-in copy) plus `[etoro] splits_file`.
+fn etoro_splits(cfg: &config::Config) -> anyhow::Result<Vec<bot_core::Split>> {
+    let extra = cfg.etoro.as_ref().and_then(|e| e.splits_file.as_deref());
+    splits::load(&exchange::etoro::VENUE.parse()?, extra)
+}
+
 /// An eToro CFD paper run (`[etoro] cfd`): the network's account for
 /// prices only (demo unless `live`), the local CFD broker with `[paper]`
 /// costs. Like the other local paper runs: no db, no state resume (the
@@ -705,6 +714,7 @@ async fn run_etoro_cfd_paper(cfg: config::Config, network: Network) -> anyhow::R
             warmup: cfg.engine.history_len,
             max_outage: Duration::from_secs(cfg.exchange.max_outage_secs),
             w8ben_signed: true,
+            splits: etoro_splits(&cfg)?,
         },
         CfdPaper {
             fees: RateFee::new(paper.fee, paper.fee, FeeAsset::Quote)
@@ -905,8 +915,8 @@ struct BacktestArgs {
     /// `config/delistings/<venue>.toml` when it exists.
     #[arg(long)]
     delistings: Option<PathBuf>,
-    /// Stock splits to replay (see `config/splits/`): default
-    /// `config/splits/<venue>.toml` when it exists.
+    /// More stock splits to replay, besides `config/splits/<venue>.toml`
+    /// (or, outside the source tree, eToro's list built into the binary).
     #[arg(long)]
     splits: Option<PathBuf>,
     /// A series that stops for longer than this many hours, or ends this
@@ -1104,16 +1114,8 @@ async fn backtest_report(
         ),
         a.to,
     );
-    let split_file = a
-        .splits
-        .clone()
-        .unwrap_or_else(|| PathBuf::from(format!("config/splits/{}.toml", venue.as_str())));
-    if split_file.exists() {
-        let (p, _) = provider.with_splits(&backtest::read_splits(&split_file, &venue)?);
-        provider = p;
-    } else if a.splits.is_some() {
-        anyhow::bail!("no splits file at {}", split_file.display());
-    }
+    let (p, _) = provider.with_splits(&splits::load(&venue, a.splits.as_deref())?);
+    provider = p;
     if a.venue == Venue::Etoro {
         // eToro's resting limit is market-if-touched; IOC and stops refused.
         provider = provider.with_touch_fills();

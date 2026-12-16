@@ -15,6 +15,7 @@ use super::VENUE;
 use super::broker::{EtoroApi, EtoroBroker, reconcile};
 use super::client::EtoroClient;
 use super::market::EtoroQuote;
+use crate::split_watch::SplitWatch;
 use crate::{Books, Broker, ExchangeError, InstrumentQuery, MarketData, Provider};
 use async_trait::async_trait;
 use bot_core::{AssetClass, Candle, Instrument, InstrumentId, Interval, MarketEvent, Timestamp};
@@ -338,6 +339,10 @@ pub struct EtoroConfig {
     /// flags `requiresW8Ben` (US stocks); without it they are refused at
     /// start. Demo accounts don't need it.
     pub w8ben_signed: bool,
+    /// Known stock splits (any instrument; the universe's are used):
+    /// delivered by the feed in time order ([`SplitWatch`]); a live
+    /// account's books take each one at start and when it is delivered.
+    pub splits: Vec<bot_core::Split>,
 }
 
 /// The universe as eToro instruments with eToro's ids, in one batch:
@@ -385,11 +390,11 @@ pub(crate) async fn market_feed(
         config.warmup,
         config.max_outage,
     );
-    Ok(Box::new(MarketHours::new(
-        Box::new(feed),
-        Box::new(client.clone()),
-        ids,
-        STATUS_POLL,
+    let hours = MarketHours::new(Box::new(feed), Box::new(client.clone()), ids, STATUS_POLL);
+    Ok(Box::new(SplitWatch::new(
+        Box::new(hours),
+        &config.splits,
+        universe,
     )))
 }
 
@@ -450,11 +455,15 @@ impl EtoroProvider {
     pub async fn close_out(&self) -> Result<usize, ExchangeError> {
         let instruments = self.resolved().await?;
         let api: &dyn EtoroApi = &self.client;
-        Ok(
-            reconcile(api, &instruments, &*self.books, Duration::from_secs(1))
-                .await?
-                .len(),
+        Ok(reconcile(
+            api,
+            &instruments,
+            &*self.books,
+            Duration::from_secs(1),
+            &self.config.splits,
         )
+        .await?
+        .len())
     }
 }
 
@@ -493,7 +502,25 @@ impl Provider for EtoroProvider {
     async fn broker(&self) -> Result<Box<dyn Broker>, ExchangeError> {
         let instruments = self.resolved().await?;
         let api: &dyn EtoroApi = &self.client;
-        let recovered = reconcile(api, &instruments, &*self.books, Duration::from_secs(1)).await?;
+        // Splits since the books' first trade, booked before the account
+        // is compared (none for a split older than the books).
+        let now = bot_core::Timestamp::from_millis(now_ms());
+        for s in &self.config.splits {
+            if s.at <= now
+                && instruments.iter().any(|(i, _)| i.id == s.instrument)
+                && self.books.record_split(s).await?.is_some()
+            {
+                tracing::info!(instrument = %s.instrument, ratio = %s.ratio, "split booked");
+            }
+        }
+        let recovered = reconcile(
+            api,
+            &instruments,
+            &*self.books,
+            Duration::from_secs(1),
+            &self.config.splits,
+        )
+        .await?;
         tracing::info!(fills_recovered = recovered.len(), "reconciled with eToro");
         // The private feed: exact close fees and take-profit outcomes.
         let stream =
@@ -508,6 +535,7 @@ impl Provider for EtoroProvider {
             .await?
             .with_recovered(recovered)
             .with_stream(stream)
+            .with_splits(self.config.splits.clone())
             .with_account_check(),
         ))
     }
@@ -601,6 +629,7 @@ mod tests {
                 warmup: 1,
                 max_outage: Duration::from_secs(600),
                 w8ben_signed: false,
+                splits: Vec::new(),
             },
             vec!["etoro:SPY".parse().unwrap(), "etoro:BTC".parse().unwrap()],
             books,

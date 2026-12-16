@@ -130,16 +130,26 @@ struct SplitEntry {
 /// isn't exact positive text other than 1, a datetime not in UTC, no
 /// symbol or no source is an error: the file is evidence.
 pub fn read_splits(path: &Path, venue: &VenueId) -> Result<Vec<bot_core::Split>, DataError> {
-    let corrupt = |reason: String| DataError::Corrupt {
-        path: path.to_owned(),
-        line: 0,
-        reason,
-    };
     let text = std::fs::read_to_string(path).map_err(|source| DataError::Io {
         path: path.to_owned(),
         source,
     })?;
-    let file: SplitFile = toml::from_str(&text).map_err(|e| corrupt(e.message().to_owned()))?;
+    parse_splits(&text, venue, path)
+}
+
+/// [`read_splits`] on text already read (a list built into the binary);
+/// `origin` names it in errors.
+pub fn parse_splits(
+    text: &str,
+    venue: &VenueId,
+    origin: &Path,
+) -> Result<Vec<bot_core::Split>, DataError> {
+    let corrupt = |reason: String| DataError::Corrupt {
+        path: origin.to_owned(),
+        line: 0,
+        reason,
+    };
+    let file: SplitFile = toml::from_str(text).map_err(|e| corrupt(e.message().to_owned()))?;
     let mut out = Vec::new();
     for e in file.split {
         let name = e
