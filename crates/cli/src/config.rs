@@ -1098,12 +1098,17 @@ mod tests {
 
     #[test]
     fn log_rotation_defaults_and_keep_zero_fails() {
-        let c = parse(MIN).unwrap();
-        assert_eq!((c.log.max_mb, c.log.keep), (100, 5));
-        let c = parse(&format!("{MIN}\n[log]\nmax_mb = 0\nkeep = 2\n")).unwrap();
-        assert_eq!((c.log.max_mb, c.log.keep), (0, 2));
-        let e = parse(&format!("{MIN}\n[log]\nkeep = 0\n")).unwrap_err();
-        assert!(format!("{e:#}").contains("log.keep"), "{e:#}");
+        // Config loading reads BOT_* env vars: hold the jail, as the
+        // tests that set them do (else a parallel one leaks in).
+        Jail::expect_with(|_| {
+            let c = parse(MIN).unwrap();
+            assert_eq!((c.log.max_mb, c.log.keep), (100, 5));
+            let c = parse(&format!("{MIN}\n[log]\nmax_mb = 0\nkeep = 2\n")).unwrap();
+            assert_eq!((c.log.max_mb, c.log.keep), (0, 2));
+            let e = parse(&format!("{MIN}\n[log]\nkeep = 0\n")).unwrap_err();
+            assert!(format!("{e:#}").contains("log.keep"), "{e:#}");
+            Ok(())
+        });
     }
 
     #[test]
@@ -1351,9 +1356,63 @@ mod tests {
         });
     }
 
+    /// Loading a config merges `BOT_*` env vars, and `env_overrides_file`
+    /// sets some (`BOT_MODE=live`) inside figment's `Jail`. A test that
+    /// loads one without holding the jail reads them when the two run in
+    /// parallel: CI failed that way (an `[etoro] cfd` config read as live).
+    /// So every test here that loads a config holds the jail.
+    #[test]
+    fn config_loading_tests_hold_the_env_jail() {
+        let src = include_str!("config.rs");
+        let tests = &src[src.find("#[cfg(test)]").unwrap()..];
+        let mut unjailed = Vec::new();
+        let mut rest = tests;
+        while let Some(at) = rest.find("#[test]") {
+            rest = &rest[at + "#[test]".len()..];
+            let name_at = rest.find("fn ").unwrap() + 3;
+            let name: String = rest[name_at..]
+                .chars()
+                .take_while(|c| c.is_alphanumeric() || *c == '_')
+                .collect();
+            let open = rest.find('{').unwrap();
+            let mut depth = 0;
+            let mut end = open;
+            for (i, c) in rest[open..].char_indices() {
+                match c {
+                    '{' => depth += 1,
+                    '}' => depth -= 1,
+                    _ => {}
+                }
+                if depth == 0 {
+                    end = open + i;
+                    break;
+                }
+            }
+            let body = &rest[open..end];
+            let loads = ["parse(", "Config::load", "from_figment"]
+                .iter()
+                .any(|p| body.contains(p));
+            if loads
+                && !body.contains("Jail::expect_with")
+                && name != "config_loading_tests_hold_the_env_jail"
+            {
+                unjailed.push(name);
+            }
+        }
+        assert!(
+            unjailed.is_empty(),
+            "load a config outside the jail: {unjailed:?}"
+        );
+    }
+
     #[test]
     fn explicit_missing_file_errors() {
-        assert!(Config::load(Some(Path::new("/nonexistent/config.toml"))).is_err());
+        // Config loading reads BOT_* env vars: hold the jail, as the
+        // tests that set them do (else a parallel one leaks in).
+        Jail::expect_with(|_| {
+            assert!(Config::load(Some(Path::new("/nonexistent/config.toml"))).is_err());
+            Ok(())
+        });
     }
 
     /// Every file in `config/examples/` is a valid config whose strategy
@@ -1503,80 +1562,98 @@ mod tests {
     /// capital positive and a string.
     #[test]
     fn kill_switch_fields_go_together_and_are_checked() {
-        let with = |extra: &str| parse(&format!("{MIN}\n[engine]\n{extra}"));
-        let ok = with("kill_drawdown = \"0.25\"\nkill_capital = \"1000\"").unwrap();
-        assert_eq!(
-            ok.engine.kill_switch(),
-            Some(engine::KillSwitch {
-                capital: Notional::new(Decimal::new(1000, 0)),
-                max_drawdown: Decimal::new(25, 2),
-            })
-        );
-        assert_eq!(with("").unwrap().engine.kill_switch(), None);
-        for bad in [
-            "kill_drawdown = \"0.25\"",
-            "kill_capital = \"1000\"",
-            "kill_drawdown = \"1\"\nkill_capital = \"1000\"",
-            "kill_drawdown = \"0.25\"\nkill_capital = \"0\"",
-            "kill_drawdown = 0.25\nkill_capital = \"1000\"",
-        ] {
-            assert!(with(bad).is_err(), "{bad}");
-        }
+        // Config loading reads BOT_* env vars: hold the jail, as the
+        // tests that set them do (else a parallel one leaks in).
+        Jail::expect_with(|_| {
+            let with = |extra: &str| parse(&format!("{MIN}\n[engine]\n{extra}"));
+            let ok = with("kill_drawdown = \"0.25\"\nkill_capital = \"1000\"").unwrap();
+            assert_eq!(
+                ok.engine.kill_switch(),
+                Some(engine::KillSwitch {
+                    capital: Notional::new(Decimal::new(1000, 0)),
+                    max_drawdown: Decimal::new(25, 2),
+                })
+            );
+            assert_eq!(with("").unwrap().engine.kill_switch(), None);
+            for bad in [
+                "kill_drawdown = \"0.25\"",
+                "kill_capital = \"1000\"",
+                "kill_drawdown = \"1\"\nkill_capital = \"1000\"",
+                "kill_drawdown = \"0.25\"\nkill_capital = \"0\"",
+                "kill_drawdown = 0.25\nkill_capital = \"1000\"",
+            ] {
+                assert!(with(bad).is_err(), "{bad}");
+            }
+            Ok(())
+        });
     }
 
     /// `[etoro] cfd` is a paper run: it needs `[paper]` and refuses
     /// `mode = "live"`.
     #[test]
     fn etoro_cfd_needs_paper_and_refuses_live() {
-        let base = |mode: &str, paper: bool| {
-            format!(
-                "{mode}\nwhitelist = [\"etoro:KO\"]\n[exchange]\nvenue = \"etoro\"\ninterval = \"1d\"\n\
+        // Config loading reads BOT_* env vars: hold the jail, as the
+        // tests that set them do (else a parallel one leaks in).
+        Jail::expect_with(|_| {
+            let base = |mode: &str, paper: bool| {
+                format!(
+                    "{mode}\nwhitelist = [\"etoro:KO\"]\n[exchange]\nvenue = \"etoro\"\ninterval = \"1d\"\n\
                  [strategy]\nname = \"buy_and_hold\"\nparams = {{ coin = \"etoro:KO\", quote_amount = \"100\", \
                  fee = \"0.0015\", slippage_bps = \"5\" }}\n[etoro]\ncfd = true\n{}",
-                if paper {
-                    "[paper]\ninitial_cash = \"1000\"\nfee = \"0.0015\"\nslippage_bps = \"5\""
-                } else {
-                    ""
-                }
-            )
-        };
-        let ok = parse(&base("", true)).unwrap();
-        assert!(ok.etoro.as_ref().unwrap().cfd);
-        let e = parse(&base("", false)).unwrap_err().to_string();
-        assert!(e.contains("[paper]"), "{e}");
-        let e = format!("{:#}", parse(&base("mode = \"live\"", true)).unwrap_err());
-        assert!(e.contains("paper run"), "{e}");
+                    if paper {
+                        "[paper]\ninitial_cash = \"1000\"\nfee = \"0.0015\"\nslippage_bps = \"5\""
+                    } else {
+                        ""
+                    }
+                )
+            };
+            let ok = parse(&base("", true)).unwrap();
+            assert!(ok.etoro.as_ref().unwrap().cfd);
+            let e = parse(&base("", false)).unwrap_err().to_string();
+            assert!(e.contains("[paper]"), "{e}");
+            let e = format!("{:#}", parse(&base("mode = \"live\"", true)).unwrap_err());
+            assert!(e.contains("paper run"), "{e}");
+            Ok(())
+        });
     }
 
     /// `[indicators]`: off by default; known keys, none twice, a poll of
     /// at least 5 minutes.
     #[test]
     fn indicator_series_are_checked() {
-        use crate::macro_data::Indicator;
-        let with = |extra: &str| parse(&format!("{MIN}\n[indicators]\n{extra}"));
-        assert!(parse(MIN).unwrap().indicators.checked().unwrap().is_empty());
-        let c = with("series = [\"vix\", \"sp500\"]").unwrap();
-        assert_eq!(
-            c.indicators.checked().unwrap(),
-            vec![Indicator::Vix, Indicator::Sp500]
-        );
-        assert_eq!(c.indicators.poll_minutes, 60);
-        assert_eq!(c.indicators.data_dir, PathBuf::from("data"));
-        for bad in [
-            "series = [\"VIX\"]",
-            "series = [\"vix\", \"vix\"]",
-            "series = [\"vix\"]\npoll_minutes = 4",
-            "serie = [\"vix\"]",
-        ] {
-            assert!(with(bad).is_err(), "{bad}");
-        }
+        // Config loading reads BOT_* env vars: hold the jail, as the
+        // tests that set them do (else a parallel one leaks in).
+        Jail::expect_with(|_| {
+            use crate::macro_data::Indicator;
+            let with = |extra: &str| parse(&format!("{MIN}\n[indicators]\n{extra}"));
+            assert!(parse(MIN).unwrap().indicators.checked().unwrap().is_empty());
+            let c = with("series = [\"vix\", \"sp500\"]").unwrap();
+            assert_eq!(
+                c.indicators.checked().unwrap(),
+                vec![Indicator::Vix, Indicator::Sp500]
+            );
+            assert_eq!(c.indicators.poll_minutes, 60);
+            assert_eq!(c.indicators.data_dir, PathBuf::from("data"));
+            for bad in [
+                "series = [\"VIX\"]",
+                "series = [\"vix\", \"vix\"]",
+                "series = [\"vix\"]\npoll_minutes = 4",
+                "serie = [\"vix\"]",
+            ] {
+                assert!(with(bad).is_err(), "{bad}");
+            }
+            Ok(())
+        });
     }
 
     /// Bare symbols take `exchange.venue`, in the whitelist and in the
     /// params that name them; a param naming no whitelisted symbol stays.
     #[test]
     fn bare_symbols_take_the_configured_venue() {
-        let c = parse(
+        // Config loading reads BOT_* env vars: hold the jail, as the
+        // tests that set them do (else a parallel one leaks in).
+        Jail::expect_with(|_| {
+            let c = parse(
             r#"
             whitelist = ["QQQ", "MSFT"]
             [exchange]
@@ -1588,35 +1665,42 @@ mod tests {
             "#,
         )
         .unwrap();
-        let want: Vec<InstrumentId> =
-            vec!["etoro:QQQ".parse().unwrap(), "etoro:MSFT".parse().unwrap()];
-        assert_eq!(c.whitelist, want);
-        assert_eq!(
-            c.strategy.params["coins"],
-            toml::Value::Array(vec!["etoro:QQQ".into(), "etoro:MSFT".into()])
-        );
-        let other = parse(
-            r#"
+            let want: Vec<InstrumentId> =
+                vec!["etoro:QQQ".parse().unwrap(), "etoro:MSFT".parse().unwrap()];
+            assert_eq!(c.whitelist, want);
+            assert_eq!(
+                c.strategy.params["coins"],
+                toml::Value::Array(vec!["etoro:QQQ".into(), "etoro:MSFT".into()])
+            );
+            let other = parse(
+                r#"
             whitelist = ["binance:BTCUSDT"]
             [exchange]
             [strategy]
             name = "buy_and_hold"
             params = { coin = "ETHUSDT", quote_amount = "100", fee = "0.001", slippage_bps = "5" }
             "#,
-        )
-        .unwrap();
-        assert_eq!(
-            other.strategy.params["coin"],
-            toml::Value::from("ETHUSDT"),
-            "not in the whitelist: left as written"
-        );
+            )
+            .unwrap();
+            assert_eq!(
+                other.strategy.params["coin"],
+                toml::Value::from("ETHUSDT"),
+                "not in the whitelist: left as written"
+            );
+            Ok(())
+        });
     }
 
     #[test]
     fn the_dashboard_needs_the_api() {
-        assert!(parse(&format!("{MIN}\n[api]\ndashboard = true")).is_err());
-        let c = parse(&format!("{MIN}\n[api]\nenabled = true\ndashboard = true")).unwrap();
-        assert!(c.api.dashboard);
+        // Config loading reads BOT_* env vars: hold the jail, as the
+        // tests that set them do (else a parallel one leaks in).
+        Jail::expect_with(|_| {
+            assert!(parse(&format!("{MIN}\n[api]\ndashboard = true")).is_err());
+            let c = parse(&format!("{MIN}\n[api]\nenabled = true\ndashboard = true")).unwrap();
+            assert!(c.api.dashboard);
+            Ok(())
+        });
     }
 
     #[test]
