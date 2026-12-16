@@ -1,6 +1,6 @@
 use crate::StorageError;
 use async_trait::async_trait;
-use bot_core::{Fill, Instrument, InstrumentId, Notional, Position, Side, Timestamp};
+use bot_core::{Fill, Instrument, InstrumentId, Notional, Position, Side, Split, Timestamp};
 use std::fmt;
 
 /// Database id of a stored trade. Assigned on insert, increasing in insert
@@ -100,6 +100,9 @@ pub trait AuditLog: Send + Sync {
     /// Every funding payment, in insert order.
     async fn all_funding(&self) -> Result<Vec<FundingEntry>, StorageError>;
 
+    /// Every split applied to the books, in the order recorded.
+    async fn all_splits(&self) -> Result<Vec<Split>, StorageError>;
+
     /// Every journaled order in any status, oldest first.
     async fn all_orders(&self) -> Result<Vec<JournalOrder>, StorageError>;
 
@@ -178,6 +181,15 @@ pub trait Ledger: Send + Sync {
         amount: Notional,
         ts: Timestamp,
     ) -> Result<Option<Position>, StorageError>;
+
+    /// Applies `split` to the instrument's holding (units × ratio, money
+    /// unchanged: `Position::apply_split`) and records it, in one
+    /// transaction, idempotently: already recorded (same instrument and
+    /// time) → nothing written, `None`. Refused (nothing written) when a
+    /// trade at or after the split's time is already stored: those units
+    /// are on the new scale, so multiplying the whole holding would be
+    /// wrong; such books need sorting by hand. Returns the new position.
+    async fn record_split(&self, split: &Split) -> Result<Option<Position>, StorageError>;
 }
 
 /// A strategy's saved state, as stored.

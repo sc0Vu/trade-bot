@@ -14,7 +14,7 @@
 //! trades against the venue's trade history. Every check reads; none
 //! writes to the books or the venue.
 
-use bot_core::{Instrument, InstrumentId, Position};
+use bot_core::{Instrument, InstrumentId, Position, Split};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 use storage::{FundingEntry, JournalOrder, LoggedTrade, OrderStatus};
@@ -97,6 +97,7 @@ pub fn instruments_in(
 pub fn check_books(
     trades: &[LoggedTrade],
     funding: &[FundingEntry],
+    splits: &[Split],
     holdings: &[Position],
     orders: &[JournalOrder],
     instruments: &HashMap<InstrumentId, Instrument>,
@@ -127,7 +128,8 @@ pub fn check_books(
             ));
             continue;
         };
-        out.push(replay_one(inst, ts, fs, stored.get(id).copied()));
+        let ss: Vec<&Split> = splits.iter().filter(|s| s.instrument == *id).collect();
+        out.push(replay_one(inst, ts, fs, &ss, stored.get(id).copied()));
     }
 
     let journal: HashSet<&str> = orders.iter().map(|o| o.client_order_id.as_str()).collect();
@@ -191,30 +193,51 @@ pub fn check_books(
 }
 
 /// Replays one instrument's trades then funding from flat and compares
-/// with the stored holding.
+/// with the stored holding. Each split is applied before the first trade
+/// at or after its time (the ledger refuses to record one with such a
+/// trade already booked), the rest after the last trade.
 fn replay_one(
     inst: &Instrument,
     trades: &[&LoggedTrade],
     funding: &[&FundingEntry],
+    splits: &[&Split],
     stored: Option<&Position>,
 ) -> Finding {
     let id = &inst.id;
     let mut p = Position::flat(id.clone());
+    let mut sorted = splits.to_vec();
+    sorted.sort_by_key(|s| s.at);
+    let mut pending = sorted.into_iter().peekable();
     for t in trades {
+        while let Some(s) = pending.next_if(|s| s.at <= t.fill.ts) {
+            p.apply_split(s.ratio);
+        }
         if let Err(e) = p.apply(&t.fill, inst) {
             return Finding::error(Some(id), format!("trade #{} can't be replayed: {e}", t.id));
         }
+    }
+    for s in pending {
+        p.apply_split(s.ratio);
     }
     // A credit only adds to realized P&L, so where funding falls between
     // fills doesn't change the result.
     for f in funding {
         p.credit(f.amount);
     }
-    let what = format!(
-        "{} trade(s), {} funding payment(s)",
-        trades.len(),
-        funding.len()
-    );
+    let what = if splits.is_empty() {
+        format!(
+            "{} trade(s), {} funding payment(s)",
+            trades.len(),
+            funding.len()
+        )
+    } else {
+        format!(
+            "{} trade(s), {} funding payment(s), {} split(s)",
+            trades.len(),
+            funding.len(),
+            splits.len()
+        )
+    };
     let flat = Position::flat(id.clone());
     let stored = stored.unwrap_or(&flat);
     if p == *stored {
@@ -303,10 +326,47 @@ pub(crate) mod tests {
         check_books(
             &s.all_trades().await.unwrap(),
             &s.all_funding().await.unwrap(),
+            &s.all_splits().await.unwrap(),
             &s.list_holdings().await.unwrap(),
             &s.all_orders().await.unwrap(),
             &map(insts),
         )
+    }
+
+    /// Buy 3 @ 100 (fee 0) at t=1, a 4-for-1 split at t=10, buy 1 @ 25 at
+    /// t=20: the ledger holds 3 × 4 + 1 = 13 units, basis 325. The replay
+    /// applies the split between the two trades and agrees; applied after
+    /// both (16 units) it would not.
+    #[tokio::test]
+    async fn replay_applies_a_split_between_the_trades_around_it() {
+        let db = TempDb::new().await;
+        let btc = spot("BTCUSDT", "BTC");
+        let s = &db.store;
+        s.record_fill(&fill(&btc, Side::Buy, dec!(3), dec!(100), dec!(0)), &btc)
+            .await
+            .unwrap();
+        let split = bot_core::Split::new(bot_core::SplitSpec {
+            instrument: btc.id.clone(),
+            ratio: dec!(4),
+            at: Timestamp::from_millis(10),
+        })
+        .unwrap();
+        s.record_split(&split).await.unwrap().unwrap();
+        let later = Fill::new(FillSpec {
+            ts: Timestamp::from_millis(20),
+            ..fill(&btc, Side::Buy, dec!(1), dec!(25), dec!(0)).into()
+        })
+        .unwrap();
+        s.record_fill(&later, &btc).await.unwrap();
+        let found = audit(&db, &[&btc]).await;
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert_eq!(found[0].level, Level::Ok, "{}", found[0].text);
+        assert!(found[0].text.contains("1 split(s)"), "{}", found[0].text);
+        assert!(
+            found[0].text.contains("qty 13, cost basis 325"),
+            "{}",
+            found[0].text
+        );
     }
 
     /// Buy 1 @ 100 (fee 0.1) → qty 1, basis 100.1; sell 0.4 @ 110 (fee

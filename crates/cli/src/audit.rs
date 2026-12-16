@@ -142,12 +142,14 @@ pub async fn run(a: AuditArgs) -> anyhow::Result<()> {
     }
     let trades = store.all_trades().await?;
     let funding = store.all_funding().await?;
+    let splits = store.all_splits().await?;
     let holdings = store.list_holdings().await?;
     let orders = store.all_orders().await?;
     println!(
-        "{} trade(s), {} funding payment(s), {} holding(s), {} journaled order(s)",
+        "{} trade(s), {} funding payment(s), {} split(s), {} holding(s), {} journaled order(s)",
         trades.len(),
         funding.len(),
+        splits.len(),
         holdings.len(),
         orders.len()
     );
@@ -172,6 +174,7 @@ pub async fn run(a: AuditArgs) -> anyhow::Result<()> {
             findings.extend(check_books(
                 &trades,
                 &funding,
+                &splits,
                 &holdings,
                 &orders,
                 &by_id(&resolved),
@@ -201,6 +204,7 @@ pub async fn run(a: AuditArgs) -> anyhow::Result<()> {
             findings.extend(check_books(
                 &trades,
                 &funding,
+                &splits,
                 &holdings,
                 &orders,
                 &by_id(&resolved),
@@ -246,6 +250,7 @@ pub async fn run(a: AuditArgs) -> anyhow::Result<()> {
             findings.extend(check_books(
                 &trades,
                 &funding,
+                &splits,
                 &holdings,
                 &orders,
                 &by_id(&plain),

@@ -849,6 +849,12 @@ by signed `GET /api/v3/account` + `canTrade`, bad key = error before first candl
    Perpetual funding: `Ledger::record_funding(instrument, venue_id, amount,
    ts)` — `funding` table (migration 6), idempotent per (instrument,
    venue id), folds into the holding's realized P&L in the same txn.
+   Splits: `Ledger::record_split(&Split)` — `splits` table (migration 8,
+   unique (instrument, at), ratio TEXT): holding `apply_split` in the same
+   txn, idempotent (`None`), refused when a trade at/after `at` is stored
+   (its units are new-scale: books need a person); `AuditLog::all_splits`;
+   `check_books(.., splits, ..)` replays each before the first trade at or
+   after it.
    Call sites see only `TradeRepository` (append-only fill log) and
    `HoldingRepository` (current `Position` per instrument, cache of log),
    both in core types; `SqlStore` implements. Entities crate-private.

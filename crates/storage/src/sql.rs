@@ -1,5 +1,5 @@
 use crate::decimal::DbDecimal;
-use crate::entity::{funding, holding, meta, order, strategy_state, trade};
+use crate::entity::{funding, holding, meta, order, split, strategy_state, trade};
 use crate::{
     AuditLog, FundingEntry, HoldingRepository, JournalOrder, Ledger, LoggedTrade, OrderJournal,
     OrderStatus, SavedState, StorageError, StoredTrade, StrategyStateRepository, TradeId,
@@ -8,7 +8,7 @@ use crate::{
 use async_trait::async_trait;
 use bot_core::{
     Asset, Fee, Fill, FillSpec, Instrument, InstrumentId, Liquidity, Notional, OrderId, Position,
-    Price, Qty, Side, Timestamp,
+    Price, Qty, Side, Split, SplitSpec, Timestamp,
 };
 use migration::{Migrator, MigratorTrait};
 use sea_orm::sea_query::OnConflict;
@@ -409,6 +409,54 @@ impl Ledger for SqlStore {
         txn.commit().await.map_err(StorageError::backend)?;
         Ok(Some(position))
     }
+
+    async fn record_split(&self, s: &Split) -> Result<Option<Position>, StorageError> {
+        let txn = self.db.begin().await.map_err(StorageError::backend)?;
+        let id = s.instrument.to_string();
+        let seen = split::Entity::find()
+            .filter(split::Column::Instrument.eq(id.clone()))
+            .filter(split::Column::At.eq(s.at.as_millis()))
+            .one(&txn)
+            .await
+            .map_err(StorageError::backend)?;
+        if seen.is_some() {
+            return Ok(None);
+        }
+        let later = trade::Entity::find()
+            .filter(trade::Column::Instrument.eq(id.clone()))
+            .filter(trade::Column::Ts.gte(s.at.as_millis()))
+            .one(&txn)
+            .await
+            .map_err(StorageError::backend)?;
+        if later.is_some() {
+            return Err(StorageError::Rejected(bot_core::Error::PositionUpdate(
+                "a trade at or after the split is already booked (its units are on the \
+                 new scale); sort the books by hand",
+            )));
+        }
+        let current = holding::Entity::find_by_id(id.clone())
+            .lock_exclusive()
+            .one(&txn)
+            .await
+            .map_err(StorageError::backend)?;
+        let mut position = match current {
+            Some(row) => from_holding_row(row)?,
+            None => Position::flat(s.instrument.clone()),
+        };
+        position.apply_split(s.ratio);
+        split::Entity::insert(split::ActiveModel {
+            instrument: Set(id),
+            ratio: Set(DbDecimal(s.ratio)),
+            at: Set(s.at.as_millis()),
+            ..Default::default()
+        })
+        .exec(&txn)
+        .await
+        .map_err(StorageError::backend)?;
+        upsert_holding_on(&txn, &position).await?;
+        txn.commit().await.map_err(StorageError::backend)?;
+        Ok(Some(position))
+    }
 }
 
 impl SqlStore {
@@ -703,6 +751,27 @@ impl AuditLog for SqlStore {
                     amount: Notional::new(m.amount.0),
                     ts: Timestamp::from_millis(m.ts),
                 })
+            })
+            .collect()
+    }
+
+    async fn all_splits(&self) -> Result<Vec<Split>, StorageError> {
+        split::Entity::find()
+            .order_by_asc(split::Column::Id)
+            .all(&self.db)
+            .await
+            .map_err(StorageError::backend)?
+            .into_iter()
+            .map(|m| {
+                Split::new(SplitSpec {
+                    instrument: m
+                        .instrument
+                        .parse()
+                        .map_err(|e| StorageError::corrupt("splits", e))?,
+                    ratio: m.ratio.0,
+                    at: Timestamp::from_millis(m.at),
+                })
+                .map_err(|e| StorageError::corrupt("splits", e))
             })
             .collect()
     }
@@ -1589,6 +1658,51 @@ mod tests {
         let err = s.record_fill(&eth, &btcusdt()).await.unwrap_err();
         assert!(matches!(err, StorageError::Rejected(_)));
         assert_eq!(s.list_holdings().await.unwrap(), vec![]);
+    }
+
+    /// Bought 3 BTCUSDT for 300 at t=1 (fee 0). A 4-for-1 split at t=10:
+    /// 12 units, basis 300, recorded once (again: `None`), listed by
+    /// `all_splits`. A second split at t=0, before the trade, is refused
+    /// (that trade's units are already on its new scale) and writes nothing.
+    #[tokio::test]
+    async fn a_split_multiplies_the_holding_once() {
+        use rust_decimal_macros::dec;
+        let s = store().await;
+        s.record_fill(
+            &fill(
+                Side::Buy,
+                Qty::new(dec!(3)),
+                Price::new(dec!(100)),
+                quote_fee(dec!(0)),
+                1,
+            ),
+            &btcusdt(),
+        )
+        .await
+        .unwrap();
+        let split = |ratio, at| {
+            Split::new(SplitSpec {
+                instrument: btc(),
+                ratio,
+                at: Timestamp::from_millis(at),
+            })
+            .unwrap()
+        };
+        let p = s.record_split(&split(dec!(4), 10)).await.unwrap().unwrap();
+        assert_eq!((p.qty().get(), p.cost_basis().get()), (dec!(12), dec!(300)));
+        assert!(s.record_split(&split(dec!(4), 10)).await.unwrap().is_none());
+        assert_eq!(
+            s.get_holding(&btc()).await.unwrap().unwrap().qty(),
+            Qty::new(dec!(12))
+        );
+        assert_eq!(s.all_splits().await.unwrap(), vec![split(dec!(4), 10)]);
+        let err = s.record_split(&split(dec!(2), 0)).await.unwrap_err();
+        assert!(matches!(err, StorageError::Rejected(_)), "{err}");
+        assert_eq!(s.all_splits().await.unwrap().len(), 1);
+        assert_eq!(
+            s.get_holding(&btc()).await.unwrap().unwrap().qty(),
+            Qty::new(dec!(12))
+        );
     }
 
     /// A perpetual short in the books (−2, basis −60,000, realized −24);
