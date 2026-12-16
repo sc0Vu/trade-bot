@@ -951,6 +951,10 @@ by signed `GET /api/v3/account` + `canTrade`, bad key = error before first candl
    slippage is inside prices).
    `cli backtest --slippage-bps` (and `make backtest SLIPPAGE_BPS=`) required,
    no default: market order never fills at price decision saw; silent 0 hides cost.
+   Zero-cost ceiling (2026-12-16, results `zero-cost-ceiling`): published
+   strategies rerun at fee 0 / slippage 0 still trail holding (stocks +8–11
+   points, gap 79–197; tsmom_long_short perp +25, gap 17) → maker execution /
+   cost-aware banding not built: cost decides no verdict.
 5. **User strategies** — implement `Strategy`, self-register via `inventory`.
    Config selects `strategy.name` + `strategy.params`. Trait
    provider-agnostic, so every user strategy runs in backtest free. Growth: import ladder above.

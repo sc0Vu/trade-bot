@@ -855,6 +855,129 @@
    "finding": "Overnight returns beat the session before costs, but taker fees and funding on a daily round trip eat all of it; only maker fills at zero fee would keep the gap. 173 nights is weak evidence either way (t ≈ 2 for SPY, 1.3 for QQQ).",
    "how": "One-off analysis over the cached hourly bars and funding, outside the engine; not kept.",
    "source": "README.md"
+  },
+  {
+   "id": "zero-cost-ceiling",
+   "title": "The same strategies with trading free",
+   "question": "Are costs what keeps these strategies behind holding? If so, cheaper execution (maker orders, trading less) would be worth building.",
+   "measured": "2026-12-16",
+   "market": "the markets of the results above: eToro SPY and QQQ daily, Binance BTC perpetual 4h",
+   "window": [
+    "2019-01-01",
+    "2026-12-01"
+   ],
+   "method": "backtest",
+   "costs": "none: fee 0, slippage 0 for the strategies; holding keeps its published costs (one buy)",
+   "sizing": "as in each result it comes from",
+   "rows": [
+    {
+     "name": "SPY · buy and hold, 2019 – Dec 2026",
+     "role": "benchmark",
+     "final": "27765.59",
+     "start": "10000",
+     "return_pct": "+177.7",
+     "max_drawdown_pct": "31.25",
+     "sharpe": "0.82",
+     "strategy": "buy_and_hold",
+     "params": "coin = \"SPY\"\nquote_amount = \"9000\"\nfee = \"0.0002\"\nslippage_bps = \"5\"\n",
+     "command": "trade-bot backtest --venue etoro --strategy buy_and_hold --symbol SPY --interval 1d --from 2019-01-01 --to 2026-12-01 --initial-cash 10000 --fee 0.0002 --slippage-bps 5 --history-len 300 --params p.toml"
+    },
+    {
+     "name": "SPY · sma_trend 50, no costs",
+     "role": "strategy",
+     "final": "16829.05",
+     "start": "10000",
+     "return_pct": "+68.3",
+     "strategy": "sma_trend",
+     "params": "coin = \"SPY\"\nsma_period = 50\nband_pct = \"0\"\nquote_amount = \"9000\"\nfee = \"0.0002\"\nslippage_bps = \"5\"\n",
+     "command": "trade-bot backtest --venue etoro --strategy sma_trend --symbol SPY --interval 1d --from 2019-01-01 --to 2026-12-01 --initial-cash 10000 --fee 0 --slippage-bps 0 --history-len 300 --params p.toml"
+    },
+    {
+     "name": "SPY · regime_trend, no costs",
+     "role": "strategy",
+     "final": "15102.10",
+     "start": "10000",
+     "return_pct": "+51.0",
+     "strategy": "rhai",
+     "params": "script = \"strategies/regime_trend.rhai\"\ncoin = \"SPY\"\nsma_period = 50\nquote_amount = \"9000\"\nvix_max = \"25\"\nsp500_days = 200\nmax_age_days = 6\nfee = \"0.0002\"\nslippage_bps = \"5\"\n",
+     "command": "trade-bot backtest --venue etoro --strategy rhai --symbol SPY --interval 1d --from 2019-01-01 --to 2026-12-01 --initial-cash 10000 --fee 0 --slippage-bps 0 --history-len 300 --params p.toml --indicators vix,sp500"
+    },
+    {
+     "name": "QQQ · buy and hold, 2019 – Dec 2026",
+     "role": "benchmark",
+     "final": "40389.47",
+     "start": "10000",
+     "return_pct": "+303.9",
+     "max_drawdown_pct": "34.24",
+     "sharpe": "0.89",
+     "strategy": "buy_and_hold",
+     "params": "coin = \"QQQ\"\nquote_amount = \"9000\"\nfee = \"0.0002\"\nslippage_bps = \"5\"\n",
+     "command": "trade-bot backtest --venue etoro --strategy buy_and_hold --symbol QQQ --interval 1d --from 2019-01-01 --to 2026-12-01 --initial-cash 10000 --fee 0.0002 --slippage-bps 5 --history-len 300 --params p.toml"
+    },
+    {
+     "name": "QQQ · sma_trend 50, no costs",
+     "role": "strategy",
+     "final": "20638.61",
+     "start": "10000",
+     "return_pct": "+106.4",
+     "strategy": "sma_trend",
+     "params": "coin = \"QQQ\"\nsma_period = 50\nband_pct = \"0\"\nquote_amount = \"9000\"\nfee = \"0.0002\"\nslippage_bps = \"5\"\n",
+     "command": "trade-bot backtest --venue etoro --strategy sma_trend --symbol QQQ --interval 1d --from 2019-01-01 --to 2026-12-01 --initial-cash 10000 --fee 0 --slippage-bps 0 --history-len 300 --params p.toml"
+    },
+    {
+     "name": "SPY · buy and hold, 2020 – Dec 2026",
+     "role": "benchmark",
+     "final": "21714.70",
+     "start": "10000",
+     "return_pct": "+117.1",
+     "max_drawdown_pct": "30.58",
+     "sharpe": "0.71",
+     "strategy": "buy_and_hold",
+     "params": "coin = \"SPY\"\nquote_amount = \"9000\"\nfee = \"0.0002\"\nslippage_bps = \"5\"\n",
+     "command": "trade-bot backtest --venue etoro --strategy buy_and_hold --symbol SPY --interval 1d --from 2020-01-01 --to 2026-12-01 --initial-cash 10000 --fee 0.0002 --slippage-bps 5 --history-len 100 --params p.toml"
+    },
+    {
+     "name": "SPY · turn_of_month, no costs",
+     "role": "strategy",
+     "final": "13796.67",
+     "start": "10000",
+     "return_pct": "+38.0",
+     "strategy": "turn_of_month",
+     "params": "coin = \"SPY\"\nenter_days = 2\nhold_bars = 3\nquote_amount = \"9000\"\nfee = \"0.0002\"\nslippage_bps = \"5\"\n",
+     "command": "trade-bot backtest --venue etoro --strategy turn_of_month --symbol SPY --interval 1d --from 2020-01-01 --to 2026-12-01 --initial-cash 10000 --fee 0 --slippage-bps 0 --history-len 100 --params p.toml"
+    },
+    {
+     "name": "BTC perp · buy and hold, 2023 – Jul 2026",
+     "role": "benchmark",
+     "final": "2509.88",
+     "start": "1000",
+     "return_pct": "+151.0",
+     "max_drawdown_pct": "61.82",
+     "sharpe": "0.77",
+     "strategy": "buy_and_hold",
+     "params": "coin = \"BTCUSDT\"\nquote_amount = \"990\"\nfee = \"0.0005\"\nslippage_bps = \"2\"\n",
+     "command": "trade-bot backtest --venue binance-usdm --strategy buy_and_hold --symbol BTCUSDT --interval 4h --from 2023-01-01 --to 2026-07-01 --initial-cash 1000 --fee 0.0005 --slippage-bps 2 --leverage 1 --margin isolated --params p.toml"
+    },
+    {
+     "name": "BTC perp · tsmom_long_short 2x, no costs",
+     "role": "strategy",
+     "final": "2343.39",
+     "start": "1000",
+     "return_pct": "+134.3",
+     "strategy": "tsmom_long_short",
+     "params": "coins = [\"BTCUSDT\"]\ncapital = \"1000\"\nlookback = 180\nvol_period = 42\ntarget_vol = \"0.5\"\nmax_weight = \"1\"\nband = \"0.2\"\nfee = \"0.0005\"\nslippage_bps = \"2\"\n",
+     "command": "trade-bot backtest --venue binance-usdm --strategy tsmom_long_short --symbol BTCUSDT --interval 4h --from 2023-01-01 --to 2026-07-01 --initial-cash 1000 --fee 0 --slippage-bps 0 --leverage 2 --margin isolated --params p.toml"
+    }
+   ],
+   "verdict": "no-edge",
+   "finding": "Free trading lifts the stock strategies by 8 to 11 points of starting capital while they trail holding by 79 to 197 points even then. The leveraged BTC perp strategy gains most (25 points) and still trails by 17. So no verdict turns on cost, and zero cost is the ceiling of any saving. Maker orders would save less: on Binance spot makers pay the same 0.1% as takers (only slippage saved); on perps (0.02% maker vs 0.05% taker + 2 bps) about 70% of the 25 points, leaving tsmom_long_short still behind. Trading less would also change decisions, not just costs, but the costs it could save are this small. Not built.",
+   "how": "Each row is the published command with --fee 0 and --slippage-bps 0 (--perp-fee 0 where present); strategy params unchanged (their fee fields only size estimates).",
+   "setup": [
+    "trade-bot fetch-macro",
+    "trade-bot fetch-data --venue etoro --symbol SPY,QQQ --interval 1d --from 2018-08-01",
+    "trade-bot fetch-data --venue binance-usdm --symbol BTCUSDT --interval 4h --from 2021-06-01"
+   ],
+   "source": "site/results.json"
   }
  ]
 }
