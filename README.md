@@ -998,25 +998,28 @@ holidays not): `--slippage-bps` in regular hours, `--slippage-extended-bps`
 pre/after-market (4:00–9:30, 16:00–20:00), `--slippage-overnight-bps` at
 night and on weekends (`[paper] slippage_extended_bps` /
 `slippage_overnight_bps` in a run config; `make backtest
-SLIPPAGE_OVERNIGHT_BPS=10`).
+SLIPPAGE_OVERNIGHT_BPS=12`).
 
 Measured on the demo account's quotes, read every 15 minutes, 2026-12-07
-to 12-14. A quote counts only if eToro had priced it within the last 5
+to 12-16. A quote counts only if eToro had priced it within the last 5
 minutes. The figures are half the median spread, in bps, so they compare
 directly with a slippage rate:
 
 | | regular | extended | overnight |
 |---|---|---|---|
-| SPY, QQQ | 0.2 | 0.55 | 0.6 |
-| AAPL, NVDA | 0.6–0.8 | 2.4–3.4 | 4–7 |
-| MSFT | 1.0 | 5.1 | 7.6 |
-| readings per symbol | 410 | 65 | 9 |
+| SPY, QQQ | 0.2 | 0.6 | 0.6–0.7 |
+| NVDA | 0.8 | 2.4 | 3.4 |
+| AAPL | 0.6 | 3.4 | 9.1 |
+| MSFT | 1.0 | 5.5 | 11.8 |
+| readings per symbol | 426 | 93 | 38 |
 
-The p90 spread is about 1.5× the median. The `.RTH` symbols quote the
-same spreads as the plain ones during regular hours. So 5 bps in regular
-hours is conservative for these large names; it is what the examples
-use. About 5 extended and 8 overnight covers the single stocks. The
-overnight figures rest on 9 readings each.
+The p90 spread is about 1.5× the median in regular hours and 1.2–1.4×
+overnight. The `.RTH` symbols quote the same spreads as the plain ones
+during regular hours. So 5 bps in regular hours is conservative for
+these large names; it is what the examples use. About 6 extended and 12
+overnight covers the single stocks (overnight p90: AAPL 11.7, MSFT
+13.7). The overnight readings come from three nights (December 8, 15
+and 16), so treat them as a level, not a precise rate.
 Daily bars of the plain symbol run midnight to midnight UTC (19:00 New
 York), and their volume figures are unreliable. eToro also lists
 `AAPL.24-7` with weekend prices; the bot hasn't been checked against it.
