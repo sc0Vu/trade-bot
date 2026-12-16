@@ -185,10 +185,12 @@ pub trait Ledger: Send + Sync {
     /// Applies `split` to the instrument's holding (units × ratio, money
     /// unchanged: `Position::apply_split`) and records it, in one
     /// transaction, idempotently: already recorded (same instrument and
-    /// time) → nothing written, `None`. Refused (nothing written) when a
-    /// trade at or after the split's time is already stored: those units
-    /// are on the new scale, so multiplying the whole holding would be
-    /// wrong; such books need sorting by hand. Returns the new position.
+    /// time) → nothing written, `None`. No trade stored before the split's
+    /// time → it predates the books: nothing written, `None`. Refused
+    /// (nothing written) when trades are stored on both sides of it: the
+    /// later ones' units are on the new scale, so multiplying the whole
+    /// holding would be wrong; such books need sorting by hand. Returns
+    /// the new position.
     async fn record_split(&self, split: &Split) -> Result<Option<Position>, StorageError>;
 }
 

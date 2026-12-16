@@ -851,8 +851,9 @@ by signed `GET /api/v3/account` + `canTrade`, bad key = error before first candl
    venue id), folds into the holding's realized P&L in the same txn.
    Splits: `Ledger::record_split(&Split)` — `splits` table (migration 8,
    unique (instrument, at), ratio TEXT): holding `apply_split` in the same
-   txn, idempotent (`None`), refused when a trade at/after `at` is stored
-   (its units are new-scale: books need a person); `AuditLog::all_splits`;
+   txn, idempotent (`None`), no trade before `at` → predates the books
+   (`None`, not stored), refused when trades on both sides are stored
+   (later ones new-scale: books need a person); `AuditLog::all_splits`;
    `check_books(.., splits, ..)` replays each before the first trade at or
    after it.
    Call sites see only `TradeRepository` (append-only fill log) and

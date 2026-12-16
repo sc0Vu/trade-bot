@@ -422,6 +422,15 @@ impl Ledger for SqlStore {
         if seen.is_some() {
             return Ok(None);
         }
+        let earlier = trade::Entity::find()
+            .filter(trade::Column::Instrument.eq(id.clone()))
+            .filter(trade::Column::Ts.lt(s.at.as_millis()))
+            .one(&txn)
+            .await
+            .map_err(StorageError::backend)?;
+        if earlier.is_none() {
+            return Ok(None); // before the books' first trade: nothing to split
+        }
         let later = trade::Entity::find()
             .filter(trade::Column::Instrument.eq(id.clone()))
             .filter(trade::Column::Ts.gte(s.at.as_millis()))
@@ -1662,8 +1671,9 @@ mod tests {
 
     /// Bought 3 BTCUSDT for 300 at t=1 (fee 0). A 4-for-1 split at t=10:
     /// 12 units, basis 300, recorded once (again: `None`), listed by
-    /// `all_splits`. A second split at t=0, before the trade, is refused
-    /// (that trade's units are already on its new scale) and writes nothing.
+    /// `all_splits`. A split at t=0, before the first trade, predates the
+    /// books: `None`, nothing written. After a buy at t=20, an unbooked
+    /// split at t=15 has trades on both sides: refused, nothing written.
     #[tokio::test]
     async fn a_split_multiplies_the_holding_once() {
         use rust_decimal_macros::dec;
@@ -1696,12 +1706,26 @@ mod tests {
             Qty::new(dec!(12))
         );
         assert_eq!(s.all_splits().await.unwrap(), vec![split(dec!(4), 10)]);
-        let err = s.record_split(&split(dec!(2), 0)).await.unwrap_err();
+        assert!(s.record_split(&split(dec!(2), 0)).await.unwrap().is_none());
+        assert_eq!(s.all_splits().await.unwrap().len(), 1);
+        s.record_fill(
+            &fill(
+                Side::Buy,
+                Qty::new(dec!(1)),
+                Price::new(dec!(25)),
+                quote_fee(dec!(0)),
+                20,
+            ),
+            &btcusdt(),
+        )
+        .await
+        .unwrap();
+        let err = s.record_split(&split(dec!(2), 15)).await.unwrap_err();
         assert!(matches!(err, StorageError::Rejected(_)), "{err}");
         assert_eq!(s.all_splits().await.unwrap().len(), 1);
         assert_eq!(
             s.get_holding(&btc()).await.unwrap().unwrap().qty(),
-            Qty::new(dec!(12))
+            Qty::new(dec!(13))
         );
     }
 
