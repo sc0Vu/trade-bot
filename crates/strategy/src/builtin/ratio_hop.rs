@@ -682,6 +682,15 @@ impl Strategy for RatioHop {
 
     /// Evaluates once per close time, when every coin's candle for it has
     /// arrived, so no coin is judged on a stale price.
+    /// Baselines count units: a coin's last-held amount is `ratio` times
+    /// as many units after its split (the ratchet compares like with
+    /// like). Phase amounts are quote: unchanged.
+    fn on_split(&mut self, _ctx: &mut Context, split: &bot_core::Split) {
+        if let Some(b) = self.baseline.get_mut(&split.instrument) {
+            *b = Qty::new(b.get() * split.ratio);
+        }
+    }
+
     fn on_candle(&mut self, ctx: &mut Context, c: &Candle) -> Vec<Signal> {
         let t = c.close_time;
         let mut out = self.progress(ctx, t);
@@ -1000,6 +1009,38 @@ mod tests {
             fresh.on_start(&mut ctx);
             fresh.restore_state(state.clone(), &ctx).unwrap();
             assert_eq!(fresh.save_state(), Some(state));
+        }
+
+        /// A 10-for-1 split of the held coin: its baseline counts 10 times
+        /// the units; the other coin's is untouched.
+        #[test]
+        fn a_split_multiplies_the_coins_baseline() {
+            let (mut s, mut ctx) = start(vec![held(&btc(), dec!(0.01), dec!(600))]);
+            close(s.as_mut(), &mut ctx, 0, dec!(60000), dec!(3000));
+            let base = |s: &dyn Strategy| s.save_state().unwrap()["baseline"].clone();
+            let before = base(s.as_ref());
+            let split = bot_core::Split::new(bot_core::SplitSpec {
+                instrument: btc().id.clone(),
+                ratio: dec!(10),
+                at: Timestamp::from_millis(3_600_000),
+            })
+            .unwrap();
+            let e = bot_core::MarketEvent::CorporateAction(bot_core::CorpAction::Split(split));
+            s.on_event(&mut ctx, &e);
+            let after = base(s.as_ref());
+            let units = |v: &serde_json::Value, coin: &str| {
+                let row = v.as_array().unwrap().iter().find(|r| r[0] == coin).unwrap();
+                row[1].as_str().unwrap().parse::<Decimal>().unwrap()
+            };
+            assert_eq!(
+                units(&after, "binance:BTCUSDT"),
+                units(&before, "binance:BTCUSDT") * dec!(10)
+            );
+            assert_eq!(
+                units(&after, "binance:ETHUSDT"),
+                units(&before, "binance:ETHUSDT")
+            );
+            assert_eq!(units(&before, "binance:BTCUSDT"), dec!(0.01));
         }
 
         /// Saved as holding BTC, but the books are flat: refused, and the

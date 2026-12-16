@@ -222,6 +222,15 @@ impl Strategy for TrailingStop {
         }
     }
 
+    /// The peak or trough is a price: on the new scale with the history.
+    fn on_split(&mut self, _ctx: &mut Context, split: &bot_core::Split) {
+        if split.instrument == self.p.coin
+            && let Some(t) = self.track.as_mut()
+        {
+            t.extreme /= split.ratio;
+        }
+    }
+
     fn on_candle(&mut self, ctx: &mut Context, c: &Candle) -> Vec<Signal> {
         if c.instrument != self.p.coin {
             return Vec::new();
@@ -421,6 +430,30 @@ mod tests {
         assert!(feed(s.as_mut(), &mut ctx, 0, "100").is_empty());
         driver::set_open_orders(&mut ctx, vec![]);
         assert_eq!(feed(s.as_mut(), &mut ctx, 1, "100"), vec![buy()]);
+    }
+
+    /// Peak 120, trail 10%: sells at ≤ 108. After a 10-for-1 split the
+    /// peak is 12 and the stop 10.8: 11.5 (115 before the split) holds, 10.8
+    /// sells the 50 units now held. An unscaled peak would sell at 11.5.
+    #[test]
+    fn a_split_puts_the_peak_on_the_new_scale() {
+        let mut s = build(NAME, &params()).unwrap();
+        let mut ctx = ctx();
+        hold(&mut ctx, dec!(5));
+        feed(s.as_mut(), &mut ctx, 0, "100");
+        feed(s.as_mut(), &mut ctx, 1, "120");
+        let split = bot_core::Split::new(bot_core::SplitSpec {
+            instrument: btcusdt().id.clone(),
+            ratio: dec!(10),
+            at: bot_core::Timestamp::from_millis(2 * 3_600_000),
+        })
+        .unwrap();
+        driver::apply_split(&mut ctx, &split);
+        hold(&mut ctx, dec!(50));
+        let e = MarketEvent::CorporateAction(bot_core::CorpAction::Split(split));
+        assert!(s.on_event(&mut ctx, &e).is_empty());
+        assert!(feed(s.as_mut(), &mut ctx, 2, "11.5").is_empty());
+        assert_eq!(feed(s.as_mut(), &mut ctx, 3, "10.8"), vec![sell(dec!(50))]);
     }
 
     #[test]

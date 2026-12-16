@@ -19,7 +19,7 @@ pub use error::StrategyError;
 pub use params::{Params, exact_decimal};
 pub use registry::{StrategyRegistration, build, names};
 
-use bot_core::{Candle, Fill, MarketEvent, Order, Signal};
+use bot_core::{Candle, CorpAction, Fill, MarketEvent, Order, Signal, Split};
 
 /// A trading strategy: a pure decision function from market events to
 /// signals.
@@ -65,13 +65,26 @@ pub trait Strategy: Send {
 
     /// Called for every event, after fills caused by it have been delivered
     /// and after the event has been added to the rolling history. The default
-    /// sends candles to [`on_candle`](Self::on_candle) and ignores the rest.
+    /// sends candles to [`on_candle`](Self::on_candle), splits to
+    /// [`on_split`](Self::on_split), and ignores the rest.
     fn on_event(&mut self, ctx: &mut Context, e: &MarketEvent) -> Vec<Signal> {
         match e {
             MarketEvent::Candle(c) => self.on_candle(ctx, c),
+            MarketEvent::CorporateAction(CorpAction::Split(s)) => {
+                self.on_split(ctx, s);
+                Vec::new()
+            }
             _ => Vec::new(),
         }
     }
+
+    /// A split took effect: the position already holds `split.ratio` times
+    /// the units, the history is on the new scale, and the engine cancelled
+    /// every order working on the instrument. Override to put the
+    /// strategy's own state on the new scale too (a price it tracks ÷
+    /// ratio, units it counts × ratio); state derived from history and
+    /// positions needs nothing.
+    fn on_split(&mut self, _ctx: &mut Context, _split: &Split) {}
 
     /// Convenience hook for candle-only strategies.
     fn on_candle(&mut self, _ctx: &mut Context, _c: &Candle) -> Vec<Signal> {

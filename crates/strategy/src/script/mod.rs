@@ -114,7 +114,11 @@ pub(crate) fn unwrap_state(name: &str, digest: &str, saved: Value) -> Result<Val
 /// date before each hook by appending only what is new, so a hook call
 /// costs no copy of the whole history.
 #[derive(Default)]
-pub(crate) struct Mirror(HashMap<InstrumentId, VecDeque<Arc<Candle>>>);
+pub(crate) struct Mirror(
+    HashMap<InstrumentId, VecDeque<Arc<Candle>>>,
+    /// `Context::history_rewrites` per instrument when last synced.
+    HashMap<InstrumentId, u64>,
+);
 
 impl Mirror {
     /// Brings the mirror up to `ctx`'s history: appends the candles newer
@@ -124,6 +128,11 @@ impl Mirror {
         for inst in ctx.instruments() {
             let id = &inst.id;
             let m = self.0.entry(id.clone()).or_default();
+            // Rewritten in place (a split): same ends, other prices.
+            let rewrites = ctx.history_rewrites(id);
+            if self.1.insert(id.clone(), rewrites).unwrap_or(0) != rewrites {
+                m.clear();
+            }
             let last = m.back().map(|c| c.close_time);
             let new: Vec<Arc<Candle>> = ctx
                 .history(id)
@@ -283,6 +292,34 @@ mod tests {
             let p = Params::from_toml(bad).unwrap();
             assert!(split_params("rhai", &p).is_err(), "{bad}");
         }
+    }
+
+    /// A split rewrites history in place, ends unchanged: the mirror
+    /// must notice and hold the new prices, not its old copies.
+    #[test]
+    fn the_candle_mirror_follows_a_split() {
+        use crate::builtin::test_support::{btcusdt, candle};
+        use crate::driver;
+        let id = btcusdt().id.clone();
+        let mut ctx = driver::new(vec![btcusdt()], Params::default(), 10);
+        driver::push_candle(&mut ctx, candle(0, "1000"));
+        driver::push_candle(&mut ctx, candle(1, "1200"));
+        let mut mirror = Mirror::default();
+        mirror.sync(&ctx);
+        let split = bot_core::Split::new(bot_core::SplitSpec {
+            instrument: id.clone(),
+            ratio: rust_decimal_macros::dec!(10),
+            at: bot_core::Timestamp::from_millis(2 * 3_600_000),
+        })
+        .unwrap();
+        driver::apply_split(&mut ctx, &split);
+        mirror.sync(&ctx);
+        let closes: Vec<String> = mirror.0[&id].iter().map(|c| c.close.to_string()).collect();
+        assert_eq!(closes, ["100", "120"]);
+        // An ordinary append afterwards still syncs incrementally.
+        driver::push_candle(&mut ctx, candle(2, "121"));
+        mirror.sync(&ctx);
+        assert_eq!(mirror.0[&id].len(), 3);
     }
 
     #[test]

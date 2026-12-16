@@ -25,6 +25,9 @@ pub struct Context {
     cancelling: Vec<Order>,
     history: HashMap<InstrumentId, VecDeque<Candle>>,
     history_len: usize,
+    /// Bumped when an instrument's history is rewritten in place (a
+    /// split): a script's candle mirror can't tell that from its ends.
+    rewrites: HashMap<InstrumentId, u64>,
     delisting: HashMap<InstrumentId, Timestamp>,
     halted: std::collections::HashSet<InstrumentId>,
     /// Closed for the session (`MarketEvent::MarketSession`).
@@ -83,6 +86,13 @@ impl Context {
         id: &InstrumentId,
     ) -> impl DoubleEndedIterator<Item = &Candle> + ExactSizeIterator {
         self.history.get(id).map(VecDeque::iter).unwrap_or_default()
+    }
+
+    /// How often `id`'s history was rewritten in place (splits), for
+    /// copies of it that sync by appending.
+    #[cfg_attr(not(any(feature = "rhai", feature = "lua")), allow(dead_code))]
+    pub(crate) fn history_rewrites(&self, id: &InstrumentId) -> u64 {
+        self.rewrites.get(id).copied().unwrap_or(0)
     }
 
     /// Most recent closed candle for `id`.
@@ -202,6 +212,7 @@ pub mod driver {
             cancelling: Vec::new(),
             history: HashMap::new(),
             history_len: history_len.max(1),
+            rewrites: HashMap::new(),
             delisting: HashMap::new(),
             halted: std::collections::HashSet::new(),
             closed: std::collections::HashSet::new(),
@@ -227,6 +238,21 @@ pub mod driver {
         while h.len() > len {
             h.pop_front();
         }
+    }
+
+    /// Puts `split`'s instrument's history on the post-split scale (see
+    /// [`bot_core::Split::adjust`]), oldest first, so a straddling bar is
+    /// judged against the rescaled close before it.
+    pub fn apply_split(ctx: &mut Context, split: &bot_core::Split) {
+        let Some(h) = ctx.history.get_mut(&split.instrument) else {
+            return;
+        };
+        let mut reference = None;
+        for c in h.iter_mut() {
+            *c = split.adjust(c, reference);
+            reference = Some(c.close);
+        }
+        *ctx.rewrites.entry(split.instrument.clone()).or_default() += 1;
     }
 
     /// Records a series value: a day already held is replaced (a source's

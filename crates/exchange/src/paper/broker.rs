@@ -3,8 +3,8 @@ use super::{Decision, Execution, FeeModel, FillModel, OrderState, SlippageModel}
 use crate::{Broker, ExchangeError};
 use async_trait::async_trait;
 use bot_core::{
-    Asset, Candle, Decimal, Fee, Fill, FillSpec, Instrument, InstrumentId, Liquidity, MarketEvent,
-    Notional, Order, OrderId, OrderKind, Position, Price, Qty, Side, Size, Timestamp,
+    Asset, Candle, CorpAction, Decimal, Fee, Fill, FillSpec, Instrument, InstrumentId, Liquidity,
+    MarketEvent, Notional, Order, OrderId, OrderKind, Position, Price, Qty, Side, Size, Timestamp,
 };
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -611,6 +611,17 @@ impl Broker for PaperBroker {
                 self.halted.insert(instrument.clone());
             }
         }
+        if let MarketEvent::CorporateAction(CorpAction::Split(split)) = event {
+            // Units × ratio, money unchanged; the last close moves to the
+            // new scale with them. Working orders stay: the engine cancels
+            // them right after (their prices are at the old scale).
+            if let Some(p) = self.positions.get_mut(&split.instrument) {
+                p.apply_split(split.ratio);
+            }
+            if let Some(c) = self.last_close.get_mut(&split.instrument) {
+                *c = Price::new(c.get() / split.ratio);
+            }
+        }
         self.now = Some(event.ts());
         self.expire_delisted(event.ts());
         let MarketEvent::Candle(candle) = event else {
@@ -1128,6 +1139,51 @@ mod tests {
     /// A market buy by quantity is priced at the last close, slipped: 10
     /// bps on 100 = 100.1 for 1 BTC (fee in base). Before any close it
     /// can't be priced and is refused.
+    fn split(ratio: rust_decimal::Decimal, at: i64) -> MarketEvent {
+        MarketEvent::CorporateAction(bot_core::CorpAction::Split(
+            bot_core::Split::new(bot_core::SplitSpec {
+                instrument: btcusdt().id.clone(),
+                ratio,
+                at: Timestamp::from_millis(at),
+            })
+            .unwrap(),
+        ))
+    }
+
+    /// A 4-for-1 split: 9.99 units bought for 1010 become 39.96, basis
+    /// still 1010. The last close (100) moves to 25, so a market buy of 1
+    /// now reserves 25 + 0.1% fee = 25.025: refused on a balance of 26
+    /// before the split (100.1), taken after.
+    #[tokio::test]
+    async fn a_split_multiplies_units_and_rescales_the_last_close() {
+        let mut b = cashed(dec!(1100), dec!(0));
+        b.settle(&ev(0, ["100", "100", "100", "100"]))
+            .await
+            .unwrap();
+        b.submit(market("o-1", Side::Buy, dec!(10), 0))
+            .await
+            .unwrap();
+        b.settle(&ev(1, ["101", "103", "100", "102"]))
+            .await
+            .unwrap();
+        b.settle(&split(dec!(4), 2 * HOUR)).await.unwrap();
+        let pos = b.position(&btcusdt().id);
+        assert_eq!(pos.qty(), Qty::new(dec!(39.96)));
+        assert_eq!(pos.cost_basis(), Notional::new(dec!(1010)));
+
+        let mut c = cashed(dec!(26), dec!(0));
+        c.settle(&ev(0, ["100", "100", "100", "100"]))
+            .await
+            .unwrap();
+        assert!(rejected(
+            c.submit(market("o-1", Side::Buy, dec!(1), 0)).await
+        ));
+        c.settle(&split(dec!(4), HOUR)).await.unwrap();
+        c.submit(market("o-2", Side::Buy, dec!(1), 0))
+            .await
+            .unwrap();
+    }
+
     #[tokio::test]
     async fn a_market_buy_by_quantity_reserves_the_slipped_close() {
         let mut short = cashed(dec!(100.09), dec!(10));

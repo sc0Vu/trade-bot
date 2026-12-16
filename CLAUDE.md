@@ -302,7 +302,16 @@ enum MarketEvent { Candle(Candle), Quote(Quote),
 // closed before at → prices ÷ ratio, volume × ratio; straddling at → each
 // price old-scale if past the geometric midpoint from reference (last
 // new-scale close), rescaled, high/low widened (eToro NVDA 2024-06-07 bar:
-// open 1192, close 120.6).
+// open 1192, close 120.6). Engine on a Split (after settle: brokers
+// apply_split their position, paper last close / perp mark ÷ ratio):
+// ctx position refreshed, every working order on it cancelled (engine-own,
+// like the delisting exit), ctx history rescaled (`driver::apply_split`,
+// bumps a rewrite count the script Mirror rebuilds on), then
+// `Strategy::on_split(ctx, split)` (default on_event dispatches; default
+// no-op): trailing_stop extreme ÷ ratio, ratio_hop baseline × ratio, grid
+// stops (levels are params). Later Candle/Backfill opening before a seen
+// split → `Split::adjust`ed before settle/history/strategy (one view).
+// Scripts get no on_split (their `this` isn't rescaled).
 // MarketEvent::ts(): candle → close_time (bar known), never open_time.
 // Backfill(Candle): late bar (live: warm-up / reconnect gap; backtest: warm-up
 // before --from) → engine adds to history, default on_event ignores (not a

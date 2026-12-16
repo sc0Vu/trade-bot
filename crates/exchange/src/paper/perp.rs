@@ -54,8 +54,8 @@ use crate::{Broker, ExchangeError};
 use async_trait::async_trait;
 use bot_core::margin::{self, Brackets, MarginMode};
 use bot_core::{
-    AssetClass, Candle, Decimal, Fee, Fill, FillSpec, Instrument, InstrumentId, Liquidity,
-    MarketEvent, Notional, Order, OrderId, Position, Price, Qty, Side, Size,
+    AssetClass, Candle, CorpAction, Decimal, Fee, Fill, FillSpec, Instrument, InstrumentId,
+    Liquidity, MarketEvent, Notional, Order, OrderId, Position, Price, Qty, Side, Size,
 };
 use std::collections::HashMap;
 
@@ -703,6 +703,20 @@ impl Broker for PerpPaperBroker {
                 self.mark_bars.insert(m.instrument.clone(), m.clone());
                 Ok(Vec::new())
             }
+            MarketEvent::CorporateAction(CorpAction::Split(split)) => {
+                // A stock CFD's split: units × ratio, margin and basis
+                // unchanged (the position's value didn't move); the last
+                // mark moves to the new scale. The engine cancels working
+                // orders on it next.
+                if let Some(p) = self.positions.get_mut(&split.instrument) {
+                    p.apply_split(split.ratio);
+                }
+                if let Some(m) = self.marks.get_mut(&split.instrument) {
+                    *m = Price::new(m.get() / split.ratio);
+                }
+                self.mark_bars.remove(&split.instrument);
+                Ok(Vec::new())
+            }
             MarketEvent::Candle(c) => {
                 let mut fills = Vec::new();
                 let mut i = 0;
@@ -1167,6 +1181,40 @@ mod tests {
         assert_eq!((f[0].side, f[0].price), (Side::Buy, Price::new(dec!(150))));
         assert_eq!(f[0].fee, Fee::Quote(Notional::new(dec!(2.25))));
         assert!(b.position(&cfd().id).is_flat());
+        assert_eq!(b.wallet(), Notional::new(dec!(1496.25)));
+    }
+
+    /// The short above with a 10-for-1 split after it opens: −100 units,
+    /// margin and wallet untouched, close-out at 15 (150 / 10). The same
+    /// path on the new scale ends exactly as without the split: closed at
+    /// 15, loss 5 × 100 = 500, fee 0.15% of 1,500 = 2.25 → 1,496.25.
+    #[tokio::test]
+    async fn a_split_changes_units_not_the_outcome() {
+        let mut b = cfd_broker(dec!(2000), 1);
+        bar(&mut b, 0, ["100", "100", "100", "100"]).await;
+        b.submit(market(1, Side::Sell, dec!(10), 0)).await.unwrap();
+        bar(&mut b, 1, ["100", "100", "100", "100"]).await;
+        let split = bot_core::Split::new(bot_core::SplitSpec {
+            instrument: cfd().id.clone(),
+            ratio: dec!(10),
+            at: candle(2, ["1", "1", "1", "1"]).open_time,
+        })
+        .unwrap();
+        b.settle(&MarketEvent::CorporateAction(CorpAction::Split(split)))
+            .await
+            .unwrap();
+        assert_eq!(b.position(&cfd().id).qty(), Qty::new(dec!(-100)));
+        assert_eq!(b.isolated_margin(&cfd().id), Notional::new(dec!(1000)));
+        assert_eq!(b.wallet(), Notional::new(dec!(998.50)));
+        assert_eq!(b.liquidation_price(&cfd().id), Some(Price::new(dec!(15))));
+        assert!(
+            bar(&mut b, 2, ["12", "14.9", "11.9", "14"])
+                .await
+                .is_empty()
+        );
+        let f = bar(&mut b, 3, ["14", "15.1", "13.9", "14.5"]).await;
+        assert_eq!((f[0].side, f[0].price), (Side::Buy, Price::new(dec!(15))));
+        assert_eq!(f[0].fee, Fee::Quote(Notional::new(dec!(2.25))));
         assert_eq!(b.wallet(), Notional::new(dec!(1496.25)));
     }
 

@@ -600,6 +600,15 @@ impl Strategy for Grid {
         self.levels = levels;
     }
 
+    /// The levels are prices from params, at the old scale, and the engine
+    /// just cancelled the grid's orders: stop (the holding stays) rather
+    /// than trade a grid ten times off the market. Restart with new levels.
+    fn on_split(&mut self, _ctx: &mut Context, split: &bot_core::Split) {
+        if split.instrument == self.p.coin && !matches!(self.stage, Stage::Stopped(_)) {
+            self.stop("split: the levels are at the old scale; set new ones and restart");
+        }
+    }
+
     fn on_candle(&mut self, ctx: &mut Context, c: &Candle) -> Vec<Signal> {
         if c.instrument != self.p.coin || matches!(self.stage, Stage::Stopped(_)) {
             return Vec::new();
@@ -889,6 +898,30 @@ mod tests {
         let mut s = build(NAME, &p).unwrap();
         s.on_start(&mut ctx);
         (s, ctx)
+    }
+
+    /// A split of the grid's coin: the levels are at the old scale, so it
+    /// stops (and stays stopped across a restore); another coin's split is
+    /// none of its business.
+    #[test]
+    fn a_split_of_its_coin_stops_the_grid() {
+        let (mut s, mut ctx) = start(params(""));
+        bar(s.as_mut(), &mut ctx, 0, "100");
+        let split = |coin: &str| {
+            bot_core::MarketEvent::CorporateAction(bot_core::CorpAction::Split(
+                bot_core::Split::new(bot_core::SplitSpec {
+                    instrument: coin.parse().unwrap(),
+                    ratio: dec!(10),
+                    at: Timestamp::from_millis(3_600_000),
+                })
+                .unwrap(),
+            ))
+        };
+        s.on_event(&mut ctx, &split("binance:ETHUSDT"));
+        assert_eq!(s.save_state().unwrap()["stage"], "running");
+        s.on_event(&mut ctx, &split("binance:BTCUSDT"));
+        assert!(s.save_state().unwrap()["stage"]["stopped"].is_string());
+        assert!(bar(s.as_mut(), &mut ctx, 1, "10").is_empty());
     }
 
     #[test]

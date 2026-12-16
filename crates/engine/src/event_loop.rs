@@ -2,11 +2,11 @@ use crate::EngineError;
 use crate::metrics as m;
 use crate::risk;
 use bot_core::{
-    Candle, Decimal, Fill, InstrumentId, MarketEvent, Notional, Order, OrderId, OrderKind,
-    Position, Side, Signal, Size, Timestamp,
+    Candle, CorpAction, Decimal, Fill, InstrumentId, MarketEvent, Notional, Order, OrderId,
+    OrderKind, Position, Side, Signal, Size, Split, Timestamp,
 };
 use exchange::{Broker, ExchangeError, InstrumentQuery, Provider};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 use strategy::{Context, Params, Strategy, driver};
 
@@ -230,7 +230,11 @@ async fn run_inner<P: Provider + ?Sized>(
     let mut recovered_pending = true;
 
     let mut last: Option<Timestamp> = None;
+    // Splits seen so far: a bar that opened before one (a late backfill,
+    // a bar straddling it) is put on the new scale before anyone sees it.
+    let mut splits: HashMap<InstrumentId, Vec<Split>> = HashMap::new();
     while let Some(event) = feed.next().await? {
+        let event = on_split_scale(event, &splits, &ctx);
         let ts = event.ts();
         if let Some(prev) = last.filter(|prev| ts < *prev) {
             return Err(EngineError::OutOfOrder {
@@ -291,6 +295,17 @@ async fn run_inner<P: Provider + ?Sized>(
         if let MarketEvent::Funding { instrument, .. } = &event {
             // Funding moved realized P&L without a fill.
             driver::set_position(&mut ctx, run.broker.position(instrument));
+        }
+        if let MarketEvent::CorporateAction(CorpAction::Split(split)) = &event {
+            let id = &split.instrument;
+            tracing::info!(instrument = %id, ratio = %split.ratio, "split: units and history rescaled, orders cancelled");
+            // The broker multiplied the units in its settle.
+            driver::set_position(&mut ctx, run.broker.position(id));
+            run.cancel_for_split(id, ts).await?;
+            driver::set_open_orders(&mut ctx, run.broker.open_orders());
+            driver::set_cancelling_orders(&mut ctx, run.broker.cancelling_orders());
+            driver::apply_split(&mut ctx, split);
+            splits.entry(id.clone()).or_default().push(split.clone());
         }
         if let MarketEvent::TradingStatus {
             instrument,
@@ -385,6 +400,33 @@ async fn run_inner<P: Provider + ?Sized>(
         .map(|id| run.broker.position(id))
         .collect();
     Ok(run.report)
+}
+
+/// `event` as the strategy and broker must see it after the `splits`
+/// already applied: a candle that opened before one of its instrument's
+/// splits (a backfilled bar older than the split, a bar straddling it) is
+/// moved to the new scale ([`Split::adjust`], judged against the last
+/// close in history, already on the new scale). Anything else as is.
+fn on_split_scale(
+    event: MarketEvent,
+    splits: &HashMap<InstrumentId, Vec<Split>>,
+    ctx: &Context,
+) -> MarketEvent {
+    let adjust = |c: Candle| {
+        let Some(list) = splits.get(&c.instrument) else {
+            return c;
+        };
+        let reference = ctx.last_candle(&c.instrument).map(|l| l.close);
+        let open = c.open_time;
+        list.iter()
+            .filter(|s| open < s.at)
+            .fold(c, |c, s| s.adjust(&c, reference))
+    };
+    match event {
+        MarketEvent::Candle(c) => MarketEvent::Candle(adjust(c)),
+        MarketEvent::Backfill(c) => MarketEvent::Backfill(adjust(c)),
+        other => other,
+    }
 }
 
 /// Stops the run if the strategy reported a fault (`Strategy::fault`).
@@ -619,6 +661,32 @@ impl Run<'_> {
             self.reject(now, signal, format!("{why}: {reason}"));
         }
         Ok(false)
+    }
+
+    /// A split on `id`: every order working on it is cancelled (its price
+    /// and units are at the old scale). Engine-own, like the delisting
+    /// exit's cancels: the strategy sees them leave its open orders, with
+    /// no `on_rejected`; a refusal is recorded and logged.
+    async fn cancel_for_split(
+        &mut self,
+        id: &InstrumentId,
+        now: Timestamp,
+    ) -> Result<(), EngineError> {
+        let working: Vec<OrderId> = self
+            .broker
+            .open_orders()
+            .into_iter()
+            .filter(|o| o.instrument == *id)
+            .map(|o| o.id.clone())
+            .collect();
+        for oid in working {
+            tracing::warn!(order = %self.broker.client_order_id(&oid), instrument = %id, "split: cancelling order");
+            if let Err(e) = self.broker.cancel(oid.clone()).await {
+                let reason = format!("split: {}", refusal(e)?);
+                self.reject(now, Signal::Cancel(oid), reason);
+            }
+        }
+        Ok(())
     }
 
     fn reject(&mut self, at: Timestamp, signal: Signal, reason: String) {
@@ -1285,6 +1353,108 @@ mod tests {
             vec![(0, bot_core::OrderId::new("tbold-o-7").unwrap())]
         );
         assert_eq!(r.fills.len(), 1);
+    }
+
+    /// A 10-for-1 split between c1 and c2. Bought 2 at c1's open 1000
+    /// (fee 0): the position becomes 20 units, basis still 2000; the
+    /// resting limit buy (price at the old scale) is cancelled; history
+    /// before the split is ÷ 10; c2, straddling it (open 1004 and high 1012
+    /// old, low 99 and close 100.7 new), is judged against c1's rescaled
+    /// close 100.5 (old if above 100.5·√10 ≈ 317.8): open 100.4, high
+    /// 101.2, low 99, close 100.7. c3 is new-scale already.
+    #[tokio::test]
+    async fn a_split_rescales_units_history_and_cancels_orders() {
+        #[derive(Default)]
+        struct Probe {
+            at_split: Option<(Qty, Notional, usize, Vec<[Price; 4]>)>,
+            seen: Vec<[Price; 4]>,
+        }
+        fn px(c: &Candle) -> [Price; 4] {
+            [c.open, c.high, c.low, c.close]
+        }
+        impl Strategy for Probe {
+            fn name(&self) -> &str {
+                "probe"
+            }
+            fn on_event(&mut self, ctx: &mut Context, e: &MarketEvent) -> Vec<Signal> {
+                let id = btcusdt().id.clone();
+                match e {
+                    MarketEvent::Candle(c) => {
+                        self.seen.push(px(c));
+                        if ctx.history(&id).len() == 1 {
+                            let buy = |kind, q| Signal::Submit {
+                                instrument: id.clone(),
+                                side: Side::Buy,
+                                size: Size::Base(Qty::new(q)),
+                                kind,
+                            };
+                            return vec![
+                                buy(OrderKind::Market, dec!(2)),
+                                buy(
+                                    OrderKind::Limit {
+                                        price: Price::new(dec!(500)),
+                                        tif: bot_core::TimeInForce::Gtc,
+                                    },
+                                    dec!(1),
+                                ),
+                            ];
+                        }
+                    }
+                    MarketEvent::CorporateAction(_) => {
+                        let p = ctx.position(&id);
+                        self.at_split = Some((
+                            p.qty(),
+                            p.cost_basis(),
+                            ctx.open_orders(&id).count(),
+                            ctx.history(&id).map(px).collect(),
+                        ));
+                    }
+                    _ => {}
+                }
+                Vec::new()
+            }
+        }
+        let split = bot_core::Split::new(bot_core::SplitSpec {
+            instrument: btcusdt().id.clone(),
+            ratio: dec!(10),
+            at: Timestamp::from_millis(2 * HOUR + HOUR / 2),
+        })
+        .unwrap();
+        let events = vec![
+            MarketEvent::Candle(candle(0, ["1000", "1010", "990", "1000"])),
+            MarketEvent::Candle(candle(1, ["1000", "1010", "990", "1005"])),
+            MarketEvent::CorporateAction(CorpAction::Split(split)),
+            MarketEvent::Candle(candle(2, ["1004", "1012", "99", "100.7"])),
+            MarketEvent::Candle(candle(3, ["100.7", "102", "100", "101"])),
+        ];
+        let mut provider = TestProvider::new(events, dec!(0), dec!(0));
+        provider.instrument = btcusdt();
+        let mut probe = Probe::default();
+        let r = run(&provider, &mut probe, Params::default(), &config())
+            .await
+            .unwrap();
+        let p = |v: [&str; 4]| v.map(|s| Price::new(s.parse().unwrap()));
+        let (qty, basis, open, history) = probe.at_split.unwrap();
+        assert_eq!(qty, Qty::new(dec!(20)));
+        assert_eq!(basis, Notional::new(dec!(2000)));
+        assert_eq!(open, 0, "the old-scale limit buy is cancelled");
+        assert_eq!(
+            history,
+            vec![
+                p(["100", "101", "99", "100"]),
+                p(["100", "101", "99", "100.5"])
+            ]
+        );
+        assert_eq!(
+            probe.seen[2..],
+            [
+                p(["100.4", "101.2", "99", "100.7"]),
+                p(["100.7", "102", "100", "101"])
+            ]
+        );
+        assert!(r.rejections.is_empty(), "{:?}", r.rejections);
+        assert_eq!(r.fills.len(), 1);
+        assert_eq!(r.positions[0].qty(), Qty::new(dec!(20)));
     }
 
     #[tokio::test]
