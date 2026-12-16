@@ -172,12 +172,23 @@ jobs:
     permissions:
       contents: write
     steps:
-      # The tagged commit (`chore: release X`) carries the notes: its body
-      # says what the release brings. Pushes to main have no PRs for
-      # --generate-notes to list, so without it the page is a bare link.
+      # The `chore: release X` commit carries the notes: its body says what
+      # the release brings. Pushes to main have no PRs for --generate-notes
+      # to list, so without it the page is a bare link. Found by subject,
+      # not as the tagged commit: a fix landing after it (a test made
+      # reliable before tagging) may be the one tagged.
       - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
       - name: Release notes
-        run: git log -1 --format=%b HEAD | sed '/^Co-Authored-By:/d' > "${RUNNER_TEMP}/notes.md"
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          commit=$(git log -1 --format=%H --fixed-strings --grep="chore: release ${version}" HEAD)
+          if [ -z "$commit" ]; then
+            echo "no 'chore: release ${version}' commit before ${GITHUB_REF_NAME}" >&2
+            exit 1
+          fi
+          git log -1 --format=%b "$commit" | sed '/^Co-Authored-By:/d' > "${RUNNER_TEMP}/notes.md"
       - uses: actions/download-artifact@v5
         with:
           path: dist
