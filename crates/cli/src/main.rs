@@ -911,6 +911,13 @@ struct BacktestArgs {
     /// 24/5 session. Default: `--slippage-bps`.
     #[arg(long, value_parser = parse_decimal)]
     slippage_overnight_bps: Option<Decimal>,
+    /// Lets an order fill only on a bar where it is at most this share of
+    /// the volume traded (`0.1` = 10%): a bigger one waits for a bar with
+    /// enough, an IOC expires; never a partial fill. Shows orders a thin
+    /// market couldn't have taken at the bar assumed. Not for eToro (its
+    /// bars often carry no volume).
+    #[arg(long, value_parser = parse_decimal)]
+    max_volume_share: Option<Decimal>,
     /// Announced delistings to replay (see `config/delistings/`): default
     /// `config/delistings/<venue>.toml` when it exists.
     #[arg(long)]
@@ -1119,6 +1126,15 @@ async fn backtest_report(
     if a.venue == Venue::Etoro {
         // eToro's resting limit is market-if-touched; IOC and stops refused.
         provider = provider.with_touch_fills();
+    }
+    if let Some(share) = a.max_volume_share {
+        anyhow::ensure!(
+            a.venue != Venue::Etoro,
+            "--max-volume-share needs real bar volume; eToro's bars often have none"
+        );
+        provider = provider
+            .with_max_volume_share(share)
+            .map_err(|e| anyhow::anyhow!("--max-volume-share: {e}"))?;
     }
     if a.cfd {
         anyhow::ensure!(a.venue == Venue::Etoro, "--cfd is for --venue etoro");

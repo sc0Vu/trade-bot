@@ -978,6 +978,65 @@
     "trade-bot fetch-data --venue binance-usdm --symbol BTCUSDT --interval 4h --from 2021-06-01"
    ],
    "source": "site/results.json"
+  },
+  {
+   "id": "volume-cap-max",
+   "title": "Thin volume on MAX: do fills the bar couldn't take change the result?",
+   "question": "On a thin market an order may be a large share of a bar's volume, so the default model (every market order fills at the next open) can be optimistic. Does capping fills at 10% of bar volume change a result?",
+   "measured": "2026-12-16",
+   "market": "MAX BTCUSDT, 1h bars (cached data ends 2026-10-28)",
+   "window": [
+    "2024-01-10",
+    "2026-10-28"
+   ],
+   "method": "backtest",
+   "costs": "fee 0.15%, slippage 5 bps",
+   "sizing": "$1,000 per entry out of $3,000",
+   "rows": [
+    {
+     "name": "buy and hold",
+     "role": "benchmark",
+     "final": "3772.78",
+     "start": "3000",
+     "return_pct": "+25.8",
+     "max_drawdown_pct": "31.10",
+     "sharpe": "0.49",
+     "strategy": "buy_and_hold",
+     "params": "coin = \"max:BTCUSDT\"\nquote_amount = \"1000\"\nfee = \"0.0015\"\nslippage_bps = \"5\"\n",
+     "command": "trade-bot backtest --venue max --strategy buy_and_hold --symbol BTCUSDT --interval 1h --from 2024-01-10 --to 2026-12-01 --initial-cash 3000 --fee 0.0015 --slippage-bps 5 --params p.toml"
+    },
+    {
+     "name": "sma_trend 50, fills uncapped",
+     "role": "strategy",
+     "final": "2902.44",
+     "start": "3000",
+     "return_pct": "-3.3",
+     "max_drawdown_pct": "24.51",
+     "sharpe": "-0.06",
+     "strategy": "sma_trend",
+     "params": "coin = \"max:BTCUSDT\"\nsma_period = 50\nband_pct = \"0.01\"\nquote_amount = \"1000\"\nfee = \"0.0015\"\nslippage_bps = \"5\"\n",
+     "command": "trade-bot backtest --venue max --strategy sma_trend --symbol BTCUSDT --interval 1h --from 2024-01-10 --to 2026-12-01 --initial-cash 3000 --fee 0.0015 --slippage-bps 5 --params p.toml"
+    },
+    {
+     "name": "sma_trend 50, fill ≤ 10% of bar volume",
+     "role": "strategy",
+     "final": "2922.65",
+     "start": "3000",
+     "return_pct": "-2.6",
+     "max_drawdown_pct": "24.04",
+     "sharpe": "-0.04",
+     "strategy": "sma_trend",
+     "params": "coin = \"max:BTCUSDT\"\nsma_period = 50\nband_pct = \"0.01\"\nquote_amount = \"1000\"\nfee = \"0.0015\"\nslippage_bps = \"5\"\n",
+     "command": "trade-bot backtest --venue max --strategy sma_trend --symbol BTCUSDT --interval 1h --from 2024-01-10 --to 2026-12-01 --initial-cash 3000 --fee 0.0015 --slippage-bps 5 --params p.toml --max-volume-share 0.1"
+    }
+   ],
+   "verdict": "no-edge",
+   "finding": "A $1,000 order is more than 10% of the hour's volume on 20% of MAX BTCUSDT bars (Binance SPYUSDT perp 15m: 8%; Binance spot crypto at 1h or longer: none). Capped, sma_trend's 185 round trips fill a few bars later on thin hours and end 20 higher, inside noise; both lose to holding. The cap shows delay only, not the worse price an order walking a thin book would get, so it bounds timing, not impact.",
+   "how": "The capped run lets an order fill only on a bar where it is at most 10% of the quote volume traded (all or nothing: a bigger order waits).",
+   "setup": [
+    "trade-bot fetch-data --venue max --symbol BTCUSDT --interval 1h --from 2024-01-01"
+   ],
+   "source": "site/results.json"
   }
  ]
 }

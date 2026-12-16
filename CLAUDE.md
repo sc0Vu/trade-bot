@@ -377,8 +377,16 @@ each value (and warm-up releases) at debug. Parity test: same cache, backtest vs
 holds `FillModel` + `SlippageModel` + `FeeModel` as trait objects; default
 `NextOpenFillModel` implements fill-model section rules. Backtest and
 live differ only by plugged fill model — live's "model" = real
-exchange. `VolumeFillModel` (cap fill at share of bar volume) later
-for low-volume whitelist. Engine and strategy never see this.
+exchange. `VolumeFillModel<M>` wraps any model: fill only on a bar
+where size ≤ share·volume (base; quote budget vs quote_volume), all or
+nothing: else market/GTC wait (fills there per inner: market at that
+open), stop-market → `Trigger` then fills at the first open with
+volume, IOC/FOK expire; no impact cost. CLI `backtest
+--max-volume-share r` (0 < r ≤ 1; eToro refused: no volume);
+`BacktestProvider::with_max_volume_share`. Measured share of bars where
+$1k > 10%: MAX BTCUSDT 1h 20%, SPYUSDT perp 15m 8%, Binance spot ≥ 1h 0%;
+sma_trend MAX 1h 2024–Nov 2026 $1k: 2922.65 capped vs 2902.44.
+Engine and strategy never see this.
 
 Engine generic over `Provider`. Backtest = `BacktestProvider`
 (kline replay + PaperBroker). Live = `BinanceSpotProvider` (ws + BinanceBroker).

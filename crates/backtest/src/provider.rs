@@ -5,7 +5,7 @@ use bot_core::{
 };
 use exchange::paper::{
     BpsSlippage, NextOpenFillModel, PaperBroker, PerpPaperBroker, PerpTerms, RateFee,
-    TouchFillModel,
+    TouchFillModel, VolumeFillModel,
 };
 use exchange::{Broker, ExchangeError, InstrumentQuery, MarketData, Provider};
 use std::collections::HashMap;
@@ -42,6 +42,9 @@ pub struct BacktestProvider {
     earn: Option<EarnModel>,
     /// eToro's order model ([`TouchFillModel`]) instead of the default.
     touch_fills: bool,
+    /// Caps each fill at this share of its bar's volume
+    /// ([`VolumeFillModel`]); `None`: uncapped.
+    max_volume_share: Option<rust_decimal::Decimal>,
     perp: Option<PerpSetup>,
     /// Spot and perpetuals together (`with_hedge`).
     hedge: Option<HedgeSetup>,
@@ -78,6 +81,7 @@ impl BacktestProvider {
             paper,
             earn: None,
             touch_fills: false,
+            max_volume_share: None,
             perp: None,
             hedge: None,
         }
@@ -141,6 +145,37 @@ impl BacktestProvider {
     pub fn with_touch_fills(mut self) -> Self {
         self.touch_fills = true;
         self
+    }
+
+    /// Lets an order fill only on a bar where it is at most `share` of the
+    /// volume traded ([`VolumeFillModel`]: all or nothing, a bigger order
+    /// waits). `share` in (0, 1].
+    pub fn with_max_volume_share(
+        mut self,
+        share: rust_decimal::Decimal,
+    ) -> Result<Self, &'static str> {
+        VolumeFillModel::new(NextOpenFillModel, share)?;
+        self.max_volume_share = Some(share);
+        Ok(self)
+    }
+
+    /// The fill model every paper broker of this provider uses.
+    fn fill_model(&self) -> Box<dyn exchange::paper::FillModel> {
+        fn capped<M: exchange::paper::FillModel + Copy + 'static>(
+            m: M,
+            share: Option<rust_decimal::Decimal>,
+        ) -> Box<dyn exchange::paper::FillModel> {
+            // The share was checked in `with_max_volume_share`.
+            match share.map(|s| VolumeFillModel::new(m, s)) {
+                Some(Ok(v)) => Box::new(v),
+                _ => Box::new(m),
+            }
+        }
+        if self.touch_fills {
+            capped(TouchFillModel, self.max_volume_share)
+        } else {
+            capped(NextOpenFillModel, self.max_volume_share)
+        }
     }
 
     pub fn with_earn(mut self, earn: EarnModel) -> Self {
@@ -334,7 +369,7 @@ impl Provider for BacktestProvider {
             let perp = PerpPaperBroker::new(
                 perps.clone(),
                 h.perp.terms.clone(),
-                Box::new(NextOpenFillModel),
+                self.fill_model(),
                 Box::new(self.paper.slippage),
                 Box::new(h.fees),
                 h.wallet,
@@ -342,7 +377,7 @@ impl Provider for BacktestProvider {
             )?;
             let spot = PaperBroker::new(
                 spots.clone(),
-                Box::new(NextOpenFillModel),
+                self.fill_model(),
                 Box::new(self.paper.slippage),
                 Box::new(self.paper.fees),
             );
@@ -357,29 +392,19 @@ impl Provider for BacktestProvider {
             }));
         }
         if let Some(perp) = &self.perp {
-            let model: Box<dyn exchange::paper::FillModel> = if self.touch_fills {
-                Box::new(TouchFillModel)
-            } else {
-                Box::new(NextOpenFillModel)
-            };
             return Ok(Box::new(PerpPaperBroker::new(
                 self.instruments.clone(),
                 perp.terms.clone(),
-                model,
+                self.fill_model(),
                 Box::new(self.paper.slippage),
                 Box::new(self.paper.fees),
                 self.paper.initial_cash,
                 perp.clearance,
             )?));
         }
-        let model: Box<dyn exchange::paper::FillModel> = if self.touch_fills {
-            Box::new(TouchFillModel)
-        } else {
-            Box::new(NextOpenFillModel)
-        };
         let broker = PaperBroker::new(
             self.instruments.clone(),
-            model,
+            self.fill_model(),
             Box::new(self.paper.slippage),
             Box::new(self.paper.fees),
         );

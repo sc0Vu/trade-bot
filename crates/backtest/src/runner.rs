@@ -132,6 +132,63 @@ mod tests {
         assert_eq!(r.fills, 1);
     }
 
+    /// buy_and_hold spends 1,000 of 2,000 (no costs), decided at c0's
+    /// close. Fills capped at half a bar's quote volume: c1 traded 1,500
+    /// (1,000 > 750: waits), c2 traded 2,000 (fits): 8 bought at c2's
+    /// open 125. Equity 2,000, 2,000, 2,000, then 1,000 + 8 × 150 = 2,200.
+    /// Uncapped it buys 10 at c1's open 100 and ends at 2,500.
+    #[tokio::test]
+    async fn a_volume_cap_delays_a_fill_to_a_bar_that_can_take_it() {
+        let id = btcusdt().id.clone();
+        let bar = |i, px: &str, qv: &str| {
+            bot_core::Candle::new(bot_core::CandleSpec {
+                quote_volume: Notional::new(qv.parse().unwrap()),
+                ..candle(&id, i, [px, px, px, px]).into()
+            })
+            .unwrap()
+        };
+        let candles = vec![
+            bar(0, "100", "100000"),
+            bar(1, "100", "1500"),
+            bar(2, "125", "2000"),
+            bar(3, "150", "100000"),
+        ];
+        let n = |v: &str| Notional::new(v.parse().unwrap());
+        for (share, curve) in [
+            (Some(dec!(0.5)), ["2000", "2000", "2000", "2200"]),
+            (None, ["2000", "2000", "2250", "2500"]),
+        ] {
+            let mut provider = BacktestProvider::new(
+                vec![btcusdt()],
+                candles.clone(),
+                PaperConfig {
+                    fees: RateFee::new(dec!(0), dec!(0), FeeAsset::Quote).unwrap(),
+                    slippage: BpsSlippage::zero(),
+                    initial_cash: n("2000"),
+                },
+            );
+            if let Some(s) = share {
+                provider = provider.with_max_volume_share(s).unwrap();
+            }
+            let params = Params::from_toml(
+                "coin = \"binance:BTCUSDT\"\nquote_amount = \"1000\"\nfee = \"0\"\nslippage_bps = \"0\"",
+            )
+            .unwrap();
+            let mut s = strategy::build("buy_and_hold", &params).unwrap();
+            let config = EngineConfig {
+                whitelist: vec![id.clone()],
+                history_len: 10,
+                ..Default::default()
+            };
+            let r = run_backtest(&provider, s.as_mut(), params, &config)
+                .await
+                .unwrap();
+            let got: Vec<Notional> = r.equity_curve.iter().map(|(_, e)| *e).collect();
+            assert_eq!(got, curve.map(n).to_vec(), "share {share:?}");
+            assert_eq!(r.fills, 1);
+        }
+    }
+
     /// Records the strategy's view of realized P&L at each funding event,
     /// after the engine settled it.
     struct Watch {

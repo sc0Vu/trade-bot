@@ -340,9 +340,14 @@ coin sorts first); it then waits for the market sells filling at that
 same open, and fills after them at its own candle's price, as live, where
 the sale goes first. If it still doesn't fit (the sale raised less, or
 was cancelled) it is dropped unfilled, as Binance would refuse it
-(`-2010`), so cash never goes negative. A finer
-`VolumeFillModel` (capping fills at a share of bar volume) can be plugged in
-later; the engine and strategies never see which model is in use.
+(`-2010`), so cash never goes negative. `VolumeFillModel` wraps either
+model and lets an order fill only on a bar where it is at most a share of
+the volume traded (`backtest --max-volume-share`). It never fills part of
+an order: a bigger order waits for a bar that can take it, a stop that
+triggers on a thin bar stays triggered and fills at the next open with
+enough volume, and an IOC expires. It has no market-impact cost, so it
+shows delay, not the worse price a real order walking the book would get.
+The engine and strategies never see which model is in use.
 
 eToro backtests use `TouchFillModel` instead, because eToro has no
 resting limit order: a limit buy is a market-if-touched order, which

@@ -1,4 +1,6 @@
-use bot_core::{Candle, Liquidity, Order, OrderKind, Price, Side, TimeInForce, Timestamp};
+use bot_core::{
+    Candle, Decimal, Liquidity, Order, OrderKind, Price, Side, Size, TimeInForce, Timestamp,
+};
 
 /// Where a simulated order executes, before slippage.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -236,6 +238,90 @@ impl FillModel for NextOpenFillModel {
                 }
             }
         }
+    }
+}
+
+/// Caps a fill at a share of its bar's volume, all or nothing: wraps
+/// another model and lets an order fill only on a bar where it is at most
+/// `max_share` of what traded (base units for a base-sized order, quote
+/// volume for a quote budget). Otherwise:
+///
+/// - a market or resting limit order waits for a bar with enough volume
+///   (and fills there as the inner model says: a market order at that
+///   bar's open);
+/// - a stop-market that triggers on a thin bar is triggered all the same
+///   and fills, as a market order, at the open of the first bar with
+///   enough volume;
+/// - an immediate-only order (IOC/FOK) expires unfilled.
+///
+/// No partial fills (as every model here): too big a share is a delay,
+/// never a smaller fill. On a thin market a real order walks the book
+/// instead and fills at once at a worse price; this model has no impact
+/// cost, so it can't say which is cheaper (unmeasured). It shows what a
+/// low-volume whitelist hides: orders that couldn't have filled at the
+/// bar the default model assumes. Needs real volume (not eToro's bars:
+/// often none).
+#[derive(Debug)]
+pub struct VolumeFillModel<M> {
+    inner: M,
+    max_share: Decimal,
+}
+
+impl<M: FillModel> VolumeFillModel<M> {
+    /// `max_share` in (0, 1].
+    pub fn new(inner: M, max_share: Decimal) -> Result<Self, &'static str> {
+        if max_share <= Decimal::ZERO || max_share > Decimal::ONE {
+            return Err("the volume share must be in (0, 1]");
+        }
+        Ok(Self { inner, max_share })
+    }
+
+    fn fits(&self, order: &Order, c: &Candle) -> bool {
+        match order.size {
+            Size::Base(q) => q.get() <= self.max_share * c.volume.get(),
+            Size::Quote(n) => n.get() <= self.max_share * c.quote_volume.get(),
+        }
+    }
+}
+
+impl<M: FillModel> FillModel for VolumeFillModel<M> {
+    fn evaluate(&self, order: &Order, state: OrderState, c: &Candle) -> Decision {
+        let fits = self.fits(order, c);
+        if let OrderKind::StopMarket { .. } = order.kind
+            && state.triggered
+        {
+            // Triggered on a bar too thin to fill: now a market order.
+            return if fits {
+                Decision::Fill(Execution {
+                    price: c.open,
+                    liquidity: Liquidity::Taker,
+                    at_open: true,
+                })
+            } else {
+                Decision::Rest
+            };
+        }
+        match self.inner.evaluate(order, state, c) {
+            Decision::Fill(e) if fits => Decision::Fill(e),
+            Decision::Fill(_) => match order.kind {
+                OrderKind::StopMarket { .. } => Decision::Trigger,
+                OrderKind::Limit { tif, .. } | OrderKind::StopLimit { tif, .. }
+                    if tif != TimeInForce::Gtc =>
+                {
+                    Decision::Expire
+                }
+                _ => Decision::Rest,
+            },
+            other => other,
+        }
+    }
+
+    fn accepts(&self, order: &Order) -> Result<(), &'static str> {
+        self.inner.accepts(order)
+    }
+
+    fn caps_at_limit(&self) -> bool {
+        self.inner.caps_at_limit()
     }
 }
 
@@ -545,5 +631,123 @@ mod tests {
             assert!(m.accepts(&limit(Side::Buy, "100")).is_ok());
             assert!(m.accepts(&order(Side::Buy, OrderKind::Market)).is_ok());
         }
+    }
+
+    /// `candle(1, ohlc)` with `volume` base units and `quote` quote volume.
+    fn thin(ohlc: [&str; 4], volume: &str, quote: &str) -> Candle {
+        Candle::new(bot_core::CandleSpec {
+            volume: bot_core::Qty::new(volume.parse().unwrap()),
+            quote_volume: bot_core::Notional::new(quote.parse().unwrap()),
+            ..candle(1, ohlc).into()
+        })
+        .unwrap()
+    }
+
+    /// Half the bar's volume at most. Market 1 BTC: a bar of 1 traded →
+    /// waits; 2 traded → fills at the open (exactly half fits). A quote
+    /// budget of 50 is held against quote volume: 99 waits, 100 fills.
+    #[test]
+    fn volume_caps_market_orders_by_waiting() {
+        let m = VolumeFillModel::new(NextOpenFillModel, dec!(0.5)).unwrap();
+        let o = order(Side::Buy, OrderKind::Market);
+        let bar = ["100", "105", "95", "101"];
+        assert_eq!(
+            m.evaluate(&o, FIRST, &thin(bar, "1", "1000")),
+            Decision::Rest
+        );
+        assert_eq!(
+            m.evaluate(&o, LATER, &thin(bar, "2", "1000")),
+            fill("100", Liquidity::Taker, true)
+        );
+        let q = Order::new(OrderSpec {
+            size: Size::Quote(bot_core::Notional::new(dec!(50))),
+            ..o.clone().into()
+        })
+        .unwrap();
+        assert_eq!(
+            m.evaluate(&q, FIRST, &thin(bar, "1000", "99")),
+            Decision::Rest
+        );
+        assert_eq!(
+            m.evaluate(&q, FIRST, &thin(bar, "1000", "100")),
+            fill("100", Liquidity::Taker, true)
+        );
+    }
+
+    /// A sell stop at 90 hit on a thin bar (low 85, 1 traded) triggers;
+    /// triggered, it waits on another thin bar even though the price is
+    /// back above the stop, then fills at the open (97) of a bar with
+    /// enough volume, as a market order would.
+    #[test]
+    fn a_stop_hit_on_a_thin_bar_stays_triggered() {
+        let m = VolumeFillModel::new(NextOpenFillModel, dec!(0.5)).unwrap();
+        let o = order(Side::Sell, OrderKind::StopMarket { stop: p("90") });
+        assert_eq!(
+            m.evaluate(&o, FIRST, &thin(["95", "96", "85", "88"], "1", "90")),
+            Decision::Trigger
+        );
+        let triggered = OrderState {
+            triggered: true,
+            first_look: true,
+        };
+        let above = ["97", "99", "96", "98"];
+        assert_eq!(
+            m.evaluate(&o, triggered, &thin(above, "1", "97")),
+            Decision::Rest
+        );
+        assert_eq!(
+            m.evaluate(&o, triggered, &thin(above, "2", "194")),
+            fill("97", Liquidity::Taker, true)
+        );
+    }
+
+    /// A marketable IOC buy (limit 110, open 100) on a thin bar expires;
+    /// a GTC limit traded through (low 95 < 98) on a thin bar keeps
+    /// resting; what the inner model rests stays resting; the share must
+    /// be in (0, 1].
+    #[test]
+    fn volume_caps_limits_and_checks_its_share() {
+        let m = VolumeFillModel::new(NextOpenFillModel, dec!(0.5)).unwrap();
+        let bar = ["100", "105", "95", "101"];
+        let ioc = order(
+            Side::Buy,
+            OrderKind::Limit {
+                price: p("110"),
+                tif: TimeInForce::Ioc,
+            },
+        );
+        assert_eq!(
+            m.evaluate(&ioc, FIRST, &thin(bar, "1", "100")),
+            Decision::Expire
+        );
+        let gtc = order(
+            Side::Buy,
+            OrderKind::Limit {
+                price: p("98"),
+                tif: TimeInForce::Gtc,
+            },
+        );
+        assert_eq!(
+            m.evaluate(&gtc, LATER, &thin(bar, "1", "100")),
+            Decision::Rest
+        );
+        assert_eq!(
+            m.evaluate(&gtc, LATER, &thin(bar, "10", "1000")),
+            fill("98", Liquidity::Maker, false)
+        );
+        let low = order(
+            Side::Buy,
+            OrderKind::Limit {
+                price: p("90"),
+                tif: TimeInForce::Gtc,
+            },
+        );
+        assert_eq!(
+            m.evaluate(&low, LATER, &thin(bar, "10", "1000")),
+            Decision::Rest
+        );
+        assert!(VolumeFillModel::new(NextOpenFillModel, dec!(0)).is_err());
+        assert!(VolumeFillModel::new(NextOpenFillModel, dec!(1.01)).is_err());
+        assert!(VolumeFillModel::new(NextOpenFillModel, dec!(1)).is_ok());
     }
 }

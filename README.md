@@ -355,6 +355,14 @@ cargo run -p cli -- backtest --strategy ratio_hop --params p.toml \
 public market-data host into `data/` (gitignored), and fetches only the
 ranges it doesn't have yet. `--slippage-bps` is required and has no
 default: a market order never fills at the price the decision saw.
+On a thin market, `--max-volume-share 0.1` lets an order fill only on a
+bar where it is at most 10% of the volume traded. A bigger order waits
+for a bar that can take it, and an IOC expires; fills are never partial.
+Measured on the cached data, an order of $1,000 is more than 10% of the
+bar on 20% of MAX BTCUSDT 1h bars and 8% of Binance's SPYUSDT perp 15m
+bars, but on no Binance spot crypto bar of 1h or longer. sma_trend on MAX
+BTCUSDT 1h (2024 to Nov 2026, $1,000 entries) ends at 2,922.65 capped
+vs 2,902.44 uncapped: the timing moves, the verdict doesn't.
 Like a live run, a backtest first replays the last `--history-len` bars
 (default 500) before `--from` as warm-up, so its first decision sees a full
 history; fetch from earlier than `--from` to have them (it warns if they
