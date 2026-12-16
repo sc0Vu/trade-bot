@@ -331,7 +331,9 @@ footer .wrap { display: flex; justify-content: space-between; gap: 16px; flex-wr
           fill model refuses the same orders the venue would.</p></div>
       <div class="card"><h3><span class="ico">🔑</span>Secrets from the environment</h3>
         <p>Keys come only from environment variables (<code>BINANCE_API_KEY</code>, <code>ETORO_PRIVATE_KEY</code>, …).
-          No config field can hold one: <code>api_key</code> in a file is an unknown-field error.</p></div>
+          No config field can hold one: <code>api_key</code> in a file is an unknown-field error. A config may name
+          other variables (<code>exchange.key_env</code>), so several accounts, such as Binance sub-accounts, run
+          side by side, each with its own share of the rate limit (<code>exchange.rate_budget</code>).</p></div>
       <div class="card"><h3><span class="ico">3</span>Three locks for real money</h3>
         <p>The default is paper. A real order needs <code>mode = "live"</code>, <code>exchange.network =
           "live"</code> and <code>--i-understand</code> typed on the command line.</p></div>
@@ -415,6 +417,7 @@ footer .wrap { display: flex; justify-content: space-between; gap: 16px; flex-wr
           <li>Market orders fill at the next candle's open, taker, with slippage you must specify; optionally higher at US night and pre/after-market hours (eToro's 24/5 stocks).</li>
           <li>Resting limits fill only when price trades <em>through</em> them (on eToro, a touch: its limits execute at market).</li>
           <li>Stop and target in one candle: the model assumes the worse.</li>
+          <li>Thin markets: <code>--max-volume-share 0.1</code> fills an order only on a bar where it is at most 10% of the volume traded; a bigger one waits, never fills in part.</li>
         </ol>
       </div>
     </div>
