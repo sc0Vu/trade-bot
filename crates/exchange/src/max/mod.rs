@@ -26,17 +26,14 @@ pub const WS_URL: &str = "wss://max-stream.maicoin.com/ws";
 /// Venue id of MAX instruments (`max:BTCUSDT`).
 pub const VENUE: &str = "max";
 
-/// Share of each MAX limit the bot allows itself.
-pub const HEADROOM: f64 = 0.8;
-
 /// MAX's published REST limit (API document, checked 2026-10-28): 1200
 /// requests a minute per IP for public endpoints and per account for
-/// private ones, every request counting 1, with [`HEADROOM`].
+/// private ones, every request counting 1, with the process's share ([`crate::rate_limit::headroom`]).
 pub fn default_limits() -> Vec<Limit> {
     vec![Limit::with_headroom(
         Kind::Weight,
         Duration::from_secs(60),
         1200,
-        HEADROOM,
+        crate::rate_limit::headroom(),
     )]
 }

@@ -9,7 +9,7 @@
 //! Nothing here reads or prints a secret's value: keys are only looked up
 //! by name (invariant 6).
 
-use crate::config::{self, Config, Venue};
+use crate::config::{self, Config};
 use crate::preflight;
 use anyhow::{Context, bail};
 use clap::Subcommand;
@@ -357,8 +357,16 @@ pub fn check_loaded(
         Err(e) => found.push(Finding::Fail(format!("{e:#}"))),
     }
     let set = |name: &str| env(name).is_some_and(|v| !v.trim().is_empty());
-    let keys = keys_for(cfg.exchange.venue);
-    let missing: Vec<&str> = keys.iter().copied().filter(|k| !set(k)).collect();
+    let keys: Vec<String> = cfg
+        .exchange
+        .key_vars()
+        .map(|(k, s)| vec![k, s])
+        .unwrap_or_default();
+    let missing: Vec<&str> = keys
+        .iter()
+        .map(String::as_str)
+        .filter(|k| !set(k))
+        .collect();
     if keys.is_empty() {
         found.push(Finding::Ok("keys: none needed".into()));
     } else if missing.is_empty() {
@@ -406,18 +414,6 @@ pub fn check_loaded(
         "not checked (needs the network): key validity, symbols listed, filters, balance".into(),
     ));
     found
-}
-
-/// The environment variables a run on `venue` reads its keys from.
-fn keys_for(venue: Venue) -> &'static [&'static str] {
-    use exchange::binance::signed::{API_KEY_VAR, API_SECRET_VAR};
-    use exchange::etoro::client::{API_KEY_VAR as ETORO_KEY, USER_KEY_VAR as ETORO_USER};
-    match venue {
-        // USDⓈ-M paper runs read margin brackets signed, so they need keys too.
-        Venue::Binance | Venue::BinanceUsdm => &[API_KEY_VAR, API_SECRET_VAR],
-        Venue::Etoro => &[ETORO_KEY, ETORO_USER],
-        Venue::Max => &[],
-    }
 }
 
 /// Prints the findings; `Err` if any would refuse the run, else how to
@@ -655,20 +651,6 @@ mod tests {
         let lookup = |n: &str| empty.get(n).cloned();
         let f = check_loaded(&cfg, false, &lookup, &nothing);
         assert!(fails(&f)[0].contains("BINANCE_API_KEY not set"), "{f:?}");
-    }
-
-    /// MAX needs no key; eToro names its own two.
-    #[test]
-    fn keys_by_venue() {
-        assert!(keys_for(Venue::Max).is_empty());
-        assert_eq!(
-            keys_for(Venue::Etoro),
-            ["ETORO_PUBLIC_KEY", "ETORO_PRIVATE_KEY"]
-        );
-        assert_eq!(
-            keys_for(Venue::BinanceUsdm),
-            ["BINANCE_API_KEY", "BINANCE_API_SECRET"]
-        );
     }
 
     /// `init` writes the example byte for byte, refuses to overwrite

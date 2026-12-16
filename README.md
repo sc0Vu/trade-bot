@@ -64,8 +64,9 @@ These rules are invariants in the code, not just conventions:
   up to *t* changes.
 - **Secrets come from the environment only.** API keys are read from
   `BINANCE_API_KEY` and `BINANCE_API_SECRET` (Binance spot and futures) or
-  `ETORO_PUBLIC_KEY` and `ETORO_PRIVATE_KEY` (eToro). No config field can
-  hold them: `api_key = …` in a file is an unknown-field error.
+  `ETORO_PUBLIC_KEY` and `ETORO_PRIVATE_KEY` (eToro), or from the variables
+  a config names in `exchange.key_env` / `secret_env`. No config field can
+  hold a key itself: `api_key = …` in a file is an unknown-field error.
 - **Safe by default.** The default is paper trading on testnet. Real money
   needs all three of `mode = "live"` in config, `exchange.network = "live"`,
   and `run --live --i-understand` typed on the command line. There is
@@ -194,6 +195,8 @@ are errors, so a typo fails loudly instead of falling back to a default.
 | `[exchange]` | `http_timeout_secs` | Longest one REST request may take (default 10) |
 | `[exchange]` | `rest_url`, `ws_url` | Host overrides; a paper run refuses real-money hosts |
 | `[exchange]` | `max_outage_secs` | Longest market-data outage before the run stops (default 600) |
+| `[exchange]` | `key_env`, `secret_env` | Names of the environment variables holding this run's keys (default `BINANCE_API_KEY` / `BINANCE_API_SECRET`, eToro `ETORO_PUBLIC_KEY` / `ETORO_PRIVATE_KEY`). Name others to run several accounts, such as Binance sub-accounts (each has its own key), side by side: give each run its own `name` too, so each keeps its own books |
+| `[exchange]` | `rate_budget` | Share of the venue's request limits this run uses, as a string (default `"0.8"`). Binance limits per IP and eToro per key, whatever the process: runs sharing one should split it (`"0.4"` each for two) |
 | `[exchange]` | `user_stream` | Binance spot: learn of fills over the user-data WebSocket, REST still authoritative (default `true`) |
 | `[paper]` | `initial_cash`, `fee`, `slippage_bps`, optional `slippage_extended_bps` / `slippage_overnight_bps` (US pre/after-market and night, New York time) | Local paper broker for MAX, `binance-usdm` with `fills = "local"` and eToro CFD paper |
 | `[perp]` | `fills`, `leverage`, `margin`, `brackets_from`, `clearance` | Perpetuals (`binance-usdm`): local paper fills or venue orders, leverage, isolated or cross margin |

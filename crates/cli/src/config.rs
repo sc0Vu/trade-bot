@@ -573,6 +573,86 @@ pub struct ExchangeSection {
     /// `rest_url` set, every open order is polled every event.
     #[serde(default = "yes")]
     pub user_stream: bool,
+    /// The environment variable holding this run's API key (eToro: the
+    /// public key). Default `BINANCE_API_KEY` / `ETORO_PUBLIC_KEY`. Name
+    /// another to run several accounts (a Binance sub-account has its own
+    /// key) from one environment; the value itself never goes in a file.
+    pub key_env: Option<String>,
+    /// The variable holding the secret (eToro: the private key). Default
+    /// `BINANCE_API_SECRET` / `ETORO_PRIVATE_KEY`.
+    pub secret_env: Option<String>,
+    /// Share of the venue's published request limits this run uses, as a
+    /// string (`"0.4"`). Default 0.8. Binance limits per IP and eToro per
+    /// key: runs sharing one split it so together they stay under it.
+    #[serde(default, deserialize_with = "opt_exact_decimal")]
+    pub rate_budget: Option<Decimal>,
+}
+
+impl ExchangeSection {
+    /// The two variables a run on this venue reads its keys from (key,
+    /// secret); `None` for MAX, which takes no key.
+    pub fn key_vars(&self) -> Option<(String, String)> {
+        use exchange::binance::signed::{API_KEY_VAR, API_SECRET_VAR};
+        use exchange::etoro::client::{API_KEY_VAR as ETORO_KEY, USER_KEY_VAR as ETORO_USER};
+        let (key, secret) = match self.venue {
+            Venue::Binance | Venue::BinanceUsdm => (API_KEY_VAR, API_SECRET_VAR),
+            Venue::Etoro => (ETORO_KEY, ETORO_USER),
+            Venue::Max => return None,
+        };
+        Some((
+            self.key_env.clone().unwrap_or_else(|| key.to_owned()),
+            self.secret_env.clone().unwrap_or_else(|| secret.to_owned()),
+        ))
+    }
+
+    /// Binance's API key and secret from [`key_vars`](Self::key_vars).
+    pub fn binance_credentials(&self) -> anyhow::Result<exchange::binance::signed::Credentials> {
+        let (k, s) = self.key_vars().context("this venue takes no key")?;
+        Ok(exchange::binance::signed::Credentials::from_env_named(
+            &k, &s,
+        )?)
+    }
+
+    /// eToro's keys from [`key_vars`](Self::key_vars).
+    pub fn etoro_keys(&self) -> anyhow::Result<exchange::etoro::EtoroKeys> {
+        let (k, s) = self.key_vars().context("this venue takes no key")?;
+        Ok(exchange::etoro::EtoroKeys::from_env_named(&k, &s)?)
+    }
+
+    /// Checks the key names and the rate budget.
+    fn validate(&self) -> anyhow::Result<()> {
+        for (field, name) in [("key_env", &self.key_env), ("secret_env", &self.secret_env)] {
+            let Some(name) = name else { continue };
+            if self.venue == Venue::Max {
+                bail!("exchange.{field}: MAX takes no key");
+            }
+            let ok = !name.is_empty()
+                && name
+                    .chars()
+                    .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')
+                && !name.starts_with(|c: char| c.is_ascii_digit());
+            if !ok {
+                bail!("exchange.{field} {name:?}: an environment variable name (A-Z, 0-9, _)");
+            }
+            if name.starts_with("BOT_") || name == API_TOKEN_VAR {
+                bail!(
+                    "exchange.{field} {name:?}: BOT_* is the config layer and {API_TOKEN_VAR} \
+                     the API's token; name another variable"
+                );
+            }
+        }
+        if let Some((k, s)) = self.key_vars()
+            && k == s
+        {
+            bail!("exchange.key_env and secret_env name the same variable {k}");
+        }
+        if let Some(r) = self.rate_budget
+            && (r <= Decimal::ZERO || r > Decimal::ONE)
+        {
+            bail!("exchange.rate_budget {r} must be in (0, 1]");
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -741,6 +821,7 @@ impl Config {
                 self.api.listen
             );
         }
+        self.exchange.validate()?;
         let venue = self.exchange.venue.id();
         if let Some(other) = self.whitelist.iter().find(|i| *i.venue() != venue) {
             bail!("whitelist has {other}, but exchange.venue is {venue}");
@@ -979,6 +1060,47 @@ mod tests {
 
     /// An eToro demo config loads (the run gate then decides the account);
     /// 1s bars are refused.
+    /// Each venue's default key variables (MAX: none), a config's own
+    /// names instead, and the names and budgets refused: not a variable
+    /// name, the config layer's prefix, the API token, both the same, a
+    /// key for MAX, a budget outside (0, 1] or a bare number.
+    #[test]
+    fn key_variables_and_rate_budget() {
+        Jail::expect_with(|_| {
+            let vars = |toml: &str| parse(toml).unwrap().exchange.key_vars();
+            let pair = |k: &str, s: &str| Some((k.to_owned(), s.to_owned()));
+            assert_eq!(vars(MIN), pair("BINANCE_API_KEY", "BINANCE_API_SECRET"));
+            assert_eq!(vars(MAX_PAPER), None);
+            let etoro = MIN
+                .replace("binance:BTCUSDT", "etoro:BTC")
+                .replace("[exchange]", "[exchange]\nvenue = \"etoro\"");
+            assert_eq!(vars(&etoro), pair("ETORO_PUBLIC_KEY", "ETORO_PRIVATE_KEY"));
+            let named = |extra: &str| MIN.replace("[exchange]", &format!("[exchange]\n{extra}"));
+            let sub = named(
+                "key_env = \"SUB1_KEY\"\nsecret_env = \"SUB1_SECRET\"\nrate_budget = \"0.4\"",
+            );
+            let c = parse(&sub).unwrap();
+            assert_eq!(c.exchange.key_vars(), pair("SUB1_KEY", "SUB1_SECRET"));
+            assert_eq!(c.exchange.rate_budget, Some(Decimal::new(4, 1)));
+            for bad in [
+                "key_env = \"sub1_key\"",
+                "key_env = \"1KEY\"",
+                "key_env = \"\"",
+                "secret_env = \"BOT_SECRET\"",
+                "key_env = \"TRADEBOT_API_TOKEN\"",
+                "key_env = \"BINANCE_API_SECRET\"",
+                "rate_budget = \"0\"",
+                "rate_budget = \"1.5\"",
+                "rate_budget = 0.4",
+            ] {
+                assert!(parse(&named(bad)).is_err(), "{bad}");
+            }
+            let max_key = MAX_PAPER.replace("[exchange]", "[exchange]\nkey_env = \"K\"");
+            assert!(parse(&max_key).is_err());
+            Ok(())
+        });
+    }
+
     #[test]
     fn etoro_config_loads_and_refuses_1s() {
         Jail::expect_with(|_| {

@@ -79,20 +79,24 @@ impl Keys {
             .with_context(|| format!("{name} is not set"))
     }
 
-    fn binance(&self) -> anyhow::Result<Credentials> {
-        use exchange::binance::signed::{API_KEY_VAR, API_SECRET_VAR};
-        Ok(Credentials::new(
-            self.need(API_KEY_VAR)?,
-            self.need(API_SECRET_VAR)?,
-        ))
+    /// The two variables `exchange` names (its venue's defaults unless
+    /// `key_env` / `secret_env`).
+    fn pair(&self, exchange: &config::ExchangeSection) -> anyhow::Result<(String, String)> {
+        let (k, s) = exchange.key_vars().context("this venue takes no key")?;
+        Ok((self.need(&k)?, self.need(&s)?))
     }
 
-    fn etoro(&self) -> anyhow::Result<exchange::etoro::EtoroKeys> {
-        use exchange::etoro::client::{API_KEY_VAR, USER_KEY_VAR};
-        Ok(exchange::etoro::EtoroKeys::new(
-            self.need(API_KEY_VAR)?,
-            self.need(USER_KEY_VAR)?,
-        ))
+    fn binance(&self, exchange: &config::ExchangeSection) -> anyhow::Result<Credentials> {
+        let (k, s) = self.pair(exchange)?;
+        Ok(Credentials::new(k, s))
+    }
+
+    fn etoro(
+        &self,
+        exchange: &config::ExchangeSection,
+    ) -> anyhow::Result<exchange::etoro::EtoroKeys> {
+        let (k, s) = self.pair(exchange)?;
+        Ok(exchange::etoro::EtoroKeys::new(k, s))
     }
 }
 
@@ -183,7 +187,7 @@ pub async fn run(a: AuditArgs) -> anyhow::Result<()> {
                 let mut client = SignedClient::new(
                     rest,
                     Box::new(ReqwestTransport::new(timeout)?),
-                    keys.binance()?,
+                    keys.binance(&cfg.exchange)?,
                     Box::new(SystemClock),
                 );
                 client.sync_time().await?;
@@ -213,7 +217,7 @@ pub async fn run(a: AuditArgs) -> anyhow::Result<()> {
                 let mut client = SignedClient::new(
                     host,
                     Box::new(ReqwestTransport::new(timeout)?),
-                    keys.binance()?,
+                    keys.binance(&cfg.exchange)?,
                     Box::new(SystemClock),
                 );
                 client.sync_time_at("/fapi/v1/time").await?;
@@ -238,7 +242,7 @@ pub async fn run(a: AuditArgs) -> anyhow::Result<()> {
             } else {
                 Account::Demo
             };
-            let client = EtoroClient::new(REST_URL, keys.etoro()?, account, timeout);
+            let client = EtoroClient::new(REST_URL, keys.etoro(&cfg.exchange)?, account, timeout);
             let mut resolved = Vec::new();
             for id in &ids {
                 match client.instrument(id.symbol()).await {
@@ -355,9 +359,22 @@ mod tests {
             ("BINANCE_API_SECRET".to_owned(), " ".to_owned()),
         ])));
         assert_eq!(keys.need("BINANCE_API_KEY").unwrap(), "k");
-        let err = keys.binance().unwrap_err().to_string();
+        let section = |t: &str| toml::from_str::<config::ExchangeSection>(t).unwrap();
+        let binance = section("");
+        let err = keys.binance(&binance).unwrap_err().to_string();
         assert_eq!(err, "BINANCE_API_SECRET is not set");
-        assert!(keys.etoro().is_err());
+        assert!(keys.etoro(&section("venue = \"etoro\"")).is_err());
+        // A config naming its own variables reads those.
+        let sub = Keys(Some(HashMap::from([
+            ("SUB1_KEY".to_owned(), "k1".to_owned()),
+            ("SUB1_SECRET".to_owned(), "s1".to_owned()),
+        ])));
+        let named = section("key_env = \"SUB1_KEY\"\nsecret_env = \"SUB1_SECRET\"");
+        assert_eq!(
+            sub.pair(&named).unwrap(),
+            ("k1".to_owned(), "s1".to_owned())
+        );
+        assert!(sub.binance(&binance).is_err());
     }
 
     #[test]

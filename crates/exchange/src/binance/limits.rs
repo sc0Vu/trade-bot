@@ -13,10 +13,6 @@ use crate::rate_limit::{Kind, Limit};
 use serde_json::Value;
 use std::time::Duration;
 
-/// Share of each Binance limit the bot allows itself, leaving room for
-/// other programs on the same IP or account.
-pub const HEADROOM: f64 = 0.8;
-
 const MINUTE: Duration = Duration::from_secs(60);
 const TEN_SECONDS: Duration = Duration::from_secs(10);
 const DAY: Duration = Duration::from_secs(86_400);
@@ -50,18 +46,23 @@ pub fn orders(method: Method, path: &str) -> u64 {
     u64::from(method == Method::Post && path == "/api/v3/order")
 }
 
-/// Binance's published spot limits as of 2026-10-23, with [`HEADROOM`]:
+/// Binance's published spot limits as of 2026-10-23, with the process's share ([`crate::rate_limit::headroom`]):
 /// request weight 6000 per minute, orders 100 per 10 s and 200,000 per day.
 pub fn default_limits() -> Vec<Limit> {
     vec![
-        Limit::with_headroom(Kind::Weight, MINUTE, 6000, HEADROOM),
-        Limit::with_headroom(Kind::Orders, TEN_SECONDS, 100, HEADROOM),
-        Limit::with_headroom(Kind::Orders, DAY, 200_000, HEADROOM),
+        Limit::with_headroom(Kind::Weight, MINUTE, 6000, crate::rate_limit::headroom()),
+        Limit::with_headroom(
+            Kind::Orders,
+            TEN_SECONDS,
+            100,
+            crate::rate_limit::headroom(),
+        ),
+        Limit::with_headroom(Kind::Orders, DAY, 200_000, crate::rate_limit::headroom()),
     ]
 }
 
 /// The limits in an `exchangeInfo` reply's `rateLimits`, with
-/// [`HEADROOM`]. `REQUEST_WEIGHT` and `ORDERS` entries are used;
+/// the process's share ([`crate::rate_limit::headroom`]). `REQUEST_WEIGHT` and `ORDERS` entries are used;
 /// `RAW_REQUESTS` (hundreds of thousands per 5 minutes) is out of reach at
 /// this bot's rate and skipped. `None` if the reply has no usable entry,
 /// so the caller keeps [`default_limits`].
@@ -88,7 +89,7 @@ pub fn parse_limits(info: &Value) -> Option<Vec<Limit>> {
                 kind,
                 Duration::from_secs(unit * n),
                 limit,
-                HEADROOM,
+                crate::rate_limit::headroom(),
             ))
         })
         .collect();
@@ -162,7 +163,12 @@ mod tests {
         assert!(apply_published(&l, &lower));
         assert_eq!(
             l.limits(),
-            vec![Limit::with_headroom(Kind::Weight, MINUTE, 1200, HEADROOM)]
+            vec![Limit::with_headroom(
+                Kind::Weight,
+                MINUTE,
+                1200,
+                crate::rate_limit::headroom()
+            )]
         );
         // The same limits again, or none at all: nothing changes.
         assert!(!apply_published(&l, &lower));

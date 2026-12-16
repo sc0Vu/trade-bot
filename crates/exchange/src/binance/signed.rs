@@ -44,21 +44,28 @@ impl Credentials {
     /// Reads `BINANCE_API_KEY` and `BINANCE_API_SECRET`. Missing or empty
     /// is an error naming the variable, never echoing a value.
     pub fn from_env() -> Result<Self, ExchangeError> {
+        Self::from_env_named(API_KEY_VAR, API_SECRET_VAR)
+    }
+
+    /// [`from_env`](Self::from_env) from the variables a config names
+    /// (`exchange.key_env` / `secret_env`): one account per name pair, so
+    /// runs on several accounts can share one environment.
+    pub fn from_env_named(key_var: &str, secret_var: &str) -> Result<Self, ExchangeError> {
         Self::from_vars(
-            std::env::var(API_KEY_VAR).ok(),
-            std::env::var(API_SECRET_VAR).ok(),
+            (key_var, std::env::var(key_var).ok()),
+            (secret_var, std::env::var(secret_var).ok()),
         )
     }
 
-    fn from_vars(key: Option<String>, secret: Option<String>) -> Result<Self, ExchangeError> {
-        let need = |v: Option<String>, name: &str| {
+    fn from_vars(
+        key: (&str, Option<String>),
+        secret: (&str, Option<String>),
+    ) -> Result<Self, ExchangeError> {
+        let need = |(name, v): (&str, Option<String>)| {
             v.filter(|s| !s.trim().is_empty())
                 .ok_or_else(|| ExchangeError::Credentials(format!("{name} is not set")))
         };
-        Ok(Self::new(
-            need(key, API_KEY_VAR)?,
-            need(secret, API_SECRET_VAR)?,
-        ))
+        Ok(Self::new(need(key)?, need(secret)?))
     }
 }
 
@@ -864,9 +871,19 @@ mod tests {
         let c = Credentials::new("my-key", "my-secret");
         let dbg = format!("{c:?}");
         assert!(!dbg.contains("my-key") && !dbg.contains("my-secret"));
-        let err = Credentials::from_vars(Some("k".into()), Some("  ".into())).unwrap_err();
+        let err = Credentials::from_vars(
+            (API_KEY_VAR, Some("k".into())),
+            (API_SECRET_VAR, Some("  ".into())),
+        )
+        .unwrap_err();
         assert!(err.to_string().contains(API_SECRET_VAR));
-        assert!(Credentials::from_vars(None, Some("s".into())).is_err());
+        assert!(
+            Credentials::from_vars((API_KEY_VAR, None), (API_SECRET_VAR, Some("s".into())))
+                .is_err()
+        );
+        // A config's own names are the ones reported.
+        let err = Credentials::from_vars(("SUB1_KEY", None), ("SUB1_SECRET", None)).unwrap_err();
+        assert!(err.to_string().contains("SUB1_KEY is not set"), "{err}");
     }
 
     #[test]

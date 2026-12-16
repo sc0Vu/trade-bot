@@ -111,6 +111,13 @@ ETORO_PRIVATE_KEY=your-user-key
 
 MAX paper runs need no key.
 
+Two accounts (say two Binance sub-accounts) on one machine: put both
+key pairs in the file under names of your own (`SUB1_BINANCE_KEY=…`),
+and in each bot's config name its pair (`[exchange] key_env =
+"SUB1_BINANCE_KEY"`, `secret_env = …`) and give it its own `name`.
+Binance counts request weight per IP, so split it: `rate_budget = "0.4"`
+in each.
+
 Rules for this file: one `NAME=value` per line, no `export`, no spaces
 around `=`. Check it's private: `ls -l ~/.trade-bot.env` shows
 `-rw-------`. If not: `chmod 600 ~/.trade-bot.env`.

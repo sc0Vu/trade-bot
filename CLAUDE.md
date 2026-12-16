@@ -1613,9 +1613,17 @@ Layered; each source overrides one above:
   `#[serde(deny_unknown_fields)]` so typo errors, not silent default.
   (`config` crate alternative.)
 - **Secrets are the exception to the file layer (invariant 6).** `api_key` /
-  `api_secret` ONLY from fixed env vars (`BINANCE_API_KEY`,
-  `BINANCE_API_SECRET`), never in TOML. File may name env var,
-  never hold value. Missing in live mode → hard error at startup.
+  `api_secret` ONLY from env vars, never in TOML. Default names
+  `BINANCE_API_KEY` / `BINANCE_API_SECRET` (eToro `ETORO_PUBLIC_KEY` /
+  `ETORO_PRIVATE_KEY`); `exchange.key_env` / `secret_env` name others
+  (`ExchangeSection::key_vars`, used by run, `config check`, audit;
+  `fetch-data` keeps the defaults): several accounts (Binance
+  sub-accounts) from one env. Names `[A-Z_][A-Z0-9_]*`, not `BOT_*` /
+  `TRADEBOT_API_TOKEN`, not equal; MAX refuses them. Missing → hard
+  error at startup. `exchange.rate_budget` (string, (0, 1], default 0.8)
+  → `rate_limit::set_headroom` before any client: process-wide share of
+  every venue's limits (Binance per IP, eToro per key, MAX); runs sharing
+  an IP split it.
 - Money fields TOML strings (`fee = "0.001"`); bare number errors
   (invariant 1). Env same: `BOT_X='"0.001"'` until loader coerces.
 - Validate on load, fail fast: whitelist non-empty, fee/slippage ≥ 0, live mode

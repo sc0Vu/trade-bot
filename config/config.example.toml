@@ -78,6 +78,17 @@ max_outage_secs = 600
 # warning and falls back to polling everything. Off while rest_url is set.
 # Default true.
 user_stream = true
+# Which environment variables hold this run's keys: the variables' NAMES,
+# never the keys. Defaults BINANCE_API_KEY / BINANCE_API_SECRET (eToro:
+# ETORO_PUBLIC_KEY / ETORO_PRIVATE_KEY; MAX takes none). Name others to run
+# several accounts (a Binance sub-account has its own key) from one
+# environment, each run with its own `name` (own books). Not BOT_*.
+# key_env = "SUB1_BINANCE_KEY"
+# secret_env = "SUB1_BINANCE_SECRET"
+# Share of the venue's request limits this run uses (string; default
+# "0.8"). Binance counts per IP and eToro per key, across processes: two
+# runs on one IP at "0.4" each stay under Binance's limit together.
+# rate_budget = "0.4"
 
 [strategy]
 # A registered strategy: atr_breakout, avwap, bollinger_reversion,

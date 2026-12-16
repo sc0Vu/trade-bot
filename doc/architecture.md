@@ -965,8 +965,13 @@ its inputs:
 not a silent default. Validation runs on load, so a bad config never
 reaches the trading loop. API keys are the exception to the file layer:
 they are read only from the environment (`BINANCE_API_KEY` /
-`BINANCE_API_SECRET`, `ETORO_PUBLIC_KEY` / `ETORO_PRIVATE_KEY`), and no
-field exists that could hold one. Instruments may be written bare
+`BINANCE_API_SECRET`, `ETORO_PUBLIC_KEY` / `ETORO_PRIVATE_KEY`, or the
+variables `exchange.key_env` / `secret_env` name, so several accounts can
+run from one environment), and no field exists that could hold one.
+`exchange.rate_budget` sets the share of the venue's request limits a
+run takes (`exchange::rate_limit::set_headroom`, process-wide, before any
+client is built), so runs sharing an IP (Binance) or a key (eToro) can
+split it. Instruments may be written bare
 (`"QQQ"`): whitelist entries take `exchange.venue`, and strategy params
 naming a whitelisted symbol are rewritten to its full id at load, so
 strategies, books and logs only ever see `venue:SYMBOL`; a symbol on two

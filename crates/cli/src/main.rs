@@ -154,7 +154,17 @@ async fn open_books(
 }
 
 async fn run_bot(a: RunArgs, cfg: config::Config) -> anyhow::Result<()> {
-    match preflight::route(&cfg, a.live, a.i_understand)? {
+    let route = preflight::route(&cfg, a.live, a.i_understand)?;
+    if let Some(share) = cfg.exchange.rate_budget {
+        // Before any client is built: every limiter takes the share then.
+        let share = share
+            .to_string()
+            .parse::<f64>()
+            .context("exchange.rate_budget")?;
+        exchange::rate_limit::set_headroom(share)
+            .map_err(|e| anyhow::anyhow!("exchange.rate_budget: {e}"))?;
+    }
+    match route {
         Route::UsdmOrders(network) => run_usdm_orders(cfg, network, a.cancel_orphans).await,
         Route::UsdmPaper => {
             if a.cancel_orphans {
@@ -190,7 +200,7 @@ async fn run_spot(
     cancel_orphans: bool,
 ) -> anyhow::Result<()> {
     // Hard error in every mode: fake-money networks need their own keys too.
-    let creds = Credentials::from_env()?;
+    let creds = cfg.exchange.binance_credentials()?;
     let (books, _books_lock) = open_books(&cfg, Route::Spot(network), network).await?;
     // Fail before connecting: a public API without a token is refused.
     config::api_token(&cfg.api, std::env::var(config::API_TOKEN_VAR).ok())?;
@@ -334,7 +344,7 @@ async fn run_usdm_paper(cfg: config::Config) -> anyhow::Result<()> {
         .perp
         .as_ref()
         .context("exchange.venue = \"binance-usdm\" needs a [perp] section")?;
-    let signed = usdm_signed(perp.brackets_from)
+    let signed = usdm_signed(perp.brackets_from, cfg.exchange.binance_credentials()?)
         .context("a perpetual paper run reads the account's margin brackets (signed)")?;
     let mut terms = std::collections::HashMap::new();
     for id in &cfg.whitelist {
@@ -508,7 +518,7 @@ async fn run_usdm_orders(
         .perp
         .as_ref()
         .context("exchange.venue = \"binance-usdm\" needs a [perp] section")?;
-    let creds = Credentials::from_env()?;
+    let creds = cfg.exchange.binance_credentials()?;
     let (books, _books_lock) = open_books(&cfg, Route::UsdmOrders(network), network).await?;
     let books_ref = books.clone();
     let provider = UsdmProvider::new(
@@ -594,7 +604,7 @@ async fn run_usdm_orders(
 /// orders still in flight are settled and recorded; positions stay.
 async fn run_etoro(cfg: config::Config, network: Network) -> anyhow::Result<()> {
     use exchange::etoro::feed::{EtoroConfig, EtoroProvider};
-    use exchange::etoro::{Account, EtoroClient, EtoroKeys, REST_URL};
+    use exchange::etoro::{Account, EtoroClient, REST_URL};
     let account = if network == Network::Live {
         Account::Real
     } else {
@@ -602,7 +612,7 @@ async fn run_etoro(cfg: config::Config, network: Network) -> anyhow::Result<()> 
     };
     let client = EtoroClient::new(
         REST_URL,
-        EtoroKeys::from_env()?,
+        cfg.exchange.etoro_keys()?,
         account,
         Duration::from_secs(cfg.exchange.http_timeout_secs),
     );
@@ -691,7 +701,7 @@ fn etoro_splits(cfg: &config::Config) -> anyhow::Result<Vec<bot_core::Split>> {
 async fn run_etoro_cfd_paper(cfg: config::Config, network: Network) -> anyhow::Result<()> {
     use exchange::etoro::cfd_paper::{CfdPaper, EtoroCfdPaperProvider};
     use exchange::etoro::feed::EtoroConfig;
-    use exchange::etoro::{Account, EtoroClient, EtoroKeys, REST_URL};
+    use exchange::etoro::{Account, EtoroClient, REST_URL};
     let paper = cfg
         .paper
         .as_ref()
@@ -703,7 +713,7 @@ async fn run_etoro_cfd_paper(cfg: config::Config, network: Network) -> anyhow::R
     };
     let client = EtoroClient::new(
         REST_URL,
-        EtoroKeys::from_env()?,
+        cfg.exchange.etoro_keys()?,
         account,
         Duration::from_secs(cfg.exchange.http_timeout_secs),
     );
@@ -756,8 +766,11 @@ async fn run_etoro_cfd_paper(cfg: config::Config, network: Network) -> anyhow::R
     tripped(killed)
 }
 
-/// A signed client of `network`'s USDⓈ-M host, keys from env.
-fn usdm_signed(network: Network) -> anyhow::Result<exchange::binance::SignedClient> {
+/// A signed client of `network`'s USDⓈ-M host with `creds`.
+fn usdm_signed(
+    network: Network,
+    creds: Credentials,
+) -> anyhow::Result<exchange::binance::SignedClient> {
     use exchange::binance::usdm;
     let host = match network {
         Network::Live => usdm::LIVE_URL,
@@ -767,7 +780,7 @@ fn usdm_signed(network: Network) -> anyhow::Result<exchange::binance::SignedClie
     Ok(exchange::binance::SignedClient::new(
         host,
         Box::new(exchange::binance::ReqwestTransport::default()),
-        Credentials::from_env()?,
+        creds,
         Box::new(exchange::binance::SystemClock),
     ))
 }
@@ -1488,7 +1501,10 @@ async fn fetch_perp_data(
         BracketsHost::Testnet => Network::Testnet,
     };
     let host = network;
-    match usdm_signed(network) {
+    match Credentials::from_env()
+        .map_err(anyhow::Error::from)
+        .and_then(|c| usdm_signed(network, c))
+    {
         Ok(signed) => match usdm::brackets(&signed, id.symbol()).await {
             Ok(b) => {
                 println!(

@@ -25,6 +25,7 @@
 
 use std::collections::VecDeque;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 use thiserror::Error;
 use tokio::time::Instant;
@@ -59,6 +60,31 @@ impl Limit {
             budget,
         }
     }
+}
+
+/// Share of each venue's published limits a process uses when nothing
+/// sets another: room left for other programs on the same IP or key.
+pub const DEFAULT_HEADROOM: f64 = 0.8;
+
+/// The share in force, as `f64` bits (no money: a request budget).
+static HEADROOM: AtomicU64 = AtomicU64::new(DEFAULT_HEADROOM.to_bits());
+
+/// Sets the share of every venue's published limits this process uses
+/// (`exchange.rate_budget`): several runs on one IP (Binance limits per
+/// IP) or one key (eToro) split the venue's limit between them, so
+/// together they stay under it. Call before building any client; limits
+/// built earlier keep the old share. `share` in (0, 1].
+pub fn set_headroom(share: f64) -> Result<(), &'static str> {
+    if !(share > 0.0 && share <= 1.0) {
+        return Err("the rate budget must be in (0, 1]");
+    }
+    HEADROOM.store(share.to_bits(), Ordering::Relaxed);
+    Ok(())
+}
+
+/// The share set by [`set_headroom`], else [`DEFAULT_HEADROOM`].
+pub fn headroom() -> f64 {
+    f64::from_bits(HEADROOM.load(Ordering::Relaxed))
 }
 
 /// A request can never fit: its cost alone exceeds a limit's budget.
@@ -432,6 +458,21 @@ mod tests {
             l.acquire(1, 0).await,
             Ok(Duration::ZERO),
             "block has passed"
+        );
+    }
+
+    /// A share outside (0, 1] is refused and leaves the one in force.
+    /// (Setting a valid one would change every other test's limits: the
+    /// share is process-wide; the scaling itself is `with_headroom`'s.)
+    #[test]
+    fn a_bad_rate_budget_is_refused() {
+        for bad in [0.0, -0.1, 1.01, f64::NAN] {
+            assert!(set_headroom(bad).is_err(), "{bad}");
+        }
+        assert_eq!(headroom(), DEFAULT_HEADROOM);
+        assert_eq!(
+            Limit::with_headroom(Kind::Weight, MIN, 6000, 0.4).budget,
+            2400
         );
     }
 }

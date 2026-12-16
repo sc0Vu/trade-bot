@@ -60,13 +60,19 @@ impl EtoroKeys {
     /// From [`API_KEY_VAR`] and [`USER_KEY_VAR`]; missing or empty is an
     /// error naming the variable, never echoing a value.
     pub fn from_env() -> Result<Self, ExchangeError> {
+        Self::from_env_named(API_KEY_VAR, USER_KEY_VAR)
+    }
+
+    /// [`from_env`](Self::from_env) from the variables a config names
+    /// (`exchange.key_env` / `secret_env`).
+    pub fn from_env_named(api_var: &str, user_var: &str) -> Result<Self, ExchangeError> {
         let need = |name: &str| {
             std::env::var(name)
                 .ok()
                 .filter(|v| !v.trim().is_empty())
                 .ok_or_else(|| ExchangeError::Credentials(format!("{name} is not set")))
         };
-        Ok(Self::new(need(API_KEY_VAR)?, need(USER_KEY_VAR)?))
+        Ok(Self::new(need(api_var)?, need(user_var)?))
     }
 }
 
@@ -118,17 +124,21 @@ impl InfoPool {
     }
 }
 
-/// Share of each published limit the client uses.
-const HEADROOM: f64 = 0.8;
 /// Wait after a 429 without `Retry-After`.
 const BACKOFF: Duration = Duration::from_secs(60);
 
-/// The published per-minute limit at `HEADROOM`, and at most one request a
+/// The published per-minute limit at the process's share
+/// ([`crate::rate_limit::headroom`]), and at most one request a
 /// second: eToro answered 429 to a startup that spent well under a
 /// minute's budget in a few seconds (2026-11-19), so bursts are spread out.
 fn limiter(per_minute: u64) -> Arc<RateLimiter> {
     Arc::new(RateLimiter::new([
-        Limit::with_headroom(Kind::Weight, Duration::from_secs(60), per_minute, HEADROOM),
+        Limit::with_headroom(
+            Kind::Weight,
+            Duration::from_secs(60),
+            per_minute,
+            crate::rate_limit::headroom(),
+        ),
         Limit {
             kind: Kind::Weight,
             window: Duration::from_secs(1),
