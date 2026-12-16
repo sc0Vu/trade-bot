@@ -31,7 +31,9 @@ pub use indicator::{IndicatorSpec, IndicatorValue, SeriesId};
 /// (`#[serde(with = "bot_core::decimal_str")]`).
 pub use instrument::decimal_str;
 pub use instrument::{AssetClass, Instrument, InstrumentSpec, PriceBand, Settlement};
-pub use market::{Candle, CandleSpec, CorpAction, Interval, MarketEvent, Quote, QuoteSpec};
+pub use market::{
+    Candle, CandleSpec, CorpAction, Interval, MarketEvent, Quote, QuoteSpec, Split, SplitSpec,
+};
 pub use money::{Notional, Price, Qty};
 pub use order::{Order, OrderId, OrderKind, OrderSpec, Side, Signal, Size, TimeInForce};
 pub use position::Position;

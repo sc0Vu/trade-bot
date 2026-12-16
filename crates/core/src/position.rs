@@ -202,6 +202,14 @@ impl Position {
         received
     }
 
+    /// Applies a stock split: units × `ratio` (sign kept: a short owes
+    /// `ratio` times the units). Cost basis and realized P&L stay: no money
+    /// moved, so the average cost divides by `ratio` like the price. Flat:
+    /// nothing. The ratio comes from a checked [`crate::Split`].
+    pub fn apply_split(&mut self, ratio: Decimal) {
+        self.qty = Qty::new(self.qty.get() * ratio);
+    }
+
     /// Settles one funding payment on a perpetual position: the venue
     /// charges `qty × mark × rate` (a positive rate: longs pay shorts),
     /// added to realized P&L. Returns the amount received (negative: paid).
@@ -584,6 +592,25 @@ mod tests {
         assert!(other.apply(&buy, &i).is_err());
 
         assert_eq!(pos, before);
+    }
+
+    /// 10-for-1: 3 units bought for 3600 become 30 at an average of 120;
+    /// basis and realized P&L stay (no money moved). A short of 2 owes 20.
+    #[test]
+    fn a_split_multiplies_units_and_keeps_the_money() {
+        let id: InstrumentId = "binance:BTCUSDT".parse().unwrap();
+        let mut pos =
+            Position::from_parts(id.clone(), q(dec!(3)), n(dec!(3600)), n(dec!(-5))).unwrap();
+        pos.apply_split(dec!(10));
+        assert_eq!(pos.qty(), q(dec!(30)));
+        assert_eq!(pos.cost_basis(), n(dec!(3600)));
+        assert_eq!(pos.realized_pnl(), n(dec!(-5)));
+        assert_eq!(pos.avg_cost(&btcusdt()), Some(p(dec!(120))));
+        let mut short =
+            Position::from_parts(id, q(dec!(-2)), n(dec!(-240)), Notional::ZERO).unwrap();
+        short.apply_split(dec!(10));
+        assert_eq!(short.qty(), q(dec!(-20)));
+        assert_eq!(short.cost_basis(), n(dec!(-240)));
     }
 
     #[test]

@@ -181,18 +181,145 @@ impl From<Quote> for QuoteSpec {
     }
 }
 
-/// Corporate action (split, dividend). Has no variants in v1, so a
-/// `MarketEvent::CorporateAction` cannot be built until equities define one:
-/// the compiler enforces "not emitted in v1", and adding variants later is
-/// additive.
+/// Corporate action. Non-exhaustive: dividends and others are additive.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub enum CorpAction {}
+#[non_exhaustive]
+pub enum CorpAction {
+    /// A stock split (or reverse split); see [`Split`].
+    Split(Split),
+}
+
+impl CorpAction {
+    /// When the action takes effect: the event's time.
+    pub fn ts(&self) -> Timestamp {
+        match self {
+            Self::Split(s) => s.at,
+        }
+    }
+
+    /// The instrument it applies to.
+    pub fn instrument(&self) -> &InstrumentId {
+        match self {
+            Self::Split(s) => &s.instrument,
+        }
+    }
+}
+
+/// Unchecked split data. Turn it into a [`Split`] with [`Split::new`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SplitSpec {
+    pub instrument: InstrumentId,
+    /// Units after per unit before: `10` for a 10-for-1 split, `0.1` for a
+    /// 1-for-10 reverse split.
+    pub ratio: rust_decimal::Decimal,
+    /// When the venue switched its prices to the new scale: candles that
+    /// closed before it are at the old scale. Not the exchange's ex-date
+    /// as such: eToro's last bar before NVDA's 2024 split (Friday 7 June)
+    /// already closed at the new scale.
+    pub at: Timestamp,
+}
+
+/// A stock split: every unit held becomes `ratio` units and prices divide
+/// by `ratio`, so a holding's value is unchanged. Always valid: `ratio`
+/// positive and not 1.
+///
+/// The engine applies it at `at`: the broker multiplies the position's
+/// units (cost basis and realized P&L stay: the money didn't move), working
+/// orders on the instrument are cancelled (their prices are at the old
+/// scale), and the strategy's history before `at` is put on the new scale
+/// ([`Split::adjust`]), so indicators see no jump that never happened.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "SplitSpec", into = "SplitSpec")]
+pub struct Split(SplitSpec);
+
+impl Split {
+    /// Refuses a ratio that is not positive, or 1 (no split).
+    pub fn new(spec: SplitSpec) -> Result<Self, Error> {
+        if spec.ratio <= rust_decimal::Decimal::ZERO {
+            return Err(Error::InvalidSplit("ratio must be positive"));
+        }
+        if spec.ratio == rust_decimal::Decimal::ONE {
+            return Err(Error::InvalidSplit("ratio 1 is no split"));
+        }
+        Ok(Self(spec))
+    }
+
+    /// `c` on the post-split scale.
+    ///
+    /// Another instrument's candle, or one opening at or after `at`: as is.
+    /// Closed before `at`: prices ÷ ratio, base volume × ratio (quote volume
+    /// is money: unchanged). Straddling `at` (opened before, closed at or
+    /// after): its prices may mix both scales (eToro's NVDA bar of 7 June
+    /// 2024 opened at 1192 and closed at 120.6), so each price is judged on
+    /// its own against `reference`, the last close on the new scale (the
+    /// bar's own close without one): one further than the geometric
+    /// midpoint between `reference` and `reference × ratio` from it is
+    /// taken as old scale and divided. High and low are then widened to
+    /// cover open and close, so the bar stays valid; the true range of a
+    /// straddling bar is unknowable.
+    pub fn adjust(&self, c: &Candle, reference: Option<Price>) -> Candle {
+        if c.instrument != self.instrument || c.open_time >= self.at {
+            return c.clone();
+        }
+        let r = self.ratio;
+        let scale = |p: Price| Price::new(p.get() / r);
+        let mut spec = c.0.clone();
+        if c.close_time < self.at {
+            spec.open = scale(c.open);
+            spec.high = scale(c.high);
+            spec.low = scale(c.low);
+            spec.close = scale(c.close);
+            spec.volume = Qty::new(c.volume.get() * r);
+        } else {
+            let reference = reference.unwrap_or(c.close).get();
+            let threshold = reference * reference * r;
+            // Old scale: beyond the midpoint toward reference × ratio.
+            let old = |p: Price| {
+                let sq = p.get() * p.get();
+                if r > rust_decimal::Decimal::ONE {
+                    sq > threshold
+                } else {
+                    sq < threshold
+                }
+            };
+            let fix = |p: Price| if old(p) { scale(p) } else { p };
+            spec.open = fix(c.open);
+            spec.close = fix(c.close);
+            spec.high = fix(c.high).max(spec.open).max(spec.close);
+            spec.low = fix(c.low).min(spec.open).min(spec.close);
+            spec.high = spec.high.max(spec.low);
+        }
+        // Prices stayed positive and ordered: dividing by a positive ratio
+        // keeps both; a straddling bar was widened to cover its own prices.
+        Candle::new(spec).unwrap_or_else(|_| c.clone())
+    }
+}
+
+impl Deref for Split {
+    type Target = SplitSpec;
+    fn deref(&self) -> &SplitSpec {
+        &self.0
+    }
+}
+
+impl TryFrom<SplitSpec> for Split {
+    type Error = Error;
+    fn try_from(spec: SplitSpec) -> Result<Self, Error> {
+        Self::new(spec)
+    }
+}
+
+impl From<Split> for SplitSpec {
+    fn from(s: Split) -> Self {
+        s.0
+    }
+}
 
 /// Everything a strategy reacts to.
 ///
 /// Backtest replays this exact stream, so backtest/live parity holds for
-/// every variant, not only candles (invariant 3). v1 emits `Candle`,
-/// `Backfill` (history only; see the variant) and `Delisting`.
+/// every variant, not only candles (invariant 3).
 /// Non-exhaustive so strategies in other crates keep a fallback arm and
 /// survive new variants.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -219,6 +346,8 @@ pub enum MarketEvent {
         venue: VenueId,
         ts: Timestamp,
     },
+    /// A corporate action taking effect at its time (a split: see
+    /// [`Split`]).
     CorporateAction(CorpAction),
     /// The venue scheduled `instrument` to stop trading at `at` (a
     /// delisting), or, with `at: None`, withdrew a schedule it had
@@ -296,7 +425,7 @@ impl MarketEvent {
             | Self::MarketSession { ts, .. }
             | Self::Funding { ts, .. } => *ts,
             Self::Indicator(v) => v.known_at,
-            Self::CorporateAction(a) => match *a {},
+            Self::CorporateAction(a) => a.ts(),
         }
     }
 }
@@ -430,5 +559,123 @@ mod tests {
         assert_eq!(s1.code(), "1s");
         assert_eq!(s1.as_millis(), 1_000);
         assert_eq!(serde_json::to_string(&s1).unwrap(), "\"1s\"");
+    }
+
+    fn bar(open_ms: i64, close_ms: i64, ohlc: [&str; 4], volume: &str) -> Candle {
+        let p = |s: &str| Price::new(s.parse().unwrap());
+        Candle::new(CandleSpec {
+            instrument: "etoro:NVDA".parse().unwrap(),
+            interval: Interval::D1,
+            open_time: Timestamp::from_millis(open_ms),
+            close_time: Timestamp::from_millis(close_ms),
+            open: p(ohlc[0]),
+            high: p(ohlc[1]),
+            low: p(ohlc[2]),
+            close: p(ohlc[3]),
+            volume: Qty::new(volume.parse().unwrap()),
+            quote_volume: Notional::new(dec!(500)),
+        })
+        .unwrap()
+    }
+
+    fn split(ratio: rust_decimal::Decimal, at: i64) -> Split {
+        Split::new(SplitSpec {
+            instrument: "etoro:NVDA".parse().unwrap(),
+            ratio,
+            at: Timestamp::from_millis(at),
+        })
+        .unwrap()
+    }
+
+    fn prices(c: &Candle) -> [Price; 4] {
+        [c.open, c.high, c.low, c.close]
+    }
+
+    fn px(v: [&str; 4]) -> [Price; 4] {
+        v.map(|s| Price::new(s.parse().unwrap()))
+    }
+
+    #[test]
+    fn a_split_needs_a_positive_ratio_other_than_one() {
+        for bad in [dec!(0), dec!(-2), dec!(1)] {
+            let spec = SplitSpec {
+                instrument: "etoro:NVDA".parse().unwrap(),
+                ratio: bad,
+                at: Timestamp::from_millis(0),
+            };
+            assert!(Split::new(spec).is_err(), "{bad}");
+        }
+        assert_eq!(
+            CorpAction::Split(split(dec!(10), 5)).ts(),
+            Timestamp::from_millis(5)
+        );
+        let e = MarketEvent::CorporateAction(CorpAction::Split(split(dec!(10), 5)));
+        assert_eq!(e.ts(), Timestamp::from_millis(5));
+    }
+
+    /// A bar closed before the split: prices ÷ 10, base volume × 10, the
+    /// money traded (quote volume) unchanged.
+    #[test]
+    fn bars_before_a_split_move_to_the_new_scale() {
+        let s = split(dec!(10), 1_000);
+        let c = s.adjust(&bar(0, 999, ["1200", "1250", "1150", "1205"], "3"), None);
+        assert_eq!(prices(&c), px(["120", "125", "115", "120.5"]));
+        assert_eq!(c.volume, Qty::new(dec!(30)));
+        assert_eq!(c.quote_volume, Notional::new(dec!(500)));
+    }
+
+    /// Bars opening at or after the split, and other instruments, stay.
+    #[test]
+    fn bars_after_a_split_and_other_coins_are_left_alone() {
+        let s = split(dec!(10), 1_000);
+        let after = bar(1_000, 1_999, ["120", "125", "115", "121"], "3");
+        assert_eq!(s.adjust(&after, None), after);
+        let mut other = CandleSpec::from(bar(0, 999, ["1200", "1250", "1150", "1205"], "3"));
+        other.instrument = "etoro:AAPL".parse().unwrap();
+        let other = Candle::new(other).unwrap();
+        assert_eq!(s.adjust(&other, None), other);
+    }
+
+    /// eToro's NVDA bar of 7 June 2024: opened at the old scale, closed at
+    /// the new. Against the previous close on the new scale (1207.9954 / 10
+    /// = 120.79954, threshold √10 × that ≈ 382): open 1192.209 and high
+    /// 1234.4856 are old (÷ 10), low 120 and close 120.64177 new; the low
+    /// then widens to the new open.
+    #[test]
+    fn a_bar_straddling_the_split_has_its_old_prices_rescaled() {
+        let s = split(dec!(10), 1_000);
+        let c = bar(
+            500,
+            1_499,
+            ["1192.209", "1234.4856", "120", "120.64177"],
+            "3",
+        );
+        let c = s.adjust(&c, Some(Price::new(dec!(120.79954))));
+        assert_eq!(
+            prices(&c),
+            px(["119.2209", "123.44856", "119.2209", "120.64177"])
+        );
+        // Without a reference the bar's own close decides: same answer.
+        let c2 = bar(
+            500,
+            1_499,
+            ["1192.209", "1234.4856", "120", "120.64177"],
+            "3",
+        );
+        assert_eq!(s.adjust(&c2, None), c);
+    }
+
+    /// A 1-for-10 reverse split multiplies prices: against a new-scale
+    /// close of 50 (threshold 50 × √0.1 ≈ 15.8), open 5 and low 4.9 are
+    /// old (× 10), high 52 and close 51 new.
+    #[test]
+    fn a_reverse_split_rescales_the_other_way() {
+        let s = split(dec!(0.1), 1_000);
+        let old = s.adjust(&bar(0, 999, ["5", "5.2", "4.9", "5.1"], "100"), None);
+        assert_eq!(prices(&old), px(["50", "52", "49", "51"]));
+        assert_eq!(old.volume, Qty::new(dec!(10)));
+        let straddle = bar(500, 1_499, ["5", "52", "4.9", "51"], "100");
+        let c = s.adjust(&straddle, Some(Price::new(dec!(50))));
+        assert_eq!(prices(&c), px(["50", "52", "49", "51"]));
     }
 }

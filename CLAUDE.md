@@ -296,7 +296,13 @@ enum MarketEvent { Candle(Candle), Quote(Quote),
 // cancels working orders on it (once each), then once none working/cancelling
 // closes the lot-rounded position at market, reduce-only (sell long, buy short; dust stays); engine-own orders: no
 // on_order/on_rejected, refusals → RunReport. Same in backtest (parity).
-// CorpAction is empty enum in v1 → variant unconstructible until equities.
+// CorpAction::Split(Split { instrument, ratio (units after per unit before),
+// at (venue's switch to the new scale) }): ts = at; Position::apply_split
+// (qty × ratio, basis + realized kept); Split::adjust(candle, reference):
+// closed before at → prices ÷ ratio, volume × ratio; straddling at → each
+// price old-scale if past the geometric midpoint from reference (last
+// new-scale close), rescaled, high/low widened (eToro NVDA 2024-06-07 bar:
+// open 1192, close 120.6).
 // MarketEvent::ts(): candle → close_time (bar known), never open_time.
 // Backfill(Candle): late bar (live: warm-up / reconnect gap; backtest: warm-up
 // before --from) → engine adds to history, default on_event ignores (not a
