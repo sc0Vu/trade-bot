@@ -1,6 +1,8 @@
 use crate::ExchangeError;
 use async_trait::async_trait;
-use bot_core::{AssetClass, Fill, Instrument, InstrumentId, MarketEvent, Order, OrderId, Position};
+use bot_core::{
+    AssetClass, Fill, Instrument, InstrumentId, MarketEvent, Notional, Order, OrderId, Position,
+};
 use storage::{AuditLog, HoldingRepository, Ledger, OrderJournal};
 
 /// The persistence a venue broker keeps its books in: holdings to start
@@ -105,5 +107,24 @@ pub trait Broker: Send {
     /// ([`crate::fills_mark`]). Default: none (a broker without books).
     fn fills_mark(&self) -> Option<i64> {
         None
+    }
+
+    /// Moves `delta` of quote into (positive) or out of (negative) the
+    /// isolated margin of `instrument`'s open position: more margin moves
+    /// the liquidation price away, less frees wallet. Takes effect at
+    /// once, as on the venue (no fill, nothing to settle). Refused
+    /// ([`ExchangeError::Rejected`] or a venue rejection) when there is no
+    /// isolated position, the wallet can't cover an addition, or a removal
+    /// would leave less than the position's initial margin. Default:
+    /// refused (spot and brokers without isolated margin).
+    async fn adjust_margin(
+        &mut self,
+        instrument: &InstrumentId,
+        delta: Notional,
+    ) -> Result<(), ExchangeError> {
+        let _ = (instrument, delta);
+        Err(ExchangeError::Rejected(
+            "this broker holds no isolated margin to adjust",
+        ))
     }
 }

@@ -39,6 +39,18 @@ impl Broker for SplitBroker {
         }
     }
 
+    async fn adjust_margin(
+        &mut self,
+        instrument: &InstrumentId,
+        delta: bot_core::Notional,
+    ) -> Result<(), ExchangeError> {
+        if self.perps.contains(instrument) {
+            self.perp.adjust_margin(instrument, delta).await
+        } else {
+            self.spot.adjust_margin(instrument, delta).await
+        }
+    }
+
     async fn cancel(&mut self, id: OrderId) -> Result<(), ExchangeError> {
         if self.perp_order(&id) {
             self.perp.cancel(id).await

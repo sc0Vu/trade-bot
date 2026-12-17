@@ -136,6 +136,14 @@ impl Broker for Marked {
         self.inner.submit(order).await
     }
 
+    async fn adjust_margin(
+        &mut self,
+        instrument: &InstrumentId,
+        delta: bot_core::Notional,
+    ) -> Result<(), ExchangeError> {
+        self.inner.adjust_margin(instrument, delta).await
+    }
+
     async fn cancel(&mut self, id: OrderId) -> Result<(), ExchangeError> {
         self.inner.cancel(id).await
     }

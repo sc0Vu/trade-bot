@@ -24,6 +24,12 @@
 //! - **Cross**: positions share the wallet. Available = wallet + unrealized
 //!   P&L of cross positions − their initial margin.
 //!
+//! **Margin adjustment** (`Broker::adjust_margin`, Binance
+//! `positionMargin`): an isolated perpetual's margin can be topped up from
+//! the wallet or partly taken back (down to its initial margin at the
+//! mark, less any unrealized loss); the liquidation price moves with it.
+//! A larger margin defers liquidation by risking more of the wallet.
+//!
 //! An order is refused (`Rejected`) when the leverage is above what the
 //! symbol's bracket allows at the resulting size, or the margin to open it
 //! (plus the taker fee) isn't available. Selling from flat opens a short.
@@ -816,6 +822,59 @@ impl Broker for PerpPaperBroker {
         }
     }
 
+    /// Isolated perpetuals only (a CFD's margin is fixed at entry: eToro
+    /// offers no change; cross has no position margin). An addition comes
+    /// from what is available (wallet less pending orders' reservations);
+    /// a removal may leave no less than margin + min(0, unrealized P&L) =
+    /// |qty| × mark / leverage (the mark: last mark bar, else last close).
+    /// That bound is ours: Binance publishes no formula for the most it
+    /// lets go (docs read 2026-12-17); live, the venue decides.
+    async fn adjust_margin(
+        &mut self,
+        instrument: &InstrumentId,
+        delta: Notional,
+    ) -> Result<(), ExchangeError> {
+        let t = self
+            .terms
+            .get(instrument)
+            .ok_or_else(|| ExchangeError::UnknownInstrument(instrument.clone()))?;
+        if t.mode != MarginMode::Isolated || t.close_out.is_some() {
+            return Err(ExchangeError::Rejected(
+                "margin can be adjusted on an isolated perpetual only",
+            ));
+        }
+        let leverage = t.leverage;
+        let p = self.pos(instrument);
+        if p.is_flat() {
+            return Err(ExchangeError::Rejected("no position to adjust margin on"));
+        }
+        if delta.is_zero() {
+            return Err(ExchangeError::Rejected("margin change of zero"));
+        }
+        let iso = self.isolated_margin(instrument);
+        if delta.is_positive() {
+            if delta > self.available(instrument) {
+                return Err(ExchangeError::Rejected(
+                    "the wallet can't cover the added margin",
+                ));
+            }
+        } else {
+            let mark = *self.marks.get(instrument).ok_or(ExchangeError::Rejected(
+                "no price yet to value the position",
+            ))?;
+            let upnl = margin::unrealized_pnl(&p, mark).min(Notional::ZERO);
+            let need = margin::initial_margin(Notional::new(p.qty().get() * mark.get()), leverage);
+            if iso + delta + upnl < need {
+                return Err(ExchangeError::Rejected(
+                    "removing that much would leave less than the initial margin",
+                ));
+            }
+        }
+        self.wallet -= delta;
+        self.isolated.insert(instrument.clone(), iso + delta);
+        Ok(())
+    }
+
     fn position(&self, instrument: &InstrumentId) -> Position {
         self.pos(instrument)
     }
@@ -1045,6 +1104,61 @@ mod tests {
         assert_eq!(f[0].fee, Fee::Quote(Notional::new(dec!(100.4))));
         assert_eq!(b.wallet(), Notional::ZERO);
         assert!(b.position(&perp().id).is_flat());
+    }
+
+    /// Isolated 10x, wallet 10,000, long 1 @ 30,000 (fee 15): margin
+    /// 3,000, wallet 6,985, LP 27,108.4. Nothing to remove at mark 30,000
+    /// (initial margin 3,000). +1,000 → margin 4,000, wallet 5,985, LP
+    /// (4000 − 30000)/(0.004 − 1) = 26,104.41…: a low of 27,000 (old LP
+    /// breached) survives. At mark 29,000 (UPNL −1,000, initial 2,900)
+    /// 4,000 − 1,000 − 2,900 = 100 may leave: 100.01 refused, 100 → margin
+    /// 3,900, wallet 6,085, LP (3900 − 30000)/(−0.996) = 26,204.81… →
+    /// liquidated at 26,204.8: loss 3,795.2 leaves 104.8, clearance
+    /// capped → fee 104.8, wallet stays 6,085. Refused: flat, zero, more
+    /// than the wallet, cross, a CFD.
+    #[tokio::test]
+    async fn isolated_margin_can_be_added_and_removed() {
+        let id = perp().id.clone();
+        let n = |x: Decimal| Notional::new(x);
+        let mut b = broker(dec!(10000), 10, MarginMode::Isolated);
+        bar(&mut b, 0, ["30000", "30000", "30000", "30000"]).await;
+        assert!(b.adjust_margin(&id, n(dec!(100))).await.is_err(), "flat");
+        b.submit(market(1, Side::Buy, dec!(1), 0)).await.unwrap();
+        bar(&mut b, 1, ["30000", "30000", "30000", "30000"]).await;
+        assert_eq!(b.wallet(), n(dec!(6985)));
+        assert!(b.adjust_margin(&id, n(dec!(-0.01))).await.is_err());
+        assert!(b.adjust_margin(&id, Notional::ZERO).await.is_err());
+        assert!(b.adjust_margin(&id, n(dec!(6985.01))).await.is_err());
+        b.adjust_margin(&id, n(dec!(1000))).await.unwrap();
+        assert_eq!(
+            (b.wallet(), b.isolated_margin(&id)),
+            (n(dec!(5985)), n(dec!(4000)))
+        );
+        assert!(
+            bar(&mut b, 2, ["30000", "30000", "27000", "29000"])
+                .await
+                .is_empty()
+        );
+        assert!(b.adjust_margin(&id, n(dec!(-100.01))).await.is_err());
+        b.adjust_margin(&id, n(dec!(-100))).await.unwrap();
+        assert_eq!(
+            (b.wallet(), b.isolated_margin(&id)),
+            (n(dec!(6085)), n(dec!(3900)))
+        );
+        let f = bar(&mut b, 3, ["29000", "29000", "26000", "26500"]).await;
+        assert_eq!(f[0].price, Price::new(dec!(26204.8)));
+        assert_eq!(f[0].fee, Fee::Quote(n(dec!(104.8))));
+        assert_eq!(b.wallet(), n(dec!(6085)));
+        assert!(b.position(&id).is_flat());
+
+        let mut c = broker(dec!(10000), 10, MarginMode::Cross);
+        bar(&mut c, 0, ["30000", "30000", "30000", "30000"]).await;
+        c.submit(market(1, Side::Buy, dec!(1), 0)).await.unwrap();
+        bar(&mut c, 1, ["30000", "30000", "30000", "30000"]).await;
+        assert!(c.adjust_margin(&id, n(dec!(100))).await.is_err(), "cross");
+        let mut e = etoro_cfd_broker();
+        let cfd_id = cfd().id.clone();
+        assert!(e.adjust_margin(&cfd_id, n(dec!(100))).await.is_err(), "CFD");
     }
 
     /// Per-symbol terms: AAA isolated 10x, ZZZ cross 10x, wallet 8,000.
