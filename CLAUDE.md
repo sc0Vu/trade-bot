@@ -1038,7 +1038,12 @@ by signed `GET /api/v3/account` + `canTrade`, bad key = error before first candl
    2026-12-17: MSFT/AAPL/NVDA 2020–26 = Nasdaq's unadjusted amounts exactly
    (84 rows; pre-2020 AAPL off ×7: 2014 split unlisted → why the cap);
    MSFT.RTH cfd sma_long_short 2023-07..2025: equity differs by exactly the
-   dividend line (−4.44).
+   dividend line (−4.44). Committed `config/dividends/etoro.toml` = ETFs
+   (eToro lists none): SPY (State Street distributions xlsx, 6 dp) + QQQ
+   (Nasdaq API), 2020-01-01 → 2026-09, = stockanalysis.com on every shared
+   row; eToro SPY.RTH vs Nasdaq unadjusted closes: ratio flat 0.9984
+   2023–25 (unadjusted, as MSFT). Test `cli::dividends::
+   the_committed_list_loads`. New distribution → add a row.
    Never inferred early from where data ends. `--delist-exit-hours`
    = engine exit. PaperBroker on Delisting: from `at` cancels the coin's
    orders, refuses new (as venue). Pinned by `tests/delisting.rs`.

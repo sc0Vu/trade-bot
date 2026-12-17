@@ -247,4 +247,28 @@ mod tests {
             "KO"
         );
     }
+
+    /// The committed ETF list loads: SPY and QQQ, 2020 on, each with its
+    /// twin; SPY's 2024-12-20 distribution 1.965548 per State Street.
+    #[test]
+    fn the_committed_list_loads() {
+        let venue: VenueId = "etoro".parse().unwrap();
+        let lists = backtest::read_dividends(
+            Path::new(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../../config/dividends/etoro.toml"
+            )),
+            &venue,
+        )
+        .unwrap();
+        assert_eq!(lists.len(), 2);
+        let spy = &lists[0];
+        assert_eq!(spy.symbols.len(), 2);
+        assert_eq!(spy.dividends.len(), 2 * 27, "27 quarters × SPY, SPY.RTH");
+        assert!(
+            spy.dividends
+                .iter()
+                .any(|d| d.at == day_ms("2024-12-20").unwrap() && d.per_unit == dec!(1.965548))
+        );
+    }
 }
