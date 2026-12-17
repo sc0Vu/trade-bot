@@ -186,7 +186,8 @@ symbol, wallet in quote, assumed `clearance` fee rate): same FillModel /
 slippage / fees (quote) as PaperBroker; fills move margin not cash
 (isolated: opened·px/leverage wallet → position, closed share back,
 realized + fees → wallet, funding → position margin; cross: shared
-wallet, available = wallet + cross UPNL − cross IM − reservations).
+wallet; available, either mode = wallet + cross UPNL − cross IM − reservations:
+an isolated symbol never takes what cross ones beside it need).
 Refuses leverage above the bracket at the resulting size and an order
 (available + what earlier-sent pending market reduce-only orders free:
 `Pending.frees`, at submit and at fill, as live the close fills first; at submit an

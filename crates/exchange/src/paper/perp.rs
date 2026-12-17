@@ -235,30 +235,25 @@ impl PerpPaperBroker {
         (im, mm, upnl)
     }
 
-    /// What a new order may still use: cross = wallet + cross unrealized
-    /// P&L − cross initial margin; isolated = the wallet; less what
-    /// pending orders hold.
+    /// What a new order may still use, either mode (Binance's available
+    /// balance): wallet + cross unrealized P&L − cross initial margin, less
+    /// what pending orders hold. An isolated symbol can't take what the
+    /// cross positions beside it need (none: the wallet).
     /// [`available`](Self::available) plus what the first `earlier`
     /// pending orders (submission order) will free: the market closes
     /// sent before the order being checked.
-    fn available_after(&self, id: &InstrumentId, earlier: usize) -> Notional {
-        self.available(id)
+    fn available_after(&self, earlier: usize) -> Notional {
+        self.available()
             + self.pending[..earlier.min(self.pending.len())]
                 .iter()
                 .map(|p| p.frees)
                 .sum::<Notional>()
     }
 
-    fn available(&self, id: &InstrumentId) -> Notional {
+    fn available(&self) -> Notional {
         let held: Notional = self.pending.iter().map(|p| p.reserved).sum();
-        let base = match self.mode(id) {
-            MarginMode::Cross => {
-                let (im, _, upnl) = self.cross_others(None);
-                self.wallet + upnl - im
-            }
-            MarginMode::Isolated => self.wallet,
-        };
-        base - held
+        let (im, _, upnl) = self.cross_others(None);
+        self.wallet + upnl - im - held
     }
 
     /// Where `id` is liquidated now; `None` flat or never.
@@ -659,7 +654,7 @@ impl Broker for PerpPaperBroker {
         let need = self.need_signed(&inst, &order, ahead + signed, reference)?
             - self.need_signed(&inst, &order, ahead, reference)?;
         let reserved = need.max(Notional::ZERO);
-        if opens && reserved > self.available_after(&order.instrument, self.pending.len()) {
+        if opens && reserved > self.available_after(self.pending.len()) {
             return Err(ExchangeError::Rejected("insufficient margin"));
         }
         let frees = if !opens && matches!(order.kind, bot_core::OrderKind::Market) {
@@ -777,7 +772,7 @@ impl Broker for PerpPaperBroker {
                             let need = self.need(&inst, p.order.side, qty, price, fee)?;
                             // `p` was at index `i`: those before it were
                             // sent first, so their closes count.
-                            if opens && need > self.available_after(&p.order.instrument, i) {
+                            if opens && need > self.available_after(i) {
                                 tracing::warn!(order = %p.order.id, "paper perpetual fill dropped: insufficient margin");
                                 continue;
                             }
@@ -860,7 +855,7 @@ impl Broker for PerpPaperBroker {
         }
         let iso = self.isolated_margin(instrument);
         if delta.is_positive() {
-            if delta > self.available(instrument) {
+            if delta > self.available() {
                 return Err(ExchangeError::Rejected(
                     "the wallet can't cover the added margin",
                 ));
@@ -1262,6 +1257,13 @@ mod tests {
         }
         assert_eq!(b.wallet(), Notional::new(dec!(4970)));
         assert_eq!(b.isolated_margin(&a.id), Notional::new(dec!(3000)));
+        // AAA may add only what ZZZ's cross margin (3,000) leaves of the
+        // wallet: 4,970 − 3,000 = 1,970 (Binance: -4050 past it).
+        assert!(
+            b.adjust_margin(&a.id, Notional::new(dec!(1970.01)))
+                .await
+                .is_err()
+        );
         b.settle(&on(&a, 2, flat)).await.unwrap();
         let held = b
             .settle(&on(&z, 2, ["30000", "30000", "25200", "25300"]))
