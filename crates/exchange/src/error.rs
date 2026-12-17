@@ -113,6 +113,46 @@ pub(crate) fn check_reduce_only(
     Ok(())
 }
 
+/// eToro's CFD rules for an order on a `Cfd` instrument holding `held`
+/// (signed units): never past flat in one order (a short is a CFD, a long
+/// a real asset: a flip is a close, then an open), and only market orders
+/// on the short side (a sell from flat or short, a buy while short). The
+/// eToro broker and the CFD paper broker both call it (invariant 3).
+pub(crate) fn check_cfd_order(
+    held: rust_decimal::Decimal,
+    new: &bot_core::Order,
+) -> Result<(), ExchangeError> {
+    use bot_core::{OrderKind, Side, Size};
+    let zero = rust_decimal::Decimal::ZERO;
+    if let Size::Base(q) = new.size {
+        let past = match new.side {
+            Side::Sell => held > zero && q.get() > held,
+            Side::Buy => held < zero && q.get() > -held,
+        };
+        if past {
+            return Err(ExchangeError::Rejected(
+                "an order past flat: close the position, then open the other side",
+            ));
+        }
+    }
+    let short_side = match new.side {
+        Side::Sell => held <= zero,
+        Side::Buy => held < zero,
+    };
+    if !short_side {
+        return Ok(());
+    }
+    if new.kind != OrderKind::Market {
+        return Err(ExchangeError::Rejected(
+            "eToro CFD shorts take market orders only",
+        ));
+    }
+    if !matches!(new.size, Size::Base(_)) {
+        return Err(ExchangeError::Rejected("a CFD short is sized in units"));
+    }
+    Ok(())
+}
+
 /// Refuses `new` if one more open order on its instrument would pass the
 /// venue's caps (`Instrument::check_open_count`). `open` is the broker's own
 /// working orders, any instrument; ones it is cancelling don't count (the

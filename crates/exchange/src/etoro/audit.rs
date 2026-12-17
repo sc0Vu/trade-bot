@@ -71,14 +71,14 @@ async fn positions_at(
             ),
         )
         .await?;
-    let account = parse_positions(&body)?;
+    let account = parse_positions(&body, super::broker::cfd_run(instruments))?;
     let ours: Vec<&LoggedTrade> = trades
         .iter()
         .filter(|t| instruments.iter().any(|(i, _)| i.id == t.fill.instrument))
         .collect();
     let history = match ours
         .iter()
-        .filter(|t| t.fill.side == Side::Sell && t.venue_trade_id.is_some())
+        .filter(|t| t.venue_trade_id.is_some() && !is_open_trade(t.venue_trade_id.as_deref()))
         .map(|t| t.fill.ts.as_millis())
         .min()
     {
@@ -113,19 +113,21 @@ async fn positions_at(
                 continue;
             };
             let position = owner(position);
+            // Signed, as the holding: a long opens with a buy, a CFD short
+            // with a sell; its close is the other side.
             let units = books.entry(position).or_default();
             match t.fill.side {
                 Side::Buy => *units += t.fill.qty.get(),
-                Side::Sell => {
-                    *units -= t.fill.qty.get();
-                    closes.entry(position).or_default().push(t);
-                }
+                Side::Sell => *units -= t.fill.qty.get(),
+            }
+            if !is_open_trade(Some(v)) {
+                closes.entry(position).or_default().push(t);
             }
         }
         let venue: BTreeMap<i64, Decimal> = account
             .iter()
             .filter(|p| p.etoro_id == *etoro_id)
-            .map(|p| (p.position_id, p.units))
+            .map(|p| (p.position_id, p.signed_units()))
             .collect();
 
         let mut matched = 0;
@@ -366,6 +368,13 @@ fn open_of(venue_id: &str) -> Option<(i64, i64)> {
 
 /// The position a stored eToro fill belongs to: the last `-` field of
 /// `open-<order>-<position>` / `close-<order>-<position>`.
+/// Whether a stored trade opened its position (`open-…`) rather than
+/// closed part of it: what decides + or − in per-position units, since a
+/// CFD short opens with a sell and closes with a buy.
+pub(crate) fn is_open_trade(venue_id: Option<&str>) -> bool {
+    venue_id.is_some_and(|v| v.starts_with("open-"))
+}
+
 pub(crate) fn position_of(venue_id: &str) -> Option<i64> {
     let rest = venue_id
         .strip_prefix("open-")
@@ -549,6 +558,47 @@ mod tests {
             "{lines:#?}"
         );
         assert_eq!(found.len(), 6, "{lines:#?}");
+    }
+
+    /// A CFD run's books (the 2026-12-17 demo smoke, scaled): position 1
+    /// a real long opened and closed; position 2 a CFD short, opened by a
+    /// sell of 0.06. Account: the short (settlementTypeID 0, isBuy false).
+    /// Signed both sides → matched, holding −0.06 = Σ positions.
+    #[tokio::test]
+    async fn a_cfd_short_is_matched_signed() {
+        let db = TempDb::new().await;
+        let s = &db.store;
+        let inst = crate::etoro::cfd_paper::as_cfd(&btc()).unwrap();
+        for (side, qty, venue) in [
+            (Side::Buy, dec!(0.06), "open-10-1"),
+            (Side::Sell, dec!(0.06), "close-11-1"),
+            (Side::Sell, dec!(0.06), "open-12-2"),
+        ] {
+            s.record_venue_fill(&fill(side, qty), &inst, venue, "tb1-o-1")
+                .await
+                .unwrap();
+        }
+        let pnl = r#"{"clientPortfolio":{"positions":[{"positionID":2,"openDateTime":"2026-11-17T18:18:57.373Z","instrumentID":100000,"isBuy":false,"leverage":1,"units":0.06,"settlementTypeID":0}],"credit":1}}"#;
+        let found = positions_at(
+            &Pnl(
+                pnl.into(),
+                Some(r#"[{"positionId":1,"parentPositionId":0,"units":0.06,"closeRate":60000,"closeTimestamp":"2026-11-18T12:28:33.1Z"}]"#.into()),
+            ),
+            &[(inst, 100000)],
+            &s.all_trades().await.unwrap(),
+            &s.list_holdings().await.unwrap(),
+            NOW,
+        )
+        .await
+        .unwrap();
+        let lines: Vec<String> = found.iter().map(|f| f.to_string()).collect();
+        assert!(!found.iter().any(|f| f.level == Level::Error), "{lines:#?}");
+        assert!(
+            found.iter().any(|f| f.level == Level::Ok
+                && f.text
+                    .contains("1 open position(s) match the account (books -0.06, account -0.06)")),
+            "{lines:#?}"
+        );
     }
 
     /// Books still hold position 7; the account closed it. And the stored

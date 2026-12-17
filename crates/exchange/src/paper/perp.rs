@@ -594,6 +594,9 @@ impl Broker for PerpPaperBroker {
             return Err(ExchangeError::DuplicateOrder(order.id.clone()));
         }
         crate::check_reduce_only(self.pos(&order.instrument).qty().get(), &order)?;
+        if inst.class == AssetClass::Cfd {
+            crate::check_cfd_order(self.pos(&order.instrument).qty().get(), &order)?;
+        }
         // Same refusals as the spot paper broker and the venue: what the
         // fill model can't execute (eToro: stops, IOC/FOK) and orders past
         // the instrument's open-order caps.
@@ -1528,6 +1531,56 @@ mod tests {
             ));
         }
         assert!(b.open_orders().is_empty());
+    }
+
+    /// The live eToro CFD broker's rules (`check_cfd_order`) hold in paper:
+    /// a short opens and closes at market only, and no order goes past
+    /// flat (long 1: selling 2 refused; short 1: buying 2 refused). A
+    /// resting buy from flat (a real long's `mit` live) is fine.
+    #[tokio::test]
+    async fn cfd_shorts_are_market_only_and_never_flip_in_one_order() {
+        let mut b = etoro_cfd_broker();
+        bar(&mut b, 0, ["100", "100", "100", "100"]).await;
+        let limit = |p| OrderKind::Limit {
+            price: Price::new(p),
+            tif: bot_core::TimeInForce::Gtc,
+        };
+        let refused =
+            |r: Result<OrderId, ExchangeError>| matches!(r, Err(ExchangeError::Rejected(_)));
+        assert!(refused(
+            b.submit(cfd_order(1, Side::Sell, dec!(1), limit(dec!(101))))
+                .await
+        ));
+        b.submit(cfd_order(2, Side::Buy, dec!(1), limit(dec!(99))))
+            .await
+            .unwrap();
+        b.cancel(OrderId::new("o-2").unwrap()).await.unwrap();
+        b.submit(cfd_order(3, Side::Sell, dec!(1), OrderKind::Market))
+            .await
+            .unwrap();
+        bar(&mut b, 1, ["100", "100", "100", "100"]).await;
+        assert_eq!(b.position(&cfd().id).qty().get(), dec!(-1));
+        assert!(refused(
+            b.submit(cfd_order(4, Side::Buy, dec!(2), OrderKind::Market))
+                .await
+        ));
+        assert!(refused(
+            b.submit(cfd_order(5, Side::Buy, dec!(1), limit(dec!(99))))
+                .await
+        ));
+        b.submit(cfd_order(6, Side::Buy, dec!(1), OrderKind::Market))
+            .await
+            .unwrap();
+        bar(&mut b, 2, ["100", "100", "100", "100"]).await;
+        b.submit(cfd_order(7, Side::Buy, dec!(1), OrderKind::Market))
+            .await
+            .unwrap();
+        bar(&mut b, 3, ["100", "100", "100", "100"]).await;
+        assert_eq!(b.position(&cfd().id).qty().get(), dec!(1));
+        assert!(refused(
+            b.submit(cfd_order(8, Side::Sell, dec!(2), OrderKind::Market))
+                .await
+        ));
     }
 
     /// The instrument's open-order cap (Binance `MAX_NUM_ORDERS`) refuses

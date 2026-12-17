@@ -58,8 +58,8 @@ use crate::max::public::raw_decimal;
 use crate::{Books, Broker, ExchangeError};
 use async_trait::async_trait;
 use bot_core::{
-    Decimal, Fee, Fill, FillSpec, Instrument, InstrumentId, Liquidity, MarketEvent, Notional,
-    Order, OrderId, OrderKind, Position, Price, Qty, Side, Size, Split, Timestamp,
+    AssetClass, Decimal, Fee, Fill, FillSpec, Instrument, InstrumentId, Liquidity, MarketEvent,
+    Notional, Order, OrderId, OrderKind, Position, Price, Qty, Side, Size, Split, Timestamp,
 };
 use serde::Deserialize;
 use serde_json::value::RawValue;
@@ -130,7 +130,8 @@ fn terminal(status: i64) -> bool {
     matches!(status, 3 | 4 | 7 | 8 | 9 | 10)
 }
 
-/// One of the account's real-asset positions.
+/// One of the account's positions the bot can own: a real-asset long, or
+/// (in a CFD run) a 1x CFD short.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EtoroPosition {
     pub position_id: i64,
@@ -138,15 +139,28 @@ pub struct EtoroPosition {
     /// own id, not the `mit`'s.
     pub order_id: i64,
     pub etoro_id: i64,
+    /// Units, positive either way (see `short`).
     pub units: Decimal,
+    /// A 1x CFD short (`settlementTypeID` 0, `isBuy` false); else a real
+    /// long.
+    pub short: bool,
     pub open_time: i64,
     /// The take-profit on it, if any (`isNoTakeProfit` false).
     pub take_profit: Option<Decimal>,
 }
 
+impl EtoroPosition {
+    /// Units signed like the books: negative for a short.
+    pub fn signed_units(&self) -> Decimal {
+        if self.short { -self.units } else { self.units }
+    }
+}
+
 /// The account's real-asset positions (`GET .../info[/demo]/pnl`), oldest
-/// first.
-pub(crate) fn parse_positions(body: &str) -> Result<Vec<EtoroPosition>, ExchangeError> {
+/// first; with `cfd`, its 1x CFD shorts too (checked on demo 2026-12-17:
+/// AAPL `sellShort` = `settlementTypeID` 0, `isBuy` false, leverage 1).
+/// Everything else (leveraged, CFD longs) is someone else's.
+pub(crate) fn parse_positions(body: &str, cfd: bool) -> Result<Vec<EtoroPosition>, ExchangeError> {
     #[derive(Deserialize)]
     #[serde(rename_all = "camelCase")]
     struct Reply<'a> {
@@ -174,6 +188,8 @@ pub(crate) fn parse_positions(body: &str) -> Result<Vec<EtoroPosition>, Exchange
         settlement_type_id: i64,
         #[serde(default = "one")]
         leverage: i64,
+        #[serde(default = "default_true")]
+        is_buy: bool,
         #[serde(borrow, default)]
         take_profit_rate: Option<&'a RawValue>,
         #[serde(default = "yes")]
@@ -188,8 +204,9 @@ pub(crate) fn parse_positions(body: &str) -> Result<Vec<EtoroPosition>, Exchange
     let r: Reply = serde_json::from_str(body).map_err(|e| decode(format!("pnl: {e}")))?;
     let mut out = Vec::new();
     for p in r.client_portfolio.positions {
-        // 1 = real asset; CFDs and leverage are someone else's.
-        if p.settlement_type_id != 1 || p.leverage != 1 {
+        // 1 = real asset (long); 0 = CFD, ours only short at 1x in a CFD run.
+        let short = cfd && p.settlement_type_id == 0 && !p.is_buy;
+        if p.leverage != 1 || !(p.settlement_type_id == 1 || short) {
             continue;
         }
         out.push(EtoroPosition {
@@ -197,6 +214,7 @@ pub(crate) fn parse_positions(body: &str) -> Result<Vec<EtoroPosition>, Exchange
             order_id: p.order_id,
             etoro_id: p.instrument_id,
             units: raw_decimal(p.units, "units")?,
+            short,
             open_time: parse_iso(&p.open_date_time)?,
             take_profit: match (p.is_no_take_profit, p.take_profit_rate) {
                 (false, Some(r)) => Some(raw_decimal(r, "takeProfitRate")?),
@@ -206,6 +224,16 @@ pub(crate) fn parse_positions(body: &str) -> Result<Vec<EtoroPosition>, Exchange
     }
     out.sort_by_key(|p| (p.open_time, p.position_id));
     Ok(out)
+}
+
+fn default_true() -> bool {
+    true
+}
+
+/// Whether a run trades its instruments as CFDs (the provider re-classes
+/// them `Cfd`): then 1x CFD shorts are the bot's positions too.
+pub(crate) fn cfd_run(instruments: &[(Instrument, i64)]) -> bool {
+    instruments.iter().any(|(i, _)| i.class == AssetClass::Cfd)
 }
 
 /// The ids of the account's orders still waiting (`clientPortfolio.orders`:
@@ -227,9 +255,9 @@ pub(crate) struct Portfolio {
 }
 
 impl Portfolio {
-    fn parse(body: &str) -> Result<Self, ExchangeError> {
+    fn parse(body: &str, cfd: bool) -> Result<Self, ExchangeError> {
         Ok(Self {
-            positions: parse_positions(body)?,
+            positions: parse_positions(body, cfd)?,
             pending: parse_pending(body)?,
         })
     }
@@ -275,8 +303,16 @@ pub(crate) fn parse_open(
     struct Reply<'a> {
         order_id: i64,
         status: Status,
+        #[serde(default)]
+        asset: Option<Asset>,
         #[serde(borrow, default)]
         position_executions: Vec<Exec<'a>>,
+    }
+    /// `side` "short" = a CFD `sellShort` (demo 2026-12-17); else a buy.
+    #[derive(Deserialize)]
+    struct Asset {
+        #[serde(default)]
+        side: Option<String>,
     }
     #[derive(Deserialize)]
     #[serde(rename_all = "camelCase")]
@@ -304,12 +340,16 @@ pub(crate) fn parse_open(
         fees: &'a RawValue,
     }
     let r: Reply = serde_json::from_str(body).map_err(|e| decode(format!("lookup: {e}")))?;
+    let side = match r.asset.and_then(|a| a.side).as_deref() {
+        Some(s) if s.eq_ignore_ascii_case("short") => Side::Sell,
+        _ => Side::Buy,
+    };
     let mut fills = Vec::new();
     for x in r.position_executions {
         let fill = Fill::new(FillSpec {
             order_id: order.clone(),
             instrument: inst.clone(),
-            side: Side::Buy,
+            side,
             qty: Qty::new(raw_decimal(x.opening_data.units, "units")?),
             price: Price::new(raw_decimal(x.opening_data.avg_price, "avgPrice")?),
             fee: Fee::Quote(Notional::new(raw_decimal(x.opening_data.fees, "fees")?)),
@@ -327,11 +367,16 @@ pub(crate) fn parse_open(
 }
 
 /// A close order's outcome: status, message, and closed positions as
-/// fills (fee = units × rate − proceeds; module docs).
+/// fills. `side`: `Sell` closes real longs (fee = units × rate −
+/// proceeds; module docs), `Buy` closes CFD shorts: proceeds = margin back
+/// (`amount` = units × open rate) + units × (open − rate) − fee, so fee =
+/// 2 × amount − units × rate − proceeds (demo 2026-12-17, AAPL 0.04 short
+/// at 328.0 closed at 328.8: amount 13.12, proceeds 13.07 → fee 0.018).
 pub(crate) fn parse_close(
     body: &str,
     order: &OrderId,
     inst: &Instrument,
+    side: Side,
 ) -> Result<Outcome, ExchangeError> {
     #[derive(Deserialize)]
     #[serde(rename_all = "camelCase")]
@@ -357,28 +402,36 @@ pub(crate) fn parse_close(
         rate: Option<&'a RawValue>,
         #[serde(borrow, default)]
         units: Option<&'a RawValue>,
+        #[serde(borrow, default)]
+        amount: Option<&'a RawValue>,
     }
     let r: Reply = serde_json::from_str(body).map_err(|e| decode(format!("close order: {e}")))?;
     // Entries without a rate are placeholders (seen on demo): skipped.
-    let closed: Vec<(i64, String, Decimal, Decimal)> = r
+    // Each: (position, time, rate, units, what it returns before the fee).
+    let closed: Vec<(i64, String, Decimal, Decimal, Decimal)> = r
         .positions
         .iter()
-        .filter_map(|p| Some((p.position_id, p.occurred.clone()?, p.rate?, p.units?)))
-        .map(|(id, t, rate, units)| {
-            Ok((
-                id,
-                t,
-                raw_decimal(rate, "rate")?,
-                raw_decimal(units, "units")?,
-            ))
+        .filter_map(|p| Some((p, p.occurred.clone()?, p.rate?, p.units?)))
+        .map(|(p, t, rate, units)| {
+            let (rate, units) = (raw_decimal(rate, "rate")?, raw_decimal(units, "units")?);
+            let gross = match side {
+                Side::Sell => rate * units,
+                Side::Buy => {
+                    let amount = p
+                        .amount
+                        .ok_or_else(|| decode("a CFD close without its amount"))?;
+                    Decimal::TWO * raw_decimal(amount, "amount")? - units * rate
+                }
+            };
+            Ok((p.position_id, t, rate, units, gross))
         })
         .collect::<Result<_, ExchangeError>>()?;
     let mut fills = Vec::new();
     if r.status_id == 3 || r.status_id == 5 || r.status_id == 9 || r.status_id == 10 {
-        let gross: Decimal = closed.iter().map(|(_, _, rate, units)| rate * units).sum();
+        let gross: Decimal = closed.iter().map(|c| c.4).sum();
         let fee_total = (gross - raw_decimal(r.proceeds, "proceeds")?).max(Decimal::ZERO);
         let mut fee_left = fee_total;
-        for (k, (pid, t, rate, units)) in closed.iter().enumerate() {
+        for (k, (pid, t, rate, units, share)) in closed.iter().enumerate() {
             // The fee is per order: split by gross share, the last takes
             // the remainder so the shares sum exactly.
             let fee = if k + 1 == closed.len() {
@@ -386,13 +439,13 @@ pub(crate) fn parse_close(
             } else if gross.is_zero() {
                 Decimal::ZERO
             } else {
-                fee_total * rate * units / gross
+                fee_total * share / gross
             };
             fee_left -= fee;
             let fill = Fill::new(FillSpec {
                 order_id: order.clone(),
                 instrument: inst.id.clone(),
-                side: Side::Sell,
+                side,
                 qty: Qty::new(*units),
                 price: Price::new(*rate),
                 fee: Fee::Quote(Notional::new(fee)),
@@ -529,6 +582,87 @@ impl EtoroBroker {
         self
     }
 
+    /// A CFD run ([`cfd_run`]): sells from flat open 1x CFD shorts.
+    fn cfd(&self) -> bool {
+        self.instruments
+            .values()
+            .any(|(i, _)| i.class == AssetClass::Cfd)
+    }
+
+    /// A CFD run's order on the short side (`held` ≤ 0; module docs): a
+    /// sell from flat or short opens a 1x CFD short (`sellShort`, by units,
+    /// at market) with the mandatory stop loss asked at twice the last
+    /// close: eToro clamps it to its maximum, 50% of the margin = 1.5 ×
+    /// the entry (demo 2026-12-17: 524.8 asked → 492.0 on a 328.0 entry),
+    /// the close-out the paper broker models. A buy while short closes
+    /// shorts oldest first, like a sell closes longs. Only market orders
+    /// (eToro: no resting order on a short here), sized in units, and never
+    /// past flat: a flip is a close, then an open (the paper broker
+    /// refuses the same).
+    async fn short_legs(
+        &mut self,
+        order: &Order,
+        etoro_id: i64,
+        held: Decimal,
+        base_id: &str,
+    ) -> Result<Vec<VenueOrder>, ExchangeError> {
+        crate::check_cfd_order(held, order)?;
+        let Size::Base(qty) = order.size else {
+            return Err(ExchangeError::Rejected("a CFD short is sized in units"));
+        };
+        let paths = self.paths();
+        let last = self.last_close.get(&order.instrument).copied();
+        match order.side {
+            Side::Sell => {
+                let last = last.ok_or(ExchangeError::Rejected(
+                    "no price yet to set the short's stop loss",
+                ))?;
+                let body = serde_json::json!({
+                    "action": "open", "transaction": "sellShort", "instrumentId": etoro_id,
+                    "settlementType": "cfd", "leverage": 1, "orderCurrency": "usd",
+                    "orderType": "mkt", "units": number(qty.get())?,
+                    "stopLossRate": number((last.get() * Decimal::TWO).round_dp(2))?,
+                });
+                Ok(vec![
+                    self.send(base_id, order, &paths.open(), body, LegKind::Open)
+                        .await?,
+                ])
+            }
+            Side::Buy => {
+                let free: Vec<EtoroPosition> = self
+                    .free_positions(etoro_id)
+                    .await?
+                    .into_iter()
+                    .filter(|p| p.short)
+                    .collect();
+                let (inst, _) = self.instruments[&order.instrument].clone();
+                let plan = close_plan(&free, qty.get(), &inst, last)?;
+                let mut legs = Vec::new();
+                for (k, (p, deduct)) in plan.into_iter().enumerate() {
+                    let mut body = serde_json::json!({ paths.instrument_key(): etoro_id });
+                    if let Some(d) = deduct {
+                        body["UnitsToDeduct"] = number(d)?;
+                    }
+                    let cid = format!("{base_id}.c{k}");
+                    legs.push(
+                        self.send(
+                            &cid,
+                            order,
+                            &paths.close(p.position_id),
+                            body,
+                            LegKind::Close,
+                        )
+                        .await?,
+                    );
+                }
+                if legs.is_empty() {
+                    return Err(ExchangeError::Rejected("no eToro short to close"));
+                }
+                Ok(legs)
+            }
+        }
+    }
+
     fn paths(&self) -> Paths {
         Paths(self.api.account())
     }
@@ -616,7 +750,7 @@ impl EtoroBroker {
                 _ => None,
             })
             .collect();
-        Ok(parse_positions(&body)?
+        Ok(parse_positions(&body, self.cfd())?
             .into_iter()
             .filter(|p| p.etoro_id == etoro_id && !held.contains(&p.position_id))
             .collect())
@@ -652,7 +786,8 @@ impl EtoroBroker {
         let fill = Fill::new(FillSpec {
             order_id: order.id.clone(),
             instrument: inst.id.clone(),
-            side: Side::Sell,
+            // A sell closes a long; a buy, a CFD short.
+            side: order.side,
             qty: Qty::new(units),
             price: Price::new(price),
             fee: Fee::Quote(Notional::new(fee)),
@@ -738,7 +873,7 @@ impl EtoroBroker {
                     .api
                     .get(Pool::Info, &paths.close_order(leg.order_id))
                     .await?;
-                let (status, msg, mut fills) = parse_close(&body, &order.id, &inst)?;
+                let (status, msg, mut fills) = parse_close(&body, &order.id, &inst, order.side)?;
                 if terminal(status) {
                     if fills.is_empty() {
                         tracing::warn!(order = %leg.client_id, status, reason = %msg, "eToro close ended unfilled");
@@ -890,10 +1025,21 @@ pub(crate) fn parse_history_close(
     body: &str,
     position_id: i64,
 ) -> Result<Option<(Decimal, Decimal, Timestamp)>, ExchangeError> {
+    Ok(parse_history_close_side(body, position_id)?.map(|(r, u, t, _)| (r, u, t)))
+}
+
+/// [`parse_history_close`] with the side that closed it: `Sell` for a
+/// long, `Buy` for a short (`isBuy` false: a CFD short, demo 2026-12-17).
+pub(crate) fn parse_history_close_side(
+    body: &str,
+    position_id: i64,
+) -> Result<Option<(Decimal, Decimal, Timestamp, Side)>, ExchangeError> {
     #[derive(Deserialize)]
     #[serde(rename_all = "camelCase")]
     struct Row<'a> {
         position_id: i64,
+        #[serde(default = "default_true")]
+        is_buy: bool,
         #[serde(borrow)]
         close_rate: &'a RawValue,
         #[serde(borrow)]
@@ -909,6 +1055,7 @@ pub(crate) fn parse_history_close(
                 raw_decimal(r.close_rate, "closeRate")?,
                 raw_decimal(r.units, "units")?,
                 Timestamp::from_millis(parse_iso(&r.close_timestamp)?),
+                if r.is_buy { Side::Sell } else { Side::Buy },
             ))
         })
         .transpose()
@@ -1070,6 +1217,20 @@ impl Broker for EtoroBroker {
         crate::check_reduce_only(self.position(&order.instrument).qty().get(), &order)?;
         let base_id = self.client_order_id(&order.id);
         let paths = self.paths();
+        let held = self.position(&order.instrument).qty().get();
+        if self.cfd()
+            && (held.is_sign_negative() && !held.is_zero()
+                || order.side == Side::Sell && held.is_zero())
+        {
+            let legs = self.short_legs(&order, etoro_id, held, &base_id).await?;
+            let id = order.id.clone();
+            self.open.push(Live {
+                order,
+                legs,
+                cancelling: false,
+            });
+            return Ok(id);
+        }
         let legs = match order.side {
             Side::Buy => {
                 let mut body = serde_json::json!({
@@ -1112,7 +1273,12 @@ impl Broker for EtoroBroker {
                 if qty.get() > held {
                     return Err(ExchangeError::Rejected("sell exceeds holding"));
                 }
-                let free = self.free_positions(etoro_id).await?;
+                let free: Vec<EtoroPosition> = self
+                    .free_positions(etoro_id)
+                    .await?
+                    .into_iter()
+                    .filter(|p| !p.short)
+                    .collect();
                 let resting = match order.kind {
                     // At or below the last close a limit sell is
                     // marketable: closed at market, as the model fills it.
@@ -1258,7 +1424,7 @@ impl Broker for EtoroBroker {
         });
         let portfolio = if resting {
             let body = self.api.get(Pool::Info, &self.paths().pnl()).await?;
-            Some(Portfolio::parse(&body)?)
+            Some(Portfolio::parse(&body, self.cfd())?)
         } else {
             None
         };
@@ -1294,7 +1460,7 @@ impl Broker for EtoroBroker {
         {
             self.checked_at = Some(c.close_time);
             let body = self.api.get(Pool::Info, &self.paths().pnl()).await?;
-            let positions = parse_positions(&body)?;
+            let positions = parse_positions(&body, self.cfd())?;
             let instruments: Vec<(InstrumentId, i64)> = self
                 .instruments
                 .iter()
@@ -1362,6 +1528,7 @@ pub async fn reconcile(
     splits: &[Split],
 ) -> Result<Vec<Fill>, ExchangeError> {
     let paths = Paths(api.account());
+    let cfd = cfd_run(instruments);
     let by_id: HashMap<&InstrumentId, &Instrument> =
         instruments.iter().map(|(i, _)| (&i.id, i)).collect();
     let mut recovered = Vec::new();
@@ -1382,7 +1549,7 @@ pub async fn reconcile(
         let oid = OrderId::new(client_order_id.clone()).map_err(|e| decode(e.to_string()))?;
         if client_order_id.contains(".t") {
             let body = api.get(Pool::Info, &paths.pnl()).await?;
-            let open = parse_positions(&body)?
+            let open = parse_positions(&body, cfd)?
                 .into_iter()
                 .any(|p| p.position_id == *order_id);
             if open {
@@ -1449,7 +1616,7 @@ pub async fn reconcile(
                         &paths,
                         *order_id,
                         etoro_id,
-                        &parse_positions(&pnl)?,
+                        &parse_positions(&pnl, cfd)?,
                         &mut seen,
                     )
                     .await?
@@ -1478,7 +1645,7 @@ pub async fn reconcile(
         for attempt in 0..20 {
             let (status, _, fills) = if close {
                 let body = api.get(Pool::Info, &paths.close_order(*order_id)).await?;
-                parse_close(&body, &oid, inst)?
+                parse_close(&body, &oid, inst, row.side)?
             } else {
                 let body = api.get(Pool::Info, &paths.lookup(*order_id)).await?;
                 parse_open(&body, &oid, &inst.id)?
@@ -1514,7 +1681,7 @@ pub async fn reconcile(
         }
     }
     let body = api.get(Pool::Info, &paths.pnl()).await?;
-    let positions = parse_positions(&body)?;
+    let positions = parse_positions(&body, cfd)?;
     recovered
         .extend(record_outside_closes(api, instruments, books, &positions, now_millis()).await?);
     for (inst, etoro_id) in instruments {
@@ -1582,9 +1749,12 @@ async fn record_outside_closes(
                 let u = units
                     .entry(parent.get(&pid).copied().unwrap_or(pid))
                     .or_default();
-                match t.fill.side {
-                    Side::Buy => *u += t.fill.qty.get(),
-                    Side::Sell => *u -= t.fill.qty.get(),
+                // Opened +, closed −, whichever side (a short opens with
+                // a sell).
+                if super::audit::is_open_trade(t.venue_trade_id.as_deref()) {
+                    *u += t.fill.qty.get();
+                } else {
+                    *u -= t.fill.qty.get();
                 }
             }
             for (pid, u) in units {
@@ -1606,7 +1776,7 @@ async fn record_outside_closes(
     let gone = gone_with(&super::audit::parse_history(&history)?);
     let mut out = Vec::new();
     for (inst, pid, held) in gone {
-        let Some((rate, units, ts)) = parse_history_close(&history, pid)? else {
+        let Some((rate, units, ts, side)) = parse_history_close_side(&history, pid)? else {
             continue;
         };
         let units = units.min(held);
@@ -1619,7 +1789,7 @@ async fn record_outside_closes(
         let fill = Fill::new(FillSpec {
             order_id: OrderId::new(client.clone()).map_err(|e| decode(e.to_string()))?,
             instrument: inst.id.clone(),
-            side: Side::Sell,
+            side,
             qty: Qty::new(units),
             price: Price::new(rate),
             fee: Fee::Quote(Notional::ZERO),
@@ -1651,10 +1821,11 @@ pub(crate) fn account_matches(
     splits: &[Split],
     now: Timestamp,
 ) -> Result<(), ExchangeError> {
+    // Signed: a CFD short counts negative, as in the books.
     let venue: Decimal = positions
         .iter()
         .filter(|p| p.etoro_id == etoro_id)
-        .map(|p| p.units)
+        .map(EtoroPosition::signed_units)
         .sum();
     // eToro adjusts the units at a moment of its own (overnight after the
     // last old-scale session, we expect; unmeasured), the books at the
@@ -1676,6 +1847,13 @@ pub(crate) fn account_matches(
         );
         return Ok(());
     }
+    if held.is_sign_negative() != venue.is_sign_negative() && !held.is_zero() && !venue.is_zero() {
+        return Err(decode(format!(
+            "{id}: the books hold {held} but the eToro account {venue}: opposite sides"
+        )));
+    }
+    // From here on both are on one side (or one is flat): compare sizes.
+    let (held, venue) = (held.abs(), venue.abs());
     if held > venue {
         return Err(decode(format!(
             "{id}: the books hold {held} but the eToro account only {venue}: \
@@ -2107,6 +2285,202 @@ mod tests {
         assert!(b.open_orders().is_empty());
     }
 
+    /// Demo replies of 2026-12-17 (AAPL, CFD short 1x), trimmed.
+    const SHORT_LOOKUP: &str = r#"{"accountId":17799278,"orderId":400810220,"action":"open","transaction":"sell","type":"mkt","status":{"id":3,"name":"Filled","errorCode":0},"asset":{"symbol":"AAPL","instrumentId":1001,"currency":"USD","settlementType":"CFD","leverage":1,"side":"short"},"requestedUnits":0.08,"openStopLossRate":476.76,"totalCosts":0.04,"positionExecutions":[{"positionId":3658099067,"state":"open","marginAccountCurrency":26.24,"remainingUnits":0.08,"stopLossRate":476.76,"openingData":{"openTime":"2026-12-17T03:45:43.067Z","orderId":400810220,"executionTime":"2026-12-17T03:45:43.217Z","units":0.08,"contracts":0.08,"avgPrice":328.0,"avgConversionRate":1.0,"marketSpread":0.06,"markup":0.24,"fees":0.04,"taxes":0.0}}]}"#;
+    const SHORT_PNL: &str = r#"{"clientPortfolio":{"positions":[{"positionID":3658099067,"openDateTime":"2026-12-17T03:45:43.217Z","openRate":328.0,"instrumentID":1001,"isBuy":false,"takeProfitRate":0.0,"stopLossRate":476.76,"amount":26.24,"leverage":1,"orderID":400810220,"units":0.08,"settlementTypeID":0,"isNoTakeProfit":true},{"positionID":3658099999,"openDateTime":"2026-12-17T03:40:00.000Z","openRate":330.0,"instrumentID":1001,"isBuy":false,"amount":66.0,"leverage":2,"orderID":1,"units":0.4,"settlementTypeID":0}],"orders":[]}}"#;
+    const SHORT_CLOSE_ACK: &str = r#"{"orderForClose":{"positionID":3658099067,"instrumentID":1001,"unitsToDeduct":0.04,"orderID":400799216,"orderType":19,"statusID":1},"token":"t"}"#;
+    const SHORT_CLOSE_PARTIAL: &str = r#"{"orderID":400799216,"statusID":3,"orderType":19,"instrumentID":1001,"proceeds":13.07,"positions":[{"positionID":3658099072,"occurred":"2026-12-17T03:46:06.713Z","rate":328.8,"units":0.04,"conversionRate":1.0,"amount":13.12}]}"#;
+    const SHORT_CLOSE_WHOLE: &str = r#"{"orderID":400799217,"statusID":3,"orderType":19,"instrumentID":1001,"proceeds":13.07,"positions":[{"positionID":3658099067,"occurred":"2026-12-17T03:46:14.533Z","rate":328.8,"units":0.04,"conversionRate":1.0,"amount":13.12},{"positionID":3658099067}]}"#;
+
+    fn aapl_cfd() -> Instrument {
+        Instrument::new(InstrumentSpec {
+            id: "etoro:AAPL".parse().unwrap(),
+            class: AssetClass::Cfd,
+            base: bot_core::Asset::new("AAPL").unwrap(),
+            quote: bot_core::Asset::new("USD").unwrap(),
+            tick_size: Price::new(dec!(0.00000001)),
+            lot_size: Qty::new(dec!(0.000001)),
+            min_qty: Qty::new(dec!(0.000001)),
+            min_notional: Notional::new(dec!(10)),
+            price_band: None,
+            max_open_orders: None,
+            max_open_stops: None,
+        })
+        .unwrap()
+    }
+
+    fn aapl_bar(close: &str) -> MarketEvent {
+        let p: Price = close.parse().unwrap();
+        MarketEvent::Candle(
+            bot_core::Candle::new(bot_core::CandleSpec {
+                instrument: aapl_cfd().id.clone(),
+                interval: bot_core::Interval::H1,
+                open_time: Timestamp::from_millis(0),
+                close_time: Timestamp::from_millis(3_599_999),
+                open: p,
+                high: p,
+                low: p,
+                close: p,
+                volume: Qty::new(dec!(0)),
+                quote_volume: Notional::ZERO,
+            })
+            .unwrap(),
+        )
+    }
+
+    /// Only a CFD run owns CFD shorts, and only 1x ones (the 2x short
+    /// stays someone else's); units count negative against the books.
+    #[test]
+    fn a_cfd_run_owns_its_1x_shorts() {
+        assert!(parse_positions(SHORT_PNL, false).unwrap().is_empty());
+        let p = parse_positions(SHORT_PNL, true).unwrap();
+        assert_eq!(p.len(), 1);
+        assert_eq!((p[0].position_id, p[0].short), (3658099067, true));
+        assert_eq!(p[0].signed_units(), dec!(-0.08));
+        let id = aapl_cfd().id.clone();
+        let t = Timestamp::from_millis(0);
+        assert!(account_matches(&id, dec!(-0.08), 1001, &p, &[], t).is_ok());
+        let flip = account_matches(&id, dec!(0.08), 1001, &p, &[], t).unwrap_err();
+        assert!(flip.to_string().contains("opposite sides"), "{flip}");
+        let less = account_matches(&id, dec!(-0.04), 1001, &p, &[], t).unwrap_err();
+        assert!(less.to_string().contains("opened outside"), "{less}");
+        let more = account_matches(&id, dec!(-0.1), 1001, &p, &[], t).unwrap_err();
+        assert!(more.to_string().contains("closed outside"), "{more}");
+    }
+
+    /// A short's close: fee = 2 × amount − units × rate − proceeds = 26.24
+    /// − 13.152 − 13.07 = 0.018 (demo: 0.15% of 13.152 ≈ 0.0197, cents
+    /// rounded); the whole close's placeholder entry is skipped.
+    #[test]
+    fn a_short_close_is_a_buy_with_its_fee_derived_from_the_margin() {
+        let oid = OrderId::new("o-2").unwrap();
+        for body in [SHORT_CLOSE_PARTIAL, SHORT_CLOSE_WHOLE] {
+            let (status, _, fills) = parse_close(body, &oid, &aapl_cfd(), Side::Buy).unwrap();
+            assert_eq!((status, fills.len()), (3, 1));
+            let f = &fills[0].1;
+            assert_eq!(
+                (f.side, f.qty.get(), f.price.get()),
+                (Side::Buy, dec!(0.04), dec!(328.8))
+            );
+            assert_eq!(f.fee, Fee::Quote(Notional::new(dec!(0.018))));
+        }
+        let no_amount = SHORT_CLOSE_PARTIAL.replace(r#","amount":13.12"#, "");
+        assert!(parse_close(&no_amount, &oid, &aapl_cfd(), Side::Buy).is_err());
+    }
+
+    /// A CFD run, flat: a market sell opens a 1x `sellShort` by units with
+    /// the stop asked at 2 × the last close (656; eToro clamps it to 1.5 ×
+    /// entry), filled as a sell 0.08 @ 328.0, fee 0.04 → short −0.08, basis
+    /// −26.24. A buy of 0.04 closes part of the (1x) short, demo casing,
+    /// UnitsToDeduct 0.04 → buy 0.04 @ 328.8, fee 0.018: short −0.04,
+    /// realized −0.04 − 0.04 × 0.8 − 0.018 = −0.09 (the account: 0.04
+    /// fee, then 13.07 back on 13.12 of margin). Refused before anything is
+    /// sent: a limit sell from flat, a buy past the short, a short with no
+    /// price yet.
+    #[tokio::test]
+    async fn a_cfd_short_round_trip_lands_in_the_books() {
+        let db = TempDb::new().await;
+        let fake = Fake::default();
+        let sent = fake.sent.clone();
+        fake.reply(200, r#"{"token":"t","orderId":400810220}"#);
+        fake.reply(200, SHORT_LOOKUP);
+        fake.reply(200, SHORT_PNL);
+        fake.reply(200, SHORT_CLOSE_ACK);
+        fake.reply(200, SHORT_CLOSE_PARTIAL);
+        let mut b = EtoroBroker::open(
+            Box::new(fake),
+            vec![(aapl_cfd(), 1001)],
+            "tbrun".into(),
+            db.store.clone(),
+        )
+        .await
+        .unwrap();
+        let id = aapl_cfd().id.clone();
+        let mk = |n: &str, side, kind| {
+            Order::new(OrderSpec {
+                id: OrderId::new(n).unwrap(),
+                instrument: id.clone(),
+                side,
+                size: Size::Base(Qty::new(dec!(0.08))),
+                kind,
+                created_at: Timestamp::from_millis(0),
+            })
+            .unwrap()
+        };
+        assert!(
+            b.submit(mk("o-0", Side::Sell, OrderKind::Market))
+                .await
+                .is_err(),
+            "no price yet"
+        );
+        b.settle(&aapl_bar("328")).await.unwrap();
+        let limit = OrderKind::Limit {
+            price: Price::new(dec!(330)),
+            tif: bot_core::TimeInForce::Gtc,
+        };
+        assert!(b.submit(mk("o-9", Side::Sell, limit)).await.is_err());
+        assert!(sent.lock().unwrap().is_empty());
+        b.submit(mk("o-1", Side::Sell, OrderKind::Market))
+            .await
+            .unwrap();
+        let (path, body) = sent.lock().unwrap()[0].clone();
+        assert_eq!(path, "/api/v2/trading/execution/demo/orders");
+        let body: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(
+            (
+                body["transaction"].as_str(),
+                body["settlementType"].as_str(),
+                body["leverage"].as_i64(),
+                body["orderType"].as_str(),
+            ),
+            (Some("sellShort"), Some("cfd"), Some(1), Some("mkt"))
+        );
+        assert_eq!(
+            (body["units"].to_string(), body["stopLossRate"].to_string()),
+            ("0.08".to_owned(), "656".to_owned())
+        );
+        let f = b.settle(&tick()).await.unwrap();
+        assert_eq!(
+            (f[0].side, f[0].qty.get(), f[0].price.get()),
+            (Side::Sell, dec!(0.08), dec!(328))
+        );
+        assert_eq!(f[0].fee, Fee::Quote(Notional::new(dec!(0.04))));
+        let p = b.position(&id);
+        assert_eq!(
+            (p.qty().get(), p.cost_basis().get()),
+            (dec!(-0.08), dec!(-26.24))
+        );
+        let mut past = mk("o-8", Side::Buy, OrderKind::Market);
+        past = Order::new(OrderSpec {
+            size: Size::Base(Qty::new(dec!(0.09))),
+            ..past.into()
+        })
+        .unwrap();
+        assert!(b.submit(past).await.is_err(), "past the short");
+        let half = Order::new(OrderSpec {
+            size: Size::Base(Qty::new(dec!(0.04))),
+            ..mk("o-2", Side::Buy, OrderKind::Market).into()
+        })
+        .unwrap();
+        b.submit(half).await.unwrap();
+        let (path, body) = sent.lock().unwrap()[3].clone();
+        assert_eq!(
+            path,
+            "/api/v1/trading/execution/demo/market-close-orders/positions/3658099067"
+        );
+        assert_eq!(body, r#"{"InstrumentID":1001,"UnitsToDeduct":0.04}"#);
+        let f = b.settle(&tick()).await.unwrap();
+        assert_eq!(
+            (f[0].side, f[0].qty.get(), f[0].price.get()),
+            (Side::Buy, dec!(0.04), dec!(328.8))
+        );
+        assert_eq!(f[0].fee, Fee::Quote(Notional::new(dec!(0.018))));
+        let p = b.position(&id);
+        assert_eq!(p.qty().get(), dec!(-0.04));
+        assert_eq!(p.realized_pnl().get(), dec!(-0.09));
+        assert!(b.open_orders().is_empty());
+    }
+
     /// What an HTTP failure on submit leaves: a 4xx refusal is a
     /// rejection (row closed, run goes on), a refused key stops the run
     /// (row closed: nothing placed), a 5xx stops it with the row still
@@ -2206,7 +2580,7 @@ mod tests {
     /// Real positions only, oldest first; a leveraged CFD is skipped.
     #[test]
     fn positions_are_the_real_asset_ones() {
-        let p = parse_positions(PNL).unwrap();
+        let p = parse_positions(PNL, false).unwrap();
         assert_eq!(p.len(), 1);
         assert_eq!((p[0].position_id, p[0].units), (3644945509, dec!(0.000314)));
     }
@@ -2220,7 +2594,7 @@ mod tests {
             .replace("positionID", "positionId")
             .replace("instrumentID", "instrumentId")
             .replace("settlementTypeID", "settlementTypeId");
-        let p = parse_positions(&camel).unwrap();
+        let p = parse_positions(&camel, false).unwrap();
         assert_eq!(p.len(), 1);
         assert_eq!(
             (p[0].position_id, p[0].etoro_id, p[0].units),
@@ -2609,6 +2983,7 @@ mod tests {
             order_id: 1,
             etoro_id: 100001,
             units,
+            short: false,
             open_time: 0,
             take_profit: None,
         }
@@ -2757,7 +3132,7 @@ mod tests {
     #[test]
     fn the_account_must_match_the_books_both_ways() {
         let id = btc().id.clone();
-        let pos = parse_positions(PNL).unwrap();
+        let pos = parse_positions(PNL, false).unwrap();
         let t = Timestamp::from_millis(0);
         assert!(account_matches(&id, dec!(0.000314), 100000, &pos, &[], t).is_ok());
         let more = account_matches(&id, dec!(0.0004), 100000, &pos, &[], t).unwrap_err();
@@ -2778,7 +3153,7 @@ mod tests {
     #[test]
     fn a_recent_split_may_leave_the_account_on_the_old_scale() {
         let id = btc().id.clone();
-        let pos = parse_positions(PNL).unwrap();
+        let pos = parse_positions(PNL, false).unwrap();
         let day = 86_400_000;
         let split = |inst: &InstrumentId| {
             Split::new(bot_core::SplitSpec {
