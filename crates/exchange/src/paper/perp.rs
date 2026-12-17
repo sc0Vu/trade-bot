@@ -64,8 +64,9 @@ use crate::{Broker, ExchangeError};
 use async_trait::async_trait;
 use bot_core::margin::{self, Brackets, MarginMode};
 use bot_core::{
-    AssetClass, Candle, CorpAction, Decimal, Fee, Fill, FillSpec, Instrument, InstrumentId,
-    Liquidity, MarketEvent, Notional, Order, OrderId, Position, Price, Qty, Side, Size,
+    AssetClass, Candle, CorpAction, Decimal, DividendTerms, Fee, Fill, FillSpec, Instrument,
+    InstrumentId, Liquidity, MarketEvent, Notional, Order, OrderId, Position, Price, Qty, Side,
+    Size,
 };
 use std::collections::HashMap;
 
@@ -135,6 +136,8 @@ pub struct PerpPaperBroker {
     /// The latest mark-price bar per instrument (`MarketEvent::Mark`).
     mark_bars: HashMap<InstrumentId, Candle>,
     next_liq: u64,
+    /// Share of a stock CFD's dividend booked ([`DividendTerms`]).
+    dividends: DividendTerms,
 }
 
 impl PerpPaperBroker {
@@ -187,7 +190,17 @@ impl PerpPaperBroker {
             marks: HashMap::new(),
             mark_bars: HashMap::new(),
             next_liq: 1,
+            dividends: DividendTerms::GROSS,
         })
+    }
+
+    /// Books stock CFD dividends with `terms` (default gross): at a
+    /// dividend's cut a long receives `long_paid` of it, a short pays
+    /// `short_charged`, to and from the wallet (eToro: "cash available"),
+    /// into realized P&L.
+    pub fn with_dividend_terms(mut self, terms: DividendTerms) -> Self {
+        self.dividends = terms;
+        self
     }
 
     /// Quote not held as isolated margin, realized P&L and fees included.
@@ -714,6 +727,14 @@ impl Broker for PerpPaperBroker {
             }
             MarketEvent::Mark(m) => {
                 self.mark_bars.insert(m.instrument.clone(), m.clone());
+                Ok(Vec::new())
+            }
+            MarketEvent::CorporateAction(CorpAction::Dividend(d)) => {
+                // eToro books a CFD's dividend to the cash available, on
+                // the ex-date; the position's margin and units stay.
+                if let Some(p) = self.positions.get_mut(&d.instrument) {
+                    self.wallet += p.apply_dividend(d, &self.dividends);
+                }
                 Ok(Vec::new())
             }
             MarketEvent::CorporateAction(CorpAction::Split(split)) => {
@@ -1446,6 +1467,47 @@ mod tests {
         l.submit(market(1, Side::Buy, dec!(10), 0)).await.unwrap();
         bar(&mut l, 1, ["100", "100", "100", "100"]).await;
         assert_eq!(l.liquidation_price(&cfd().id), Some(Price::new(dec!(75))));
+    }
+
+    /// Short 10 at 100, 1x (wallet 998.50 after margin 1,000 + fee 1.50):
+    /// a 0.80 dividend charges the short gross: 8 → wallet 990.50,
+    /// realized −1.50 (fee) − 8 = −9.50, margin and units untouched,
+    /// close-out still 150. A
+    /// long 10 under `long_paid` 0.7 receives 10 × 0.8 × 0.7 = 5.6.
+    #[tokio::test]
+    async fn a_cfd_dividend_moves_the_wallet() {
+        let div = || {
+            MarketEvent::CorporateAction(CorpAction::Dividend(
+                bot_core::Dividend::new(bot_core::DividendSpec {
+                    instrument: cfd().id.clone(),
+                    per_unit: dec!(0.8),
+                    at: candle(2, ["1", "1", "1", "1"]).open_time,
+                })
+                .unwrap(),
+            ))
+        };
+        let terms = DividendTerms::new(dec!(0.7), dec!(1)).unwrap();
+        let mut b = cfd_broker(dec!(2000), 1).with_dividend_terms(terms);
+        bar(&mut b, 0, ["100", "100", "100", "100"]).await;
+        b.submit(market(1, Side::Sell, dec!(10), 0)).await.unwrap();
+        bar(&mut b, 1, ["100", "100", "100", "100"]).await;
+        b.settle(&div()).await.unwrap();
+        assert_eq!(b.wallet(), Notional::new(dec!(990.50)));
+        assert_eq!(b.isolated_margin(&cfd().id), Notional::new(dec!(1000)));
+        let p = b.position(&cfd().id);
+        assert_eq!(
+            (p.qty(), p.realized_pnl()),
+            (Qty::new(dec!(-10)), Notional::new(dec!(-9.5)))
+        );
+        assert_eq!(b.liquidation_price(&cfd().id), Some(Price::new(dec!(150))));
+
+        let mut l = cfd_broker(dec!(2000), 1).with_dividend_terms(terms);
+        bar(&mut l, 0, ["100", "100", "100", "100"]).await;
+        l.submit(market(1, Side::Buy, dec!(10), 0)).await.unwrap();
+        bar(&mut l, 1, ["100", "100", "100", "100"]).await;
+        let before = l.wallet();
+        l.settle(&div()).await.unwrap();
+        assert_eq!(l.wallet(), before + Notional::new(dec!(5.6)));
     }
 
     /// The short above with a 10-for-1 split after it opens: −100 units,

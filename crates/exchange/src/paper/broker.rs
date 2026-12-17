@@ -3,8 +3,9 @@ use super::{Decision, Execution, FeeModel, FillModel, OrderState, SlippageModel}
 use crate::{Broker, ExchangeError};
 use async_trait::async_trait;
 use bot_core::{
-    Asset, Candle, CorpAction, Decimal, Fee, Fill, FillSpec, Instrument, InstrumentId, Liquidity,
-    MarketEvent, Notional, Order, OrderId, OrderKind, Position, Price, Qty, Side, Size, Timestamp,
+    Asset, Candle, CorpAction, Decimal, DividendTerms, Fee, Fill, FillSpec, Instrument,
+    InstrumentId, Liquidity, MarketEvent, Notional, Order, OrderId, OrderKind, Position, Price,
+    Qty, Side, Size, Timestamp,
 };
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -128,6 +129,8 @@ pub struct PaperBroker {
     /// check.
     last_close: HashMap<InstrumentId, Price>,
     gate: Option<Arc<dyn OrderGate>>,
+    /// Share of a dividend a holding receives ([`DividendTerms`]).
+    dividends: DividendTerms,
 }
 
 impl PaperBroker {
@@ -154,7 +157,16 @@ impl PaperBroker {
             cash: None,
             last_close: HashMap::new(),
             gate: None,
+            dividends: DividendTerms::GROSS,
         }
+    }
+
+    /// Books dividends with `terms` (default gross): a holding at a
+    /// dividend's cut receives `long_paid` of it, into realized P&L and
+    /// the cash balance (an owned share; eToro withholds US tax).
+    pub fn with_dividend_terms(mut self, terms: DividendTerms) -> Self {
+        self.dividends = terms;
+        self
     }
 
     /// Also refuses submits and cancels `gate` says the venue would.
@@ -620,6 +632,15 @@ impl Broker for PaperBroker {
             }
             if let Some(c) = self.last_close.get_mut(&split.instrument) {
                 *c = Price::new(c.get() / split.ratio);
+            }
+        }
+        if let MarketEvent::CorporateAction(CorpAction::Dividend(d)) = event
+            && let Some(p) = self.positions.get_mut(&d.instrument)
+        {
+            // Cash in, units untouched; the price drop is in the bars.
+            let received = p.apply_dividend(d, &self.dividends);
+            if let Some(c) = &mut self.cash {
+                c.balance += received;
             }
         }
         self.now = Some(event.ts());
@@ -1182,6 +1203,48 @@ mod tests {
         c.submit(market("o-2", Side::Buy, dec!(1), 0))
             .await
             .unwrap();
+    }
+
+    /// 9.99 units held (10 bought at 101 for 1,010, 0.1% fee in base),
+    /// cash 90. A 2.00 dividend under 30% withholding pays 9.99 × 2 × 0.7
+    /// = 13.986: cash 103.986, realized 13.986, units and basis untouched.
+    /// Another coin's dividend: nothing.
+    #[tokio::test]
+    async fn a_dividend_credits_the_holding_net_of_tax() {
+        let mut b = cashed(dec!(1100), dec!(0))
+            .with_dividend_terms(DividendTerms::new(dec!(0.7), dec!(1)).unwrap());
+        b.settle(&ev(0, ["100", "100", "100", "100"]))
+            .await
+            .unwrap();
+        b.submit(market("o-1", Side::Buy, dec!(10), 0))
+            .await
+            .unwrap();
+        b.settle(&ev(1, ["101", "103", "100", "102"]))
+            .await
+            .unwrap();
+        assert_eq!(b.cash(), Some(Notional::new(dec!(90))));
+        let div = |id: &InstrumentId| {
+            MarketEvent::CorporateAction(CorpAction::Dividend(
+                bot_core::Dividend::new(bot_core::DividendSpec {
+                    instrument: id.clone(),
+                    per_unit: dec!(2),
+                    at: Timestamp::from_millis(2 * HOUR),
+                })
+                .unwrap(),
+            ))
+        };
+        b.settle(&div(&"binance:ETHUSDT".parse().unwrap()))
+            .await
+            .unwrap();
+        assert_eq!(b.cash(), Some(Notional::new(dec!(90))));
+        b.settle(&div(&btcusdt().id)).await.unwrap();
+        assert_eq!(b.cash(), Some(Notional::new(dec!(103.986))));
+        let pos = b.position(&btcusdt().id);
+        assert_eq!(pos.realized_pnl(), Notional::new(dec!(13.986)));
+        assert_eq!(
+            (pos.qty(), pos.cost_basis()),
+            (Qty::new(dec!(9.99)), Notional::new(dec!(1010)))
+        );
     }
 
     #[tokio::test]

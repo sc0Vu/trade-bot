@@ -1231,6 +1231,7 @@ mod tests {
             earn: None,
             earn_interest: Notional::ZERO,
             funding: Notional::ZERO,
+            dividends: Notional::ZERO,
             equity_curve: curve,
             killed: None,
         };

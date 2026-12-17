@@ -139,6 +139,10 @@ probe findings in PROGRESS.md): `is_margined()` like Perpetual → same
 cut = US close of the trading day before ex-date, like a split's) })`;
 `Dividend::cash(qty, DividendTerms { long_paid, short_charged })` (∈ [0, 1]; GROSS =
 1, 1) = qty·d·share, `Position::apply_dividend(&d, &terms)` → realized (long +, short −);
+brokers on the event (`with_dividend_terms`, default GROSS): PaperBroker → position +
+cash; PerpPaperBroker → position + wallet (eToro: "cash available"); engine refreshes ctx
+position (as Funding); `Report::compute_with_dividends(.., terms)` books it like funding
+(before the fills settled at the first close ≥ cut), `Report.dividends`;
 `margin::close_out_price(pos, leverage, CFD_CLOSE_OUT = 0.5)` = entry·(1 ∓
 ratio/leverage): eToro closes a position whose loss reaches 50% of ITS
 margin, whatever the account holds (UK T&C 7.4–7.5). Fee 0.15%/side,

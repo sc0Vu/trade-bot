@@ -296,6 +296,10 @@ async fn run_inner<P: Provider + ?Sized>(
             // Funding moved realized P&L without a fill.
             driver::set_position(&mut ctx, run.broker.position(instrument));
         }
+        if let MarketEvent::CorporateAction(CorpAction::Dividend(d)) = &event {
+            // So did a dividend (received, or paid by a short).
+            driver::set_position(&mut ctx, run.broker.position(&d.instrument));
+        }
         if let MarketEvent::CorporateAction(CorpAction::Split(split)) = &event {
             let id = &split.instrument;
             tracing::info!(instrument = %id, ratio = %split.ratio, "split: units and history rescaled, orders cancelled");

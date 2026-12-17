@@ -16,10 +16,15 @@
 //! hour), and equity counts its unrealized P&L at the latest
 //! close (qty × close − entry notional), not its notional. A closed trade
 //! is any fill that shrinks the position, liquidations included.
+//!
+//! A dividend (`CorpAction::Dividend`) is booked the same way as funding,
+//! at its cut, before the fills settled at the first close after it: a
+//! long receives its share, a short pays, into cash and realized P&L
+//! ([`DividendTerms`], the broker's).
 
 use bot_core::{
-    Candle, Decimal, Fee, Fill, Instrument, InstrumentId, MarketEvent, Notional, Position, Price,
-    Side,
+    Candle, Decimal, DividendTerms, Fee, Fill, Instrument, InstrumentId, MarketEvent, Notional,
+    Position, Price, Side,
 };
 use engine::RunReport;
 use rust_decimal::MathematicalOps;
@@ -87,6 +92,8 @@ pub struct Report {
     pub earn_interest: Notional,
     /// Perpetual funding received (negative: paid), in realized P&L.
     pub funding: Notional,
+    /// Dividends received (negative: paid by shorts), in realized P&L.
+    pub dividends: Notional,
     /// Equity after each close time, oldest first: the series drawdown
     /// and Sharpe are computed from (for charts).
     pub equity_curve: Vec<(bot_core::Timestamp, Notional)>,
@@ -136,8 +143,10 @@ impl Report {
     }
 
     /// [`compute_with_earn`](Self::compute_with_earn) with the run's other
-    /// market events: funding settlements among them are booked (module
-    /// docs); the rest are ignored.
+    /// market events: funding settlements, splits and dividends among them
+    /// are booked (module docs; dividends gross, see
+    /// [`compute_with_dividends`](Self::compute_with_dividends)); the rest
+    /// are ignored.
     pub fn compute_full(
         run: &RunReport,
         candles: &[Candle],
@@ -145,6 +154,29 @@ impl Report {
         instruments: &[Instrument],
         initial_cash: Notional,
         earn: Option<EarnModel>,
+    ) -> Self {
+        Self::compute_with_dividends(
+            run,
+            candles,
+            events,
+            instruments,
+            initial_cash,
+            earn,
+            DividendTerms::GROSS,
+        )
+    }
+
+    /// [`compute_full`](Self::compute_full) booking each dividend as the
+    /// broker did, under `terms`: at its cut, before the fills settled at
+    /// the first close after it (as funding), into cash and realized P&L.
+    pub fn compute_with_dividends(
+        run: &RunReport,
+        candles: &[Candle],
+        events: &[MarketEvent],
+        instruments: &[Instrument],
+        initial_cash: Notional,
+        earn: Option<EarnModel>,
+        terms: DividendTerms,
     ) -> Self {
         let by_id: HashMap<&InstrumentId, &Instrument> =
             instruments.iter().map(|i| (&i.id, i)).collect();
@@ -159,9 +191,19 @@ impl Report {
             closed: 0,
             wins: 0,
             funding: Notional::ZERO,
+            dividends: Notional::ZERO,
             fees: Notional::ZERO,
             applied: Vec::new(),
         };
+        let mut dividends: Vec<&bot_core::Dividend> = events
+            .iter()
+            .filter_map(|e| match e {
+                MarketEvent::CorporateAction(bot_core::CorpAction::Dividend(d)) => Some(d),
+                _ => None,
+            })
+            .collect();
+        dividends.sort_by_key(|d| d.at);
+        let mut dividends = dividends.into_iter().peekable();
         let mut funding: Vec<(bot_core::Timestamp, &InstrumentId, Decimal, Price)> = events
             .iter()
             .filter_map(|e| match e {
@@ -204,6 +246,11 @@ impl Report {
             // Funding up to this close came before its candle (module docs).
             while let Some((_, id, rate, mark)) = funding.next_if(|f| f.0 <= t) {
                 ledger.fund(id, rate, mark);
+                ledger.instant_done();
+            }
+            // Dividends too: the broker held what it had settled by then.
+            while let Some(d) = dividends.next_if(|d| d.at <= t) {
+                ledger.dividend(d, &terms);
                 ledger.instant_done();
             }
             while let Some(f) = fills.next_if(|f| f.ts <= t) {
@@ -274,6 +321,7 @@ impl Report {
             earn,
             earn_interest: interest,
             funding: ledger.funding,
+            dividends: ledger.dividends,
             equity_curve: curve.into_iter().zip(equity).collect(),
             killed: run.killed.clone(),
         }
@@ -288,6 +336,7 @@ struct Ledger {
     closed: usize,
     wins: usize,
     funding: Notional,
+    dividends: Notional,
     fees: Notional,
     /// Splits applied so far.
     applied: Vec<bot_core::Split>,
@@ -317,6 +366,14 @@ impl Ledger {
                 }
                 _ => false,
             })
+    }
+
+    fn dividend(&mut self, d: &bot_core::Dividend, terms: &DividendTerms) {
+        if let Some(p) = self.positions.get_mut(&d.instrument) {
+            let received = p.apply_dividend(d, terms);
+            self.cash += received;
+            self.dividends += received;
+        }
     }
 
     fn fund(&mut self, id: &InstrumentId, rate: Decimal, mark: Price) {
@@ -635,6 +692,9 @@ impl fmt::Display for Report {
         write!(f, "rejected signals {}", self.rejected_signals)?;
         if !self.funding.is_zero() {
             write!(f, "\nfunding          {}", self.funding.get().round_dp(8))?;
+        }
+        if !self.dividends.is_zero() {
+            write!(f, "\ndividends        {}", self.dividends.get().round_dp(8))?;
         }
         if let Some(e) = self.earn {
             write!(
@@ -1018,5 +1078,75 @@ mod tests {
         assert_eq!(r.min_cash, Notional::new(dec!(9985)));
         assert_eq!(r.max_drawdown, dec!(0.1015));
         assert_eq!((r.closed_trades, r.win_rate), (1, Some(Decimal::ONE)));
+    }
+
+    /// A CFD short pays a dividend, a spot long receives it net. Short 1
+    /// @ 30,000 (fee 15) at t1's open, wallet 10,000; a 100 dividend cut
+    /// at t2's open + 1 ms (booked before t2's fills, as the broker sees
+    /// it); bought back @ 29,000 (fee 14.5) at t3. Cash 9,985 → 9,885 →
+    /// +1,000 − 14.5 = 10,870.5 = final equity; realized −15 − 100 + 1,000
+    /// − 14.5 = 870.5; dividends −100. Spot, 40,000 cash, 30% withheld:
+    /// buy 1 @ 30,000 (fee 15) → 9,985, receives 70 → 10,055; marked at
+    /// 29,000: 39,055; realized 70.
+    #[test]
+    fn dividends_are_booked_like_funding() {
+        let cfd = Instrument::new(bot_core::InstrumentSpec {
+            class: AssetClass::Cfd,
+            ..(*btcusdt()).clone()
+        })
+        .unwrap();
+        let id = cfd.id.clone();
+        let candles = vec![
+            candle(&id, 0, ["30000", "30000", "30000", "30000"]),
+            candle(&id, 1, ["30000", "31000", "30000", "31000"]),
+            candle(&id, 2, ["31000", "31000", "29000", "29000"]),
+            candle(&id, 3, ["29000", "29000", "29000", "29000"]),
+        ];
+        let events = vec![MarketEvent::CorporateAction(
+            bot_core::CorpAction::Dividend(
+                bot_core::Dividend::new(bot_core::DividendSpec {
+                    instrument: id.clone(),
+                    per_unit: dec!(100),
+                    at: Timestamp::from_millis(2 * HOUR + 1),
+                })
+                .unwrap(),
+            ),
+        )];
+        let short = RunReport {
+            fills: vec![
+                fill(Side::Sell, dec!(1), dec!(30000), dec!(15), HOUR),
+                fill(Side::Buy, dec!(1), dec!(29000), dec!(14.5), 3 * HOUR),
+            ],
+            ..Default::default()
+        };
+        let r = Report::compute_full(
+            &short,
+            &candles,
+            &events,
+            &[cfd],
+            Notional::new(dec!(10000)),
+            None,
+        );
+        assert_eq!(r.final_equity, Notional::new(dec!(10870.5)));
+        assert_eq!(r.realized_pnl, Notional::new(dec!(870.5)));
+        assert_eq!(r.dividends, Notional::new(dec!(-100)));
+        assert!(r.to_string().contains("dividends        -100"), "{r}");
+
+        let long = RunReport {
+            fills: vec![fill(Side::Buy, dec!(1), dec!(30000), dec!(15), HOUR)],
+            ..Default::default()
+        };
+        let r = Report::compute_with_dividends(
+            &long,
+            &candles,
+            &events,
+            &[btcusdt()],
+            Notional::new(dec!(40000)),
+            None,
+            DividendTerms::new(dec!(0.7), dec!(1)).unwrap(),
+        );
+        assert_eq!(r.final_equity, Notional::new(dec!(39055)));
+        assert_eq!(r.realized_pnl, Notional::new(dec!(70)));
+        assert_eq!(r.dividends, Notional::new(dec!(70)));
     }
 }
