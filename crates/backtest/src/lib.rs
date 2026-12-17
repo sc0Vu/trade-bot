@@ -6,6 +6,7 @@
 //! P&L is model output, never a promise.
 
 mod data;
+mod dividends;
 mod feed;
 mod listing;
 mod lookahead;
@@ -18,6 +19,7 @@ mod runner;
 mod split;
 
 pub use data::{DataDir, DataError, FetchSummary, HistorySource, fetch};
+pub use dividends::{DividendList, parse_dividends, read_dividends};
 pub use feed::KlineFeed;
 pub use listing::{Delisting, cut_at_gaps, parse_splits, read_delistings, read_splits};
 pub use lookahead::{

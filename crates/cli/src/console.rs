@@ -632,6 +632,8 @@ async fn run_backtest(
             slippage_overnight_bps: None,
             delistings: None,
             splits: None,
+            dividends: None,
+            dividend_tax: Decimal::new(3, 1),
             max_volume_share: None,
             max_gap_hours: None,
             earn_ratio: None,

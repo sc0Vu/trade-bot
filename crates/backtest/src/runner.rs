@@ -19,13 +19,14 @@ pub async fn run_backtest(
     config: &EngineConfig,
 ) -> Result<Report, BacktestError> {
     let run = engine::run(provider, strategy, params, config).await?;
-    Ok(Report::compute_full(
+    Ok(Report::compute_with_dividends(
         &run,
         provider.candles(),
         provider.events(),
         provider.instruments(),
         provider.initial_cash(),
         provider.earn(),
+        provider.dividend_terms(),
     ))
 }
 
@@ -208,11 +209,75 @@ mod tests {
             if let bot_core::MarketEvent::Funding { instrument, .. } = e {
                 self.seen.push(ctx.position(instrument).realized_pnl());
             }
+            if let bot_core::MarketEvent::CorporateAction(bot_core::CorpAction::Dividend(d)) = e {
+                self.seen.push(ctx.position(&d.instrument).realized_pnl());
+            }
             self.inner.on_event(ctx, e)
         }
         fn on_fill(&mut self, ctx: &mut strategy::Context, f: &bot_core::Fill) {
             self.inner.on_fill(ctx, f)
         }
+    }
+
+    /// buy_and_hold, 500 of 1,000, no fee: 5 bought @ 100 at t1's open. A
+    /// 2.00 dividend cut at t2's open (after t1 settled: entitled), 30%
+    /// withheld: 5 × 2 × 0.7 = 7, which the strategy sees in realized at
+    /// that event. Another stock's dividend: nothing. Equity at t2's close
+    /// 120: 500 + 7 + 5 × 120 = 1,107.
+    #[tokio::test]
+    async fn a_dividend_reaches_broker_strategy_and_report_alike() {
+        use bot_core::{Dividend, DividendSpec, DividendTerms, Timestamp};
+        let spot = btcusdt();
+        let id = spot.id.clone();
+        let div = |sym: &str| {
+            Dividend::new(DividendSpec {
+                instrument: format!("binance:{sym}").parse().unwrap(),
+                per_unit: dec!(2),
+                at: Timestamp::from_millis(2 * crate::test_support::HOUR),
+            })
+            .unwrap()
+        };
+        let list = crate::DividendList {
+            symbols: vec!["BTCUSDT".parse().unwrap(), "ETHUSDT".parse().unwrap()],
+            from: Timestamp::from_millis(0),
+            dividends: vec![div("BTCUSDT"), div("ETHUSDT")],
+        };
+        let (provider, notes) = BacktestProvider::new(
+            vec![spot],
+            vec![
+                candle(&id, 0, ["100", "100", "100", "100"]),
+                candle(&id, 1, ["100", "110", "100", "110"]),
+                candle(&id, 2, ["110", "120", "110", "120"]),
+            ],
+            PaperConfig {
+                fees: RateFee::new(dec!(0), dec!(0), FeeAsset::Quote).unwrap(),
+                slippage: BpsSlippage::zero(),
+                initial_cash: Notional::new(dec!(1000)),
+            },
+        )
+        .with_dividends(&[list], DividendTerms::new(dec!(0.7), dec!(1)).unwrap());
+        assert_eq!(notes.len(), 1);
+        assert_eq!(notes[0].1, 1, "only the universe's own dividend");
+        let params = Params::from_toml(
+            "coin = \"binance:BTCUSDT\"\nquote_amount = \"500\"\nfee = \"0\"\nslippage_bps = \"0\"",
+        )
+        .unwrap();
+        let mut s = Watch {
+            inner: strategy::build("buy_and_hold", &params).unwrap(),
+            seen: Vec::new(),
+        };
+        let config = EngineConfig {
+            whitelist: vec![id],
+            history_len: 10,
+            ..Default::default()
+        };
+        let r = run_backtest(&provider, &mut s, params, &config)
+            .await
+            .unwrap();
+        assert_eq!(s.seen, vec![Notional::new(dec!(7))]);
+        assert_eq!(r.dividends, Notional::new(dec!(7)));
+        assert_eq!(r.final_equity, Notional::new(dec!(1107)));
+        assert_eq!(r.min_cash, Notional::new(dec!(500)));
     }
 
     /// buy_and_hold on a perpetual, isolated 2x, wallet 1,000, taker 0.1%

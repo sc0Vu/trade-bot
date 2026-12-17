@@ -954,6 +954,16 @@ struct BacktestArgs {
     /// (or, outside the source tree, eToro's list built into the binary).
     #[arg(long)]
     splits: Option<PathBuf>,
+    /// Cash dividends to replay (see `config/dividends/`): default
+    /// `config/dividends/<venue>.toml` when it exists. eToro's bars aren't
+    /// dividend-adjusted: without them a short is credited each ex-date
+    /// drop and a long misses the payment.
+    #[arg(long)]
+    dividends: Option<PathBuf>,
+    /// Share of a dividend withheld from a long (US tax: eToro withholds
+    /// 30% without a treaty rate). Shorts pay the gross dividend. In [0, 1].
+    #[arg(long, value_parser = parse_decimal, default_value = "0.3")]
+    dividend_tax: Decimal,
     /// A series that stops for longer than this many hours, or ends this
     /// long before `--to`, is cut there and delisted with no notice (a halt
     /// nobody announced; also keeps a reused symbol's later bars out).
@@ -1151,6 +1161,49 @@ async fn backtest_report(
     );
     let (p, _) = provider.with_splits(&splits::load(&venue, a.splits.as_deref())?);
     provider = p;
+    let dividend_file = a.dividends.clone().or_else(|| {
+        let tree = PathBuf::from(format!("config/dividends/{}.toml", venue.as_str()));
+        tree.exists().then_some(tree)
+    });
+    if let Some(path) = dividend_file {
+        let lists = backtest::read_dividends(&path, &venue)
+            .with_context(|| format!("dividends file {}", path.display()))?;
+        let terms = bot_core::DividendTerms::new(Decimal::ONE - a.dividend_tax, Decimal::ONE)
+            .map_err(|_| anyhow::anyhow!("--dividend-tax must be in [0, 1]"))?;
+        let (p, listed) = provider.with_dividends(&lists, terms);
+        provider = p;
+        for (symbol, n, from) in &listed {
+            if *from > a.from {
+                notes.push(format!(
+                    "warning: {symbol}: dividends listed only from {}; the backtest starts {}: \
+                     earlier ones aren't replayed (a short is credited their ex-date drops)",
+                    date::format(*from),
+                    date::format(a.from)
+                ));
+            } else {
+                notes.push(format!(
+                    "note: {symbol}: {n} dividends listed, replayed at their ex-dates (longs \
+                     receive {}%, shorts pay the gross)",
+                    ((Decimal::ONE - a.dividend_tax) * Decimal::ONE_HUNDRED).normalize()
+                ));
+            }
+        }
+        for id in &ids {
+            if !lists.iter().any(|l| l.symbols.contains(id.symbol())) {
+                notes.push(format!(
+                    "note: {id}: no dividends listed in {}; none replayed",
+                    path.display()
+                ));
+            }
+        }
+    } else if a.venue == Venue::Etoro {
+        notes.push(
+            "warning: no dividends file (config/dividends/etoro.toml, --dividends): none \
+             replayed; eToro's bars aren't dividend-adjusted, so a short is credited each \
+             ex-date drop and a long misses the payment"
+                .to_owned(),
+        );
+    }
     if a.venue == Venue::Etoro {
         // eToro's resting limit is market-if-touched; IOC and stops refused.
         provider = provider.with_touch_fills();
@@ -1174,8 +1227,7 @@ async fn backtest_report(
         provider = provider.as_cfds(1)?;
         notes.push(
             "note: CFDs at 1x, a short closed out at half its margin; a 1x long is the real \
-             share (never closed out; eToro charges it $1 per order, not the fee rate); \
-             dividends, which shorts pay, are not replayed"
+             share (never closed out; eToro charges it $1 per order, not the fee rate)"
                 .to_owned(),
         );
     }

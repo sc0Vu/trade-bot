@@ -655,6 +655,8 @@ mod tests {
                 slippage_overnight_bps: None,
                 delistings: None,
                 splits: None,
+                dividends: None,
+                dividend_tax: dec!(0.3),
                 max_volume_share: None,
                 max_gap_hours: None,
                 earn_ratio: None,

@@ -48,6 +48,8 @@ pub struct BacktestProvider {
     perp: Option<PerpSetup>,
     /// Spot and perpetuals together (`with_hedge`).
     hedge: Option<HedgeSetup>,
+    /// Share of a dividend booked (`with_dividends`); gross by default.
+    dividend_terms: bot_core::DividendTerms,
 }
 
 /// The futures side of a spot + perpetual backtest (see
@@ -80,6 +82,7 @@ impl BacktestProvider {
             events: Vec::new(),
             paper,
             earn: None,
+            dividend_terms: bot_core::DividendTerms::GROSS,
             touch_fills: false,
             max_volume_share: None,
             perp: None,
@@ -222,6 +225,46 @@ impl BacktestProvider {
         }
         self.events.sort_by_key(bot_core::MarketEvent::ts);
         (self, n)
+    }
+
+    /// Replays the dividends of `lists` that concern this universe at
+    /// their cuts, booked under `terms` by the broker and the report alike
+    /// (see [`bot_core::Dividend`]). Returns, per list that concerns the
+    /// universe, its first symbol, how many dividends apply and from when
+    /// the list is complete, for the run's notes.
+    pub fn with_dividends(
+        mut self,
+        lists: &[crate::DividendList],
+        terms: bot_core::DividendTerms,
+    ) -> (Self, Vec<(bot_core::Symbol, usize, bot_core::Timestamp)>) {
+        let mut notes = Vec::new();
+        for l in lists {
+            let mine: Vec<&bot_core::Dividend> = l
+                .dividends
+                .iter()
+                .filter(|d| self.instruments.iter().any(|i| i.id == d.instrument))
+                .collect();
+            if self
+                .instruments
+                .iter()
+                .any(|i| l.symbols.contains(i.id.symbol()))
+            {
+                notes.push((l.symbols[0].clone(), mine.len(), l.from));
+            }
+            for d in mine {
+                self.events.push(bot_core::MarketEvent::CorporateAction(
+                    bot_core::CorpAction::Dividend(d.clone()),
+                ));
+            }
+        }
+        self.events.sort_by_key(bot_core::MarketEvent::ts);
+        self.dividend_terms = terms;
+        (self, notes)
+    }
+
+    /// The dividend terms the broker books with (for the report).
+    pub fn dividend_terms(&self) -> bot_core::DividendTerms {
+        self.dividend_terms
     }
 
     /// Cuts each series at its first gap longer than `max_gap`, or at an
@@ -374,13 +417,15 @@ impl Provider for BacktestProvider {
                 Box::new(h.fees),
                 h.wallet,
                 h.perp.clearance,
-            )?;
+            )?
+            .with_dividend_terms(self.dividend_terms);
             let spot = PaperBroker::new(
                 spots.clone(),
                 self.fill_model(),
                 Box::new(self.paper.slippage),
                 Box::new(self.paper.fees),
-            );
+            )
+            .with_dividend_terms(self.dividend_terms);
             let spot = match spots.first() {
                 Some(i) => spot.with_cash(i.quote.clone(), self.paper.initial_cash),
                 None => spot,
@@ -392,22 +437,26 @@ impl Provider for BacktestProvider {
             }));
         }
         if let Some(perp) = &self.perp {
-            return Ok(Box::new(PerpPaperBroker::new(
-                self.instruments.clone(),
-                perp.terms.clone(),
-                self.fill_model(),
-                Box::new(self.paper.slippage),
-                Box::new(self.paper.fees),
-                self.paper.initial_cash,
-                perp.clearance,
-            )?));
+            return Ok(Box::new(
+                PerpPaperBroker::new(
+                    self.instruments.clone(),
+                    perp.terms.clone(),
+                    self.fill_model(),
+                    Box::new(self.paper.slippage),
+                    Box::new(self.paper.fees),
+                    self.paper.initial_cash,
+                    perp.clearance,
+                )?
+                .with_dividend_terms(self.dividend_terms),
+            ));
         }
         let broker = PaperBroker::new(
             self.instruments.clone(),
             self.fill_model(),
             Box::new(self.paper.slippage),
             Box::new(self.paper.fees),
-        );
+        )
+        .with_dividend_terms(self.dividend_terms);
         Ok(Box::new(match self.instruments.first() {
             Some(i) => broker
                 .with_cash(i.quote.clone(), self.paper.initial_cash)

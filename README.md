@@ -460,6 +460,16 @@ split is put on the new scale, so indicators see no crash that never
 happened. A note names each split replayed. A split the list doesn't have
 reads as a crash: add it.
 
+eToro's bars are not dividend-adjusted either (checked against Nasdaq's
+closes on MSFT and AAPL): on each ex-date the price drops by the
+dividend. Cash dividends are replayed from `config/dividends/<venue>.toml`
+(`--dividends` for another file): whoever holds through the day before
+the ex-date gets it, a long net of the tax withheld (`--dividend-tax`,
+default 0.3, eToro's rate without a treaty), a short pays it gross. The
+report shows the total. Without the list a short is credited every
+ex-date drop and a long misses every payment, so the run warns; a list
+that starts after `--from` warns too.
+
 eToro runs use the same list (built into the binary; the source tree's
 file wins when present, and `[etoro] splits_file` adds one announced
 since the release). The split reaches the strategy in time, exactly as in

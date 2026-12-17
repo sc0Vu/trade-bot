@@ -1013,6 +1013,19 @@ by signed `GET /api/v3/account` + `canTrade`, bad key = error before first candl
    ratio, straddling bar marked via `Split::adjust`). eToro list: 10 US
    splits 2020–24 (AAPL, NVDA ×2 checked on cached bars). Pinned: runner
    `a_split_keeps_the_holdings_value`.
+   Dividends (`backtest::read_dividends`): eToro bars NOT dividend-adjusted
+   (2026-12-17: MSFT/AAPL RTH closes vs Nasdaq, ratio flat ~0.9984 2023–25
+   while 2.7% paid; ex-dates drop in both; ~16 bps eToro-below offset until
+   2026, unrelated). `config/dividends/<venue>.toml` `[[stock]] symbols,
+   from (date: list complete from), source, dividends = [["YYYY-MM-DD"
+   ex-date, "gross per share as paid, unadjusted"]]` → cut = ex-date 00:00
+   UTC (trade dated the day before = entitled, after-hours included); CLI
+   `--dividends` (default that file) + `--dividend-tax` (withheld from longs,
+   default 0.3 = eToro without treaty; shorts gross) →
+   `BacktestProvider::with_dividends(lists, terms)` (broker + report same
+   terms); notes: per list n / from later than --from = warning; whitelisted
+   symbol without a list = note; eToro without a file = warning. Pinned:
+   runner `a_dividend_reaches_broker_strategy_and_report_alike`.
    Never inferred early from where data ends. `--delist-exit-hours`
    = engine exit. PaperBroker on Delisting: from `at` cancels the coin's
    orders, refuses new (as venue). Pinned by `tests/delisting.rs`.
