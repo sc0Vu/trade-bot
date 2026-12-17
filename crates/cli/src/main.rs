@@ -9,6 +9,7 @@ mod config;
 mod configure;
 mod console;
 mod date;
+mod dividends;
 mod gate;
 mod logging;
 mod macro_data;
@@ -1161,48 +1162,38 @@ async fn backtest_report(
     );
     let (p, _) = provider.with_splits(&splits::load(&venue, a.splits.as_deref())?);
     provider = p;
-    let dividend_file = a.dividends.clone().or_else(|| {
-        let tree = PathBuf::from(format!("config/dividends/{}.toml", venue.as_str()));
-        tree.exists().then_some(tree)
-    });
-    if let Some(path) = dividend_file {
-        let lists = backtest::read_dividends(&path, &venue)
-            .with_context(|| format!("dividends file {}", path.display()))?;
-        let terms = bot_core::DividendTerms::new(Decimal::ONE - a.dividend_tax, Decimal::ONE)
-            .map_err(|_| anyhow::anyhow!("--dividend-tax must be in [0, 1]"))?;
-        let (p, listed) = provider.with_dividends(&lists, terms);
-        provider = p;
-        for (symbol, n, from) in &listed {
-            if *from > a.from {
-                notes.push(format!(
-                    "warning: {symbol}: dividends listed only from {}; the backtest starts {}: \
-                     earlier ones aren't replayed (a short is credited their ex-date drops)",
-                    date::format(*from),
-                    date::format(a.from)
-                ));
-            } else {
-                notes.push(format!(
-                    "note: {symbol}: {n} dividends listed, replayed at their ex-dates (longs \
-                     receive {}%, shorts pay the gross)",
-                    ((Decimal::ONE - a.dividend_tax) * Decimal::ONE_HUNDRED).normalize()
-                ));
-            }
+    let (lists, read) = dividends::load(&a.data_dir, &venue, a.dividends.as_deref())?;
+    let terms = bot_core::DividendTerms::new(Decimal::ONE - a.dividend_tax, Decimal::ONE)
+        .map_err(|_| anyhow::anyhow!("--dividend-tax must be in [0, 1]"))?;
+    let (p, listed) = provider.with_dividends(&lists, terms);
+    provider = p;
+    for (symbol, n, from) in &listed {
+        if *from > a.from {
+            notes.push(format!(
+                "warning: {symbol}: dividends listed only from {}; the backtest starts {}: \
+                 earlier ones aren't replayed (a short is credited their ex-date drops)",
+                date::format(*from),
+                date::format(a.from)
+            ));
+        } else {
+            notes.push(format!(
+                "note: {symbol}: {n} dividends listed, replayed at their ex-dates (longs \
+                 receive {}%, shorts pay the gross)",
+                ((Decimal::ONE - a.dividend_tax) * Decimal::ONE_HUNDRED).normalize()
+            ));
         }
+    }
+    if !read.is_empty() || a.venue == Venue::Etoro {
         for id in &ids {
             if !lists.iter().any(|l| l.symbols.contains(id.symbol())) {
                 notes.push(format!(
-                    "note: {id}: no dividends listed in {}; none replayed",
-                    path.display()
+                    "warning: {id}: no dividends listed (fetch-data caches eToro's for a stock; \
+                     an ETF's go in config/dividends/{}.toml): none replayed; unadjusted bars \
+                     credit a short each ex-date drop, a long misses the payment",
+                    venue.as_str()
                 ));
             }
         }
-    } else if a.venue == Venue::Etoro {
-        notes.push(
-            "warning: no dividends file (config/dividends/etoro.toml, --dividends): none \
-             replayed; eToro's bars aren't dividend-adjusted, so a short is credited each \
-             ex-date drop and a long misses the payment"
-                .to_owned(),
-        );
     }
     if a.venue == Venue::Etoro {
         // eToro's resting limit is market-if-touched; IOC and stops refused.
@@ -1510,6 +1501,7 @@ async fn fetch_data(a: FetchArgs) -> anyhow::Result<()> {
     let dir = DataDir::new(a.data_dir.clone());
     let to = a.to.unwrap_or_else(now);
     let venue = a.venue.id();
+    let symbols = a.symbol.clone();
     for symbol in a.symbol {
         let id = InstrumentId::new(venue.clone(), symbol);
         let s = fetch(client.as_ref(), &dir, &id, a.interval, a.from, to)
@@ -1524,6 +1516,69 @@ async fn fetch_data(a: FetchArgs) -> anyhow::Result<()> {
         if a.venue == Venue::BinanceUsdm {
             fetch_perp_data(&base, &dir, &id, a.interval, a.from, to, a.brackets_from).await?;
         }
+    }
+    if a.venue == Venue::Etoro {
+        fetch_etoro_dividends(&base, &a.data_dir, &venue, &symbols).await?;
+    }
+    Ok(())
+}
+
+/// Caches each stock's dividends as eToro lists them
+/// (`<data_dir>/dividends/etoro/<STOCK>.toml`, see [`dividends`]),
+/// rewritten every fetch (eToro adds the next one when declared). A
+/// symbol and its `.RTH` twin share one list. Not a stock (an ETF, crypto)
+/// → none written, a note: eToro lists no ETF's dividends.
+async fn fetch_etoro_dividends(
+    base: &str,
+    data_dir: &Path,
+    venue: &bot_core::VenueId,
+    symbols: &[Symbol],
+) -> anyhow::Result<()> {
+    let client = exchange::etoro::EtoroClient::new(
+        base.to_owned(),
+        exchange::etoro::EtoroKeys::from_env()?,
+        exchange::etoro::Account::Demo,
+        Duration::from_secs(30),
+    );
+    let splits = splits::load(venue, None)?;
+    let dir = dividends::cache_dir(data_dir, venue);
+    let fetched = date::format(now());
+    let fetched = fetched.split(' ').next().unwrap_or_default().to_owned();
+    let mut done: Vec<Symbol> = Vec::new();
+    for s in symbols {
+        let stock = dividends::base_symbol(s)?;
+        if done.contains(&stock) {
+            continue;
+        }
+        done.push(stock.clone());
+        let info = client
+            .instrument(&stock)
+            .await
+            .with_context(|| format!("looking up {stock}"))?;
+        if info.kind != "Stocks" {
+            println!(
+                "{venue}:{stock}: {} — eToro lists no dividends for it; if it pays any, \
+                 list them in config/dividends/{}.toml",
+                info.kind,
+                venue.as_str()
+            );
+            continue;
+        }
+        let rows = client
+            .dividends(&stock, info.etoro_id)
+            .await
+            .with_context(|| format!("fetching {stock} dividends"))?;
+        let text = dividends::render(venue, &stock, &rows, &splits, &fetched)?;
+        std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
+        let path = dir.join(format!("{stock}.toml"));
+        std::fs::write(&path, text).with_context(|| format!("writing {}", path.display()))?;
+        println!(
+            "{venue}:{stock} dividends: {} listed (cached from {})",
+            rows.iter()
+                .filter(|r| r.ex_date.as_str() >= dividends::LIST_FROM)
+                .count(),
+            dividends::LIST_FROM
+        );
     }
     Ok(())
 }

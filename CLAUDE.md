@@ -1024,8 +1024,21 @@ by signed `GET /api/v3/account` + `canTrade`, bad key = error before first candl
    default 0.3 = eToro without treaty; shorts gross) →
    `BacktestProvider::with_dividends(lists, terms)` (broker + report same
    terms); notes: per list n / from later than --from = warning; whitelisted
-   symbol without a list = note; eToro without a file = warning. Pinned:
+   symbol without a list = warning (eToro, or any list read). Pinned:
    runner `a_dividend_reaches_broker_strategy_and_report_alike`.
+   Source: eToro itself (`EtoroClient::dividends`: instrument search
+   `fields=…historicDividends`, keyed; stocks from 2010, ETFs/crypto none,
+   `.RTH` twins none → base stock's; amounts split-adjusted to today, 4 dp).
+   `fetch-data --venue etoro` writes `<data_dir>/dividends/etoro/<STOCK>.toml`
+   (`cli::dividends::render`: rows ≥ `LIST_FROM` 2020-01-01 = splits list's
+   coverage, × later splits back to bar scale, same-day rows summed, empty
+   list = stock pays none; symbols [S, S.RTH]); ETF → note, list by hand.
+   Backtest reads committed `config/dividends/<venue>.toml` + every cached
+   list (stock in two = error); `--dividends` replaces both. Checked
+   2026-12-17: MSFT/AAPL/NVDA 2020–26 = Nasdaq's unadjusted amounts exactly
+   (84 rows; pre-2020 AAPL off ×7: 2014 split unlisted → why the cap);
+   MSFT.RTH cfd sma_long_short 2023-07..2025: equity differs by exactly the
+   dividend line (−4.44).
    Never inferred early from where data ends. `--delist-exit-hours`
    = engine exit. PaperBroker on Delisting: from `at` cancels the coin's
    orders, refuses new (as venue). Pinned by `tests/delisting.rs`.

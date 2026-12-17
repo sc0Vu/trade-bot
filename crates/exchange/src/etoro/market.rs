@@ -125,6 +125,33 @@ impl EtoroClient {
         parse_tradable(&body, id)
     }
 
+    /// Instrument `symbol`'s (eToro id `etoro_id`) cash dividends as eToro
+    /// lists them (`historicDividends` of the instrument search, stocks
+    /// from 2010; none for ETFs or `.RTH` twins; checked on demo
+    /// 2026-12-17), newest first. Amounts are split-adjusted to today's
+    /// scale, rounded to 4 places (NVDA's 0.15 of 2018 = 0.0038 after its
+    /// 40-for-1): the caller scales them back to the unadjusted bars.
+    pub async fn dividends(
+        &self,
+        symbol: &Symbol,
+        etoro_id: i64,
+    ) -> Result<Vec<EtoroDividend>, ExchangeError> {
+        let body = self
+            .get(
+                Pool::MarketData,
+                "/api/v1/market-data/search",
+                &[
+                    (
+                        "fields",
+                        "instrumentId,internalSymbolFull,historicDividends".to_owned(),
+                    ),
+                    ("instrumentId", etoro_id.to_string()),
+                ],
+            )
+            .await?;
+        parse_dividends(&body, symbol)
+    }
+
     /// `symbol` as a tradable instrument for this account (module docs);
     /// [`instruments`](Self::instruments) for one.
     pub async fn instrument(&self, symbol: &Symbol) -> Result<EtoroInstrument, ExchangeError> {
@@ -563,6 +590,75 @@ pub(crate) fn usd_priced(body: &str, id: i64) -> Result<bool, ExchangeError> {
     )
 }
 
+/// One cash dividend as eToro lists it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EtoroDividend {
+    /// Ex-dividend date, `YYYY-MM-DD`.
+    pub ex_date: String,
+    /// Per share, split-adjusted to today's scale (see
+    /// [`EtoroClient::dividends`]).
+    pub amount: Decimal,
+    /// `OrdinaryDividend`, `ExtraDividend`, …
+    pub kind: String,
+}
+
+/// A search reply → `symbol`'s dividends (the item whose
+/// `internalSymbolFull` is exactly `symbol`: the search also matches by
+/// prefix; eToro repeats `instrumentId` in each item, so it isn't read).
+/// No such item or no list: none. Amounts read from the raw text (never
+/// through a float); a currency other than USD is refused.
+pub(crate) fn parse_dividends(
+    body: &str,
+    symbol: &Symbol,
+) -> Result<Vec<EtoroDividend>, ExchangeError> {
+    #[derive(Deserialize)]
+    struct Reply<'a> {
+        #[serde(borrow, default)]
+        items: Vec<Item<'a>>,
+    }
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Item<'a> {
+        internal_symbol_full: Option<String>,
+        #[serde(borrow, default)]
+        historic_dividends: Vec<Row<'a>>,
+    }
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Row<'a> {
+        #[serde(borrow)]
+        dividend_amount: &'a RawValue,
+        currency: Option<String>,
+        ex_date: String,
+        #[serde(rename = "type")]
+        kind: Option<String>,
+    }
+    let r: Reply = serde_json::from_str(body).map_err(|e| decode(format!("search: {e}")))?;
+    let Some(item) = r
+        .items
+        .into_iter()
+        .find(|i| i.internal_symbol_full.as_deref() == Some(symbol.as_str()))
+    else {
+        return Ok(Vec::new());
+    };
+    item.historic_dividends
+        .into_iter()
+        .map(|d| {
+            if d.currency.as_deref().is_some_and(|c| c != "USD") {
+                return Err(decode(format!(
+                    "{symbol}: dividend of {} in {:?}",
+                    d.ex_date, d.currency
+                )));
+            }
+            Ok(EtoroDividend {
+                amount: raw_decimal(d.dividend_amount, "dividendAmount")?,
+                ex_date: d.ex_date,
+                kind: d.kind.unwrap_or_default(),
+            })
+        })
+        .collect()
+}
+
 /// A search reply → instrument `id`'s `isCurrentlyTradable`.
 pub(crate) fn parse_tradable(body: &str, id: i64) -> Result<bool, ExchangeError> {
     let v: Value = serde_json::from_str(body).map_err(|e| decode(format!("search: {e}")))?;
@@ -968,5 +1064,36 @@ mod tests {
             rate(1004, "1.0")
         );
         assert!(assemble(&found, &eligibility, &pence).is_err());
+    }
+
+    /// The demo reply's shape (2026-12-17, trimmed): a prefix match
+    /// (Korea200) comes first, `instrumentId` twice per item; KO's two
+    /// rows read exactly (0.53, 0.485); an unknown symbol: none; a
+    /// non-USD amount refused.
+    #[test]
+    fn dividends_are_read_from_the_exact_symbols_item() {
+        let body = r#"{"page":1,"items":[{"internalSymbolFull":"Korea200.24-7","instrumentId":692,"instrumentId":692},{"internalSymbolFull":"KO","instrumentId":1024,"historicDividends":[{"dividendAmount":0.53,"currency":"USD","exDate":"2026-12-01","payDate":"2026-12-15","type":"OrdinaryDividend"},{"dividendAmount":0.485,"currency":"USD","exDate":"2024-03-14","type":"OrdinaryDividend"}],"instrumentId":1024}]}"#;
+        let ko: Symbol = "KO".parse().unwrap();
+        let d = parse_dividends(body, &ko).unwrap();
+        assert_eq!(d.len(), 2);
+        assert_eq!(
+            (d[0].ex_date.as_str(), d[0].amount, d[0].kind.as_str()),
+            (
+                "2026-12-01",
+                rust_decimal_macros::dec!(0.53),
+                "OrdinaryDividend"
+            )
+        );
+        assert_eq!(d[1].amount, rust_decimal_macros::dec!(0.485));
+        assert!(
+            parse_dividends(body, &"SPY".parse().unwrap())
+                .unwrap()
+                .is_empty()
+        );
+        let gbp = body.replace(
+            r#""currency":"USD","exDate":"2024"#,
+            r#""currency":"GBP","exDate":"2024"#,
+        );
+        assert!(parse_dividends(&gbp, &ko).is_err());
     }
 }
