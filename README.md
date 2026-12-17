@@ -465,8 +465,8 @@ eToro's bars are not dividend-adjusted either (checked against Nasdaq's
 closes on MSFT and AAPL): on each ex-date the price drops by the
 dividend. `fetch-data --venue etoro` also caches each stock's dividends
 as eToro lists them (from 2020, scaled back by the split list; they match
-Nasdaq's records). eToro lists none for ETFs: SPY's and QQQ's (from 2020,
-issuer and Nasdaq records) are committed in `config/dividends/etoro.toml`;
+Nasdaq's records). eToro lists none for ETFs: SPY's and QQQ's (issuer
+and Nasdaq records, from 2019) are committed in `config/dividends/etoro.toml`;
 add others there. A backtest replays both (`--dividends` for
 one other file instead): whoever holds through the day before
 the ex-date gets it, a long net of the tax withheld (`--dividend-tax`,

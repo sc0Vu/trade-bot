@@ -250,7 +250,7 @@ mod tests {
         );
     }
 
-    /// The committed ETF list loads: SPY and QQQ, 2020 on, each with its
+    /// The committed ETF list loads: SPY and QQQ, 2019 on, each with its
     /// twin; SPY's 2024-12-20 distribution 1.965548 per State Street.
     #[test]
     fn the_committed_list_loads() {
@@ -266,7 +266,7 @@ mod tests {
         assert_eq!(lists.len(), 2);
         let spy = &lists[0];
         assert_eq!(spy.symbols.len(), 2);
-        assert_eq!(spy.dividends.len(), 2 * 27, "27 quarters × SPY, SPY.RTH");
+        assert_eq!(spy.dividends.len(), 2 * 31, "31 quarters × SPY, SPY.RTH");
         assert!(
             spy.dividends
                 .iter()

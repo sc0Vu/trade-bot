@@ -1052,7 +1052,7 @@ by signed `GET /api/v3/account` + `canTrade`, bad key = error before first candl
    (`CfdPaper.dividend_terms` ← `[etoro] dividend_tax`, default 0.3);
    `EtoroBroker` ignores it (account books: not yet). Committed `config/dividends/etoro.toml` = ETFs
    (eToro lists none): SPY (State Street distributions xlsx, 6 dp) + QQQ
-   (Nasdaq API), 2020-01-01 → 2026-09, = stockanalysis.com on every shared
+   (Nasdaq API), 2019-01-01 (eToro's cache start) → 2026-09, = stockanalysis.com on every shared
    row; eToro SPY.RTH vs Nasdaq unadjusted closes: ratio flat 0.9984
    2023–25 (unadjusted, as MSFT). Test `cli::dividends::
    the_committed_list_loads`. New distribution → add a row.

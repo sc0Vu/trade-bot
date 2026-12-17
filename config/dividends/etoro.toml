@@ -17,9 +17,13 @@
 # SPDR S&P 500 ETF Trust
 [[stock]]
 symbols = ["SPY", "SPY.RTH"]
-from = 2020-01-01
+from = 2019-01-01
 source = "State Street spdr-etf-historical-distributions.xlsx (ssga.com, read 2026-12-17), DIVIDEND ($) column; capital gains 0 every year; = stockanalysis.com to 5 dp for 2021-12..2026-09"
 dividends = [
+  ["2019-03-15", "1.233119"],
+  ["2019-06-21", "1.431640"],
+  ["2019-09-20", "1.383619"],
+  ["2019-12-20", "1.569992"],
   ["2020-03-20", "1.405559"],
   ["2020-06-19", "1.366242"],
   ["2020-09-18", "1.339224"],
@@ -52,9 +56,13 @@ dividends = [
 # Invesco QQQ Trust
 [[stock]]
 symbols = ["QQQ", "QQQ.RTH"]
-from = 2020-01-01
+from = 2019-01-01
 source = "Nasdaq api.nasdaq.com/api/quote/QQQ/dividends (read 2026-12-17); = stockanalysis.com for 2021-09..2026-09"
 dividends = [
+  ["2019-03-18", "0.32421"],
+  ["2019-06-24", "0.41558"],
+  ["2019-09-23", "0.38415"],
+  ["2019-12-23", "0.45765"],
   ["2020-03-23", "0.36269"],
   ["2020-06-22", "0.42426"],
   ["2020-09-21", "0.38824"],
