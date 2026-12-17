@@ -1131,6 +1131,13 @@ and perpetual futures.
   orders, tested on Binance's demo exchange, not yet with real money (see
   above). Coin-margined contracts, hedge mode and Multi-Assets margin are not
   supported.
-- **eToro stocks** are traded as the real asset (above). CFD shorts are
-  backtest and local paper only (`[etoro] cfd`: live eToro prices, fills
-  by the backtest's CFD model, nothing sent); no CFD orders, no leverage.
+- **eToro stocks** are traded as the real asset (above). CFD shorts:
+  backtest, local paper (`[etoro] cfd`: live eToro prices, fills by the
+  backtest's CFD model, nothing sent) and account orders (`cfd_fills =
+  "venue"`: a sell from flat = 1x `sellShort` at market with a stop loss
+  asked at 2× the last close; a buy closes shorts oldest first; longs
+  stay real; books `-etoro-cfd.db`; checked on demo 2026-12-17). Both
+  refuse what eToro's short side can't take (`check_cfd_order`: limits,
+  stops, an order past flat). No leverage; dividends a short pays are not
+  booked yet (the account check would stop the run on a units mismatch,
+  not a cash one).

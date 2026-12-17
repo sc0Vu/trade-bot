@@ -92,3 +92,8 @@ whitelist as 1x stock CFDs, filled locally on live eToro prices
 keys only read prices. A position is closed out where its loss reaches
 half its margin, as eToro does. Dividends and overnight fees are not
 modelled. Edge: none found in the walk-forward backtest.
+
+`cfd_fills = "venue"` under `[etoro]` (and no `[paper]`) sends the same
+run's orders to the eToro account: 1x CFD shorts at market, real longs.
+`run --paper` uses the demo account; real money needs the three live
+locks. Books: `data/<network>-etoro-cfd.db`.

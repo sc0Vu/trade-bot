@@ -591,11 +591,21 @@ loss reaches half its margin (filled like a stop: at that price, or at the
 open after a gap). Not modelled, so stated: dividends, which a short pays;
 overnight fees (none on an easy-to-borrow short at 1x, but leveraged CFDs
 pay them, which is why leverage above 1 is refused); and a 1x long is a
-CFD here where eToro would buy the real share ($1 an order). The bot
-doesn't place CFD orders on eToro yet; `[etoro] cfd = true` (with
-`[paper]`) paper trades the same model on live eToro prices, filled
-locally, nothing sent (`run --paper`; example
-`config/examples/etoro/long_short_momentum-cfd.toml`). Measured (model output):
+CFD here where eToro would buy the real share ($1 an order). `[etoro]
+cfd = true` (with `[paper]`) paper trades the same model on live eToro
+prices, filled locally, nothing sent (`run --paper`; example
+`config/examples/etoro/long_short_momentum-cfd.toml`). Add `cfd_fills =
+"venue"` (no `[paper]`) and the orders go to the eToro account instead
+(the demo account under `run --paper`, the real one only through the
+three live locks): a sell from flat opens a 1x CFD short (`sellShort`,
+market only, stop loss asked at twice the last close, which eToro caps at
+1.5× the entry), a buy closes shorts oldest first, longs stay the real
+share. No limit or stop order on the short side, and no order past flat
+(close first, then open the other side), same as the paper model. Its
+books are `data/<network>-etoro-cfd.db`, apart from real-only runs. Run
+on the demo account 2026-12-17 (`sma_long_short`, 1m AAPL: two long round
+trips, a short, a restart, its cover): books = account, `audit` clean.
+Measured (model output):
 `long_short_momentum` on AAPL, JPM, META, MSFT, UNH, V, XOM and QQQ, daily,
 walk-forward 2022–2026: the picks chained +10.7% out of sample, the median
 parameters −6.1% (the pick beat the median in 9 of 19 windows): a weak,

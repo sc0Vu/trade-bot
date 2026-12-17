@@ -159,7 +159,21 @@ note printed). Pinned: runner test 889.175. Measured: long_short_momentum on
 (after the rotation-margin fix; before it −35.6%: openings refused). 29 large caps
 (no split 2022–26; CVX: no eToro bars), capital 6000 of 10000, fee 0.15%, 5 bps,
 k {3,6} × lookback {20,60,120,240} × rebalance {5,21}, 365/90 d, 2023–Sep 2026:
-picks +1.74%, median −10.06% (SPY hold +96%): no edge; CFD step 4 stays on hold.
+picks +1.74%, median −10.06% (SPY hold +96%): no edge (step 4 built anyway, owner
+2026-12-17). Account orders: `[etoro] cfd = true` + `cfd_fills = "venue"` →
+`Route::EtoroCfd` (gated like `Etoro`; books `data/<network>-etoro-cfd.db`;
+`EtoroConfig.cfd` re-classes instruments Cfd, asset classes [Cfd]). `EtoroBroker`
+in a cfd run (any Cfd instrument): sell when flat/short → `sellShort` (settlementType
+cfd, leverage 1, `mkt`, units, `stopLossRate` = 2·last close at 2 dp: eToro caps
+to 1.5·entry, demo 2026-12-17); buy when short → close shorts oldest first
+(`close_plan`, `.c<k>` legs); longs real. `check_cfd_order(held, order)` (shared by
+`EtoroBroker` + `PerpPaperBroker` on Cfd: parity): short side market + base size
+only, no order past flat either way. Reads: pnl `settlementTypeID` 0, leverage 1 =
+ours in a cfd run (`isBuy` false → `EtoroPosition.short`, signed units in
+`account_matches` / audit); lookup `asset.side` "short" → Sell fill; short close fill
+= Buy, gross = 2·amount − units·rate (fee = gross − proceeds); history `isBuy`
+false → outside close booked as Buy. Not booked: dividends a short pays. Demo smoke
+2026-12-17 (sma_long_short 1m AAPL + restart + cover): books = account, audit clean.
 `core::margin` (one-way USDⓈ-M): `Brackets` (contiguous from 0: floor/cap,
 max_leverage, rate, cum; = `/fapi/v1/leverageBracket`), maintenance =
 |notional|·rate − cum, `initial_margin` = notional/leverage,

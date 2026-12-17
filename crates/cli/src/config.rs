@@ -159,11 +159,29 @@ pub struct EtoroSection {
     /// "paper"`). The backtest's `--cfd` model on the run's bars.
     #[serde(default)]
     pub cfd: bool,
+    /// With `cfd`: `"local"` (default) = the paper run above; `"venue"` =
+    /// CFD orders on the eToro account (demo under `--paper`, real money
+    /// through the live gate's three locks): a sell from flat opens a 1x
+    /// CFD short, longs stay the real asset. See [`CfdFills`].
+    #[serde(default)]
+    pub cfd_fills: CfdFills,
     /// More stock splits than the list built in (`config/splits/
     /// etoro.toml` format): one announced since this binary was built.
     /// The run books each, and its bars and orders follow it.
     #[serde(default)]
     pub splits_file: Option<std::path::PathBuf>,
+}
+
+/// Where an `[etoro] cfd` run's orders fill.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CfdFills {
+    /// The local CFD paper broker on live eToro prices: nothing sent.
+    #[default]
+    Local,
+    /// Orders on the eToro account: 1x CFD shorts (market only, closed
+    /// out by eToro at half the margin), real longs.
+    Venue,
 }
 
 /// Where a USDⓈ-M run's orders fill.
@@ -902,11 +920,22 @@ impl Config {
         if self.etoro.is_some() && self.exchange.venue != Venue::Etoro {
             bail!("[etoro] is for exchange.venue = \"etoro\"");
         }
-        if self.etoro.as_ref().is_some_and(|e| e.cfd) {
+        if self
+            .etoro
+            .as_ref()
+            .is_some_and(|e| !e.cfd && e.cfd_fills != CfdFills::Local)
+        {
+            bail!("etoro.cfd_fills needs etoro.cfd = true");
+        }
+        if self
+            .etoro
+            .as_ref()
+            .is_some_and(|e| e.cfd && e.cfd_fills == CfdFills::Local)
+        {
             if self.mode == Mode::Live {
                 bail!(
-                    "etoro.cfd is a paper run (no CFD orders are sent to eToro yet); \
-                     use mode = \"paper\""
+                    "etoro.cfd with cfd_fills = \"local\" is a paper run; \
+                     use mode = \"paper\", or cfd_fills = \"venue\" for CFD orders on eToro"
                 );
             }
             if self.paper.is_none() {
@@ -1839,8 +1868,9 @@ mod tests {
         });
     }
 
-    /// `[etoro] cfd` is a paper run: it needs `[paper]` and refuses
-    /// `mode = "live"`.
+    /// `[etoro] cfd` with local fills (default) is a paper run: it needs
+    /// `[paper]` and refuses `mode = "live"`; `cfd_fills = "venue"` sends
+    /// orders, gated like any eToro run.
     #[test]
     fn etoro_cfd_needs_paper_and_refuses_live() {
         // Config loading reads BOT_* env vars: hold the jail, as the
@@ -1864,6 +1894,14 @@ mod tests {
             assert!(e.contains("[paper]"), "{e}");
             let e = format!("{:#}", parse(&base("mode = \"live\"", true)).unwrap_err());
             assert!(e.contains("paper run"), "{e}");
+            // Orders on the account: no [paper] needed, live allowed (the
+            // run's gate asks for the locks); cfd_fills alone is refused.
+            let venue = |b: String| b.replace("cfd = true", "cfd = true\ncfd_fills = \"venue\"");
+            let v = parse(&venue(base("mode = \"live\"", false))).unwrap();
+            assert_eq!(v.etoro.unwrap().cfd_fills, CfdFills::Venue);
+            let alone = base("", false).replace("cfd = true", "cfd_fills = \"venue\"");
+            let e = format!("{:#}", parse(&alone).unwrap_err());
+            assert!(e.contains("needs etoro.cfd"), "{e}");
             Ok(())
         });
     }

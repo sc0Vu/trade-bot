@@ -30,6 +30,10 @@ pub enum Route {
     /// eToro prices (the network's account), local CFD paper fills
     /// (`[etoro] cfd`).
     EtoroCfdPaper(Network),
+    /// eToro orders with CFD shorts (`[etoro] cfd`, `cfd_fills =
+    /// "venue"`): the demo account on a fake-money network, the real one
+    /// on live; books apart from real-only runs.
+    EtoroCfd(Network),
 }
 
 impl Route {
@@ -43,6 +47,7 @@ impl Route {
             Self::Spot(n) => (n, ""),
             Self::UsdmOrders(n) => (n, "-usdm"),
             Self::Etoro(n) => (n, "-etoro"),
+            Self::EtoroCfd(n) => (n, "-etoro-cfd"),
             Self::UsdmPaper | Self::MaxPaper | Self::EtoroCfdPaper(_) => return None,
         };
         Some(db.url.clone().unwrap_or_else(|| {
@@ -61,6 +66,7 @@ impl Route {
             Self::Spot(Network::Live)
                 | Self::UsdmOrders(Network::Live)
                 | Self::Etoro(Network::Live)
+                | Self::EtoroCfd(Network::Live)
         )
     }
 
@@ -75,6 +81,10 @@ impl Route {
             }
             Self::Etoro(Network::Live) => "orders on the real eToro account".into(),
             Self::Etoro(_) => "orders on the eToro demo account".into(),
+            Self::EtoroCfd(Network::Live) => {
+                "orders on the real eToro account, CFD shorts included".into()
+            }
+            Self::EtoroCfd(_) => "orders on the eToro demo account, CFD shorts included".into(),
             Self::MaxPaper => "MAX prices, local paper fills; nothing sent to MAX".into(),
             Self::EtoroCfdPaper(_) => {
                 "eToro prices, local CFD paper fills (shorts, 1x); nothing sent to eToro".into()
@@ -117,11 +127,25 @@ pub fn route(cfg: &Config, live: bool, i_understand: bool) -> anyhow::Result<Rou
             }
         }
         Venue::Etoro if cfg.etoro.as_ref().is_some_and(|e| e.cfd) => {
-            anyhow::ensure!(
-                !live,
-                "etoro.cfd is a paper run: no CFD orders are sent to eToro yet"
-            );
-            Route::EtoroCfdPaper(cfg.exchange.network)
+            if cfg
+                .etoro
+                .as_ref()
+                .is_some_and(|e| e.cfd_fills == config::CfdFills::Venue)
+            {
+                // The same three locks: --paper = demo account only.
+                Route::EtoroCfd(gate::decide(
+                    cfg.mode,
+                    cfg.exchange.network,
+                    live,
+                    i_understand,
+                )?)
+            } else {
+                anyhow::ensure!(
+                    !live,
+                    "etoro.cfd_fills = \"local\" is a paper run; set cfd_fills = \"venue\" for CFD orders on eToro"
+                );
+                Route::EtoroCfdPaper(cfg.exchange.network)
+            }
         }
         // The same three locks: --paper = demo account only.
         Venue::Etoro => Route::Etoro(gate::decide(
@@ -156,6 +180,14 @@ pub fn books_route(cfg: &Config) -> anyhow::Result<Route> {
     let network = cfg.exchange.network;
     Ok(match cfg.exchange.venue {
         Venue::Binance => Route::Spot(network),
+        Venue::Etoro
+            if cfg
+                .etoro
+                .as_ref()
+                .is_some_and(|e| e.cfd && e.cfd_fills == config::CfdFills::Venue) =>
+        {
+            Route::EtoroCfd(network)
+        }
         Venue::Etoro if cfg.etoro.as_ref().is_some_and(|e| e.cfd) => {
             anyhow::bail!("a local paper run keeps its books in memory: nothing on disk to audit")
         }
@@ -275,6 +307,42 @@ mod tests {
         assert_eq!(
             Route::EtoroCfdPaper(Network::Demo).books_url(&Default::default(), None),
             None
+        );
+        // CFD orders on the account: gated like any eToro run, books apart.
+        let cfd_venue = |head: &str, network: &str| {
+            cfg(
+                head,
+                "etoro:KO",
+                &format!(
+                    "[exchange]\nvenue = \"etoro\"\ninterval = \"1d\"\nnetwork = \"{network}\"\n\
+                     [etoro]\ncfd = true\ncfd_fills = \"venue\""
+                ),
+            )
+        };
+        assert_eq!(
+            route(&cfd_venue("", "demo"), false, false).unwrap(),
+            Route::EtoroCfd(Network::Demo)
+        );
+        assert!(
+            route(&cfd_venue("", "demo"), true, true).is_err(),
+            "--live on demo"
+        );
+        let real = cfd_venue("mode = \"live\"", "live");
+        assert!(route(&real, true, false).is_err(), "no --i-understand");
+        assert_eq!(
+            route(&real, true, true).unwrap(),
+            Route::EtoroCfd(Network::Live)
+        );
+        assert!(Route::EtoroCfd(Network::Live).is_live());
+        assert_eq!(
+            books_route(&cfd_venue("", "demo")).unwrap(),
+            Route::EtoroCfd(Network::Demo)
+        );
+        assert_eq!(
+            Route::EtoroCfd(Network::Demo)
+                .books_url(&Default::default(), None)
+                .as_deref(),
+            Some("sqlite://data/demo-etoro-cfd.db?mode=rwc")
         );
 
         let usdm = |fills: &str| {

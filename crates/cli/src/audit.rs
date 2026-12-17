@@ -107,7 +107,7 @@ pub async fn run(a: AuditArgs) -> anyhow::Result<()> {
     let keys = Keys::load(a.env_file.as_deref())?;
     let route = preflight::books_route(&cfg)?;
     let network = match route {
-        Route::Spot(n) | Route::UsdmOrders(n) | Route::Etoro(n) => n,
+        Route::Spot(n) | Route::UsdmOrders(n) | Route::Etoro(n) | Route::EtoroCfd(n) => n,
         Route::UsdmPaper | Route::MaxPaper | Route::EtoroCfdPaper(_) => {
             unreachable!("books_route refuses paper runs")
         }
@@ -235,8 +235,10 @@ pub async fn run(a: AuditArgs) -> anyhow::Result<()> {
                 );
             }
         }
-        Route::Etoro(n) => {
+        Route::Etoro(n) | Route::EtoroCfd(n) => {
             use exchange::etoro::{Account, EtoroClient, REST_URL};
+            // A CFD run's books hold signed (short) positions.
+            let cfd = matches!(route, Route::EtoroCfd(_));
             let account = if n == Network::Live {
                 Account::Real
             } else {
@@ -246,6 +248,10 @@ pub async fn run(a: AuditArgs) -> anyhow::Result<()> {
             let mut resolved = Vec::new();
             for id in &ids {
                 match client.instrument(id.symbol()).await {
+                    Ok(e) if cfd => resolved.push((
+                        exchange::etoro::cfd_paper::as_cfd(&e.instrument)?,
+                        e.etoro_id,
+                    )),
                     Ok(e) => resolved.push((e.instrument, e.etoro_id)),
                     Err(e) => findings.push(unresolved(id, &e)),
                 }

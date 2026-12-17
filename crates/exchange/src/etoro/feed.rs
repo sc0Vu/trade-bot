@@ -343,6 +343,11 @@ pub struct EtoroConfig {
     /// delivered by the feed in time order ([`SplitWatch`]); a live
     /// account's books take each one at start and when it is delivered.
     pub splits: Vec<bot_core::Split>,
+    /// Trade the universe as 1x stock CFDs on the account (`[etoro]
+    /// cfd_fills = "venue"`): instruments re-classed
+    /// [`AssetClass::Cfd`], a sell from flat opens a CFD short, longs stay
+    /// real (eToro has no 1x CFD long).
+    pub cfd: bool,
 }
 
 /// The universe as eToro instruments with eToro's ids, in one batch:
@@ -433,8 +438,17 @@ impl EtoroProvider {
 
     async fn resolved(&self) -> Result<Vec<(Instrument, i64)>, ExchangeError> {
         self.resolved
-            .get_or_try_init(|| {
-                resolve_universe(&self.client, &self.universe, self.config.w8ben_signed)
+            .get_or_try_init(|| async {
+                let found =
+                    resolve_universe(&self.client, &self.universe, self.config.w8ben_signed)
+                        .await?;
+                if !self.config.cfd {
+                    return Ok(found);
+                }
+                found
+                    .into_iter()
+                    .map(|(i, id)| Ok((super::cfd_paper::as_cfd(&i)?, id)))
+                    .collect()
             })
             .await
             .cloned()
@@ -491,7 +505,11 @@ impl Provider for EtoroProvider {
     }
 
     fn asset_classes(&self) -> &[AssetClass] {
-        &[AssetClass::Spot]
+        if self.config.cfd {
+            &[AssetClass::Cfd]
+        } else {
+            &[AssetClass::Spot]
+        }
     }
 
     async fn market_data(&self) -> Result<Box<dyn MarketData>, ExchangeError> {
@@ -551,7 +569,14 @@ impl Provider for EtoroProvider {
             }
             match known.iter().find(|(i, _)| i.id == *id) {
                 Some((i, _)) => out.push(i.clone()),
-                None => out.push(self.client.instrument(id.symbol()).await?.instrument),
+                None => {
+                    let i = self.client.instrument(id.symbol()).await?.instrument;
+                    out.push(if self.config.cfd {
+                        super::cfd_paper::as_cfd(&i)?
+                    } else {
+                        i
+                    });
+                }
             }
         }
         Ok(out)
@@ -630,6 +655,7 @@ mod tests {
                 max_outage: Duration::from_secs(600),
                 w8ben_signed: false,
                 splits: Vec::new(),
+                cfd: false,
             },
             vec!["etoro:SPY".parse().unwrap(), "etoro:BTC".parse().unwrap()],
             books,

@@ -133,6 +133,12 @@ limit_timeout = 3
 #                           # (shorts allowed, closed out at half the margin)
 #                           # on live eToro prices; needs [paper], paper mode
 #                           # only; nothing is sent to eToro
+# cfd_fills = "local"       # with cfd: "venue" sends the orders to the eToro
+#                           # account instead (demo under run --paper, real
+#                           # through the live locks): a sell from flat opens
+#                           # a 1x CFD short (market only), a buy closes it,
+#                           # longs stay the real share; no [paper] needed;
+#                           # books data/<network>-etoro-cfd.db
 # splits_file = "config/splits/new.toml"  # more stock splits than the list
 #                           # built in (config/splits/etoro.toml format): one
 #                           # announced since this release

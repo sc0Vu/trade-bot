@@ -174,7 +174,8 @@ async fn run_bot(a: RunArgs, cfg: config::Config) -> anyhow::Result<()> {
             }
             run_usdm_paper(cfg).await
         }
-        Route::Etoro(network) => run_etoro(cfg, network).await,
+        Route::Etoro(network) => run_etoro(cfg, network, false).await,
+        Route::EtoroCfd(network) => run_etoro(cfg, network, true).await,
         Route::EtoroCfdPaper(network) => {
             if a.cancel_orphans {
                 tracing::warn!(
@@ -602,9 +603,10 @@ async fn run_usdm_orders(
 
 /// An eToro run: the demo account for a fake-money network, the real one
 /// for `live` (gated by the caller). Books in `data/<network>-etoro.db`
-/// unless `db.url`; strategy state and the API as a spot run. At exit,
-/// orders still in flight are settled and recorded; positions stay.
-async fn run_etoro(cfg: config::Config, network: Network) -> anyhow::Result<()> {
+/// (`-etoro-cfd.db` with `cfd`: 1x CFD shorts, real longs) unless
+/// `db.url`; strategy state and the API as a spot run. At exit, orders
+/// still in flight are settled and recorded; positions stay.
+async fn run_etoro(cfg: config::Config, network: Network, cfd: bool) -> anyhow::Result<()> {
     use exchange::etoro::feed::{EtoroConfig, EtoroProvider};
     use exchange::etoro::{Account, EtoroClient, REST_URL};
     let account = if network == Network::Live {
@@ -618,7 +620,12 @@ async fn run_etoro(cfg: config::Config, network: Network) -> anyhow::Result<()> 
         account,
         Duration::from_secs(cfg.exchange.http_timeout_secs),
     );
-    let (books, _books_lock) = open_books(&cfg, Route::Etoro(network), network).await?;
+    let route = if cfd {
+        Route::EtoroCfd(network)
+    } else {
+        Route::Etoro(network)
+    };
+    let (books, _books_lock) = open_books(&cfg, route, network).await?;
     let provider = EtoroProvider::new(
         client,
         EtoroConfig {
@@ -627,6 +634,7 @@ async fn run_etoro(cfg: config::Config, network: Network) -> anyhow::Result<()> 
             max_outage: Duration::from_secs(cfg.exchange.max_outage_secs),
             w8ben_signed: cfg.etoro.as_ref().is_some_and(|e| e.w8ben_signed),
             splits: etoro_splits(&cfg)?,
+            cfd,
         },
         cfg.whitelist.clone(),
         books.clone(),
@@ -653,7 +661,10 @@ async fn run_etoro(cfg: config::Config, network: Network) -> anyhow::Result<()> 
     };
     let quote_source = quotes::EtoroQuotes(&provider);
     if account == Account::Real {
-        eprintln!("LIVE: sending real orders to eToro");
+        eprintln!(
+            "LIVE: sending real orders to eToro{}",
+            if cfd { " (CFD shorts included)" } else { "" }
+        );
     }
     tracing::info!(
         provider = provider.id(),
@@ -727,6 +738,8 @@ async fn run_etoro_cfd_paper(cfg: config::Config, network: Network) -> anyhow::R
             max_outage: Duration::from_secs(cfg.exchange.max_outage_secs),
             w8ben_signed: true,
             splits: etoro_splits(&cfg)?,
+            // The CFD paper provider re-classes its own instruments.
+            cfd: false,
         },
         CfdPaper {
             fees: RateFee::new(paper.fee, paper.fee, FeeAsset::Quote)
