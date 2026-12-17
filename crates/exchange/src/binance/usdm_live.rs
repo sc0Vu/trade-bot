@@ -825,6 +825,9 @@ impl Broker for UsdmBroker {
         if self.position(instrument).is_flat() {
             return Err(ExchangeError::Rejected("no position to adjust margin on"));
         }
+        // Binance refuses more places than the asset has (-1111, which
+        // would stop the run): truncated, as the paper broker does.
+        let delta = bot_core::margin::transfer_amount(delta);
         if delta.is_zero() {
             return Err(ExchangeError::Rejected("margin change of zero"));
         }
@@ -2088,6 +2091,14 @@ mod tests {
             r#"{"amount":3,"code":200,"msg":"Successfully modify position margin.","type":2}"#,
         );
         b.adjust_margin(&id, n(dec!(-3))).await.unwrap();
+        // A computed delta (100 / 3) goes as 8 places, toward zero; one
+        // under a step is refused before any request.
+        t.reply(
+            200,
+            r#"{"amount":33.33333333,"code":200,"msg":"Successfully modify position margin.","type":1}"#,
+        );
+        b.adjust_margin(&id, n(dec!(100) / dec!(3))).await.unwrap();
+        assert!(b.adjust_margin(&id, n(dec!(0.000000009))).await.is_err());
         let sent = t.sent();
         let got: Vec<_> = sent
             .iter()
@@ -2110,7 +2121,10 @@ mod tests {
                 Some(k.to_owned()),
             )
         };
-        assert_eq!(got, vec![row("12.5", "1"), row("3", "2")]);
+        assert_eq!(
+            got,
+            vec![row("12.5", "1"), row("3", "2"), row("33.33333333", "1")]
+        );
         t.reply(
             400,
             r#"{"code":-4051,"msg":"Isolated balance insufficient."}"#,

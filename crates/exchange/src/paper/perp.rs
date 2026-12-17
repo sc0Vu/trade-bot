@@ -853,6 +853,8 @@ impl Broker for PerpPaperBroker {
         if p.is_flat() {
             return Err(ExchangeError::Rejected("no position to adjust margin on"));
         }
+        // As the live broker sends it (8 dp, toward zero).
+        let delta = margin::transfer_amount(delta);
         if delta.is_zero() {
             return Err(ExchangeError::Rejected("margin change of zero"));
         }

@@ -159,6 +159,21 @@ pub fn close_out_price(position: &Position, leverage: u32, ratio: Decimal) -> Op
     (price > Decimal::ZERO).then(|| Price::new(price))
 }
 
+/// Decimal places a margin transfer carries: Binance futures' USDT/USDC
+/// asset precision (8); more draws `-1111`.
+pub const TRANSFER_DP: u32 = 8;
+
+/// A strategy's margin change as the venue can move it: truncated toward
+/// zero to [`TRANSFER_DP`] places (never more than asked). Zero when the
+/// change is smaller than one step: refuse it rather than send it.
+pub fn transfer_amount(delta: Notional) -> Notional {
+    Notional::new(
+        delta
+            .get()
+            .round_dp_with_strategy(TRANSFER_DP, rust_decimal::RoundingStrategy::ToZero),
+    )
+}
+
 /// Margin to open `notional` at `leverage` (≥ 1): notional / leverage.
 pub fn initial_margin(notional: Notional, leverage: u32) -> Notional {
     Notional::new(notional.get().abs() / Decimal::from(leverage.max(1)))
@@ -392,5 +407,20 @@ mod tests {
             close_out_price(&held(dec!(1), dec!(96.22)), 1, dec!(1)),
             None
         );
+    }
+
+    /// 100/3 (28 places) → 33.33333333; −2/3 → −0.66666666 (toward zero,
+    /// not −0.66666667); 9e-9 → 0.
+    #[test]
+    fn transfers_are_truncated_to_eight_places() {
+        assert_eq!(
+            transfer_amount(Notional::new(dec!(100) / dec!(3))),
+            Notional::new(dec!(33.33333333))
+        );
+        assert_eq!(
+            transfer_amount(Notional::new(dec!(-2) / dec!(3))),
+            Notional::new(dec!(-0.66666666))
+        );
+        assert!(transfer_amount(Notional::new(dec!(0.000000009))).is_zero());
     }
 }
