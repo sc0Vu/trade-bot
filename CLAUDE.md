@@ -434,7 +434,10 @@ at once, refusal → `on_rejected` + RunReport like an order's. Paper
 (`PerpPaperBroker`): wallet ↔ isolated margin, LP follows; needs a
 position; add ≤ available; removal leaves margin + min(0, UPNL) ≥
 |qty|·mark/leverage (our bound: Binance publishes none, docs 2026-12-17).
-Report unaffected (margin moves, equity doesn't). Rhai/Lua
+Live `UsdmBroker`: `POST /fapi/v1/positionMargin` (amount = |delta|, type
+1 add / 2 reduce), flat/zero refused locally, `-4049 -4050 -4051 -4054
+-4055` = rejections (demo 2026-12-17: codes, reply, LP moved), nothing booked (books hold no margin; align/audit
+compare qty only). Report unaffected (margin moves, equity doesn't). Rhai/Lua
 `adjust_margin(id, delta)`. Backtest caution: adding margin defers
 liquidation by risking more wallet (a larger loss, later).
 Risk v1: whitelist, only reducing orders on a delisting instrument, sizing (quote → base

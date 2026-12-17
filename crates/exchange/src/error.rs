@@ -48,8 +48,13 @@ pub enum ExchangeError {
 ///
 /// USDⓈ-M futures add their own refusals of one order: `-2019` margin is
 /// insufficient, `-2027` / `-2028` position too large for the leverage,
-/// `-4164` notional below the minimum. Spot never returns them.
-const BINANCE_ORDER_REJECTIONS: [i64; 7] = [-1013, -2010, -2011, -2019, -2027, -2028, -4164];
+/// `-4164` notional below the minimum. Spot never returns them. A margin
+/// change (`positionMargin`) refused: `-4049` not an isolated position,
+/// `-4050` / `-4051` cross / isolated balance insufficient, `-4054` no
+/// position, `-4055` amount not positive.
+const BINANCE_ORDER_REJECTIONS: [i64; 12] = [
+    -1013, -2010, -2011, -2019, -2027, -2028, -4164, -4049, -4050, -4051, -4054, -4055,
+];
 
 impl ExchangeError {
     /// True when the venue refused this one order or cancel and the next

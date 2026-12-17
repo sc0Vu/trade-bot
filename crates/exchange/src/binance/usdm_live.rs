@@ -808,6 +808,47 @@ impl Broker for UsdmBroker {
         Ok(id)
     }
 
+    /// `POST /fapi/v1/positionMargin` (type 1 add, 2 reduce; one-way
+    /// `BOTH`; weight 1, counted at the default 20). Flat or zero → refused
+    /// here, as paper; the rest is Binance's call: not isolated `-4049`,
+    /// short of wallet `-4050` / `-4051`, no position `-4054`, … are
+    /// rejections (codes and the `{"code":200,"amount":5,"type":1}` reply
+    /// checked on demo ETHUSDT 2026-12-17: +5 moved the liquidation price
+    /// 1,331.31 → 1,080.06). Nothing booked: the position's qty, basis and
+    /// realized P&L don't change, and the books hold no margin.
+    async fn adjust_margin(
+        &mut self,
+        instrument: &InstrumentId,
+        delta: Notional,
+    ) -> Result<(), ExchangeError> {
+        let symbol = self.inst(instrument)?.id.symbol().to_string();
+        if self.position(instrument).is_flat() {
+            return Err(ExchangeError::Rejected("no position to adjust margin on"));
+        }
+        if delta.is_zero() {
+            return Err(ExchangeError::Rejected("margin change of zero"));
+        }
+        let kind = if delta.is_positive() { "1" } else { "2" };
+        let reply = self
+            .client
+            .signed(
+                Method::Post,
+                "/fapi/v1/positionMargin",
+                &[
+                    ("symbol", symbol),
+                    ("amount", delta.get().abs().normalize().to_string()),
+                    ("type", kind.to_owned()),
+                ],
+            )
+            .await?;
+        if reply["code"].as_i64() != Some(200) {
+            return Err(ExchangeError::Decode(format!(
+                "{instrument}: margin change not confirmed: {reply}"
+            )));
+        }
+        Ok(())
+    }
+
     async fn cancel(&mut self, id: OrderId) -> Result<(), ExchangeError> {
         let idx = self
             .open
@@ -2009,6 +2050,73 @@ mod tests {
             (Method::Delete, "/fapi/v1/algoOrder")
         );
         assert!(db.store.unfinished_orders().await.unwrap().is_empty());
+    }
+
+    /// A margin change is `POST /fapi/v1/positionMargin`: +12.5 → amount
+    /// 12.5 type 1, −3 → amount 3 type 2. Flat or zero → refused before any
+    /// request; `-4051` (isolated balance insufficient) is a rejection.
+    #[tokio::test]
+    async fn margin_changes_are_sent_as_position_margin() {
+        use storage::Ledger;
+        let (t, db) = (FakeTransport::default(), TempDb::new().await);
+        let mut flat = broker(&t, &db).await;
+        let id = btc().id.clone();
+        let n = |x| Notional::new(x);
+        assert!(flat.adjust_margin(&id, n(dec!(10))).await.is_err(), "flat");
+        assert!(t.sent().is_empty(), "flat: nothing sent");
+        let fill = Fill::new(FillSpec {
+            order_id: OrderId::new("o-1").unwrap(),
+            instrument: id.clone(),
+            side: Side::Sell,
+            qty: Qty::new(dec!(1)),
+            price: Price::new(dec!(30000)),
+            fee: Fee::Quote(Notional::ZERO),
+            liquidity: Liquidity::Taker,
+            ts: Timestamp::from_millis(RUN_START),
+        })
+        .unwrap();
+        db.store.record_fill(&fill, &btc()).await.unwrap();
+        let mut b = broker(&t, &db).await;
+        assert!(b.adjust_margin(&id, Notional::ZERO).await.is_err());
+        t.reply(
+            200,
+            r#"{"amount":12.5,"code":200,"msg":"Successfully modify position margin.","type":1}"#,
+        );
+        b.adjust_margin(&id, n(dec!(12.50))).await.unwrap();
+        t.reply(
+            200,
+            r#"{"amount":3,"code":200,"msg":"Successfully modify position margin.","type":2}"#,
+        );
+        b.adjust_margin(&id, n(dec!(-3))).await.unwrap();
+        let sent = t.sent();
+        let got: Vec<_> = sent
+            .iter()
+            .map(|r| {
+                (
+                    r.method,
+                    r.path.clone(),
+                    param(&r.query, "symbol").map(str::to_owned),
+                    param(&r.query, "amount").map(str::to_owned),
+                    param(&r.query, "type").map(str::to_owned),
+                )
+            })
+            .collect();
+        let row = |a: &str, k: &str| {
+            (
+                Method::Post,
+                "/fapi/v1/positionMargin".to_owned(),
+                Some("BTCUSDT".to_owned()),
+                Some(a.to_owned()),
+                Some(k.to_owned()),
+            )
+        };
+        assert_eq!(got, vec![row("12.5", "1"), row("3", "2")]);
+        t.reply(
+            400,
+            r#"{"code":-4051,"msg":"Isolated balance insufficient."}"#,
+        );
+        let err = b.adjust_margin(&id, n(dec!(-500))).await.unwrap_err();
+        assert!(err.is_order_rejection(), "{err}");
     }
 
     /// A reduce-only order says so to Binance, regular or stop; a plain
