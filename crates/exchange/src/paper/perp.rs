@@ -874,6 +874,13 @@ impl Broker for PerpPaperBroker {
                     "removing that much would leave less than the initial margin",
                 ));
             }
+            // A profit lets margin go, never more than the position holds:
+            // unrealized profit isn't cash to withdraw.
+            if (iso + delta).is_negative() {
+                return Err(ExchangeError::Rejected(
+                    "can't remove more margin than the position holds",
+                ));
+            }
         }
         self.wallet -= delta;
         self.isolated.insert(instrument.clone(), iso + delta);
@@ -1120,7 +1127,8 @@ mod tests {
     /// 3,900, wallet 6,085, LP (3900 − 30000)/(−0.996) = 26,204.81… →
     /// liquidated at 26,204.8: loss 3,795.2 leaves 104.8, clearance
     /// capped → fee 104.8, wallet stays 6,085. A profit counts: long at
-    /// 31,000 lets 900 go. Refused: flat, zero, more than the wallet,
+    /// 31,000 lets 900 go; at 60,000 only the 2,100 left in its margin
+    /// (never below 0). Refused: flat, zero, more than the wallet,
     /// cross, a CFD.
     #[tokio::test]
     async fn isolated_margin_can_be_added_and_removed() {
@@ -1166,6 +1174,13 @@ mod tests {
         assert!(g.adjust_margin(&id, n(dec!(-900.01))).await.is_err());
         g.adjust_margin(&id, n(dec!(-900))).await.unwrap();
         assert_eq!(g.isolated_margin(&id), n(dec!(2100)));
+        // A large profit: close 60,000 → UPNL +30,000, initial 6,000; the
+        // rule above would free 27,000 − 900, but only the 2,100 left in
+        // the position's margin can go (margin never below 0).
+        bar(&mut g, 2, ["31000", "60000", "31000", "60000"]).await;
+        assert!(g.adjust_margin(&id, n(dec!(-2100.01))).await.is_err());
+        g.adjust_margin(&id, n(dec!(-2100))).await.unwrap();
+        assert_eq!(g.isolated_margin(&id), Notional::ZERO);
 
         let mut c = broker(dec!(10000), 10, MarginMode::Cross);
         bar(&mut c, 0, ["30000", "30000", "30000", "30000"]).await;

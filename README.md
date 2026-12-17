@@ -533,8 +533,9 @@ manual trade) so the two agree; a difference no trade explains stops the
 run. Give the bot its symbols to itself. A strategy can move margin into
 or out of an isolated position (`Signal::AdjustMargin`, Rhai/Lua
 `adjust_margin(id, delta)`); the paper broker lets a removal go only while
-margin plus unrealized P&L stays at least the initial margin at the mark
-(Binance publishes no rule; that is what its demo allowed); with venue fills it is sent to Binance
+margin plus unrealized P&L stays at least the initial margin at the mark,
+and never more than the position's margin holds (Binance publishes no
+rule; that is what its demo allowed); with venue fills it is sent to Binance
 (`positionMargin`), which decides. Stop orders go through Binance's
 algo-order service and trigger on the last price, as in the backtest. Turn
 off BNB fee burn (a BNB fee can't be valued exactly). On exit it cancels

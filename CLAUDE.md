@@ -447,7 +447,8 @@ risk sizing; engine refuses outside the whitelist, else
 at once, refusal → `on_rejected` + RunReport like an order's. Paper
 (`PerpPaperBroker`): wallet ↔ isolated margin, LP follows; needs a
 position; add ≤ available; removal leaves margin + UPNL ≥
-|qty|·mark/leverage (Binance publishes none; demo 2026-12-17: profit counts).
+|qty|·mark/leverage and margin ≥ 0 (Binance publishes none; demo 2026-12-17:
+profit counts; unrealized profit never withdrawn past the margin).
 Live `UsdmBroker`: `POST /fapi/v1/positionMargin` (amount = |delta|, type
 1 add / 2 reduce), flat/zero refused locally, `-4049 -4050 -4051 -4054
 -4055` = rejections (demo 2026-12-17: codes, reply, LP moved), nothing booked (books hold no margin; align/audit
