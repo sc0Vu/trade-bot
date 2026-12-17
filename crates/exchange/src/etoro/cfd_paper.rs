@@ -26,6 +26,9 @@ pub struct CfdPaper {
     pub fees: RateFee,
     pub slippage: BpsSlippage,
     pub initial_cash: Notional,
+    /// Share of a dividend a long receives / a short pays (the feed's
+    /// [`crate::dividend_watch::DividendWatch`] delivers them).
+    pub dividend_terms: bot_core::DividendTerms,
 }
 
 /// eToro prices, local CFD fills ([module docs](self)).
@@ -95,6 +98,7 @@ pub fn cfd_broker(
         paper.initial_cash,
         bot_core::Decimal::ZERO,
     )
+    .map(|b| b.with_dividend_terms(paper.dividend_terms))
 }
 
 #[async_trait]
@@ -189,6 +193,7 @@ mod tests {
             fees: RateFee::new(dec!(0.0015), dec!(0.0015), FeeAsset::Quote).unwrap(),
             slippage: BpsSlippage::zero(),
             initial_cash: Notional::new(dec!(1000)),
+            dividend_terms: bot_core::DividendTerms::GROSS,
         };
         let mut b = cfd_broker(vec![ko.clone()], &paper).unwrap();
         b.settle(&bar(0, "100", "100", "100", "100")).await.unwrap();

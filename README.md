@@ -201,6 +201,7 @@ are errors, so a typo fails loudly instead of falling back to a default.
 | `[paper]` | `initial_cash`, `fee`, `slippage_bps`, optional `slippage_extended_bps` / `slippage_overnight_bps` (US pre/after-market and night, New York time) | Local paper broker for MAX, `binance-usdm` with `fills = "local"` and eToro CFD paper |
 | `[perp]` | `fills`, `leverage`, `margin`, `brackets_from`, `clearance`, `[perp.symbols.<SYMBOL>]` (`leverage`, `margin`) | Perpetuals (`binance-usdm`): local paper fills or venue orders, leverage, isolated or cross margin, per symbol if needed |
 | `[etoro]` | `w8ben_signed` | Set `true` once your W-8BEN is on file; a real account refuses US stocks without it |
+| `[etoro]` | `dividend_tax` | Share of a dividend withheld from a long in a CFD paper run (string, default `"0.3"`); shorts pay it gross |
 | `[earn]` | `enabled`, `ratio`, `band`, `product`, `locked_days`, `interval_minutes` | Binance live only: keep a share of idle quote cash in Simple Earn |
 | `[strategy]` | `name`, `params` | A registered strategy and its own parameter table |
 | `[engine]` | `history_len` | Candles of history kept per instrument (default 500) |
@@ -604,12 +605,15 @@ It is modelled on eToro's terms and a demo probe: 1x only, a fee rate each
 way (`--fee 0.0015` is eToro's 0.15%), and a short is closed where its
 loss reaches half its margin (filled like a stop: at that price, or at the
 open after a gap). A 1x long is never closed out: eToro buys the real
-share for it. Not modelled, so stated: dividends, which a short pays;
-overnight fees (none on an easy-to-borrow short at 1x, but leveraged CFDs
+share for it. Dividends are replayed (see above; a short pays them). Not
+modelled, so stated: overnight fees (none on an easy-to-borrow short at 1x, but leveraged CFDs
 pay them, which is why leverage above 1 is refused); and a long pays the
 fee rate here where eToro charges the share $1 an order. `[etoro]
 cfd = true` (with `[paper]`) paper trades the same model on live eToro
-prices, filled locally, nothing sent (`run --paper`; example
+prices, filled locally, nothing sent; dividends reach it as eToro lists
+them, read hourly (eToro adds one only after its ex-date, so it is booked
+on the position held when it appears; `[etoro] dividend_tax`, default
+0.3, is what a long has withheld) (`run --paper`; example
 `config/examples/etoro/long_short_momentum-cfd.toml`). Add `cfd_fills =
 "venue"` (no `[paper]`) and the orders go to the eToro account instead
 (the demo account under `run --paper`, the real one only through the

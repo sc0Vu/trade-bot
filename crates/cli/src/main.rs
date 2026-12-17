@@ -635,6 +635,7 @@ async fn run_etoro(cfg: config::Config, network: Network, cfd: bool) -> anyhow::
             max_outage: Duration::from_secs(cfg.exchange.max_outage_secs),
             w8ben_signed: cfg.etoro.as_ref().is_some_and(|e| e.w8ben_signed),
             splits: etoro_splits(&cfg)?,
+            dividends: dividends::for_run(&exchange::etoro::VENUE.parse()?)?,
             cfd,
         },
         cfg.whitelist.clone(),
@@ -739,6 +740,7 @@ async fn run_etoro_cfd_paper(cfg: config::Config, network: Network) -> anyhow::R
             max_outage: Duration::from_secs(cfg.exchange.max_outage_secs),
             w8ben_signed: true,
             splits: etoro_splits(&cfg)?,
+            dividends: dividends::for_run(&exchange::etoro::VENUE.parse()?)?,
             // The CFD paper provider re-classes its own instruments.
             cfd: false,
         },
@@ -747,6 +749,10 @@ async fn run_etoro_cfd_paper(cfg: config::Config, network: Network) -> anyhow::R
                 .context("paper.fee must be in [0, 1)")?,
             slippage: paper.slippage()?,
             initial_cash: paper.initial_cash,
+            dividend_terms: cfg.etoro.as_ref().map_or_else(
+                || config::EtoroSection::default().dividend_terms(),
+                |e| e.dividend_terms(),
+            )?,
         },
         cfg.whitelist.clone(),
     );

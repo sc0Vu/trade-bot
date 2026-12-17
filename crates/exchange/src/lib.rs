@@ -10,6 +10,7 @@
 
 pub mod audit;
 pub mod binance;
+pub mod dividend_watch;
 mod error;
 pub mod etoro;
 pub mod fills_mark;

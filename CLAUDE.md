@@ -161,8 +161,8 @@ like perps (cash by realized). Paper run: `[etoro] cfd = true` + `[paper]` → `
 `feed::market_feed`, `cfd_broker` = PerpPaperBroker 1x cfd terms +
 TouchFillModel; in-memory books, no resume; live mode refused; demo
 smoke 2026-12-07). CLI `backtest --venue etoro --cfd` (1x only:
-leveraged CFDs pay overnight fees, unmodelled; dividends not replayed;
-note printed). Pinned: runner test 889.175. Measured: long_short_momentum on
+leveraged CFDs pay overnight fees, unmodelled; note printed; dividends
+replayed: see Dividends). Pinned: runner test 889.175. Measured: long_short_momentum on
 8 large caps, daily, walk-forward 2022–2026: picks +10.7%, median −6.1%
 (after the rotation-margin fix; before it −35.6%: openings refused). 29 large caps
 (no split 2022–26; CVX: no eToro bars), capital 6000 of 10000, fee 0.15%, 5 bps,
@@ -180,7 +180,8 @@ only, no order past flat either way. Reads: pnl `settlementTypeID` 0, leverage 1
 ours in a cfd run (`isBuy` false → `EtoroPosition.short`, signed units in
 `account_matches` / audit); lookup `asset.side` "short" → Sell fill; short close fill
 = Buy, gross = 2·amount − units·rate (fee = gross − proceeds); history `isBuy`
-false → outside close booked as Buy. Not booked: dividends a short pays. Demo smoke
+false → outside close booked as Buy. Not booked in the account's books: dividends
+(feed delivers them, broker ignores: PCAR probe pending). Demo smoke
 2026-12-17 (sma_long_short 1m AAPL + restart + cover): books = account, audit clean.
 `core::margin` (one-way USDⓈ-M): `Brackets` (contiguous from 0: floor/cap,
 max_leverage, rate, cum; = `/fapi/v1/leverageBracket`), maintenance =
@@ -1038,7 +1039,18 @@ by signed `GET /api/v3/account` + `canTrade`, bad key = error before first candl
    2026-12-17: MSFT/AAPL/NVDA 2020–26 = Nasdaq's unadjusted amounts exactly
    (84 rows; pre-2020 AAPL off ×7: 2014 split unlisted → why the cap);
    MSFT.RTH cfd sma_long_short 2023-07..2025: equity differs by exactly the
-   dividend line (−4.44). Committed `config/dividends/etoro.toml` = ETFs
+   dividend line (−4.44). Live (`exchange::dividend_watch::DividendWatch`,
+   outermost on eToro's `market_feed`: every eToro run): known list =
+   committed file (tree, else built in: `cli::dividends::for_run`) + eToro's
+   list per universe stock (`EtoroDividends`, `.RTH` → its stock, ETFs none)
+   polled before the first event + every `DIVIDEND_POLL` 1 h (failure =
+   warn once); delivered just before the first event ≥ cut, cut before
+   the first event = dropped; learned after its cut (eToro lists a
+   dividend only once its ex-date passed: PCAR 2026-12-18 missing the day
+   before) → stamped with the newest delivered ts (feed never backwards),
+   booked on the position then, warn. Booked by the CFD paper broker
+   (`CfdPaper.dividend_terms` ← `[etoro] dividend_tax`, default 0.3);
+   `EtoroBroker` ignores it (account books: not yet). Committed `config/dividends/etoro.toml` = ETFs
    (eToro lists none): SPY (State Street distributions xlsx, 6 dp) + QQQ
    (Nasdaq API), 2020-01-01 → 2026-09, = stockanalysis.com on every shared
    row; eToro SPY.RTH vs Nasdaq unadjusted closes: ratio flat 0.9984

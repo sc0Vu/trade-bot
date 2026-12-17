@@ -170,6 +170,22 @@ pub struct EtoroSection {
     /// The run books each, and its bars and orders follow it.
     #[serde(default)]
     pub splits_file: Option<std::path::PathBuf>,
+    /// Share of a dividend withheld from a long in a CFD paper run (US
+    /// tax: 30% without a treaty, the default); shorts pay it gross. In
+    /// [0, 1], a string. Same meaning as `backtest --dividend-tax`.
+    #[serde(default, deserialize_with = "opt_exact_decimal")]
+    pub dividend_tax: Option<rust_decimal::Decimal>,
+}
+
+impl EtoroSection {
+    /// What a long receives and a short pays of a dividend.
+    pub fn dividend_terms(&self) -> anyhow::Result<bot_core::DividendTerms> {
+        let tax = self
+            .dividend_tax
+            .unwrap_or(rust_decimal::Decimal::new(3, 1));
+        bot_core::DividendTerms::new(rust_decimal::Decimal::ONE - tax, rust_decimal::Decimal::ONE)
+            .map_err(|_| anyhow::anyhow!("etoro.dividend_tax must be in [0, 1]"))
+    }
 }
 
 /// Where an `[etoro] cfd` run's orders fill.
@@ -1254,6 +1270,15 @@ mod tests {
         });
     }
 
+    fn signed_terms(toml: &str) -> bot_core::DividendTerms {
+        parse(toml)
+            .unwrap()
+            .etoro
+            .unwrap()
+            .dividend_terms()
+            .unwrap()
+    }
+
     #[test]
     fn etoro_config_loads_and_refuses_1s() {
         Jail::expect_with(|_| {
@@ -1275,6 +1300,23 @@ mod tests {
             let signed = parse(&format!("{toml}\n[etoro]\nw8ben_signed = true")).unwrap();
             assert!(signed.etoro.unwrap().w8ben_signed);
             assert!(parse(&format!("{MIN}\n[etoro]\nw8ben_signed = true")).is_err());
+            // Dividends: 30% withheld from longs unless set; shorts gross.
+            let terms = signed_terms(&format!("{toml}\n[etoro]\ndividend_tax = \"0.15\""));
+            assert_eq!(
+                (terms.long_paid, terms.short_charged),
+                (
+                    rust_decimal::Decimal::new(85, 2),
+                    rust_decimal::Decimal::ONE
+                )
+            );
+            let default = EtoroSection::default().dividend_terms().unwrap();
+            assert_eq!(default.long_paid, rust_decimal::Decimal::new(7, 1));
+            let bad = parse(&format!("{toml}\n[etoro]\ndividend_tax = \"1.5\"")).unwrap();
+            assert!(bad.etoro.unwrap().dividend_terms().is_err());
+            assert!(
+                parse(&format!("{toml}\n[etoro]\ndividend_tax = 0.15")).is_err(),
+                "a float"
+            );
             Ok(())
         });
     }

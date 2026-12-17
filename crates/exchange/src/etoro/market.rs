@@ -595,6 +595,9 @@ pub(crate) fn usd_priced(body: &str, id: i64) -> Result<bool, ExchangeError> {
 pub struct EtoroDividend {
     /// Ex-dividend date, `YYYY-MM-DD`.
     pub ex_date: String,
+    /// The entitlement cut: the ex-date's 00:00 UTC (whoever held
+    /// through the day before is paid).
+    pub at: Timestamp,
     /// Per share, split-adjusted to today's scale (see
     /// [`EtoroClient::dividends`]).
     pub amount: Decimal,
@@ -650,13 +653,51 @@ pub(crate) fn parse_dividends(
                     d.ex_date, d.currency
                 )));
             }
+            let at = ex_date_cut(&d.ex_date)
+                .ok_or_else(|| decode(format!("{symbol}: ex-date {:?}", d.ex_date)))?;
             Ok(EtoroDividend {
+                at,
                 amount: raw_decimal(d.dividend_amount, "dividendAmount")?,
                 ex_date: d.ex_date,
                 kind: d.kind.unwrap_or_default(),
             })
         })
         .collect()
+}
+
+/// `YYYY-MM-DD` → its 00:00 UTC (Hinnant's days_from_civil); `None` if
+/// not a real date.
+pub fn ex_date_cut(s: &str) -> Option<Timestamp> {
+    let mut p = s.split('-');
+    let (y, m, d): (i64, i64, i64) = (
+        p.next()?.parse().ok()?,
+        p.next()?.parse().ok()?,
+        p.next()?.parse().ok()?,
+    );
+    let leap = (y % 4 == 0 && y % 100 != 0) || y % 400 == 0;
+    let days_in = [
+        31,
+        if leap { 29 } else { 28 },
+        31,
+        30,
+        31,
+        30,
+        31,
+        31,
+        30,
+        31,
+        30,
+        31,
+    ];
+    if p.next().is_some() || !(1..=12).contains(&m) || d < 1 || d > days_in[(m - 1) as usize] {
+        return None;
+    }
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let doy = (153 * ((m + 9) % 12) + 2) / 5 + d - 1;
+    let days = era * 146_097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719_468;
+    Some(Timestamp::from_millis(days * 86_400_000))
 }
 
 /// A search reply → instrument `id`'s `isCurrentlyTradable`.
@@ -1085,6 +1126,16 @@ mod tests {
             )
         );
         assert_eq!(d[1].amount, rust_decimal_macros::dec!(0.485));
+        assert_eq!(
+            d[1].at,
+            Timestamp::from_millis(1_710_374_400_000),
+            "2024-03-14 00:00 UTC"
+        );
+        assert_eq!(
+            ex_date_cut("2024-02-29"),
+            Some(Timestamp::from_millis(1_709_164_800_000))
+        );
+        assert_eq!(ex_date_cut("2023-02-29"), None);
         assert!(
             parse_dividends(body, &"SPY".parse().unwrap())
                 .unwrap()

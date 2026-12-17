@@ -29,6 +29,29 @@ pub fn base_symbol(s: &Symbol) -> anyhow::Result<Symbol> {
     base.parse().map_err(|e| anyhow::anyhow!("{text}: {e}"))
 }
 
+/// `config/dividends/etoro.toml` as committed when this binary was built
+/// (ETFs: eToro lists none of theirs).
+const ETORO: &str = include_str!("../../../config/dividends/etoro.toml");
+
+/// The dividends a live `venue` run knows beforehand: the committed list
+/// (the source tree's file when present, else the copy built in; eToro
+/// only). Stocks' come from eToro during the run (`DividendWatch`).
+pub fn for_run(venue: &VenueId) -> anyhow::Result<Vec<bot_core::Dividend>> {
+    let tree = PathBuf::from(format!("config/dividends/{}.toml", venue.as_str()));
+    let lists = if tree.exists() {
+        backtest::read_dividends(&tree, venue)?
+    } else if venue.as_str() == exchange::etoro::VENUE {
+        backtest::parse_dividends(
+            ETORO,
+            venue,
+            Path::new("built-in config/dividends/etoro.toml"),
+        )?
+    } else {
+        Vec::new()
+    };
+    Ok(lists.into_iter().flat_map(|l| l.dividends).collect())
+}
+
 /// The lists a backtest replays: `explicit` alone when given, else the
 /// committed `config/dividends/<venue>.toml` (if present) and every cached
 /// list. A stock listed twice is refused (which list holds?). Also
@@ -111,9 +134,7 @@ pub fn render(
     let stock = InstrumentId::new(venue.clone(), base.clone());
     let mut out: Vec<(String, Decimal)> = Vec::new();
     for r in rows.iter().filter(|r| r.ex_date.as_str() >= LIST_FROM) {
-        let cut =
-            day_ms(&r.ex_date).with_context(|| format!("{base}: eToro ex-date {:?}", r.ex_date))?;
-        out.push((r.ex_date.clone(), unadjust(r.amount, cut, &stock, splits)));
+        out.push((r.ex_date.clone(), unadjust(r.amount, r.at, &stock, splits)));
     }
     out.sort();
     // Two rows on one day (ordinary + extra) are paid together: summed.
@@ -140,34 +161,14 @@ pub fn render(
     Ok(text)
 }
 
-/// `YYYY-MM-DD` 00:00 UTC.
-fn day_ms(day: &str) -> anyhow::Result<Timestamp> {
-    let d = chrono_free_day(day).ok_or_else(|| anyhow::anyhow!("not YYYY-MM-DD"))?;
-    Ok(Timestamp::from_millis(d * 86_400_000))
-}
-
-/// Days since 1970-01-01 of `YYYY-MM-DD` (Hinnant's days_from_civil).
-fn chrono_free_day(s: &str) -> Option<i64> {
-    let mut p = s.split('-');
-    let (y, m, d): (i64, i64, i64) = (
-        p.next()?.parse().ok()?,
-        p.next()?.parse().ok()?,
-        p.next()?.parse().ok()?,
-    );
-    if p.next().is_some() || !(1..=12).contains(&m) || !(1..=31).contains(&d) {
-        return None;
-    }
-    let y = if m <= 2 { y - 1 } else { y };
-    let era = y.div_euclid(400);
-    let yoe = y - era * 400;
-    let doy = (153 * ((m + 9) % 12) + 2) / 5 + d - 1;
-    Some(era * 146_097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719_468)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use rust_decimal_macros::dec;
+
+    fn day_ms(day: &str) -> anyhow::Result<Timestamp> {
+        exchange::etoro::market::ex_date_cut(day).ok_or_else(|| anyhow::anyhow!("bad day"))
+    }
 
     fn split(ratio: Decimal, at_ms: i64) -> Split {
         Split::new(bot_core::SplitSpec {
@@ -210,6 +211,7 @@ mod tests {
         );
 
         let row = |d: &str, a: Decimal| EtoroDividend {
+            at: at(d),
             ex_date: d.to_owned(),
             amount: a,
             kind: "OrdinaryDividend".to_owned(),

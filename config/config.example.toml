@@ -142,6 +142,11 @@ limit_timeout = 3
 # splits_file = "config/splits/new.toml"  # more stock splits than the list
 #                           # built in (config/splits/etoro.toml format): one
 #                           # announced since this release
+# dividend_tax = "0.3"      # share of a dividend withheld from a long in a
+#                           # cfd paper run (US 30% without a treaty; 0.15
+#                           # with a W-8BEN treaty rate); shorts pay gross.
+#                           # Dividends: config/dividends/etoro.toml (ETFs)
+#                           # + eToro's own list for stocks, read hourly
 
 # The local paper broker, for venue = "max" (Binance paper runs use its
 # testnet or demo network instead). Same model as `backtest`: an order

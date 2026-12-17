@@ -579,7 +579,15 @@ the first bar isn't delivered). The broker books each with
 `Ledger::record_split` (also at start, before reconcile, for splits since
 the books' first trade), and the account check accepts books that differ
 from the account by exactly a split's ratio within 7 days of it, since
-eToro adjusts at a moment of its own. This is the eToro
+eToro adjusts at a moment of its own. Cash dividends reach a run the
+same way through `exchange::dividend_watch::DividendWatch`, wrapped
+around the split watch: the committed `config/dividends/etoro.toml`
+(ETFs, which eToro lists none of) plus eToro's own list for each stock in
+the universe, read hourly. eToro adds a dividend only once its ex-date
+has passed, so a run usually learns one after its cut; it is then
+delivered before the next event, stamped with the newest time already
+delivered (the feed never goes back), and booked on the position held
+then. This is the eToro
 counterpart of the perpetuals' per-bar position check. Real US stocks need a W-8BEN
 declared in config. Backtests use `TouchFillModel` (above).
 
@@ -1138,6 +1146,8 @@ and perpetual futures.
   asked at 2× the last close; a buy closes shorts oldest first; longs
   stay real; books `-etoro-cfd.db`; checked on demo 2026-12-17). Both
   refuse what eToro's short side can't take (`check_cfd_order`: limits,
-  stops, an order past flat). No leverage; dividends a short pays are not
-  booked yet (the account check would stop the run on a units mismatch,
-  not a cash one).
+  stops, an order past flat). No leverage. Dividends reach every eToro
+  run through `DividendWatch` (below); the CFD paper broker books them
+  (a long receives its share after `[etoro] dividend_tax`, a short pays
+  the gross), the account run's books don't yet (the account check would
+  stop the run on a units mismatch, not a cash one).

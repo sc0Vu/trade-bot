@@ -15,10 +15,13 @@ use super::VENUE;
 use super::broker::{EtoroApi, EtoroBroker, reconcile};
 use super::client::EtoroClient;
 use super::market::EtoroQuote;
+use crate::dividend_watch::{DividendSource, DividendWatch};
 use crate::split_watch::SplitWatch;
 use crate::{Books, Broker, ExchangeError, InstrumentQuery, MarketData, Provider};
 use async_trait::async_trait;
-use bot_core::{AssetClass, Candle, Instrument, InstrumentId, Interval, MarketEvent, Timestamp};
+use bot_core::{
+    AssetClass, Candle, Instrument, InstrumentId, Interval, MarketEvent, Symbol, Timestamp,
+};
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -343,6 +346,12 @@ pub struct EtoroConfig {
     /// delivered by the feed in time order ([`SplitWatch`]); a live
     /// account's books take each one at start and when it is delivered.
     pub splits: Vec<bot_core::Split>,
+    /// Known cash dividends (any instrument; the universe's are used:
+    /// the committed list, for ETFs): delivered by the feed in time order
+    /// ([`DividendWatch`]) with those eToro lists for the universe's stocks
+    /// (polled every [`DIVIDEND_POLL`]). Booked by the CFD paper broker;
+    /// an account run's books don't take them yet.
+    pub dividends: Vec<bot_core::Dividend>,
     /// Trade the universe as 1x stock CFDs on the account (`[etoro]
     /// cfd_fills = "venue"`): instruments re-classed
     /// [`AssetClass::Cfd`], a sell from flat opens a CFD short, longs stay
@@ -396,11 +405,71 @@ pub(crate) async fn market_feed(
         config.max_outage,
     );
     let hours = MarketHours::new(Box::new(feed), Box::new(client.clone()), ids, STATUS_POLL);
-    Ok(Box::new(SplitWatch::new(
-        Box::new(hours),
-        &config.splits,
+    let splits = SplitWatch::new(Box::new(hours), &config.splits, universe);
+    let mut stocks: Vec<(Symbol, i64, Vec<InstrumentId>)> = Vec::new();
+    for id in universe {
+        let text = id.symbol().as_str();
+        let base: Symbol = text
+            .strip_suffix(".RTH")
+            .unwrap_or(text)
+            .parse()
+            .map_err(|_| ExchangeError::UnknownInstrument(id.clone()))?;
+        if let Some(s) = stocks.iter_mut().find(|s| s.0 == base) {
+            s.2.push(id.clone());
+            continue;
+        }
+        let (etoro_id, kind, _) = client.lookup(&base).await?;
+        if kind == "Stocks" {
+            stocks.push((base, etoro_id, vec![id.clone()]));
+        }
+    }
+    Ok(Box::new(DividendWatch::new(
+        Box::new(splits),
+        &config.dividends,
         universe,
+        Some(Box::new(EtoroDividends {
+            client: client.clone(),
+            stocks,
+        })),
+        DIVIDEND_POLL,
     )))
+}
+
+/// How often a run reads eToro's dividend lists: one search per stock.
+/// eToro lists a dividend only once its ex-date has passed (PCAR's of
+/// 2026-12-18 was missing the day before), so a run learns it late anyway.
+pub const DIVIDEND_POLL: Duration = Duration::from_secs(3600);
+
+/// eToro's own dividend lists for the universe's stocks (a `.RTH` twin
+/// takes its stock's; ETFs and crypto: none, eToro lists none).
+struct EtoroDividends {
+    client: EtoroClient,
+    /// (stock, its eToro id, the universe's ids of it).
+    stocks: Vec<(Symbol, i64, Vec<InstrumentId>)>,
+}
+
+#[async_trait]
+impl DividendSource for EtoroDividends {
+    async fn dividends(&self) -> Result<Vec<bot_core::Dividend>, ExchangeError> {
+        let mut out = Vec::new();
+        for (base, etoro_id, ids) in &self.stocks {
+            for row in self.client.dividends(base, *etoro_id).await? {
+                for id in ids {
+                    // Split-adjusted to today's scale: exact for one paid
+                    // since the last split, i.e. every one a run delivers.
+                    match bot_core::Dividend::new(bot_core::DividendSpec {
+                        instrument: id.clone(),
+                        per_unit: row.amount,
+                        at: row.at,
+                    }) {
+                        Ok(d) => out.push(d),
+                        Err(e) => tracing::debug!(%id, error = %e, "eToro dividend row skipped"),
+                    }
+                }
+            }
+        }
+        Ok(out)
+    }
 }
 
 /// eToro as a provider: [`EtoroFeed`] and [`EtoroBroker`] on one account.
@@ -655,6 +724,7 @@ mod tests {
                 max_outage: Duration::from_secs(600),
                 w8ben_signed: false,
                 splits: Vec::new(),
+                dividends: Vec::new(),
                 cfd: false,
             },
             vec!["etoro:SPY".parse().unwrap(), "etoro:BTC".parse().unwrap()],
