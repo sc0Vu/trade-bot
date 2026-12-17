@@ -349,7 +349,9 @@ footer .wrap { display: flex; justify-content: space-between; gap: 16px; flex-wr
         <p>Backtests warn about bars that jump over 30% (unadjusted splits, bad prints). Live runs compare their
           books with the account (eToro and Binance futures every bar, Binance spot once a minute while idle) and stop
           if a manual trade or an unlisted split changed them. Listed stock splits are replayed in backtests and
-          booked live.</p></div>
+          booked live. eToro's prices aren't dividend-adjusted, so cash dividends (eToro's own list for stocks,
+          issuer records for SPY and QQQ) are replayed too: a long receives its share after tax, a short pays
+          the dividend, in backtests and CFD paper runs.</p></div>
       <div class="card"><h3><span class="ico">⌂</span>A console that can't trade</h3>
         <p><code>trade-bot console</code> puts all your running bots on one page (holdings, P&amp;L per currency,
           tripped kill switches, read from each bot's read-only API), edits script strategies, checks them for lookahead and for surviving a
