@@ -135,7 +135,10 @@ realized. `MarketEvent::Funding { instrument, rate, mark, ts }`.
 `AssetClass::Cfd` (eToro stock CFD, in progress: core only so far; plan +
 probe findings in PROGRESS.md): `is_margined()` like Perpetual → same
 `apply_perp` accounting (checked against the 2026-11-23 demo KO short);
-`Position::apply_dividend(per_unit)` (long +qty·d, short pays);
+`CorpAction::Dividend(Dividend { instrument, per_unit (gross, text), at (entitlement
+cut = US close of the trading day before ex-date, like a split's) })`;
+`Dividend::cash(qty, DividendTerms { long_paid, short_charged })` (∈ [0, 1]; GROSS =
+1, 1) = qty·d·share, `Position::apply_dividend(&d, &terms)` → realized (long +, short −);
 `margin::close_out_price(pos, leverage, CFD_CLOSE_OUT = 0.5)` = entry·(1 ∓
 ratio/leverage): eToro closes a position whose loss reaches 50% of ITS
 margin, whatever the account holds (UK T&C 7.4–7.5). Fee 0.15%/side,

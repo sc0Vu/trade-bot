@@ -19,6 +19,8 @@ pub enum Error {
     InvalidQuote(&'static str),
     #[error("invalid split: {0}")]
     InvalidSplit(&'static str),
+    #[error("invalid dividend: {0}")]
+    InvalidDividend(&'static str),
     /// A market-wide series value that would be known before its day ended.
     #[error("invalid indicator value: {0}")]
     InvalidIndicator(&'static str),

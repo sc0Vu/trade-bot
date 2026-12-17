@@ -181,12 +181,14 @@ impl From<Quote> for QuoteSpec {
     }
 }
 
-/// Corporate action. Non-exhaustive: dividends and others are additive.
+/// Corporate action. Non-exhaustive: others are additive.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[non_exhaustive]
 pub enum CorpAction {
     /// A stock split (or reverse split); see [`Split`].
     Split(Split),
+    /// A cash dividend; see [`Dividend`].
+    Dividend(Dividend),
 }
 
 impl CorpAction {
@@ -194,6 +196,7 @@ impl CorpAction {
     pub fn ts(&self) -> Timestamp {
         match self {
             Self::Split(s) => s.at,
+            Self::Dividend(d) => d.at,
         }
     }
 
@@ -201,7 +204,119 @@ impl CorpAction {
     pub fn instrument(&self) -> &InstrumentId {
         match self {
             Self::Split(s) => &s.instrument,
+            Self::Dividend(d) => &d.instrument,
         }
+    }
+}
+
+/// Unchecked dividend data. Turn it into a [`Dividend`] with
+/// [`Dividend::new`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DividendSpec {
+    pub instrument: InstrumentId,
+    /// Gross cash per unit held, in the instrument's quote (before any
+    /// tax withheld).
+    #[serde(with = "crate::instrument::decimal_str")]
+    pub per_unit: rust_decimal::Decimal,
+    /// Entitlement cut: whoever holds at this instant is owed it (eToro:
+    /// "hold the position at the market close on the trading day before
+    /// the ex-dividend date"): that close, as a split's `at`.
+    pub at: Timestamp,
+}
+
+/// A cash dividend: each unit held at `at` receives `per_unit` gross; a
+/// short owes it. Always valid: `per_unit` positive.
+///
+/// The price drops by about `per_unit` on the ex-date, so a backtest on
+/// unadjusted bars (eToro's are: checked against Nasdaq's closes,
+/// 2026-12-17) that ignored it would credit a short the drop and charge a
+/// long it. Brokers book the cash at `at` per [`DividendTerms`]; nothing
+/// else changes (no units, no orders cancelled, no history rescaled).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "DividendSpec", into = "DividendSpec")]
+pub struct Dividend(DividendSpec);
+
+impl Dividend {
+    /// Refuses a `per_unit` that is not positive.
+    pub fn new(spec: DividendSpec) -> Result<Self, Error> {
+        if spec.per_unit <= rust_decimal::Decimal::ZERO {
+            return Err(Error::InvalidDividend("per_unit must be positive"));
+        }
+        Ok(Self(spec))
+    }
+
+    /// Cash a position of `qty` units (signed) books at `at` under
+    /// `terms`: a long receives qty × per_unit × `long_paid`, a short pays
+    /// |qty| × per_unit × `short_charged` (negative). Flat: zero.
+    pub fn cash(&self, qty: rust_decimal::Decimal, terms: &DividendTerms) -> crate::Notional {
+        let share = if qty.is_sign_negative() {
+            terms.short_charged
+        } else {
+            terms.long_paid
+        };
+        crate::Notional::new(qty * self.per_unit * share)
+    }
+}
+
+impl Deref for Dividend {
+    type Target = DividendSpec;
+    fn deref(&self) -> &DividendSpec {
+        &self.0
+    }
+}
+
+impl TryFrom<DividendSpec> for Dividend {
+    type Error = Error;
+    fn try_from(spec: DividendSpec) -> Result<Self, Error> {
+        Self::new(spec)
+    }
+}
+
+impl From<Dividend> for DividendSpec {
+    fn from(d: Dividend) -> Self {
+        d.0
+    }
+}
+
+/// What share of a gross dividend a venue books: a long receives
+/// `long_paid` of it (1 − the tax withheld), a short pays `short_charged`
+/// of it. One value for broker and report, so backtest and live agree.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DividendTerms {
+    pub long_paid: rust_decimal::Decimal,
+    pub short_charged: rust_decimal::Decimal,
+}
+
+impl DividendTerms {
+    /// Gross both ways: no tax withheld from a long, a short pays it all.
+    pub const GROSS: Self = Self {
+        long_paid: rust_decimal::Decimal::ONE,
+        short_charged: rust_decimal::Decimal::ONE,
+    };
+
+    /// Refuses shares outside [0, 1]: no venue pays more than the dividend
+    /// or charges a short more than it.
+    pub fn new(
+        long_paid: rust_decimal::Decimal,
+        short_charged: rust_decimal::Decimal,
+    ) -> Result<Self, Error> {
+        let ok = |v: rust_decimal::Decimal| {
+            (rust_decimal::Decimal::ZERO..=rust_decimal::Decimal::ONE).contains(&v)
+        };
+        if !ok(long_paid) || !ok(short_charged) {
+            return Err(Error::InvalidDividend("shares must be in [0, 1]"));
+        }
+        Ok(Self {
+            long_paid,
+            short_charged,
+        })
+    }
+}
+
+impl Default for DividendTerms {
+    fn default() -> Self {
+        Self::GROSS
     }
 }
 
@@ -593,6 +708,42 @@ mod tests {
 
     fn px(v: [&str; 4]) -> [Price; 4] {
         v.map(|s| Price::new(s.parse().unwrap()))
+    }
+
+    /// 0.51 gross per unit at t = 5: 10 short pay 5.10 gross, 4 long under
+    /// 30% withheld receive 4 × 0.51 × 0.7 = 1.428; flat nothing; zero or
+    /// negative per_unit and shares outside [0, 1] refused; the event's ts
+    /// is the cut; serde keeps per_unit a string.
+    #[test]
+    fn a_dividend_is_paid_by_shorts_and_received_by_longs() {
+        let d = Dividend::new(DividendSpec {
+            instrument: "etoro:KO".parse().unwrap(),
+            per_unit: dec!(0.51),
+            at: Timestamp::from_millis(5),
+        })
+        .unwrap();
+        let taxed = DividendTerms::new(dec!(0.7), dec!(1)).unwrap();
+        assert_eq!(d.cash(dec!(-10), &taxed), crate::Notional::new(dec!(-5.10)));
+        assert_eq!(d.cash(dec!(4), &taxed), crate::Notional::new(dec!(1.428)));
+        assert_eq!(d.cash(dec!(0), &taxed), crate::Notional::ZERO);
+        assert_eq!(
+            d.cash(dec!(4), &DividendTerms::GROSS),
+            crate::Notional::new(dec!(2.04))
+        );
+        for bad in [dec!(0), dec!(-0.5)] {
+            let spec = DividendSpec {
+                per_unit: bad,
+                ..(*d).clone()
+            };
+            assert!(Dividend::new(spec).is_err(), "{bad}");
+        }
+        assert!(DividendTerms::new(dec!(1.1), dec!(1)).is_err());
+        assert!(DividendTerms::new(dec!(1), dec!(-0.1)).is_err());
+        let e = MarketEvent::CorporateAction(CorpAction::Dividend(d.clone()));
+        assert_eq!(e.ts(), Timestamp::from_millis(5));
+        let json = serde_json::to_string(&d).unwrap();
+        assert!(json.contains(r#""per_unit":"0.51""#), "{json}");
+        assert_eq!(serde_json::from_str::<Dividend>(&json).unwrap(), d);
     }
 
     #[test]

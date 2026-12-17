@@ -190,14 +190,16 @@ impl Position {
         self.realized_pnl += amount;
     }
 
-    /// Books a dividend adjustment on a CFD position at the ex-dividend
-    /// date: a long receives `qty × per_unit`, a short pays it (the venue
-    /// passes on what an owner would get; eToro: "you pay any eligible
-    /// dividends if you hold a short"). `per_unit` is what the venue
-    /// credits a long per unit (after any tax it withholds). Returns the
+    /// Books dividend `d` into realized P&L ([`crate::Dividend::cash`]): a
+    /// long receives its share, a short pays (eToro: "you pay any eligible
+    /// dividends if you hold a short"). Units and basis stay. Returns the
     /// amount received (negative: paid). Flat: nothing.
-    pub fn apply_dividend(&mut self, per_unit: Decimal) -> Notional {
-        let received = Notional::new(self.qty.get() * per_unit);
+    pub fn apply_dividend(
+        &mut self,
+        d: &crate::Dividend,
+        terms: &crate::DividendTerms,
+    ) -> Notional {
+        let received = d.cash(self.qty.get(), terms);
         self.realized_pnl += received;
         received
     }
@@ -1001,7 +1003,14 @@ mod tests {
                 &inst,
             )
             .unwrap();
-        assert_eq!(short.apply_dividend(dec!(0.51)), Notional::new(dec!(-5.10)));
+        let d = crate::Dividend::new(crate::DividendSpec {
+            instrument: inst.id.clone(),
+            per_unit: dec!(0.51),
+            at: crate::Timestamp::from_millis(0),
+        })
+        .unwrap();
+        let gross = crate::DividendTerms::GROSS;
+        assert_eq!(short.apply_dividend(&d, &gross), Notional::new(dec!(-5.10)));
         assert_eq!(short.realized_pnl(), Notional::new(dec!(-5.10)));
         assert_eq!(short.qty(), q(dec!(-10)));
         assert_eq!(short.cost_basis(), Notional::new(dec!(-600)));
@@ -1016,8 +1025,9 @@ mod tests {
             &inst,
         )
         .unwrap();
-        assert_eq!(long.apply_dividend(dec!(0.51)), Notional::new(dec!(2.04)));
+        assert_eq!(long.apply_dividend(&d, &gross), Notional::new(dec!(2.04)));
+        assert_eq!(long.realized_pnl(), Notional::new(dec!(2.04)));
         let mut flat = Position::flat(inst.id.clone());
-        assert_eq!(flat.apply_dividend(dec!(0.51)), Notional::ZERO);
+        assert_eq!(flat.apply_dividend(&d, &gross), Notional::ZERO);
     }
 }
