@@ -831,9 +831,12 @@ by signed `GET /api/v3/account` + `canTrade`, bad key = error before first candl
    (more: closed outside, not in history; less: opened outside / split).
    `Books` includes `AuditLog` (reads stored trades' venue ids). During the run
    (`with_account_check`, on in `EtoroProvider`): each new close time,
-   nothing working, no fill this settle → pnl read, any instrument's books
-   ≠ account units → run stops (`account_matches`; one Info call per close
-   time).
+   nothing working, no fill this settle → pnl read; our positions gone from
+   the account (a CFD short's stop loss, the app) booked from trade history
+   as at start (`record_outside_closes`, returned as fills: paper's
+   close-out parity); then any instrument's books ≠ account units → run
+   stops (`account_matches`; one Info call per close time, history only
+   when something is gone).
    Market sell plan (`close_plan`, checked before any leg is sent): units
    rounded down to the step; a partial close leaving < $1 (eToro: "remaining
    live position amount … < 1") closes the whole position; one deducting <

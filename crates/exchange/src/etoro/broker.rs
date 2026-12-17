@@ -1461,6 +1461,24 @@ impl Broker for EtoroBroker {
             self.checked_at = Some(c.close_time);
             let body = self.api.get(Pool::Info, &self.paths().pnl()).await?;
             let positions = parse_positions(&body, self.cfd())?;
+            // A position of ours eToro closed (a short's mandatory stop
+            // loss, the app): booked from the trade history as at start,
+            // and delivered like any fill, before the comparison.
+            let universe: Vec<(Instrument, i64)> = self.instruments.values().cloned().collect();
+            let outside = record_outside_closes(
+                &*self.api,
+                &universe,
+                &*self.books,
+                &positions,
+                now_millis(),
+            )
+            .await?;
+            for f in &outside {
+                if let Some(p) = self.books.get_holding(&f.instrument).await? {
+                    self.positions.insert(f.instrument.clone(), p);
+                }
+            }
+            fills.extend(outside);
             let instruments: Vec<(InstrumentId, i64)> = self
                 .instruments
                 .iter()
@@ -1702,7 +1720,8 @@ pub async fn reconcile(
 }
 
 /// Positions the books hold that the account no longer has were closed
-/// outside the bot (the eToro app, a stop loss, eToro itself). Each one
+/// outside the bot (the eToro app, a stop loss, eToro itself), found at
+/// start and at each account check during the run. Each one
 /// found in eToro's trade history (the last year) is booked as a sell at
 /// its close rate, fee 0 (unknown: history reports none), venue id
 /// `close-0-<position>`, client order id `outside-<position>`, with a
@@ -2479,6 +2498,72 @@ mod tests {
         assert_eq!(p.qty().get(), dec!(-0.04));
         assert_eq!(p.realized_pnl().get(), dec!(-0.09));
         assert!(b.open_orders().is_empty());
+    }
+
+    /// eToro's mandatory stop loss closes our CFD short between bars: the
+    /// next account check finds it gone, books the close from the trade
+    /// history (a buy 0.08 @ 476.76, fee 0 unknown, client
+    /// `outside-3658099067`) and goes on, as the paper close-out does:
+    /// realized −0.04 − 0.08 × 148.76 = −11.9408, flat, no error.
+    #[tokio::test]
+    async fn a_stopped_out_short_is_booked_not_a_mismatch() {
+        let db = TempDb::new().await;
+        let fake = Fake::default();
+        let empty = r#"{"clientPortfolio":{"positions":[],"credit":1}}"#;
+        fake.reply(200, empty); // first bar's check: flat = flat
+        fake.reply(200, r#"{"token":"t","orderId":400810220}"#);
+        fake.reply(200, SHORT_LOOKUP);
+        fake.reply(200, empty);
+        fake.reply(
+            200,
+            r#"[{"positionId":3658099067,"instrumentId":1001,"isBuy":false,"openRate":328.0,"closeRate":476.76,"units":0.08,"closeTimestamp":"2026-12-17T15:00:00Z"}]"#,
+        );
+        let mut b = EtoroBroker::open(
+            Box::new(fake),
+            vec![(aapl_cfd(), 1001)],
+            "tbrun".into(),
+            db.store.clone(),
+        )
+        .await
+        .unwrap()
+        .with_account_check();
+        let id = aapl_cfd().id.clone();
+        b.settle(&aapl_bar("328")).await.unwrap();
+        b.submit(
+            Order::new(OrderSpec {
+                id: OrderId::new("o-1").unwrap(),
+                instrument: id.clone(),
+                side: Side::Sell,
+                size: Size::Base(Qty::new(dec!(0.08))),
+                kind: OrderKind::Market,
+                created_at: Timestamp::from_millis(0),
+            })
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(b.settle(&tick()).await.unwrap().len(), 1);
+        let MarketEvent::Candle(c) = aapl_bar("480") else {
+            unreachable!()
+        };
+        let later = MarketEvent::Candle(
+            bot_core::Candle::new(bot_core::CandleSpec {
+                open_time: Timestamp::from_millis(3_600_000),
+                close_time: Timestamp::from_millis(7_199_999),
+                ..c.into()
+            })
+            .unwrap(),
+        );
+        let f = b.settle(&later).await.unwrap();
+        assert_eq!(f.len(), 1);
+        assert_eq!(
+            (f[0].side, f[0].qty.get(), f[0].price.get()),
+            (Side::Buy, dec!(0.08), dec!(476.76))
+        );
+        assert_eq!(f[0].order_id.as_str(), "outside-3658099067");
+        let p = b.position(&id);
+        assert!(p.is_flat());
+        assert_eq!(p.realized_pnl().get(), dec!(-11.9408));
     }
 
     /// What an HTTP failure on submit leaves: a 4xx refusal is a
