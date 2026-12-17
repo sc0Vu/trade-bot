@@ -26,8 +26,9 @@
 //!
 //! **Margin adjustment** (`Broker::adjust_margin`, Binance
 //! `positionMargin`): an isolated perpetual's margin can be topped up from
-//! the wallet or partly taken back (down to its initial margin at the
-//! mark, less any unrealized loss); the liquidation price moves with it.
+//! the wallet or partly taken back (margin plus unrealized P&L kept at
+//! least the initial margin at the mark, as measured on Binance's demo);
+//! the liquidation price moves with it.
 //! A larger margin defers liquidation by risking more of the wallet.
 //!
 //! An order is refused (`Rejected`) when the leverage is above what the
@@ -825,10 +826,11 @@ impl Broker for PerpPaperBroker {
     /// Isolated perpetuals only (a CFD's margin is fixed at entry: eToro
     /// offers no change; cross has no position margin). An addition comes
     /// from what is available (wallet less pending orders' reservations);
-    /// a removal may leave no less than margin + min(0, unrealized P&L) =
-    /// |qty| × mark / leverage (the mark: last mark bar, else last close).
-    /// That bound is ours: Binance publishes no formula for the most it
-    /// lets go (docs read 2026-12-17); live, the venue decides.
+    /// a removal must leave margin + unrealized P&L ≥ |qty| × mark /
+    /// leverage (the mark: last mark bar, else last close). Binance
+    /// publishes no formula; measured on demo 2026-12-17 (ETHUSDT 20x,
+    /// margin 6.38264, initial 1.39379, UPNL +0.0021): 4.99 let go, 5
+    /// refused, so a profit counts (without it the most would be 4.98885).
     async fn adjust_margin(
         &mut self,
         instrument: &InstrumentId,
@@ -862,7 +864,7 @@ impl Broker for PerpPaperBroker {
             let mark = *self.marks.get(instrument).ok_or(ExchangeError::Rejected(
                 "no price yet to value the position",
             ))?;
-            let upnl = margin::unrealized_pnl(&p, mark).min(Notional::ZERO);
+            let upnl = margin::unrealized_pnl(&p, mark);
             let need = margin::initial_margin(Notional::new(p.qty().get() * mark.get()), leverage);
             if iso + delta + upnl < need {
                 return Err(ExchangeError::Rejected(
@@ -1114,8 +1116,9 @@ mod tests {
     /// 4,000 − 1,000 − 2,900 = 100 may leave: 100.01 refused, 100 → margin
     /// 3,900, wallet 6,085, LP (3900 − 30000)/(−0.996) = 26,204.81… →
     /// liquidated at 26,204.8: loss 3,795.2 leaves 104.8, clearance
-    /// capped → fee 104.8, wallet stays 6,085. Refused: flat, zero, more
-    /// than the wallet, cross, a CFD.
+    /// capped → fee 104.8, wallet stays 6,085. A profit counts: long at
+    /// 31,000 lets 900 go. Refused: flat, zero, more than the wallet,
+    /// cross, a CFD.
     #[tokio::test]
     async fn isolated_margin_can_be_added_and_removed() {
         let id = perp().id.clone();
@@ -1150,6 +1153,16 @@ mod tests {
         assert_eq!(f[0].fee, Fee::Quote(n(dec!(104.8))));
         assert_eq!(b.wallet(), n(dec!(6085)));
         assert!(b.position(&id).is_flat());
+
+        // In profit: long 1 @ 30,000, close 31,000 → UPNL +1,000, initial
+        // 3,100: 3,000 + 1,000 − 3,100 = 900 may leave.
+        let mut g = broker(dec!(10000), 10, MarginMode::Isolated);
+        bar(&mut g, 0, ["30000", "30000", "30000", "30000"]).await;
+        g.submit(market(1, Side::Buy, dec!(1), 0)).await.unwrap();
+        bar(&mut g, 1, ["30000", "31000", "30000", "31000"]).await;
+        assert!(g.adjust_margin(&id, n(dec!(-900.01))).await.is_err());
+        g.adjust_margin(&id, n(dec!(-900))).await.unwrap();
+        assert_eq!(g.isolated_margin(&id), n(dec!(2100)));
 
         let mut c = broker(dec!(10000), 10, MarginMode::Cross);
         bar(&mut c, 0, ["30000", "30000", "30000", "30000"]).await;
