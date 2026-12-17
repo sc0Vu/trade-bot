@@ -1043,8 +1043,8 @@ Candle = four prices, can't tell whether high or low first. So:
   eToro bars bid-side: per-side rate ≈ half the spread (what-if `costs`
   endpoint = quoted spread, checked 2026-12-07). Measured half-spread
   (demo quotes 12-07..16, bps): regular SPY/QQQ 0.2, AAPL/NVDA ~0.7, MSFT 1;
-  extended 0.6 / NVDA 2.4, AAPL 3.4 / MSFT 5.5; overnight (38 reads, 3 nights)
-  0.6–0.7 / NVDA 3.4, AAPL 9.1 / MSFT 11.8 → README table (12 bps overnight). Maker
+  extended 0.6 / NVDA 2.4, AAPL 3.2 / MSFT 5.2; overnight (67 reads, 4 nights)
+  0.6 / NVDA 3.2, AAPL 9.6 / MSFT 11.4 → README table (12 bps overnight). Maker
   fills never slipped: limit can't fill worse than itself.
 - PaperBroker refuses sells > holding − pending sells, and an order past
   the instrument's open-order caps (`exchange::check_open_count`, own
