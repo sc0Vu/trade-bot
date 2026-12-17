@@ -9,6 +9,9 @@
 //! bar's open when the price gapped past it; ordinary taker fee, no
 //! clearance; the whole loss is the trader's (a gap can take more than
 //! the margin), the wallet flooring at zero (negative balance protection).
+//! A 1x long is never closed out: eToro buys the real share for it (no
+//! 1x CFD long), as the live broker does; only the fee model differs
+//! (eToro charges the share $1 an order).
 //!
 //! Orders fill exactly as in [`super::PaperBroker`] (same [`FillModel`],
 //! [`SlippageModel`] and [`FeeModel`]; fees are paid in the quote), but
@@ -261,6 +264,11 @@ impl PerpPaperBroker {
         let p = self.pos(id);
         let t = self.terms.get(id)?;
         if let Some(ratio) = t.close_out {
+            // eToro has no 1x CFD long: the order buys the real share,
+            // which is never closed out (the live broker does the same).
+            if t.leverage == 1 && p.qty().get().is_sign_positive() {
+                return None;
+            }
             return margin::close_out_price(&p, t.leverage, ratio);
         }
         match t.mode {
@@ -1418,6 +1426,26 @@ mod tests {
         assert_eq!(f[0].fee, Fee::Quote(Notional::new(dec!(2.25))));
         assert!(b.position(&cfd().id).is_flat());
         assert_eq!(b.wallet(), Notional::new(dec!(1496.25)));
+    }
+
+    /// A 1x long is the real share on eToro: never closed out. Long 10 at
+    /// 100 falls to a low of 40 (past 50, where a CFD long would go):
+    /// still held, no fill; a 2x long is a CFD, closed out at 75.
+    #[tokio::test]
+    async fn a_1x_long_is_never_closed_out() {
+        let mut b = cfd_broker(dec!(2000), 1);
+        bar(&mut b, 0, ["100", "100", "100", "100"]).await;
+        b.submit(market(1, Side::Buy, dec!(10), 0)).await.unwrap();
+        bar(&mut b, 1, ["100", "100", "100", "100"]).await;
+        assert_eq!(b.liquidation_price(&cfd().id), None);
+        assert!(bar(&mut b, 2, ["90", "90", "40", "45"]).await.is_empty());
+        assert_eq!(b.position(&cfd().id).qty(), Qty::new(dec!(10)));
+
+        let mut l = cfd_broker(dec!(2000), 2);
+        bar(&mut l, 0, ["100", "100", "100", "100"]).await;
+        l.submit(market(1, Side::Buy, dec!(10), 0)).await.unwrap();
+        bar(&mut l, 1, ["100", "100", "100", "100"]).await;
+        assert_eq!(l.liquidation_price(&cfd().id), Some(Price::new(dec!(75))));
     }
 
     /// The short above with a 10-for-1 split after it opens: −100 units,

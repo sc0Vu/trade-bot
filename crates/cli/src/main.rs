@@ -1173,8 +1173,8 @@ async fn backtest_report(
         anyhow::ensure!(a.earn_ratio.is_none(), "--earn-ratio is spot only");
         provider = provider.as_cfds(1)?;
         notes.push(
-            "note: CFDs at 1x, closed out at half a position's margin; a 1x long is modelled \
-             as a CFD (eToro would buy the real share: $1 per order instead of the fee rate); \
+            "note: CFDs at 1x, a short closed out at half its margin; a 1x long is the real \
+             share (never closed out; eToro charges it $1 per order, not the fee rate); \
              dividends, which shorts pay, are not replayed"
                 .to_owned(),
         );
