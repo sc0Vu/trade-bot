@@ -63,15 +63,16 @@ and saved no drawdown.
 ### More measurements (2026-12-15, not shipped as examples)
 
 **ETFs on eToro, VIX term structure.** SPY and QQQ daily (24/5 bars),
-2019-01-01 to 2026-12-01, $9,000 per entry of $10,000, fee 0.02%, 5 bps:
+2019-01-01 to 2026-12-01, $9,000 per entry of $10,000, fee 0.02%, 5 bps,
+dividends replayed (70% after US withholding; rerun 2026-12-17):
 
 | | SPY | QQQ |
 |---|---|---|
-| buy and hold | 27,766 (dd 31.3%, Sharpe 0.82) | 40,389 (34.2%, 0.89) |
-| sma_trend 50 | 16,014 (15.1%, 0.75) | 19,868 (14.8%, 0.88) |
-| regime_trend | 14,251 (13.8%, 0.65) | 16,034 (15.3%, 0.67) |
-| regime_trend + term gate | 13,906 (13.9%, 0.61) | 15,844 (14.7%, 0.67) |
-| hold unless VIX/VIX3M > 1.1 | 24,526 (20.4%, 1.01) | 29,098 (28.1%, 0.98) |
+| buy and hold | 29,031 (dd 30.7%, Sharpe 0.87) | 41,116 (33.6%, 0.91) |
+| sma_trend 50 | 16,515 (14.4%, 0.81) | 20,091 (14.6%, 0.90) |
+| regime_trend | 14,660 (13.4%, 0.71) | 16,230 (15.1%, 0.69) |
+| regime_trend + term gate | 14,314 (13.5%, 0.67) | 16,040 (14.5%, 0.69) |
+| hold unless VIX/VIX3M > 1.1 | 25,457 (19.5%, 1.08) | 29,532 (27.6%, 1.00) |
 
 The last row looks like an edge but is two episodes (February 2020 and
 April 2025) and the best of three thresholds tried. Checked on the

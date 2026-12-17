@@ -163,11 +163,14 @@ TouchFillModel; in-memory books, no resume; live mode refused; demo
 smoke 2026-12-07). CLI `backtest --venue etoro --cfd` (1x only:
 leveraged CFDs pay overnight fees, unmodelled; note printed; dividends
 replayed: see Dividends). Pinned: runner test 889.175. Measured: long_short_momentum on
-8 large caps, daily, walk-forward 2022–2026: picks +10.7%, median −6.1%
-(after the rotation-margin fix; before it −35.6%: openings refused). 29 large caps
+8 large caps, daily, walk-forward 2022–2026 (k {1,2} × lookback {20,60,120} ×
+rebalance {5,20}, capital 9000): with dividends picks −36.95%, median −6.88%; without
+−8.64% / −6.11% (2026-12-17; first published +10.7% / −6.1%, grid not kept; pick swings
+on near-tied train scores). 29 large caps
 (no split 2022–26; CVX: no eToro bars), capital 6000 of 10000, fee 0.15%, 5 bps,
 k {3,6} × lookback {20,60,120,240} × rebalance {5,21}, 365/90 d, 2023–Sep 2026:
-picks +1.74%, median −10.06% (SPY hold +96%): no edge (step 4 built anyway, owner
+picks +0.33%, median −11.41% with dividends (without +1.74% / −10.06%, reproduced)
+vs SPY hold +93.4% (dividends, $9,000 of 10,000): no edge (step 4 built anyway, owner
 2026-12-17). Account orders: `[etoro] cfd = true` + `cfd_fills = "venue"` →
 `Route::EtoroCfd` (gated like `Etoro`; books `data/<network>-etoro-cfd.db`;
 `EtoroConfig.cfd` re-classes instruments Cfd, asset classes [Cfd]). `EtoroBroker`
@@ -1087,7 +1090,7 @@ by signed `GET /api/v3/account` + `canTrade`, bad key = error before first candl
    no default: market order never fills at price decision saw; silent 0 hides cost.
    Zero-cost ceiling (2026-12-16, results `zero-cost-ceiling`): published
    strategies rerun at fee 0 / slippage 0 still trail holding (stocks +8–11
-   points, gap 79–197; tsmom_long_short perp +25, gap 17) → maker execution /
+   points, gap 88–203 with dividends (2026-12-17); tsmom_long_short perp +25, gap 17) → maker execution /
    cost-aware banding not built: cost decides no verdict.
 5. **User strategies** — implement `Strategy`, self-register via `inventory`.
    Config selects `strategy.name` + `strategy.params`. Trait
@@ -1443,7 +1446,7 @@ have closed, counted only if history reaches the previous month (a
 history starting mid-month reads as outside: no buy on a short warm-up);
 else cash. `calendar::day_of_month`. Stateless. Fixture
 `turn_of_month` (760 1h bars over Jan 31 → Feb 1 1970) for restart.
-Measured: eToro SPY 2020–2026 +28% vs hold +133%, dd 9.7% vs 33% (in
+Measured: eToro SPY 2020–2026 +27.4% vs hold +125.8% (dividends, 2026-12-17), dd 9.0% vs 30.3% (in
 market ~1/4 of the time; no excess return).
 
 `tsmom` — Moskowitz/Ooi/Pedersen time-series momentum, long-only,

@@ -1,5 +1,5 @@
 {
- "updated": "2026-12-16",
+ "updated": "2026-12-17",
  "about": "Every measured result, kept whether or not it worked. Backtests are a stated fill model's output under the costs shown, never verified against live trading, and not financial advice.",
  "results": [
   {
@@ -139,24 +139,24 @@
    "id": "vix-term-etf",
    "title": "VIX term structure on SPY and QQQ",
    "question": "Does stepping aside while the VIX curve is inverted (near-term fear above 3-month) help an ETF holder?",
-   "measured": "2026-12-15",
+   "measured": "2026-12-17",
    "market": "eToro SPY and QQQ (24/5 session), daily bars",
    "window": [
     "2019-01-01",
     "2026-12-01"
    ],
    "method": "backtest",
-   "costs": "fee 0.02% (eToro's $1 per order as a rate), slippage 5 bps",
+   "costs": "fee 0.02% (eToro's $1 per order as a rate), slippage 5 bps; dividends replayed (longs 70% after US withholding, from issuer and eToro records)",
    "sizing": "$9,000 per entry out of $10,000",
    "rows": [
     {
      "name": "SPY · buy and hold",
      "role": "benchmark",
-     "final": "27765.59",
+     "final": "29031.24",
      "start": "10000",
-     "return_pct": "+177.7",
-     "max_drawdown_pct": "31.25",
-     "sharpe": "0.82",
+     "return_pct": "+190.3",
+     "max_drawdown_pct": "30.65",
+     "sharpe": "0.87",
      "strategy": "buy_and_hold",
      "params": "coin = \"SPY\"\nquote_amount = \"9000\"\nfee = \"0.0002\"\nslippage_bps = \"5\"\n",
      "command": "trade-bot backtest --venue etoro --strategy buy_and_hold --symbol SPY --interval 1d --from 2019-01-01 --to 2026-12-01 --initial-cash 10000 --fee 0.0002 --slippage-bps 5 --history-len 300 --params p.toml"
@@ -164,11 +164,11 @@
     {
      "name": "SPY · sma_trend 50",
      "role": "benchmark",
-     "final": "16013.66",
+     "final": "16515.48",
      "start": "10000",
-     "return_pct": "+60.1",
-     "max_drawdown_pct": "15.07",
-     "sharpe": "0.75",
+     "return_pct": "+65.2",
+     "max_drawdown_pct": "14.43",
+     "sharpe": "0.81",
      "strategy": "sma_trend",
      "params": "coin = \"SPY\"\nsma_period = 50\nband_pct = \"0\"\nquote_amount = \"9000\"\nfee = \"0.0002\"\nslippage_bps = \"5\"\n",
      "command": "trade-bot backtest --venue etoro --strategy sma_trend --symbol SPY --interval 1d --from 2019-01-01 --to 2026-12-01 --initial-cash 10000 --fee 0.0002 --slippage-bps 5 --history-len 300 --params p.toml"
@@ -176,11 +176,11 @@
     {
      "name": "SPY · regime_trend (VIX ≤ 25, S&P above its 200-day mean)",
      "role": "strategy",
-     "final": "14251.35",
+     "final": "14659.55",
      "start": "10000",
-     "return_pct": "+42.5",
-     "max_drawdown_pct": "13.77",
-     "sharpe": "0.65",
+     "return_pct": "+46.6",
+     "max_drawdown_pct": "13.37",
+     "sharpe": "0.71",
      "strategy": "rhai",
      "params": "script = \"strategies/regime_trend.rhai\"\ncoin = \"SPY\"\nsma_period = 50\nquote_amount = \"9000\"\nvix_max = \"25\"\nsp500_days = 200\nmax_age_days = 6\nfee = \"0.0002\"\nslippage_bps = \"5\"\n",
      "command": "trade-bot backtest --venue etoro --strategy rhai --symbol SPY --interval 1d --from 2019-01-01 --to 2026-12-01 --initial-cash 10000 --fee 0.0002 --slippage-bps 5 --history-len 300 --params p.toml --indicators vix,sp500"
@@ -188,11 +188,11 @@
     {
      "name": "SPY · regime_trend + VIX/VIX3M ≤ 1",
      "role": "strategy",
-     "final": "13905.97",
+     "final": "14314.17",
      "start": "10000",
-     "return_pct": "+39.1",
-     "max_drawdown_pct": "13.91",
-     "sharpe": "0.61",
+     "return_pct": "+43.1",
+     "max_drawdown_pct": "13.49",
+     "sharpe": "0.67",
      "strategy": "rhai",
      "params": "script = \"strategies/regime_trend.rhai\"\ncoin = \"SPY\"\nsma_period = 50\nquote_amount = \"9000\"\nvix_max = \"25\"\nvix_term_max = \"1\"\nsp500_days = 200\nmax_age_days = 6\nfee = \"0.0002\"\nslippage_bps = \"5\"\n",
      "command": "trade-bot backtest --venue etoro --strategy rhai --symbol SPY --interval 1d --from 2019-01-01 --to 2026-12-01 --initial-cash 10000 --fee 0.0002 --slippage-bps 5 --history-len 300 --params p.toml --indicators vix,sp500,vix3m"
@@ -200,11 +200,11 @@
     {
      "name": "SPY · hold unless VIX/VIX3M > 1.1",
      "role": "strategy",
-     "final": "24525.51",
+     "final": "25457.24",
      "start": "10000",
-     "return_pct": "+145.3",
-     "max_drawdown_pct": "20.43",
-     "sharpe": "1.01",
+     "return_pct": "+154.6",
+     "max_drawdown_pct": "19.53",
+     "sharpe": "1.08",
      "strategy": "rhai",
      "params": "script = \"research/term_hold.rhai\"\ncoin = \"SPY\"\nquote_amount = \"9000\"\nterm_max = \"1.1\"\nmax_age_days = 6\n",
      "command": "trade-bot backtest --venue etoro --strategy rhai --symbol SPY --interval 1d --from 2019-01-01 --to 2026-12-01 --initial-cash 10000 --fee 0.0002 --slippage-bps 5 --history-len 300 --params p.toml --indicators vix,vix3m"
@@ -212,11 +212,11 @@
     {
      "name": "QQQ · buy and hold",
      "role": "benchmark",
-     "final": "40389.47",
+     "final": "41115.68",
      "start": "10000",
-     "return_pct": "+303.9",
-     "max_drawdown_pct": "34.24",
-     "sharpe": "0.89",
+     "return_pct": "+311.2",
+     "max_drawdown_pct": "33.55",
+     "sharpe": "0.91",
      "strategy": "buy_and_hold",
      "params": "coin = \"QQQ\"\nquote_amount = \"9000\"\nfee = \"0.0002\"\nslippage_bps = \"5\"\n",
      "command": "trade-bot backtest --venue etoro --strategy buy_and_hold --symbol QQQ --interval 1d --from 2019-01-01 --to 2026-12-01 --initial-cash 10000 --fee 0.0002 --slippage-bps 5 --history-len 300 --params p.toml"
@@ -224,11 +224,11 @@
     {
      "name": "QQQ · sma_trend 50",
      "role": "benchmark",
-     "final": "19868.26",
+     "final": "20091.09",
      "start": "10000",
-     "return_pct": "+98.7",
-     "max_drawdown_pct": "14.81",
-     "sharpe": "0.88",
+     "return_pct": "+100.9",
+     "max_drawdown_pct": "14.56",
+     "sharpe": "0.90",
      "strategy": "sma_trend",
      "params": "coin = \"QQQ\"\nsma_period = 50\nband_pct = \"0\"\nquote_amount = \"9000\"\nfee = \"0.0002\"\nslippage_bps = \"5\"\n",
      "command": "trade-bot backtest --venue etoro --strategy sma_trend --symbol QQQ --interval 1d --from 2019-01-01 --to 2026-12-01 --initial-cash 10000 --fee 0.0002 --slippage-bps 5 --history-len 300 --params p.toml"
@@ -236,11 +236,11 @@
     {
      "name": "QQQ · regime_trend (VIX ≤ 25, S&P above its 200-day mean)",
      "role": "strategy",
-     "final": "16033.51",
+     "final": "16230.42",
      "start": "10000",
-     "return_pct": "+60.3",
-     "max_drawdown_pct": "15.32",
-     "sharpe": "0.67",
+     "return_pct": "+62.3",
+     "max_drawdown_pct": "15.06",
+     "sharpe": "0.69",
      "strategy": "rhai",
      "params": "script = \"strategies/regime_trend.rhai\"\ncoin = \"QQQ\"\nsma_period = 50\nquote_amount = \"9000\"\nvix_max = \"25\"\nsp500_days = 200\nmax_age_days = 6\nfee = \"0.0002\"\nslippage_bps = \"5\"\n",
      "command": "trade-bot backtest --venue etoro --strategy rhai --symbol QQQ --interval 1d --from 2019-01-01 --to 2026-12-01 --initial-cash 10000 --fee 0.0002 --slippage-bps 5 --history-len 300 --params p.toml --indicators vix,sp500"
@@ -248,11 +248,11 @@
     {
      "name": "QQQ · regime_trend + VIX/VIX3M ≤ 1",
      "role": "strategy",
-     "final": "15844.23",
+     "final": "16040.20",
      "start": "10000",
-     "return_pct": "+58.4",
-     "max_drawdown_pct": "14.70",
-     "sharpe": "0.67",
+     "return_pct": "+60.4",
+     "max_drawdown_pct": "14.54",
+     "sharpe": "0.69",
      "strategy": "rhai",
      "params": "script = \"strategies/regime_trend.rhai\"\ncoin = \"QQQ\"\nsma_period = 50\nquote_amount = \"9000\"\nvix_max = \"25\"\nvix_term_max = \"1\"\nsp500_days = 200\nmax_age_days = 6\nfee = \"0.0002\"\nslippage_bps = \"5\"\n",
      "command": "trade-bot backtest --venue etoro --strategy rhai --symbol QQQ --interval 1d --from 2019-01-01 --to 2026-12-01 --initial-cash 10000 --fee 0.0002 --slippage-bps 5 --history-len 300 --params p.toml --indicators vix,sp500,vix3m"
@@ -260,11 +260,11 @@
     {
      "name": "QQQ · hold unless VIX/VIX3M > 1.1",
      "role": "strategy",
-     "final": "29097.91",
+     "final": "29531.67",
      "start": "10000",
-     "return_pct": "+191.0",
-     "max_drawdown_pct": "28.14",
-     "sharpe": "0.98",
+     "return_pct": "+195.3",
+     "max_drawdown_pct": "27.61",
+     "sharpe": "1.00",
      "strategy": "rhai",
      "params": "script = \"research/term_hold.rhai\"\ncoin = \"QQQ\"\nquote_amount = \"9000\"\nterm_max = \"1.1\"\nmax_age_days = 6\n",
      "command": "trade-bot backtest --venue etoro --strategy rhai --symbol QQQ --interval 1d --from 2019-01-01 --to 2026-12-01 --initial-cash 10000 --fee 0.0002 --slippage-bps 5 --history-len 300 --params p.toml --indicators vix,vix3m"
@@ -480,24 +480,24 @@
    "id": "turn-of-month-spy",
    "title": "Turn of the month on SPY",
    "question": "Does holding SPY only over the last days and first days of each month capture most of its return?",
-   "measured": "2026-12-15",
+   "measured": "2026-12-17",
    "market": "eToro SPY (24/5 session), daily bars",
    "window": [
     "2020-01-01",
     "2026-12-01"
    ],
    "method": "backtest",
-   "costs": "fee 0.02%, slippage 5 bps",
+   "costs": "fee 0.02%, slippage 5 bps; dividends replayed (longs 70% after US withholding, from issuer and eToro records)",
    "sizing": "$9,000 per entry out of $10,000",
    "rows": [
     {
      "name": "buy and hold",
      "role": "benchmark",
-     "final": "21714.70",
+     "final": "22583.98",
      "start": "10000",
-     "return_pct": "+117.1",
-     "max_drawdown_pct": "30.58",
-     "sharpe": "0.71",
+     "return_pct": "+125.8",
+     "max_drawdown_pct": "30.32",
+     "sharpe": "0.75",
      "strategy": "buy_and_hold",
      "params": "coin = \"SPY\"\nquote_amount = \"9000\"\nfee = \"0.0002\"\nslippage_bps = \"5\"\n",
      "command": "trade-bot backtest --venue etoro --strategy buy_and_hold --symbol SPY --interval 1d --from 2020-01-01 --to 2026-12-01 --initial-cash 10000 --fee 0.0002 --slippage-bps 5 --history-len 100 --params p.toml"
@@ -527,24 +527,24 @@
    "id": "etoro-stock-examples",
    "title": "The eToro stock examples",
    "question": "Do the shipped stock examples beat holding SPY?",
-   "measured": "2026-12-15",
+   "measured": "2026-12-17",
    "market": "eToro regular-hours stocks and ETFs (.RTH), daily bars",
    "window": [
     "2024-01-01",
     "2026-11-01"
    ],
    "method": "backtest",
-   "costs": "fee 0.02%, slippage 5 bps",
+   "costs": "fee 0.02%, slippage 5 bps; dividends replayed (longs 70% after US withholding, from issuer and eToro records)",
    "sizing": "$10,000 cash; each example's own sizing",
    "rows": [
     {
      "name": "buy and hold SPY.RTH",
      "role": "benchmark",
-     "final": "15942.68",
+     "final": "16235.19",
      "start": "10000",
-     "return_pct": "+59.4",
-     "max_drawdown_pct": "18.83",
-     "sharpe": "1.18",
+     "return_pct": "+62.4",
+     "max_drawdown_pct": "18.49",
+     "sharpe": "1.23",
      "strategy": "buy_and_hold",
      "params_file": "config/examples/etoro/params/buy_and_hold-spy.toml",
      "command": "make etoro-stocks-backtest FROM=2024-01-01 TO=2026-11-01"
@@ -552,11 +552,11 @@
     {
      "name": "sma_trend on AAPL.RTH",
      "role": "strategy",
-     "final": "12661.71",
+     "final": "12697.99",
      "start": "10000",
-     "return_pct": "+26.6",
-     "max_drawdown_pct": "17.76",
-     "sharpe": "0.61",
+     "return_pct": "+27.0",
+     "max_drawdown_pct": "17.75",
+     "sharpe": "0.62",
      "strategy": "sma_trend",
      "params_file": "config/examples/etoro/params/sma_trend-aapl.toml",
      "command": "make etoro-stocks-backtest FROM=2024-01-01 TO=2026-11-01"
@@ -564,11 +564,11 @@
     {
      "name": "top_k_momentum on AAPL, MSFT, AMZN, QQQ",
      "role": "strategy",
-     "final": "13081.60",
+     "final": "13152.18",
      "start": "10000",
-     "return_pct": "+30.8",
-     "max_drawdown_pct": "15.62",
-     "sharpe": "0.64",
+     "return_pct": "+31.5",
+     "max_drawdown_pct": "15.52",
+     "sharpe": "0.65",
      "strategy": "top_k_momentum",
      "params_file": "config/examples/etoro/params/top_k_momentum-stocks.toml",
      "command": "make etoro-stocks-backtest FROM=2024-01-01 TO=2026-11-01"
@@ -781,36 +781,41 @@
    "id": "long-short-momentum-etoro-cfd",
    "title": "Long-short stock momentum as eToro CFDs",
    "question": "Does going long the strongest large caps and short the weakest, market-neutral, make money after eToro's costs?",
-   "measured": "2026-11-28",
+   "measured": "2026-12-17",
    "market": "eToro stock CFDs at 1x, daily bars",
    "window": [
     "2022",
     "2026"
    ],
    "method": "walk-forward",
-   "costs": "fee 0.15% per side, slippage 5 bps; dividends and overnight fees not modelled",
+   "costs": "fee 0.15% per side, slippage 5 bps; dividends replayed (a short pays the gross, a long receives 70%); overnight fees not modelled (none on an easy-to-borrow 1x short)",
    "sizing": "capital 6,000 of 10,000; 365 days' training, 90 days' test",
    "rows": [
     {
-     "name": "SPY buy and hold (29-name run's window)",
+     "name": "SPY buy and hold (29-name test span, 2023-01-01 – 2026-09-12)",
      "role": "benchmark",
-     "return_pct": "+96"
+     "final": "19344.76",
+     "start": "10000",
+     "return_pct": "+93.4",
+     "strategy": "buy_and_hold",
+     "params": "coin = \"SPY\"\nquote_amount = \"9000\"\nfee = \"0.0015\"\nslippage_bps = \"5\"\n",
+     "command": "trade-bot backtest --venue etoro --strategy buy_and_hold --symbol SPY --interval 1d --from 2023-01-01 --to 2026-09-13 --initial-cash 10000 --fee 0.0015 --slippage-bps 5 --history-len 10 --params p.toml"
     },
     {
      "name": "29 large caps, picks chained (2023 – Sep 2026)",
      "role": "strategy",
-     "return_pct": "+1.74",
-     "note": "median combination −10.06%; grid k {3, 6} × lookback {20, 60, 120, 240} × rebalance {5, 21}"
+     "return_pct": "+0.33",
+     "note": "median combination −11.41%; without dividends +1.74% / −10.06% (as first published, reproduced 2026-12-17); grid k {3, 6} × lookback {20, 60, 120, 240} × rebalance {5, 21}"
     },
     {
      "name": "8 names, picks chained (2022 – 2026)",
      "role": "strategy",
-     "return_pct": "+10.7",
-     "note": "AAPL, JPM, META, MSFT, UNH, V, XOM, QQQ; median −6.1%; pick beat the median in 9 of 19"
+     "return_pct": "-36.95",
+     "note": "AAPL, JPM, META, MSFT, UNH, V, XOM, QQQ; grid k {1, 2} × lookback {20, 60, 120} × rebalance {5, 20}, capital 9,000; median −6.88%; pick beat the median in 6 of 19. Without dividends −8.64% / median −6.11% (the first publication's +10.7% isn't reproduced: its grid file wasn't kept, its median was the same). The pick moves 28 points on dividends of under 1 point a window: three windows pick another combination on train scores 0.01–0.2 apart"
     }
    ],
    "verdict": "no-edge",
-   "finding": "Weak and noisy on eight names, nothing on 29, while the market itself nearly doubled. The bot's CFD order step stays on hold.",
+   "finding": "Nothing on 29 names and nothing on eight, while the market itself nearly doubled. Dividends cost a market-neutral book (its shorts pay in full, its longs receive 70%), about a point over the run; the eight-name pick swings far more than that on near-tied train scores, which is the noise, not an edge.",
    "how": "One-off sweeps (trade-bot sweep --venue etoro --cfd) whose exact grid files weren't kept; the numbers are as recorded at the time.",
    "source": "README.md"
   },
@@ -860,24 +865,24 @@
    "id": "zero-cost-ceiling",
    "title": "The same strategies with trading free",
    "question": "Are costs what keeps these strategies behind holding? If so, cheaper execution (maker orders, trading less) would be worth building.",
-   "measured": "2026-12-16",
+   "measured": "2026-12-17",
    "market": "the markets of the results above: eToro SPY and QQQ daily, Binance BTC perpetual 4h",
    "window": [
     "2019-01-01",
     "2026-12-01"
    ],
    "method": "backtest",
-   "costs": "none: fee 0, slippage 0 for the strategies; holding keeps its published costs (one buy)",
+   "costs": "none: fee 0, slippage 0 for the strategies; holding keeps its published costs (one buy); dividends replayed for all rows",
    "sizing": "as in each result it comes from",
    "rows": [
     {
      "name": "SPY · buy and hold, 2019 – Dec 2026",
      "role": "benchmark",
-     "final": "27765.59",
+     "final": "29031.24",
      "start": "10000",
-     "return_pct": "+177.7",
-     "max_drawdown_pct": "31.25",
-     "sharpe": "0.82",
+     "return_pct": "+190.3",
+     "max_drawdown_pct": "30.65",
+     "sharpe": "0.87",
      "strategy": "buy_and_hold",
      "params": "coin = \"SPY\"\nquote_amount = \"9000\"\nfee = \"0.0002\"\nslippage_bps = \"5\"\n",
      "command": "trade-bot backtest --venue etoro --strategy buy_and_hold --symbol SPY --interval 1d --from 2019-01-01 --to 2026-12-01 --initial-cash 10000 --fee 0.0002 --slippage-bps 5 --history-len 300 --params p.toml"
@@ -885,9 +890,9 @@
     {
      "name": "SPY · sma_trend 50, no costs",
      "role": "strategy",
-     "final": "16829.05",
+     "final": "17331.22",
      "start": "10000",
-     "return_pct": "+68.3",
+     "return_pct": "+73.3",
      "strategy": "sma_trend",
      "params": "coin = \"SPY\"\nsma_period = 50\nband_pct = \"0\"\nquote_amount = \"9000\"\nfee = \"0.0002\"\nslippage_bps = \"5\"\n",
      "command": "trade-bot backtest --venue etoro --strategy sma_trend --symbol SPY --interval 1d --from 2019-01-01 --to 2026-12-01 --initial-cash 10000 --fee 0 --slippage-bps 0 --history-len 300 --params p.toml"
@@ -895,9 +900,9 @@
     {
      "name": "SPY · regime_trend, no costs",
      "role": "strategy",
-     "final": "15102.10",
+     "final": "15510.58",
      "start": "10000",
-     "return_pct": "+51.0",
+     "return_pct": "+55.1",
      "strategy": "rhai",
      "params": "script = \"strategies/regime_trend.rhai\"\ncoin = \"SPY\"\nsma_period = 50\nquote_amount = \"9000\"\nvix_max = \"25\"\nsp500_days = 200\nmax_age_days = 6\nfee = \"0.0002\"\nslippage_bps = \"5\"\n",
      "command": "trade-bot backtest --venue etoro --strategy rhai --symbol SPY --interval 1d --from 2019-01-01 --to 2026-12-01 --initial-cash 10000 --fee 0 --slippage-bps 0 --history-len 300 --params p.toml --indicators vix,sp500"
@@ -905,11 +910,11 @@
     {
      "name": "QQQ · buy and hold, 2019 – Dec 2026",
      "role": "benchmark",
-     "final": "40389.47",
+     "final": "41115.68",
      "start": "10000",
-     "return_pct": "+303.9",
-     "max_drawdown_pct": "34.24",
-     "sharpe": "0.89",
+     "return_pct": "+311.2",
+     "max_drawdown_pct": "33.55",
+     "sharpe": "0.91",
      "strategy": "buy_and_hold",
      "params": "coin = \"QQQ\"\nquote_amount = \"9000\"\nfee = \"0.0002\"\nslippage_bps = \"5\"\n",
      "command": "trade-bot backtest --venue etoro --strategy buy_and_hold --symbol QQQ --interval 1d --from 2019-01-01 --to 2026-12-01 --initial-cash 10000 --fee 0.0002 --slippage-bps 5 --history-len 300 --params p.toml"
@@ -917,9 +922,9 @@
     {
      "name": "QQQ · sma_trend 50, no costs",
      "role": "strategy",
-     "final": "20638.61",
+     "final": "20861.61",
      "start": "10000",
-     "return_pct": "+106.4",
+     "return_pct": "+108.6",
      "strategy": "sma_trend",
      "params": "coin = \"QQQ\"\nsma_period = 50\nband_pct = \"0\"\nquote_amount = \"9000\"\nfee = \"0.0002\"\nslippage_bps = \"5\"\n",
      "command": "trade-bot backtest --venue etoro --strategy sma_trend --symbol QQQ --interval 1d --from 2019-01-01 --to 2026-12-01 --initial-cash 10000 --fee 0 --slippage-bps 0 --history-len 300 --params p.toml"
@@ -927,11 +932,11 @@
     {
      "name": "SPY · buy and hold, 2020 – Dec 2026",
      "role": "benchmark",
-     "final": "21714.70",
+     "final": "22583.98",
      "start": "10000",
-     "return_pct": "+117.1",
-     "max_drawdown_pct": "30.58",
-     "sharpe": "0.71",
+     "return_pct": "+125.8",
+     "max_drawdown_pct": "30.32",
+     "sharpe": "0.75",
      "strategy": "buy_and_hold",
      "params": "coin = \"SPY\"\nquote_amount = \"9000\"\nfee = \"0.0002\"\nslippage_bps = \"5\"\n",
      "command": "trade-bot backtest --venue etoro --strategy buy_and_hold --symbol SPY --interval 1d --from 2020-01-01 --to 2026-12-01 --initial-cash 10000 --fee 0.0002 --slippage-bps 5 --history-len 100 --params p.toml"
@@ -970,7 +975,7 @@
     }
    ],
    "verdict": "no-edge",
-   "finding": "Free trading lifts the stock strategies by 8 to 11 points of starting capital while they trail holding by 79 to 197 points even then. The leveraged BTC perp strategy gains most (25 points) and still trails by 17. So no verdict turns on cost, and zero cost is the ceiling of any saving. Maker orders would save less: on Binance spot makers pay the same 0.1% as takers (only slippage saved); on perps (0.02% maker vs 0.05% taker + 2 bps) about 70% of the 25 points, leaving tsmom_long_short still behind. Trading less would also change decisions, not just costs, but the costs it could save are this small. Not built.",
+   "finding": "Free trading lifts the stock strategies by 8 to 11 points of starting capital while they trail holding by 88 to 203 points even then (dividends replayed). The leveraged BTC perp strategy gains most (25 points) and still trails by 17. So no verdict turns on cost, and zero cost is the ceiling of any saving. Maker orders would save less: on Binance spot makers pay the same 0.1% as takers (only slippage saved); on perps (0.02% maker vs 0.05% taker + 2 bps) about 70% of the 25 points, leaving tsmom_long_short still behind. Trading less would also change decisions, not just costs, but the costs it could save are this small. Not built.",
    "how": "Each row is the published command with --fee 0 and --slippage-bps 0 (--perp-fee 0 where present); strategy params unchanged (their fee fields only size estimates).",
    "setup": [
     "trade-bot fetch-macro",

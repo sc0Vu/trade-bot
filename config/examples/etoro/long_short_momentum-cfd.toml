@@ -2,12 +2,14 @@
 # large US stocks / ETFs (60-day return), as stock CFDs at 1x, filled
 # locally on live eToro prices: nothing is sent to eToro. A position is
 # closed out where its loss reaches half its margin, as eToro does.
-# Dividends (a short pays them) and overnight fees are not modelled.
+# Dividends are booked as eToro lists them (a short pays the gross, a long
+# receives 70%: [etoro] dividend_tax); overnight fees are not modelled.
 #
 #   cargo run -p cli -- run --paper --config config/examples/etoro/long_short_momentum-cfd.toml
 #
 # Edge: none found. The walk-forward backtest (29 large caps, 2023-2026)
-# chained +1.7% for the picks against +96% for holding SPY.
+# chained +0.3% for the picks (dividends replayed) against +93% for
+# holding SPY.
 
 mode = "paper"
 whitelist = ["AAPL.RTH", "JPM.RTH", "META.RTH", "MSFT.RTH", "UNH.RTH", "V.RTH", "XOM.RTH", "QQQ.RTH"]
