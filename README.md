@@ -530,7 +530,11 @@ leverage, and reconciles its books (`data/<network>-usdm.db`). Binance is
 the truth for the position: every bar the bot compares it with its books,
 and adopts trades it didn't place (a liquidation, auto-deleverage or a
 manual trade) so the two agree; a difference no trade explains stops the
-run. Give the bot its symbols to itself. Stop orders go through Binance's
+run. Give the bot its symbols to itself. A strategy can move margin into
+or out of an isolated position (`Signal::AdjustMargin`, Rhai/Lua
+`adjust_margin(id, delta)`); the paper broker lets a removal go only down
+to the position's initial margin at the mark, less any unrealized loss
+(Binance publishes no exact rule). Stop orders go through Binance's
 algo-order service and trigger on the last price, as in the backtest. Turn
 off BNB fee burn (a BNB fee can't be valued exactly). On exit it cancels
 its open orders, but positions stay open on Binance, where they can still

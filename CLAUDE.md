@@ -426,6 +426,17 @@ on a delisting; every broker `check_reduce_only` (qty ≤ the position it
 faces, else refused; spot: buys refused), perp paper clips the fill to
 what's left (never opens/flips), live sends `reduceOnly=true`; Rhai
 `market_reduce(id, side, qty)`.
+`Signal::AdjustMargin { instrument, delta: Notional }` (+ in, − out of an
+isolated perp position's margin; Binance `positionMargin`): no order, no
+risk sizing; engine refuses outside the whitelist, else
+`Broker::adjust_margin` (default refused: spot, eToro, CFD, cross) applied
+at once, refusal → `on_rejected` + RunReport like an order's. Paper
+(`PerpPaperBroker`): wallet ↔ isolated margin, LP follows; needs a
+position; add ≤ available; removal leaves margin + min(0, UPNL) ≥
+|qty|·mark/leverage (our bound: Binance publishes none, docs 2026-12-17).
+Report unaffected (margin moves, equity doesn't). Rhai/Lua
+`adjust_margin(id, delta)`. Backtest caution: adding margin defers
+liquidation by risking more wallet (a larger loss, later).
 Risk v1: whitelist, only reducing orders on a delisting instrument, sizing (quote → base
 at order price, except market buy keeps quote budget; market reference =
 last close rounded to tick against trader, buy up / sell down: market order

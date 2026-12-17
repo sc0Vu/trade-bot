@@ -445,6 +445,140 @@ mod tests {
         assert_eq!(r.final_equity, Notional::new(dec!(1000)));
     }
 
+    /// Margin through the engine: short 1 @ 100 isolated 5x, wallet 1,000
+    /// (no fees): margin 20, LP (20 + 100)/1.004 = 119.52 → 119.53. At t1's
+    /// close the strategy adds 30 (LP 150/1.004 = 149.402… → 149.41), asks
+    /// to take 1,000 out (refused by the broker) and to add to a symbol
+    /// outside the whitelist (refused by the engine). t3's high 130 would
+    /// have liquidated the old margin and doesn't; t4's 160 liquidates at
+    /// 149.41: loss 49.41, the 0.59 left goes as clearance. Equity 950 =
+    /// 1,000 − the 50 of margin lost.
+    #[tokio::test]
+    async fn a_strategy_adds_isolated_margin_to_defer_liquidation() {
+        use bot_core::margin::{Bracket, Brackets, MarginMode};
+        use bot_core::{AssetClass, Decimal, Instrument, InstrumentSpec, Side, Signal};
+        use exchange::paper::PerpTerms;
+        use std::collections::HashMap;
+        struct Topper;
+        impl Strategy for Topper {
+            fn name(&self) -> &str {
+                "topper"
+            }
+            fn on_candle(
+                &mut self,
+                _: &mut strategy::Context,
+                c: &bot_core::Candle,
+            ) -> Vec<Signal> {
+                let id = c.instrument.clone();
+                match c.open_time.as_millis() / crate::test_support::HOUR {
+                    0 => vec![Signal::Submit {
+                        instrument: id,
+                        side: Side::Sell,
+                        size: bot_core::Size::Base(bot_core::Qty::new(dec!(1))),
+                        kind: bot_core::OrderKind::Market,
+                    }],
+                    1 => vec![
+                        Signal::AdjustMargin {
+                            instrument: id.clone(),
+                            delta: Notional::new(dec!(30)),
+                        },
+                        Signal::AdjustMargin {
+                            instrument: id,
+                            delta: Notional::new(dec!(-1000)),
+                        },
+                        Signal::AdjustMargin {
+                            instrument: "binance:ETHUSDT".parse().unwrap(),
+                            delta: Notional::new(dec!(5)),
+                        },
+                    ],
+                    _ => vec![],
+                }
+            }
+        }
+        let perp = Instrument::new(InstrumentSpec {
+            class: AssetClass::Perpetual,
+            ..(*btcusdt()).clone()
+        })
+        .unwrap();
+        let id = perp.id.clone();
+        let bars = [
+            ["100", "100", "100", "100"],
+            ["100", "100", "100", "100"],
+            ["100", "100", "100", "100"],
+            ["100", "130", "100", "100"],
+            ["100", "160", "100", "150"],
+        ]
+        .iter()
+        .enumerate()
+        .map(|(i, b)| candle(&id, i as i64, *b))
+        .collect();
+        let brackets = Brackets::new(vec![Bracket {
+            floor: Notional::ZERO,
+            cap: Notional::new(dec!(1000000)),
+            max_leverage: 20,
+            rate: dec!(0.004),
+            cum: dec!(0),
+        }])
+        .unwrap();
+        let provider = BacktestProvider::new(
+            vec![perp],
+            bars,
+            PaperConfig {
+                fees: RateFee::new(dec!(0), dec!(0), FeeAsset::Quote).unwrap(),
+                slippage: BpsSlippage::zero(),
+                initial_cash: Notional::new(dec!(1000)),
+            },
+        )
+        .with_perp(crate::PerpSetup {
+            terms: HashMap::from([(
+                id.clone(),
+                PerpTerms {
+                    leverage: 5,
+                    mode: MarginMode::Isolated,
+                    brackets,
+                    close_out: None,
+                },
+            )]),
+            clearance: dec!(0.0125),
+        });
+        let config = EngineConfig {
+            whitelist: vec![id],
+            history_len: 10,
+            ..Default::default()
+        };
+        let run = engine::run(&provider, &mut Topper, Params::default(), &config)
+            .await
+            .unwrap();
+        let fills: Vec<(Side, Decimal, i64)> = run
+            .fills
+            .iter()
+            .map(|f| {
+                (
+                    f.side,
+                    f.price.get(),
+                    f.ts.as_millis() / crate::test_support::HOUR,
+                )
+            })
+            .collect();
+        assert_eq!(
+            fills,
+            vec![(Side::Sell, dec!(100), 1), (Side::Buy, dec!(149.41), 4)]
+        );
+        let reasons: Vec<&str> = run.rejections.iter().map(|r| r.reason.as_str()).collect();
+        assert_eq!(reasons.len(), 2, "{reasons:?}");
+        assert!(reasons[0].contains("initial margin"), "{reasons:?}");
+        assert!(reasons[1].contains("not in the whitelist"), "{reasons:?}");
+        let r = Report::compute_full(
+            &run,
+            provider.candles(),
+            provider.events(),
+            provider.instruments(),
+            provider.initial_cash(),
+            None,
+        );
+        assert_eq!(r.final_equity, Notional::new(dec!(950)));
+    }
+
     /// sma_long_short (SMA 3, notional 1,000) on a perpetual, isolated 2x,
     /// wallet 1,000, no fees or slippage; each bar opens at the previous
     /// close. Closes 100 100 100 110 90 80 120 120:

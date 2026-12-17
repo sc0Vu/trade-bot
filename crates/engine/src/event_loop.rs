@@ -720,6 +720,27 @@ impl Run<'_> {
                     }
                     Err(e) => Err(refusal(e)?),
                 },
+                // No order: the broker moves margin at once (or refuses).
+                Signal::AdjustMargin { instrument, delta } => {
+                    if ctx.instrument(instrument).is_none() {
+                        metrics::counter!(m::REJECTED, "source" => "risk", "code" => "risk")
+                            .increment(1);
+                        Err(format!("{instrument} is not in the whitelist"))
+                    } else {
+                        match self.broker.adjust_margin(instrument, *delta).await {
+                            Ok(()) => {
+                                tracing::info!(
+                                    %instrument,
+                                    added = delta.is_positive(),
+                                    "isolated margin adjusted"
+                                );
+                                tracing::debug!(%instrument, delta = %delta.get(), "margin change");
+                                Ok(())
+                            }
+                            Err(e) => Err(refusal(e)?),
+                        }
+                    }
+                }
                 Signal::Submit { instrument, .. } | Signal::Reduce { instrument, .. }
                     if ctx.halted(instrument) =>
                 {
@@ -749,7 +770,7 @@ impl Run<'_> {
                             qty,
                             kind,
                         } => (instrument, side, &Size::Base(*qty), kind, true),
-                        Signal::Cancel(_) => continue,
+                        Signal::Cancel(_) | Signal::AdjustMargin { .. } => continue,
                     };
                     let reference = ctx.last_candle(instrument).map(|c| c.close);
                     let now = ctx.now().unwrap_or(Timestamp::from_millis(i64::MIN));

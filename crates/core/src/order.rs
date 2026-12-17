@@ -132,6 +132,16 @@ pub enum Signal {
     },
     /// Cancel a resting order the strategy placed earlier.
     Cancel(OrderId),
+    /// Move `delta` of quote into (positive) or out of (negative) the
+    /// isolated margin of the open position on `instrument` (Binance
+    /// `positionMargin`). No order: applied at once by the broker, which
+    /// refuses it without an isolated position, when the wallet can't
+    /// cover it, or when a removal would leave less than the initial
+    /// margin. More margin defers liquidation by risking more wallet.
+    AdjustMargin {
+        instrument: InstrumentId,
+        delta: Notional,
+    },
 }
 
 /// Unchecked order fields. Turn them into an [`Order`] with [`Order::new`].

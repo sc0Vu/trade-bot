@@ -162,6 +162,10 @@ both ways and compares what the strategy saw at every bar.
 by a quote budget), `Cancel` by order id, and `Reduce`: reduce-only, sent
 to the venue as such (`reduceOnly`), refused by every broker if it exceeds
 the position it faces, and never refused as opening on a delisting coin.
+`AdjustMargin` moves quote into or out of an isolated perpetual's margin
+(no order; the broker applies or refuses it at once). More margin pushes
+the liquidation price away, so a backtest that adds it loses later and
+more, not less.
 
 ## The engine loop
 

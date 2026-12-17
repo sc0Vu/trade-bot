@@ -175,6 +175,7 @@ none tuned: a walk-forward sweep (picked on 365 days, scored on the next
 | `stop_limit_buy(id, qty, stop, limit)` / `stop_limit_sell(..)` | Stop-limit |
 | `market_reduce(id, side, qty)` | Reduce-only market: never opens or flips a position |
 | `cancel(order_id)` | Cancel one of its working orders |
+| `adjust_margin(id, delta)` | Isolated perpetual: move `delta` quote into (+) or out of (−) the position's margin; no order, refused without an isolated position |
 
 On eToro, IOC/FOK limits and stops are refused (the venue has no such
 order).

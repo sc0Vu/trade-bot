@@ -62,7 +62,8 @@
 //! `market_buy_quote(id, quote)`, `limit_buy(id, qty, price[, tif])`,
 //! `limit_sell(..)`, `stop_buy(id, qty, stop)`, `stop_sell(..)`,
 //! `stop_limit_buy(id, qty, stop, limit)`, `stop_limit_sell(..)`,
-//! `market_reduce(id, side, qty)`, `cancel(order_id)`;
+//! `market_reduce(id, side, qty)`, `cancel(order_id)`,
+//! `adjust_margin(id, delta)` (isolated perp margin, + in / − out);
 //! `instrument_id(s)` normalizes an id.
 //!
 //! # Sandbox
@@ -925,13 +926,14 @@ impl UserData for LuaSignal {
                 Signal::Submit { .. } => "submit",
                 Signal::Reduce { .. } => "reduce",
                 Signal::Cancel(_) => "cancel",
+                Signal::AdjustMargin { .. } => "adjust_margin",
             })
         });
         f.add_field_method_get("instrument", |_, s| {
             Ok(match &s.0 {
-                Signal::Submit { instrument, .. } | Signal::Reduce { instrument, .. } => {
-                    Some(instrument.to_string())
-                }
+                Signal::Submit { instrument, .. }
+                | Signal::Reduce { instrument, .. }
+                | Signal::AdjustMargin { instrument, .. } => Some(instrument.to_string()),
                 Signal::Cancel(_) => None,
             })
         });
@@ -940,7 +942,7 @@ impl UserData for LuaSignal {
                 Signal::Submit { side, .. } | Signal::Reduce { side, .. } => {
                     Some(super::side_name(*side))
                 }
-                Signal::Cancel(_) => None,
+                Signal::Cancel(_) | Signal::AdjustMargin { .. } => None,
             })
         });
         f.add_field_method_get("order_id", |_, s| {
@@ -1104,6 +1106,15 @@ fn register_api(lua: &Lua) -> mlua::Result<()> {
                 side: side_of(&s)?,
                 qty: Qty::new(dec_of(&q)?),
                 kind: OrderKind::Market,
+            }))
+        })?,
+    )?;
+    g.raw_set(
+        "adjust_margin",
+        lua.create_function(|_, (id, d): (String, Value)| {
+            Ok(LuaSignal(Signal::AdjustMargin {
+                instrument: id_of(&id)?,
+                delta: Notional::new(dec_of(&d)?),
             }))
         })?,
     )?;
@@ -1596,6 +1607,7 @@ mod tests {
                    stop_limit_sell(id, 1, 95, 94),
                    market_reduce(id, "sell", 2),
                    cancel("o-1"),
+                   adjust_margin(id, dec("-12.5")),
                  }
                end"#,
         );
@@ -1671,6 +1683,10 @@ mod tests {
                     kind: OrderKind::Market
                 },
                 Signal::Cancel(OrderId::new("o-1").unwrap()),
+                Signal::AdjustMargin {
+                    instrument: btc(),
+                    delta: Notional::new(dec!(-12.5)),
+                },
             ]
         );
     }

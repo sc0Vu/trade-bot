@@ -81,7 +81,9 @@
 //! `stop_buy(id, qty, stop)`, `stop_sell(id, qty, stop)` (stop-market),
 //! `stop_limit_buy(id, qty, stop, limit)`, `stop_limit_sell(..)`,
 //! `market_reduce(id, side, qty)` (reduce-only market order, `side`
-//! `"buy"` / `"sell"`: never opens or flips a position), `cancel(order_id)`.
+//! `"buy"` / `"sell"`: never opens or flips a position), `cancel(order_id)`,
+//! `adjust_margin(id, delta)` (isolated perp margin: positive adds,
+//! negative takes back; no order).
 //! Risk rounds and checks them like any signal.
 //! `instrument_id(s)` gives an id in the form the host prints it
 //! (`"binance:btcusdt"` → `"binance:BTCUSDT"`), for comparing with
@@ -751,24 +753,35 @@ fn register_signals(e: &mut Engine) {
                 Signal::Submit { .. } => "submit".into(),
                 Signal::Reduce { .. } => "reduce".into(),
                 Signal::Cancel(_) => "cancel".into(),
+                Signal::AdjustMargin { .. } => "adjust_margin".into(),
             }
         })
         .register_get("instrument", |s: &mut Signal| match s {
-            Signal::Submit { instrument, .. } | Signal::Reduce { instrument, .. } => {
-                Dynamic::from(instrument.to_string())
-            }
+            Signal::Submit { instrument, .. }
+            | Signal::Reduce { instrument, .. }
+            | Signal::AdjustMargin { instrument, .. } => Dynamic::from(instrument.to_string()),
             Signal::Cancel(_) => Dynamic::UNIT,
         })
         .register_get("side", |s: &mut Signal| match s {
             Signal::Submit { side, .. } | Signal::Reduce { side, .. } => {
                 Dynamic::from(side_str(*side))
             }
-            Signal::Cancel(_) => Dynamic::UNIT,
+            Signal::Cancel(_) | Signal::AdjustMargin { .. } => Dynamic::UNIT,
         })
         .register_get("order_id", |s: &mut Signal| match s {
             Signal::Cancel(id) => Dynamic::from(id.to_string()),
-            Signal::Submit { .. } | Signal::Reduce { .. } => Dynamic::UNIT,
+            Signal::Submit { .. } | Signal::Reduce { .. } | Signal::AdjustMargin { .. } => {
+                Dynamic::UNIT
+            }
         });
+
+    // Isolated margin in (+) or out (−) of a position (`Signal::AdjustMargin`).
+    e.register_fn("adjust_margin", |id: &str, delta: Dynamic| {
+        Ok::<_, Box<rhai::EvalAltResult>>(Signal::AdjustMargin {
+            instrument: instrument_id(id)?,
+            delta: Notional::new(dec(&delta)?),
+        })
+    });
 
     // Reduce-only market order (`Signal::Reduce`): `side` "buy" | "sell".
     e.register_fn("market_reduce", |id: &str, s: &str, q: Dynamic| {
@@ -1220,6 +1233,28 @@ mod tests {
                 side: Side::Sell,
                 qty: Qty::new(dec!(0.25)),
                 kind: OrderKind::Market,
+            }]
+        );
+    }
+
+    /// `adjust_margin` builds a margin change; its `action` reads
+    /// "adjust_margin".
+    #[test]
+    fn adjust_margin_builds_a_margin_signal() {
+        let mut s = make(
+            r#"fn on_candle(ctx, c) {
+                   let m = adjust_margin("binance:btcusdt", 30);
+                   if m.action != "adjust_margin" { throw "action " + m.action; }
+                   m
+               }"#,
+        );
+        let out = bar(s.as_mut(), &mut ctx(), 0, "100");
+        assert_eq!(s.fault(), None);
+        assert_eq!(
+            out,
+            vec![Signal::AdjustMargin {
+                instrument: btc(),
+                delta: Notional::new(dec!(30)),
             }]
         );
     }
