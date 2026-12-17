@@ -518,7 +518,8 @@ than adding an asset class beside it:
 - **Live** (`UsdmBroker`, `[perp] fills = "venue"`): checks one-way mode
   and single-asset margin (Multi-Assets mode refused: the margin model
   holds the quote asset only),
-  sets margin type and leverage at start, stops through the algo-order
+  sets each symbol's margin type and leverage at start (`[perp]`, or its
+  `[perp.symbols.<SYM>]` entry), stops through the algo-order
   service, and compares its books with Binance's position on every bar,
   stopping the run if they disagree and nothing of ours explains it.
   Real money passes the same three locks as spot. The venue liquidates.

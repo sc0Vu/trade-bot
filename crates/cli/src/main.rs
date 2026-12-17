@@ -351,11 +351,12 @@ async fn run_usdm_paper(cfg: config::Config) -> anyhow::Result<()> {
         let brackets = exchange::binance::usdm::brackets(&signed, id.symbol())
             .await
             .with_context(|| format!("{id}: margin brackets"))?;
+        let m = perp.margin_for(id);
         terms.insert(
             id.clone(),
             exchange::paper::PerpTerms {
-                leverage: perp.leverage,
-                mode: perp.margin,
+                leverage: m.leverage,
+                mode: m.mode,
                 brackets,
                 close_out: None,
             },
@@ -530,6 +531,7 @@ async fn run_usdm_orders(
             http_timeout: Duration::from_secs(cfg.exchange.http_timeout_secs),
             leverage: perp.leverage,
             mode: perp.margin,
+            per_symbol: perp.overrides().clone(),
         },
         creds,
         cfg.whitelist.clone(),

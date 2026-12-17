@@ -10,9 +10,11 @@
 use anyhow::{Context, bail};
 use bot_core::{Decimal, InstrumentId, Interval, Notional, VenueId};
 use exchange::binance::Network;
+use exchange::binance::usdm_live::SymbolMargin;
 use figment::Figment;
 use figment::providers::{Env, Format, Toml};
 use serde::Deserialize;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 
 /// Default config path, relative to the working directory.
@@ -200,6 +202,74 @@ pub struct PerpSection {
     /// published `liquidationFee` of the symbols.
     #[serde(default, deserialize_with = "opt_exact_decimal")]
     pub clearance: Option<Decimal>,
+    /// `[perp.symbols.<SYMBOL>]`: leverage and/or margin mode for one
+    /// whitelisted symbol (bare or full id), over the defaults above.
+    #[serde(default, rename = "symbols")]
+    symbols_raw: BTreeMap<String, PerpSymbolSection>,
+    /// `symbols_raw` resolved against the whitelist at load.
+    #[serde(skip)]
+    overrides: HashMap<InstrumentId, SymbolMargin>,
+}
+
+/// `[perp.symbols.<SYMBOL>]`: what differs for that symbol.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PerpSymbolSection {
+    leverage: Option<u32>,
+    margin: Option<bot_core::margin::MarginMode>,
+}
+
+impl PerpSection {
+    /// The leverage and margin mode `id` trades at: its
+    /// `[perp.symbols]` entry where it has one, else `leverage` / `margin`.
+    pub fn margin_for(&self, id: &InstrumentId) -> SymbolMargin {
+        self.overrides.get(id).copied().unwrap_or(SymbolMargin {
+            leverage: self.leverage,
+            mode: self.margin,
+        })
+    }
+
+    /// Every symbol's terms that differ from the defaults, for
+    /// [`UsdmConfig`](exchange::binance::usdm_live::UsdmConfig).
+    pub fn overrides(&self) -> &HashMap<InstrumentId, SymbolMargin> {
+        &self.overrides
+    }
+
+    /// Resolves `[perp.symbols]` keys to whitelisted ids (a bare symbol
+    /// takes the whitelist entry it names); an unknown, ambiguous or
+    /// repeated symbol, or leverage 0, is an error.
+    fn resolve(&mut self, whitelist: &[InstrumentId]) -> anyhow::Result<()> {
+        let mut out = HashMap::new();
+        for (key, entry) in &self.symbols_raw {
+            let matches: Vec<&InstrumentId> = whitelist
+                .iter()
+                .filter(|i| {
+                    if key.contains(':') {
+                        i.to_string().eq_ignore_ascii_case(key)
+                    } else {
+                        i.symbol().as_str().eq_ignore_ascii_case(key)
+                    }
+                })
+                .collect();
+            let id = match matches.as_slice() {
+                [one] => (*one).clone(),
+                [] => bail!("[perp.symbols.{key}]: not in the whitelist"),
+                _ => bail!("[perp.symbols.{key}]: on more than one venue here; write the full id"),
+            };
+            if entry.leverage == Some(0) {
+                bail!("[perp.symbols.{key}]: leverage must be >= 1");
+            }
+            let terms = SymbolMargin {
+                leverage: entry.leverage.unwrap_or(self.leverage),
+                mode: entry.margin.unwrap_or(self.margin),
+            };
+            if out.insert(id.clone(), terms).is_some() {
+                bail!("[perp.symbols]: {id} is listed twice");
+            }
+        }
+        self.overrides = out;
+        Ok(())
+    }
 }
 
 fn demo() -> Network {
@@ -767,6 +837,9 @@ impl Config {
             .context("whitelist")?;
         crate::symbols::qualify_params(&mut cfg.strategy.params, &cfg.whitelist)
             .context("strategy.params")?;
+        if let Some(perp) = cfg.perp.as_mut() {
+            perp.resolve(&cfg.whitelist)?;
+        }
         cfg.validate()?;
         Ok(cfg)
     }
@@ -1007,6 +1080,57 @@ mod tests {
         name = "buy_and_hold"
         params = { coin = "binance-usdm:BTCUSDT", quote_amount = "100", fee = "0.0005", slippage_bps = "2" }
     "#;
+
+    /// `[perp.symbols.X]` overrides X's leverage and/or margin mode (bare
+    /// symbol or full id, any case); the rest keep `[perp]`'s. A symbol
+    /// outside the whitelist, leverage 0, an unknown key or the same
+    /// symbol twice is refused.
+    #[test]
+    fn perp_terms_can_differ_per_symbol() {
+        use bot_core::margin::MarginMode::{Cross, Isolated};
+        Jail::expect_with(|_| {
+            let two = USDM_PAPER
+                .replace("BTCUSDT\"]", "BTCUSDT\", \"ETHUSDT\"]")
+                .replace("margin = \"cross\"", "margin = \"isolated\"");
+            assert_ne!(two, USDM_PAPER, "fixture lists BTCUSDT");
+            let with = |extra: &str| two.replace("[strategy]", &format!("{extra}\n[strategy]"));
+            let c = parse(&with(
+                "[perp.symbols.ethusdt]\nleverage = 5\nmargin = \"cross\"",
+            ))
+            .unwrap();
+            let p = c.perp.unwrap();
+            let btc = "binance-usdm:BTCUSDT".parse().unwrap();
+            let eth = "binance-usdm:ETHUSDT".parse().unwrap();
+            let m = |l, mode| SymbolMargin { leverage: l, mode };
+            assert_eq!(p.margin_for(&btc), m(3, Isolated));
+            assert_eq!(p.margin_for(&eth), m(5, Cross));
+            assert_eq!(p.overrides().len(), 1);
+            let c = parse(&with(
+                "[perp.symbols.\"binance-usdm:ETHUSDT\"]\nmargin = \"cross\"",
+            ))
+            .unwrap();
+            assert_eq!(c.perp.unwrap().margin_for(&eth), m(3, Cross));
+            for (bad, why) in [
+                (
+                    "[perp.symbols.SOLUSDT]\nleverage = 2",
+                    "not in the whitelist",
+                ),
+                (
+                    "[perp.symbols.ETHUSDT]\nleverage = 0",
+                    "leverage must be >= 1",
+                ),
+                (
+                    "[perp.symbols.ETHUSDT]\nleverage = 2\n[perp.symbols.\"binance-usdm:ethusdt\"]\nleverage = 4",
+                    "listed twice",
+                ),
+            ] {
+                let err = format!("{:#}", parse(&with(bad)).unwrap_err());
+                assert!(err.contains(why), "{bad}: {err}");
+            }
+            assert!(parse(&with("[perp.symbols.ETHUSDT]\nleverge = 2")).is_err());
+            Ok(())
+        });
+    }
 
     /// `[perp]` required. Local fills (default) are paper: `[paper]`
     /// required, `mode = "live"` refused. Venue fills need no `[paper]`

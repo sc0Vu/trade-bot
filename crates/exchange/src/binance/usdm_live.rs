@@ -98,14 +98,20 @@ pub fn rest_url(network: Network) -> &'static str {
     }
 }
 
+/// One symbol's leverage and margin mode, as the run sets them on Binance.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SymbolMargin {
+    pub leverage: u32,
+    pub mode: MarginMode,
+}
+
 /// Sets the account up for this run: one-way mode and single-asset margin
 /// (checked, never switched: that would touch positions of other
-/// software), then `mode` and `leverage` on every symbol.
+/// software), then each symbol's margin mode and leverage (`terms`).
 pub async fn prepare(
     client: &SignedClient,
     instruments: &[Instrument],
-    leverage: u32,
-    mode: MarginMode,
+    terms: &(dyn Fn(&InstrumentId) -> SymbolMargin + Sync),
 ) -> Result<(), ExchangeError> {
     let dual = client
         .signed(Method::Get, "/fapi/v1/positionSide/dual", &[])
@@ -125,11 +131,12 @@ pub async fn prepare(
                 .into(),
         ));
     }
-    let margin_type = match mode {
-        MarginMode::Isolated => "ISOLATED",
-        MarginMode::Cross => "CROSSED",
-    };
     for i in instruments {
+        let SymbolMargin { leverage, mode } = terms(&i.id);
+        let margin_type = match mode {
+            MarginMode::Isolated => "ISOLATED",
+            MarginMode::Cross => "CROSSED",
+        };
         let symbol = i.id.symbol().to_string();
         match client
             .signed(
@@ -1214,8 +1221,22 @@ pub struct UsdmConfig {
     pub warmup: usize,
     pub max_outage: Duration,
     pub http_timeout: Duration,
+    /// Leverage of a symbol without an entry in `per_symbol`.
     pub leverage: u32,
+    /// Margin mode of a symbol without an entry in `per_symbol`.
     pub mode: MarginMode,
+    /// Symbols whose leverage or margin mode differs from the defaults.
+    pub per_symbol: HashMap<InstrumentId, SymbolMargin>,
+}
+
+impl UsdmConfig {
+    /// The terms `id` trades at.
+    pub fn margin_for(&self, id: &InstrumentId) -> SymbolMargin {
+        self.per_symbol.get(id).copied().unwrap_or(SymbolMargin {
+            leverage: self.leverage,
+            mode: self.mode,
+        })
+    }
 }
 
 /// Binance USDⓈ-M with real (or testnet/demo) orders: futures klines and
@@ -1340,13 +1361,7 @@ impl Provider for UsdmProvider {
     async fn broker(&self) -> Result<Box<dyn Broker>, ExchangeError> {
         let client = self.client().await?;
         let instruments = self.instruments().await?;
-        prepare(
-            &client,
-            &instruments,
-            self.config.leverage,
-            self.config.mode,
-        )
-        .await?;
+        prepare(&client, &instruments, &|id| self.config.margin_for(id)).await?;
         let r = reconcile(
             &client,
             &instruments,
@@ -1789,6 +1804,58 @@ mod tests {
         assert_eq!(param(&del.query, "algoId"), Some("7"));
     }
 
+    /// The same leverage and margin mode for every symbol.
+    fn all(leverage: u32, mode: MarginMode) -> impl Fn(&InstrumentId) -> SymbolMargin + Sync {
+        move |_| SymbolMargin { leverage, mode }
+    }
+
+    /// Each symbol is set to its own terms: BTC isolated 3x, ETH cross 5x
+    /// (`UsdmConfig::margin_for`: an entry in `per_symbol` wins, the rest
+    /// take the defaults).
+    #[tokio::test]
+    async fn prepare_sets_each_symbol_to_its_own_terms() {
+        let mut eth = (*btc()).clone();
+        eth.id = "binance-usdm:ETHUSDT".parse().unwrap();
+        let eth = Instrument::new(eth).unwrap();
+        let config = UsdmConfig {
+            network: Network::Demo,
+            interval: Interval::H1,
+            warmup: 0,
+            max_outage: Duration::from_secs(1),
+            http_timeout: Duration::from_secs(1),
+            leverage: 3,
+            mode: MarginMode::Isolated,
+            per_symbol: HashMap::from([(
+                eth.id.clone(),
+                SymbolMargin {
+                    leverage: 5,
+                    mode: MarginMode::Cross,
+                },
+            )]),
+        };
+        let t = FakeTransport::default();
+        t.reply(200, r#"{"dualSidePosition":false}"#);
+        t.reply(200, r#"{"multiAssetsMargin":false}"#);
+        t.reply(200, r#"{"code":200,"msg":"success"}"#);
+        t.reply(200, r#"{"leverage":3}"#);
+        t.reply(200, r#"{"code":200,"msg":"success"}"#);
+        t.reply(200, r#"{"leverage":5}"#);
+        prepare(&client(&t), &[btc(), eth], &|id| config.margin_for(id))
+            .await
+            .unwrap();
+        let sent = t.sent();
+        let set = |i: usize| {
+            (
+                param(&sent[i].query, "symbol").map(str::to_owned),
+                param(&sent[i].query, "marginType").map(str::to_owned),
+                param(&sent[i + 1].query, "leverage").map(str::to_owned),
+            )
+        };
+        let s = |x: &str| Some(x.to_owned());
+        assert_eq!(set(2), (s("BTCUSDT"), s("ISOLATED"), s("3")));
+        assert_eq!(set(4), (s("ETHUSDT"), s("CROSSED"), s("5")));
+    }
+
     /// Hedge mode and Multi-Assets mode are refused (demo replies,
     /// 2026-12-14: `{"multiAssetsMargin":false }`); "no need to change"
     /// margin type is fine; the leverage Binance confirms must be the one
@@ -1798,14 +1865,14 @@ mod tests {
         let t = FakeTransport::default();
         t.reply(200, r#"{"dualSidePosition":true}"#);
         assert!(
-            prepare(&client(&t), &[btc()], 3, MarginMode::Isolated)
+            prepare(&client(&t), &[btc()], &all(3, MarginMode::Isolated))
                 .await
                 .is_err()
         );
         let t = FakeTransport::default();
         t.reply(200, r#"{"dualSidePosition":false }"#);
         t.reply(200, r#"{"multiAssetsMargin":true }"#);
-        let err = prepare(&client(&t), &[btc()], 3, MarginMode::Isolated)
+        let err = prepare(&client(&t), &[btc()], &all(3, MarginMode::Isolated))
             .await
             .unwrap_err()
             .to_string();
@@ -1822,7 +1889,7 @@ mod tests {
             200,
             r#"{"leverage":3,"maxNotionalValue":"100000000","symbol":"BTCUSDT"}"#,
         );
-        prepare(&client(&t), &[btc()], 3, MarginMode::Cross)
+        prepare(&client(&t), &[btc()], &all(3, MarginMode::Cross))
             .await
             .unwrap();
         let sent = t.sent();
@@ -1835,7 +1902,7 @@ mod tests {
         t.reply(200, r#"{"code":200,"msg":"success"}"#);
         t.reply(200, r#"{"leverage":20}"#);
         assert!(
-            prepare(&client(&t), &[btc()], 3, MarginMode::Isolated)
+            prepare(&client(&t), &[btc()], &all(3, MarginMode::Isolated))
                 .await
                 .is_err()
         );

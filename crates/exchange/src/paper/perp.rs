@@ -1047,6 +1047,93 @@ mod tests {
         assert!(b.position(&perp().id).is_flat());
     }
 
+    /// Per-symbol terms: AAA isolated 10x, ZZZ cross 10x, wallet 8,000.
+    /// Long 1 @ 30,000 each (fee 15 each): AAA's 3,000 moves to its
+    /// position → wallet 4,970. ZZZ's cross LP counts only that wallet:
+    /// (4970 − 30000)/(0.004 − 1) = 25,130.52… (had AAA's margin counted:
+    /// 22,118.47…). A low of 25,200 survives, 25,000 liquidates ZZZ at
+    /// 25,130.5: loss 4,869.5 leaves 100.5, clearance (314.13…) capped →
+    /// fee 100.5, wallet 0. AAA keeps its position and its 3,000.
+    #[tokio::test]
+    async fn isolated_and_cross_symbols_share_the_wallet_not_the_margin() {
+        let mk = |sym: &str| {
+            Instrument::new(InstrumentSpec {
+                id: format!("binance-usdm:{sym}USDT").parse().unwrap(),
+                base: bot_core::Asset::new(sym).unwrap(),
+                ..(*perp()).clone()
+            })
+            .unwrap()
+        };
+        let (a, z) = (mk("AAA"), mk("ZZZ"));
+        let terms = |mode| PerpTerms {
+            leverage: 10,
+            mode,
+            brackets: brackets(),
+            close_out: None,
+        };
+        let mut b = PerpPaperBroker::new(
+            vec![a.clone(), z.clone()],
+            HashMap::from([
+                (a.id.clone(), terms(MarginMode::Isolated)),
+                (z.id.clone(), terms(MarginMode::Cross)),
+            ]),
+            Box::new(NextOpenFillModel),
+            Box::new(BpsSlippage::new(dec!(0)).unwrap()),
+            Box::new(RateFee::new(dec!(0.0002), dec!(0.0005), FeeAsset::Quote).unwrap()),
+            Notional::new(dec!(8000)),
+            dec!(0.0125),
+        )
+        .unwrap();
+        let on = |i: &Instrument, n: i64, ohlc: [&str; 4]| {
+            MarketEvent::Candle(
+                bot_core::Candle::new(bot_core::CandleSpec {
+                    instrument: i.id.clone(),
+                    ..candle(n, ohlc).into()
+                })
+                .unwrap(),
+            )
+        };
+        let buy = |n: u32, i: &Instrument| {
+            Order::new(OrderSpec {
+                id: OrderId::new(format!("o-{n}")).unwrap(),
+                instrument: i.id.clone(),
+                side: Side::Buy,
+                size: Size::Base(Qty::new(dec!(1))),
+                kind: OrderKind::Market,
+                created_at: candle(0, ["1", "1", "1", "1"]).close_time,
+            })
+            .unwrap()
+        };
+        let flat = ["30000", "30000", "30000", "30000"];
+        for i in [&a, &z] {
+            b.settle(&on(i, 0, flat)).await.unwrap();
+        }
+        b.submit(buy(1, &a)).await.unwrap();
+        b.submit(buy(2, &z)).await.unwrap();
+        for i in [&a, &z] {
+            b.settle(&on(i, 1, flat)).await.unwrap();
+        }
+        assert_eq!(b.wallet(), Notional::new(dec!(4970)));
+        assert_eq!(b.isolated_margin(&a.id), Notional::new(dec!(3000)));
+        b.settle(&on(&a, 2, flat)).await.unwrap();
+        let held = b
+            .settle(&on(&z, 2, ["30000", "30000", "25200", "25300"]))
+            .await
+            .unwrap();
+        assert!(held.is_empty());
+        b.settle(&on(&a, 3, flat)).await.unwrap();
+        let f = b
+            .settle(&on(&z, 3, ["25300", "25300", "25000", "25100"]))
+            .await
+            .unwrap();
+        assert_eq!(f[0].price, Price::new(dec!(25130.5)));
+        assert_eq!(f[0].fee, Fee::Quote(Notional::new(dec!(100.5))));
+        assert_eq!(b.wallet(), Notional::ZERO);
+        assert!(b.position(&z.id).is_flat());
+        assert_eq!(b.position(&a.id).qty(), Qty::new(dec!(1)));
+        assert_eq!(b.isolated_margin(&a.id), Notional::new(dec!(3000)));
+    }
+
     /// Isolated 2x, wallet 1,000: long 10 @ 100 (fee 0.5) → margin 500,
     /// wallet 499.5. At 60 (liquidation 50.2, safe), flipping by selling
     /// 30 to short 20 would take 600 margin, get back 500 − 400 loss −

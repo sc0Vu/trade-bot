@@ -121,6 +121,9 @@ limit_timeout = 3
 # margin = "isolated"       # or "cross"
 # brackets_from = "demo"    # "demo" (default), "testnet" or "live"
 # clearance = "0.0125"      # default: the symbols' published liquidationFee
+# [perp.symbols.ETHUSDT]    # optional, per whitelisted symbol (bare or full id):
+# leverage = 5              # over the defaults above; either key may be left out
+# margin = "cross"
 
 # eToro account declarations (exchange.venue = "etoro" only).
 # [etoro]

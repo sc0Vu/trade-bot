@@ -231,6 +231,10 @@ required, no 1s, no URL overrides; brackets signed via env key at start;
 no db / resume (flat broker), like MAX paper; `[api]` over in-memory books
 (`cli::paper_books`: `SqlStore::in_memory`, fed from `Snapshot.new_fills` +
 changed positions by a background task; network shown `paper`; `/orders` empty).
+`[perp.symbols.<SYM>] { leverage, margin }` (bare or full id, whitelisted,
+resolved at load: `PerpSection::margin_for`) = per-symbol terms for paper
+(`PerpTerms`) and venue (`UsdmConfig.per_symbol`, `prepare` per symbol);
+backtest CLI one `--leverage`/`--margin` for all.
 Orders (`binance::usdm_live`, `[perp] fills = "venue"`; default "local" =
 paper above): `UsdmProvider` on `exchange.network`'s futures host (live
 fapi / demo-fapi / testnet.binancefuture.com; ws `/market` path on each;

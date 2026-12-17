@@ -199,7 +199,7 @@ are errors, so a typo fails loudly instead of falling back to a default.
 | `[exchange]` | `rate_budget` | Share of the venue's request limits this run uses, as a string (default `"0.8"`). Binance limits per IP and eToro per key, whatever the process: runs sharing one should split it (`"0.4"` each for two) |
 | `[exchange]` | `user_stream` | Binance spot: learn of fills over the user-data WebSocket, REST still authoritative (default `true`) |
 | `[paper]` | `initial_cash`, `fee`, `slippage_bps`, optional `slippage_extended_bps` / `slippage_overnight_bps` (US pre/after-market and night, New York time) | Local paper broker for MAX, `binance-usdm` with `fills = "local"` and eToro CFD paper |
-| `[perp]` | `fills`, `leverage`, `margin`, `brackets_from`, `clearance` | Perpetuals (`binance-usdm`): local paper fills or venue orders, leverage, isolated or cross margin |
+| `[perp]` | `fills`, `leverage`, `margin`, `brackets_from`, `clearance`, `[perp.symbols.<SYMBOL>]` (`leverage`, `margin`) | Perpetuals (`binance-usdm`): local paper fills or venue orders, leverage, isolated or cross margin, per symbol if needed |
 | `[etoro]` | `w8ben_signed` | Set `true` once your W-8BEN is on file; a real account refuses US stocks without it |
 | `[earn]` | `enabled`, `ratio`, `band`, `product`, `locked_days`, `interval_minutes` | Binance live only: keep a share of idle quote cash in Simple Earn |
 | `[strategy]` | `name`, `params` | A registered strategy and its own parameter table |
@@ -515,7 +515,11 @@ the `[paper]` costs and the `[perp]` leverage and margin mode. Nothing is
 sent to Binance but data requests; the margin brackets are read from your
 account (`[perp] brackets_from` names the network your key belongs to). The
 wallet lives in memory, so every run starts flat. See
-`config/examples/sma_long_short.toml`.
+`config/examples/sma_long_short.toml`. One symbol can trade at other terms
+than the rest: `[perp.symbols.ETHUSDT]` with `leverage` and/or `margin`
+(paper and venue runs; isolated and cross symbols share the wallet, and a
+cross symbol's liquidation price counts the wallet without the isolated
+margins). Backtests take one `--leverage` / `--margin` for all.
 
 `[perp] fills = "venue"` sends the orders to `exchange.network`'s futures
 exchange instead: `--paper` on testnet or demo (fake money), real money only
