@@ -464,8 +464,15 @@ reads as a crash: add it.
 eToro's bars are not dividend-adjusted either (checked against Nasdaq's
 closes on MSFT and AAPL): on each ex-date the price drops by the
 dividend. `fetch-data --venue etoro` also caches each stock's dividends
-as eToro lists them (from 2020, scaled back by the split list; they match
-Nasdaq's records). eToro lists none for ETFs: SPY's and QQQ's (issuer
+as eToro lists them (scaled back by the split list; they match Nasdaq's
+records). Stock dividends start in 2020, although eToro lists them from
+2010: eToro states each amount on today's share count, and turning an
+older one back needs every split since, while the split list only goes
+back to 2020 (AAPL's 2013 dividend would come out 7 times too small
+without its 2014 split). A stock backtest starting before 2020 warns that
+earlier dividends aren't replayed; listing the older splits in
+`config/splits/etoro.toml` and lowering the start (`LIST_FROM` in
+`crates/cli/src/dividends.rs`) would lift it. eToro lists none for ETFs: SPY's and QQQ's (issuer
 and Nasdaq records, from 2019) are committed in `config/dividends/etoro.toml`;
 add others there. A backtest replays both (`--dividends` for
 one other file instead): whoever holds through the day before

@@ -587,7 +587,12 @@ the universe, read hourly. eToro adds a dividend only once its ex-date
 has passed, so a run usually learns one after its cut; it is then
 delivered before the next event, stamped with the newest time already
 delivered (the feed never goes back), and booked on the position held
-then. This is the eToro
+then. Backtests read the same lists: `fetch-data --venue etoro` caches
+each stock's under `data/dividends/etoro/`, from 2020 only. eToro states
+amounts on today's share count, so each is multiplied back by the splits
+after it, and the split list starts in 2020: an older dividend would be
+scaled by splits the bot doesn't know (AAPL's 2013 one 7× too small).
+This is the eToro
 counterpart of the perpetuals' per-bar position check. Real US stocks need a W-8BEN
 declared in config. Backtests use `TouchFillModel` (above).
 
