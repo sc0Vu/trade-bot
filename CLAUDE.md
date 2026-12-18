@@ -1133,9 +1133,9 @@ Candle = four prices, can't tell whether high or low first. So:
   `slippage_extended_bps` / `slippage_overnight_bps` (default = day rate).
   eToro bars bid-side: per-side rate ≈ half the spread (what-if `costs`
   endpoint = quoted spread, checked 2026-12-07). Measured half-spread
-  (demo quotes 12-07..16, bps): regular SPY/QQQ 0.2, AAPL/NVDA ~0.7, MSFT 1;
-  extended 0.6 / NVDA 2.4, AAPL 3.2 / MSFT 5.2; overnight (67 reads, 4 nights)
-  0.6 / NVDA 3.2, AAPL 9.6 / MSFT 11.4 → README table (12 bps overnight). Maker
+  (demo quotes 12-07..18, bps): regular SPY/QQQ 0.2, AAPL/NVDA ~0.7, MSFT 1;
+  extended 0.6 / NVDA 2.3, AAPL 3.0 / MSFT 5.1; overnight (119 reads, 5 nights)
+  0.6 / NVDA 2.8, AAPL 9.3 / MSFT 11.5 → README table (12 bps overnight). Maker
   fills never slipped: limit can't fill worse than itself.
 - PaperBroker refuses sells > holding − pending sells, and an order past
   the instrument's open-order caps (`exchange::check_open_count`, own
