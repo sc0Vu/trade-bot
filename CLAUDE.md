@@ -389,10 +389,16 @@ printed, cached ones never refreshed → reruns offline/repeatable;
 // values, first releases not kept (unless `FRED_API_KEY`)), note per series.
 // First releases: env `FRED_API_KEY` (`FredKey`: [a-z0-9]{32}, Debug hidden, URLs
 // never in errors: reqwest `without_url`) → `fetch-macro` / `fetch_missing` also
-// `fetch_first` (`api.stlouisfed.org/fred/series/observations` output_type=4, all
-// vintages) for `Indicator::first_ids` (stlfsi, usd_broad, net_liquidity parts) →
+// `fetch_first` (`api.stlouisfed.org/fred/series/observations` output_type=1 over
+// `series/vintagedates` windows of 1,900 (FRED refuses > 2,000: RRPONTSYD 2,667;
+// output_type=4 drops pre-archive days), earliest realtime_start per day, rescaled to
+// today's units via `fred/series` periods: WTREGEN billions → millions 2025-11-13)
+// for `Indicator::first_ids` (stlfsi, usd_broad, net_liquidity parts) →
 // `data/macro/first/<key>.csv`; `events` replays it instead of the cache when present
-// (known_at rule + launch unchanged), else warns with the hint. Live unchanged. Live: config
+// (known_at rule + launch unchanged), else warns with the hint. Key set → current FRED
+// values via the API too (fredgraph.csv answered 403 on 2026-12-20). Measured first vs
+// today (2026-12-20): stlfsi median 13.9% (2.2% since 2023), usd_broad 1.4% (0.2%),
+// net_liquidity max $5 bn. Live unchanged. Live: config
 // `[indicators] series, poll_minutes (60, ≥ 5), data_dir` → `cli::macro_live::
 // WithIndicators` wraps every run's provider (feed only): poller downloads into
 // the cache (failure = warning), whole cache queued before the first event; day D

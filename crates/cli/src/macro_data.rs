@@ -936,13 +936,27 @@ pub(crate) fn client() -> anyhow::Result<reqwest::Client> {
         .build()?)
 }
 
-/// Downloads one indicator and merges it into the cache.
+/// Downloads one indicator and merges it into the cache. With a FRED key
+/// its FRED series come through the API (today's vintage), else from
+/// `fredgraph.csv`.
 pub(crate) async fn fetch(
     http: &reqwest::Client,
     sources: &Sources,
     data_dir: &Path,
     ind: Indicator,
 ) -> anyhow::Result<Update> {
+    let parts = fred_parts(ind);
+    if sources.fred_key.is_some() && !parts.is_empty() {
+        let mut got = Vec::new();
+        for id in &parts {
+            got.push(fred_current(http, sources, id).await?);
+        }
+        let rows = from_parts(ind, &got)?;
+        if rows.is_empty() {
+            bail!("{}: no observations (FRED API)", ind.key());
+        }
+        return merge(data_dir, ind, rows);
+    }
     let urls = ind.urls(sources);
     let mut bodies = Vec::with_capacity(urls.len());
     for url in &urls {
@@ -960,11 +974,21 @@ pub(crate) async fn fetch(
     merge(data_dir, ind, rows)
 }
 
+/// One row of FRED's API answer for `series/observations`: the day, the
+/// first vintage of the period the value held in (`realtime_start`), and
+/// the value (`None`: `.`, no value in that vintage).
+#[derive(Debug, PartialEq)]
+struct ApiRow {
+    date: String,
+    realtime_start: String,
+    value: Option<Decimal>,
+}
+
 /// FRED's API answer for `series/observations`: `{"observations":
 /// [{"date", "value", "realtime_start", ..}], "count", ..}`, values as text
-/// (`.` = none that day), or `{"error_code", "error_message"}`. Returns the
-/// rows and the total count the API reports (for paging).
-fn parse_fred_api(body: &str, id: &str) -> anyhow::Result<(Vec<(String, Decimal)>, usize)> {
+/// (`.` = none), or `{"error_code", "error_message"}`. Returns the rows and
+/// the total count the API reports (for paging).
+fn parse_fred_api(body: &str, id: &str) -> anyhow::Result<(Vec<ApiRow>, usize)> {
     let v: serde_json::Value =
         serde_json::from_str(body).with_context(|| format!("FRED API {id}: not JSON"))?;
     if let Some(msg) = v["error_message"].as_str() {
@@ -979,37 +1003,291 @@ fn parse_fred_api(body: &str, id: &str) -> anyhow::Result<(Vec<(String, Decimal)
         .with_context(|| format!("FRED API {id}: no count"))?;
     let mut out = Vec::with_capacity(obs.len());
     for o in obs {
-        let (Some(d), Some(value)) = (o["date"].as_str(), o["value"].as_str()) else {
-            bail!("FRED API {id}: observation {o}: want date and value as text");
+        let (Some(d), Some(rs), Some(value)) = (
+            o["date"].as_str(),
+            o["realtime_start"].as_str(),
+            o["value"].as_str(),
+        ) else {
+            bail!("FRED API {id}: observation {o}: want date, realtime_start and value as text");
         };
-        if value.trim() == "." || value.trim().is_empty() {
-            continue;
-        }
-        out.push((day(d)?, number(value)?));
+        let value = match value.trim() {
+            "." | "" => None,
+            v => Some(number(v)?),
+        };
+        out.push(ApiRow {
+            date: day(d)?,
+            realtime_start: day(rs)?,
+            value,
+        });
     }
     Ok((out, count))
 }
 
 /// Rows per FRED API request (its maximum).
 const FRED_API_LIMIT: usize = 100_000;
+/// Vintage dates per request: FRED refuses a real-time period holding more
+/// than 2,000 (RRPONTSYD has 2,667, checked 2026-12-20).
+const VINTAGE_WINDOW: usize = 1_900;
 
-/// Downloads `ind`'s FRED series as first published (`output_type=4`: each
-/// day's value in its initial release, over every vintage) and writes them
-/// to [`first_path`], whole. A backtest then reads those instead of today's
-/// revised values ([`events`]). Days before FRED's archive starts come as
-/// the archive's first vintage (the earliest copy kept). Needs a key; a
-/// series without revisions to undo (`first_ids` empty) is refused. Errors
-/// never carry the URL (it holds the key). Returns the rows written.
+/// GET `<fred_api>/fred/<path>?<query>&file_type=json&api_key=..`, the body
+/// as text. Errors never carry the URL (it holds the key).
+async fn fred_api_get(
+    http: &reqwest::Client,
+    sources: &Sources,
+    path: &str,
+    query: &str,
+) -> anyhow::Result<String> {
+    let key = sources
+        .fred_key
+        .as_ref()
+        .with_context(|| format!("FRED's API needs a key in {FRED_KEY_ENV}"))?;
+    let url = format!(
+        "{}/fred/{path}?{query}&file_type=json&api_key={}",
+        sources.fred_api, key.0
+    );
+    let res = http
+        .get(&url)
+        .send()
+        .await
+        .map_err(reqwest::Error::without_url)?;
+    res.text()
+        .await
+        .map_err(reqwest::Error::without_url)
+        .map_err(Into::into)
+}
+
+/// Every page of `series/observations` for `id` with `query` (offset
+/// paging, [`FRED_API_LIMIT`] rows each).
+async fn fred_api_rows(
+    http: &reqwest::Client,
+    sources: &Sources,
+    id: &str,
+    query: &str,
+) -> anyhow::Result<Vec<ApiRow>> {
+    let mut rows = Vec::new();
+    let mut offset = 0;
+    loop {
+        let body = fred_api_get(
+            http,
+            sources,
+            "series/observations",
+            &format!("series_id={id}&{query}&limit={FRED_API_LIMIT}&offset={offset}"),
+        )
+        .await
+        .with_context(|| format!("FRED API {id}"))?;
+        let (page, count) = parse_fred_api(&body, id)?;
+        let got = page.len();
+        rows.extend(page);
+        offset += FRED_API_LIMIT;
+        if got == 0 || offset >= count {
+            return Ok(rows);
+        }
+    }
+}
+
+/// `id`'s values as published today (FRED's current vintage) through the
+/// API: what `fredgraph.csv` serves, without its host (which answered 403
+/// to every series on 2026-12-20 while the API worked).
+async fn fred_current(
+    http: &reqwest::Client,
+    sources: &Sources,
+    id: &str,
+) -> anyhow::Result<Vec<(String, Decimal)>> {
+    Ok(fred_api_rows(http, sources, id, "output_type=1")
+        .await?
+        .into_iter()
+        .filter_map(|r| r.value.map(|v| (r.date, v)))
+        .collect())
+}
+
+/// `id`'s values as first published: every vintage's values
+/// (`output_type=1`: each value with the first vintage it held in), the
+/// earliest per day kept. Asked in windows of [`VINTAGE_WINDOW`] vintage
+/// dates (`series/vintagedates`), oldest first: a day first published in a
+/// window shows there from its real first vintage, and a later window
+/// only repeats it (its period clipped to the window's start), so the
+/// earliest start wins. Days older than FRED's archive come as its first
+/// vintage (the earliest copy kept). A `.` (no value then) isn't a release.
+/// Values come in today's units ([`in_todays_units`]).
+async fn first_releases(
+    http: &reqwest::Client,
+    sources: &Sources,
+    id: &str,
+    window: usize,
+) -> anyhow::Result<Vec<(String, Decimal)>> {
+    let body = fred_api_get(
+        http,
+        sources,
+        "series/vintagedates",
+        &format!("series_id={id}&limit=10000"),
+    )
+    .await
+    .with_context(|| format!("FRED API {id} vintage dates"))?;
+    let v: serde_json::Value = serde_json::from_str(&body)
+        .with_context(|| format!("FRED API {id} vintage dates: not JSON"))?;
+    if let Some(msg) = v["error_message"].as_str() {
+        bail!("FRED API {id} vintage dates: {msg}");
+    }
+    let dates: Vec<String> = v["vintage_dates"]
+        .as_array()
+        .with_context(|| format!("FRED API {id}: no vintage_dates list"))?
+        .iter()
+        .map(|d| {
+            d.as_str()
+                .with_context(|| format!("FRED API {id}: vintage date {d}"))
+                .and_then(day)
+        })
+        .collect::<anyhow::Result<_>>()?;
+    anyhow::ensure!(!dates.is_empty(), "FRED API {id}: no vintages");
+    let mut first: BTreeMap<String, (String, Decimal)> = BTreeMap::new();
+    for w in dates.chunks(window.max(1)) {
+        let (from, to) = (&w[0], &w[w.len() - 1]);
+        let rows = fred_api_rows(
+            http,
+            sources,
+            id,
+            &format!("output_type=1&realtime_start={from}&realtime_end={to}"),
+        )
+        .await?;
+        for r in rows {
+            let Some(value) = r.value else { continue };
+            match first.get(&r.date) {
+                Some((start, _)) if *start <= r.realtime_start => {}
+                _ => {
+                    first.insert(r.date, (r.realtime_start, value));
+                }
+            }
+        }
+    }
+    in_todays_units(id, first, &units_periods(http, sources, id).await?)
+}
+
+/// The power of ten a FRED units label scales by (`Millions of U.S.
+/// Dollars` → 10⁶), `None` without a scale word (an index, a percent).
+fn unit_scale(units: &str) -> Option<Decimal> {
+    let u = units.to_ascii_lowercase();
+    [
+        ("thousands", 1_000i64),
+        ("millions", 1_000_000),
+        ("billions", 1_000_000_000),
+        ("trillions", 1_000_000_000_000),
+    ]
+    .into_iter()
+    .find(|(w, _)| u.contains(w))
+    .map(|(_, f)| Decimal::from(f))
+}
+
+/// First releases (day → (first vintage, value)) put in today's units:
+/// `periods` = the series' (realtime start, end, units label) from
+/// `fred/series`, oldest first, the last being today's. A value whose
+/// vintage counted in another scale word is rescaled (WTREGEN: billions
+/// until 2025-11-12, millions since, checked 2026-12-20: its 2020-07-29
+/// first release 1,816.687 = 1,816,687 today); labels without a scale word
+/// on both sides count as the same unit (FRED rewords them: "Index Jan 2,
+/// 2006=100" → "Index Jan 2006=100"); one with and one without, or a
+/// vintage no period covers: refused, never guessed.
+fn in_todays_units(
+    id: &str,
+    first: BTreeMap<String, (String, Decimal)>,
+    periods: &[(String, String, String)],
+) -> anyhow::Result<Vec<(String, Decimal)>> {
+    let Some((_, _, now)) = periods.last() else {
+        bail!("FRED API {id}: no units");
+    };
+    let now_scale = unit_scale(now);
+    first
+        .into_iter()
+        .map(|(d, (start, v))| {
+            let Some((_, _, then)) = periods
+                .iter()
+                .find(|(a, b, _)| a.as_str() <= start.as_str() && start.as_str() <= b.as_str())
+            else {
+                bail!("FRED API {id}: no units for vintage {start}");
+            };
+            let v = match (unit_scale(then), now_scale) {
+                (Some(a), Some(b)) => (v * a / b).normalize(),
+                (None, None) => v,
+                _ => bail!("FRED API {id}: units changed from {then:?} to {now:?}"),
+            };
+            Ok((d, v))
+        })
+        .collect()
+}
+
+/// The series' units per real-time period (`fred/series` over all of
+/// them), oldest first.
+async fn units_periods(
+    http: &reqwest::Client,
+    sources: &Sources,
+    id: &str,
+) -> anyhow::Result<Vec<(String, String, String)>> {
+    let body = fred_api_get(
+        http,
+        sources,
+        "series",
+        &format!("series_id={id}&realtime_start=1776-07-04&realtime_end=9999-12-31"),
+    )
+    .await
+    .with_context(|| format!("FRED API {id} series"))?;
+    let v: serde_json::Value =
+        serde_json::from_str(&body).with_context(|| format!("FRED API {id} series: not JSON"))?;
+    if let Some(msg) = v["error_message"].as_str() {
+        bail!("FRED API {id} series: {msg}");
+    }
+    let mut out = Vec::new();
+    for s in v["seriess"]
+        .as_array()
+        .with_context(|| format!("FRED API {id}: no seriess list"))?
+    {
+        let (Some(a), Some(b), Some(u)) = (
+            s["realtime_start"].as_str(),
+            s["realtime_end"].as_str(),
+            s["units"].as_str(),
+        ) else {
+            bail!("FRED API {id}: series entry {s}");
+        };
+        out.push((day(a)?, day(b)?, u.to_owned()));
+    }
+    out.sort();
+    Ok(out)
+}
+
+/// The FRED series `ind` is built from, in [`Indicator::parse`]'s order;
+/// empty for other sources.
+fn fred_parts(ind: Indicator) -> Vec<&'static str> {
+    match ind {
+        Indicator::NetLiquidity => NET_LIQUIDITY_PARTS.to_vec(),
+        _ => ind.fred_id().into_iter().collect(),
+    }
+}
+
+/// `ind`'s rows from its FRED parts' rows.
+fn from_parts(
+    ind: Indicator,
+    parts: &[Vec<(String, Decimal)>],
+) -> anyhow::Result<Vec<(String, Decimal)>> {
+    match (ind, parts) {
+        (Indicator::NetLiquidity, [a, b, c]) => net_liquidity(a, b, c),
+        (_, [one]) => Ok(one.clone()),
+        _ => bail!("{}: want its FRED parts", ind.key()),
+    }
+}
+
+/// Downloads `ind`'s FRED series as first published ([`first_releases`])
+/// and writes them to [`first_path`], whole. A backtest then reads those
+/// instead of today's revised values ([`events`]). Needs a key; a series
+/// without revisions to undo (`first_ids` empty) is refused. Returns the
+/// rows written.
 pub(crate) async fn fetch_first(
     http: &reqwest::Client,
     sources: &Sources,
     data_dir: &Path,
     ind: Indicator,
 ) -> anyhow::Result<usize> {
-    let key = sources
-        .fred_key
-        .as_ref()
-        .with_context(|| format!("first releases need a FRED API key in {FRED_KEY_ENV}"))?;
+    anyhow::ensure!(
+        sources.fred_key.is_some(),
+        "first releases need a FRED API key in {FRED_KEY_ENV}"
+    );
     anyhow::ensure!(
         !ind.first_ids().is_empty(),
         "{}: no first releases to fetch",
@@ -1017,43 +1295,13 @@ pub(crate) async fn fetch_first(
     );
     let mut parts = Vec::new();
     for id in ind.first_ids() {
-        let mut rows = Vec::new();
-        let mut offset = 0;
-        loop {
-            let url = format!(
-                "{}/fred/series/observations?series_id={id}&file_type=json&output_type=4\
-                 &realtime_start=1776-07-04&realtime_end=9999-12-31\
-                 &limit={FRED_API_LIMIT}&offset={offset}&api_key={}",
-                sources.fred_api, key.0
-            );
-            let what = || format!("FRED API {id} (first releases)");
-            let res = http
-                .get(&url)
-                .send()
+        parts.push(
+            first_releases(http, sources, id, VINTAGE_WINDOW)
                 .await
-                .map_err(reqwest::Error::without_url)
-                .with_context(what)?;
-            let status = res.status();
-            let body = res
-                .text()
-                .await
-                .map_err(reqwest::Error::without_url)
-                .with_context(what)?;
-            let (page, count) =
-                parse_fred_api(&body, id).with_context(|| format!("{} (HTTP {status})", what()))?;
-            let got = page.len();
-            rows.extend(page);
-            offset += FRED_API_LIMIT;
-            if got == 0 || offset >= count {
-                break;
-            }
-        }
-        parts.push(rows);
+                .with_context(|| format!("{id} (first releases)"))?,
+        );
     }
-    let rows = match ind {
-        Indicator::NetLiquidity => net_liquidity(&parts[0], &parts[1], &parts[2])?,
-        _ => parts.pop().unwrap_or_default(),
-    };
+    let rows = from_parts(ind, &parts)?;
     anyhow::ensure!(!rows.is_empty(), "{}: no first releases", ind.key());
     let rows: BTreeMap<String, Decimal> = rows.into_iter().collect();
     write_rows(&first_path(data_dir, ind), &rows)?;
@@ -1964,77 +2212,211 @@ pub(crate) mod tests {
         assert!(FredKey::parse("").is_none());
     }
 
-    /// The stress index as first published: FRED's API answer (shape of
-    /// its docs, `output_type=4`); `.` skipped. Today's revised value of
-    /// 2023-01-06 is -0.25, the first release -0.21: the backtest replays
-    /// -0.21 and says so; without the first-release file it warns and
-    /// points at the key. A refused key: the error has FRED's message and
-    /// never the key.
-    #[tokio::test]
-    async fn first_releases_replace_revised_values_in_a_backtest() {
+    /// WTREGEN as FRED served it (2026-12-20): billions until 2025-11-12,
+    /// millions since. Its 2020-07-29 first release 1816.687 (vintage
+    /// 2020-07-30, billions) → 1816687 in today's millions; one first
+    /// published in millions stays. An index reworded stays as is; a scale
+    /// word appearing or a vintage no period covers is refused.
+    #[test]
+    fn first_releases_are_put_in_todays_units() {
+        let p = |a: &str, b: &str, u: &str| (a.to_owned(), b.to_owned(), u.to_owned());
+        let tga = [
+            p("2008-12-18", "2019-08-20", "Billions of Dollars"),
+            p("2020-06-11", "2025-11-12", "Billions of U.S. Dollars"),
+            p("2025-11-13", "9999-12-31", "Millions of U.S. Dollars"),
+        ];
+        let first = |rows: &[(&str, &str, Decimal)]| -> BTreeMap<String, (String, Decimal)> {
+            rows.iter()
+                .map(|(d, s, v)| ((*d).to_owned(), ((*s).to_owned(), *v)))
+                .collect()
+        };
+        assert_eq!(
+            in_todays_units(
+                "WTREGEN",
+                first(&[
+                    ("2020-07-29", "2020-07-30", dec!(1816.687)),
+                    ("2026-12-16", "2026-12-17", dec!(850123))
+                ]),
+                &tga
+            )
+            .unwrap(),
+            vec![
+                ("2020-07-29".to_owned(), dec!(1816687)),
+                ("2026-12-16".to_owned(), dec!(850123))
+            ]
+        );
+        assert!(
+            in_todays_units(
+                "WTREGEN",
+                first(&[("2020-01-01", "2019-12-01", dec!(1))]),
+                &tga
+            )
+            .is_err(),
+            "a gap in the periods"
+        );
+        let index = [
+            p("2019-02-04", "2019-06-23", "Index Jan 2, 2006=100"),
+            p("2019-06-24", "9999-12-31", "Index Jan 2006=100"),
+        ];
+        assert_eq!(
+            in_todays_units(
+                "DTWEXBGS",
+                first(&[("2010-01-04", "2019-02-04", dec!(95.5))]),
+                &index
+            )
+            .unwrap(),
+            vec![("2010-01-04".to_owned(), dec!(95.5))]
+        );
+        let changed = [
+            p("2019-02-04", "2019-06-23", "Index"),
+            p("2019-06-24", "9999-12-31", "Millions of Dollars"),
+        ];
+        assert!(
+            in_todays_units(
+                "X",
+                first(&[("2010-01-04", "2019-02-04", dec!(1))]),
+                &changed
+            )
+            .is_err()
+        );
+    }
+
+    /// A stand-in for FRED's API holding the stress index's real-time
+    /// periods (vintages 2023-01-11, -18, -25): 2023-01-06 first -0.21,
+    /// revised to -0.25 on -18; 2023-01-13 `.` at first, -0.28 from -25;
+    /// 2023-01-20 -0.3. Observations answer like FRED's: periods
+    /// overlapping the asked window, starts clipped to it; no window =
+    /// today's vintage. Anything without the key: FRED's error.
+    async fn fred_api_standin(key: &'static str) -> String {
         use axum::Router;
         use axum::extract::Query;
         use axum::routing::get;
-        const KEY: &str = "abcdefghijklmnopqrstuvwxyz123456";
-        let app = Router::new().route(
-            "/fred/series/observations",
-            get(
-                |Query(q): Query<std::collections::HashMap<String, String>>| async move {
-                    let ok = q.get("api_key").map(String::as_str) == Some(KEY)
-                        && q.get("output_type").map(String::as_str) == Some("4")
-                        && q.get("series_id").map(String::as_str) == Some("STLFSI4");
-                    if ok {
-                        r#"{"realtime_start":"1776-07-04","realtime_end":"9999-12-31","output_type":4,
-                           "count":3,"offset":0,"limit":100000,"observations":[
-                           {"realtime_start":"2023-01-11","realtime_end":"2023-01-17","date":"2023-01-06","value":"-0.21"},
-                           {"realtime_start":"2023-01-18","realtime_end":"2023-01-24","date":"2023-01-13","value":"."},
-                           {"realtime_start":"2023-01-25","realtime_end":"2023-01-31","date":"2023-01-20","value":"-0.3"}]}"#
-                    } else {
-                        r#"{"error_code":400,"error_message":"Bad Request.  The value for variable api_key is not registered."}"#
+        type Q = Query<std::collections::HashMap<String, String>>;
+        const SEGMENTS: [(&str, &str, &str, &str); 5] = [
+            ("2023-01-06", "2023-01-11", "2023-01-17", "-0.21"),
+            ("2023-01-06", "2023-01-18", "9999-12-31", "-0.25"),
+            ("2023-01-13", "2023-01-18", "2023-01-24", "."),
+            ("2023-01-13", "2023-01-25", "9999-12-31", "-0.28"),
+            ("2023-01-20", "2023-01-25", "9999-12-31", "-0.3"),
+        ];
+        let refused = r#"{"error_code":400,"error_message":"Bad Request.  The value for variable api_key is not registered."}"#;
+        let app = Router::new()
+            .route(
+                "/fred/series/vintagedates",
+                get(move |Query(q): Q| async move {
+                    if q.get("api_key").map(String::as_str) != Some(key) {
+                        return refused.to_owned();
                     }
-                },
-            ),
-        );
+                    r#"{"count":3,"vintage_dates":["2023-01-11","2023-01-18","2023-01-25"]}"#
+                        .to_owned()
+                }),
+            )
+            .route(
+                "/fred/series",
+                get(move |Query(q): Q| async move {
+                    if q.get("api_key").map(String::as_str) != Some(key) {
+                        return refused.to_owned();
+                    }
+                    r#"{"seriess":[{"id":"STLFSI4","realtime_start":"2023-01-11","realtime_end":"9999-12-31","units":"Index"}]}"#
+                        .to_owned()
+                }),
+            )
+            .route(
+                "/fred/series/observations",
+                get(move |Query(q): Q| async move {
+                    if q.get("api_key").map(String::as_str) != Some(key)
+                        || q.get("series_id").map(String::as_str) != Some("STLFSI4")
+                        || q.get("output_type").map(String::as_str) != Some("1")
+                    {
+                        return refused.to_owned();
+                    }
+                    let today = ("9999-12-31".to_owned(), "9999-12-31".to_owned());
+                    let (a, b) = match (q.get("realtime_start"), q.get("realtime_end")) {
+                        (Some(a), Some(b)) => (a.clone(), b.clone()),
+                        _ => today,
+                    };
+                    let rows: Vec<String> = SEGMENTS
+                        .iter()
+                        .filter(|(_, rs, re, _)| *rs <= b.as_str() && *re >= a.as_str())
+                        .map(|(d, rs, re, v)| {
+                            let rs = if *rs < a.as_str() { a.as_str() } else { rs };
+                            format!(
+                                r#"{{"realtime_start":"{rs}","realtime_end":"{re}","date":"{d}","value":"{v}"}}"#
+                            )
+                        })
+                        .collect();
+                    format!(
+                        r#"{{"count":{},"offset":0,"limit":100000,"observations":[{}]}}"#,
+                        rows.len(),
+                        rows.join(",")
+                    )
+                }),
+            );
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         tokio::spawn(async move { axum::serve(listener, app).await });
+        format!("http://{addr}")
+    }
+
+    /// First releases from every vintage: 2023-01-06 → -0.21 (not the
+    /// revised -0.25), 2023-01-13 → -0.28 (its `.` was no release),
+    /// 2023-01-20 → -0.3; the same asked one vintage at a time (windows)
+    /// or all at once. Today's values (the API in place of fredgraph):
+    /// -0.25, -0.28, -0.3. A backtest replays the first releases once
+    /// fetched, and says so; before, it warns and names the key. A wrong
+    /// key: FRED's message, never the key.
+    #[tokio::test]
+    async fn first_releases_replace_revised_values_in_a_backtest() {
+        const KEY: &str = "abcdefghijklmnopqrstuvwxyz123456";
+        let mut sources = Sources::at(&fred_api_standin(KEY).await);
+        sources.fred_key = FredKey::parse(KEY);
+        let http = client().unwrap();
+        let want = vec![
+            ("2023-01-06".to_owned(), dec!(-0.21)),
+            ("2023-01-13".to_owned(), dec!(-0.28)),
+            ("2023-01-20".to_owned(), dec!(-0.3)),
+        ];
+        for window in [1, 2, VINTAGE_WINDOW] {
+            assert_eq!(
+                first_releases(&http, &sources, "STLFSI4", window)
+                    .await
+                    .unwrap(),
+                want,
+                "window {window}"
+            );
+        }
         let d = temp("first");
-        merge(
-            &d,
-            Indicator::Stlfsi,
-            vec![("2023-01-06".into(), dec!(-0.25))],
-        )
-        .unwrap();
+        let u = fetch(&http, &sources, &d, Indicator::Stlfsi).await.unwrap();
+        assert_eq!(u.latest, Some(("2023-01-20".into(), dec!(-0.3))));
+        assert_eq!(
+            read_cache(&d, Indicator::Stlfsi).unwrap()["2023-01-06"],
+            dec!(-0.25)
+        );
+
         let to = crate::date::parse("2023-02-01").unwrap();
         let value = |e: &bot_core::MarketEvent| match e {
             bot_core::MarketEvent::Indicator(v) => v.value,
             _ => panic!("not an indicator"),
         };
         let (today, notes) = events(&d, &["stlfsi".into()], to).unwrap();
-        assert_eq!(
-            today.iter().map(value).collect::<Vec<_>>(),
-            vec![dec!(-0.25)]
-        );
+        assert_eq!(today.iter().map(value).collect::<Vec<_>>()[0], dec!(-0.25));
         assert!(
             notes.iter().any(|n| n.contains("set FRED_API_KEY")),
             "{notes:?}"
         );
-
-        let mut sources = Sources::at(&format!("http://{addr}"));
-        sources.fred_key = FredKey::parse(KEY);
         let notes = fetch_missing(&sources, &d, &["stlfsi".into()])
             .await
             .unwrap();
         assert!(
             notes
                 .iter()
-                .any(|n| n.contains("downloaded 2 first releases")),
+                .any(|n| n.contains("downloaded 3 first releases")),
             "{notes:?}"
         );
         let (first, notes) = events(&d, &["stlfsi".into()], to).unwrap();
         assert_eq!(
             first.iter().map(value).collect::<Vec<_>>(),
-            vec![dec!(-0.21), dec!(-0.3)]
+            vec![dec!(-0.21), dec!(-0.28), dec!(-0.3)]
         );
         assert!(
             notes.iter().any(|n| n.contains("as first published")),
@@ -2047,13 +2429,13 @@ pub(crate) mod tests {
 
         let other = "zyxwvutsrqponmlkjihgfedcba654321";
         sources.fred_key = FredKey::parse(other);
-        let e = fetch_first(&client().unwrap(), &sources, &d, Indicator::Stlfsi)
+        let e = fetch_first(&http, &sources, &d, Indicator::Stlfsi)
             .await
             .unwrap_err();
         let e = format!("{e:#}");
         assert!(e.contains("not registered") && !e.contains(other), "{e}");
         sources.fred_key = None;
-        let e = fetch_first(&client().unwrap(), &sources, &d, Indicator::Stlfsi)
+        let e = fetch_first(&http, &sources, &d, Indicator::Stlfsi)
             .await
             .unwrap_err();
         assert!(format!("{e:#}").contains("FRED_API_KEY"));

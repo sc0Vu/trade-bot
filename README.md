@@ -877,7 +877,12 @@ fred.stlouisfed.org (My Account, API Keys) and put it in `FRED_API_KEY`.
 replay those instead (a backtest asking for one downloads it once). Days
 before FRED's archive starts come as its earliest copy (stress index
 2022, dollar index 2019, net liquidity parts 2008–2016). The key is read
-from the environment only and never printed. `stablecoins` stays as
+from the environment only and never printed. With the key, today's FRED
+values come through the API as well (FRED's chart download host refused
+every series on 2026-12-20 while the API answered). Measured that day:
+first releases differ from today's values by a median 13.9% for `stlfsi`
+(2.2% since 2023) and 1.4% for `usd_broad`; `net_liquidity` barely moves
+(at most $5 bn). `stablecoins` stays as
 revised: DefiLlama keeps no record of first releases. Live runs are
 unchanged: a run sees each value when it comes out, which is the first
 release.
