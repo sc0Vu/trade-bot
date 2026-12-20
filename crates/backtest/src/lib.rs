@@ -28,7 +28,7 @@ pub use lookahead::{
 pub use perp::{FundingRate, PerpData, fetch_funding, fetch_marks, funding_events, mark_events};
 pub use provider::{BacktestProvider, HedgeSetup, PaperConfig, PerpSetup};
 pub use quality::{SuspectMove, suspect_moves};
-pub use report::{EarnModel, Relative, Report, RiskFree};
+pub use report::{CashInterest, EarnModel, Relative, Report, RiskFree};
 pub use restart::{RestartError, RestartReport, check_restart};
 pub use runner::{BacktestError, run_backtest};
 

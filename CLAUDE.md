@@ -1090,7 +1090,14 @@ by signed `GET /api/v3/account` + `canTrade`, bad key = error before first candl
    start × step/365 d; CLI `--risk-free <rate key>`, `macro_data::risk_free`, cache
    fetched once if missing); `sortino` (downside dev √(Σ min(r,0)²/n)); `exposure`
    (steps ending with a position ≥ min_notional); `fees` (all fees in quote;
-   slippage is inside prices).
+   slippage is inside prices). `CashInterest { rate: RiskFree, share }`
+   (`BacktestProvider::with_cash_interest` → `Report::compute_with_cash`; CLI
+   `--cash-interest <rate key> [--cash-share r ∈ (0, 1], default 1]`, spot only:
+   perp/cfd/hedge refused): positive ledger cash outside earn × rate% at step start
+   × share × step/365 d → `Report.cash_interest` (in equity, never cash; line
+   labelled assumed); no rate yet → 0 + warning. Measured SPY 2019–Dec 2026 full
+   rate: sma_trend 16515 → 18111, hold 29031 → 29421: no edge (results
+   `cash-interest-spy`).
    `cli backtest --slippage-bps` (and `make backtest SLIPPAGE_BPS=`) required,
    no default: market order never fills at price decision saw; silent 0 hides cost.
    Zero-cost ceiling (2026-12-16, results `zero-cost-ceiling`): published

@@ -385,6 +385,13 @@ All figures are exact decimals:
   cached rate series in percent) adds Sharpe of the returns less the rate
   in force at each step's start, for the step's length. The report is not a
   decision, so the day's own rate is used, with no publication delay.
+- **Cash interest** (`Report::compute_with_cash`, provider
+  `with_cash_interest`, CLI `--cash-interest <rate> [--cash-share r]`,
+  spot only): between two close times the ledger's positive cash outside
+  Simple Earn earns the rate in force at the earlier one × share, simple,
+  added to equity, never spent. Neither broker nor strategy sees it (a
+  strategy sizes from its books, live too). It is an assumption: the rate
+  a broker pays isn't measured.
 - **Sortino** is the same ratio over the downside deviation √(Σ min(r, 0)² /
   n), so gains don't count as risk. **Time in market** is the share of
   equity steps that ended holding a position worth at least the minimum

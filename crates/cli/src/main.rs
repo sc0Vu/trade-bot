@@ -1025,6 +1025,18 @@ struct BacktestArgs {
     /// earned beyond idle cash in bills. Cached like `--indicators`.
     #[arg(long)]
     risk_free: Option<String>,
+    /// A rate series in percent (`tbill_3m`, `fed_funds`: see
+    /// `--indicators`) idle cash is credited with, at `--cash-share` of it:
+    /// what the broker would pay on the balance a strategy leaves
+    /// uninvested. Simple interest added to equity, never spent; spot only.
+    /// An assumption the report labels: whether and how much an account is
+    /// paid isn't measured. Cached like `--indicators`.
+    #[arg(long)]
+    cash_interest: Option<String>,
+    /// Share of `--cash-interest`'s rate paid, in (0, 1] (default 1: the
+    /// whole rate, an upper bound).
+    #[arg(long, value_parser = parse_decimal, requires = "cash_interest")]
+    cash_share: Option<Decimal>,
     /// Candles of history kept per instrument for the strategy. As many
     /// cached bars before `--from` are replayed first as warm-up (history,
     /// no decisions), as `run` does before trading.
@@ -1257,6 +1269,37 @@ async fn backtest_report(
         );
         anyhow::ensure!(apr >= Decimal::ZERO, "--earn-apr must be >= 0");
         provider = provider.with_earn(backtest::EarnModel { ratio, apr });
+    }
+    if let Some(key) = &a.cash_interest {
+        anyhow::ensure!(
+            !perp && !a.cfd && a.perp_symbol.is_empty(),
+            "--cash-interest is spot only (a margined account's wallet isn't idle cash)"
+        );
+        let share = a.cash_share.unwrap_or(Decimal::ONE);
+        anyhow::ensure!(
+            share > Decimal::ZERO && share <= Decimal::ONE,
+            "--cash-share must be in (0, 1]"
+        );
+        notes.extend(
+            macro_data::fetch_missing(
+                &macro_data::Sources::default(),
+                &a.data_dir,
+                std::slice::from_ref(key),
+            )
+            .await?,
+        );
+        let rate = macro_data::risk_free(&a.data_dir, key)?;
+        if rate.daily.first().is_some_and(|(d, _)| *d > a.from) {
+            notes.push(format!(
+                "warning: {key}: no rate before {}: cash earns nothing until then",
+                date::format(rate.daily[0].0)
+            ));
+        }
+        notes.push(format!(
+            "note: idle cash earns {} of {key} (assumed: the broker's rate isn't measured)",
+            share.normalize()
+        ));
+        provider = provider.with_cash_interest(backtest::CashInterest { rate, share });
     }
     if !a.indicators.is_empty() {
         notes.extend(
@@ -1954,6 +1997,31 @@ mod tests {
         rf.risk_free = Some("vix".into());
         let e = backtest_report(&rf, p()).await.unwrap_err();
         assert!(format!("{e:#}").contains("not a rate"), "{e:#}");
+
+        // --cash-interest: no series, so never a buy: all 1000 idle from
+        // the first close to the last at the flat 5%: 1000·0.05·span/365 d.
+        // Orders unchanged; a share outside (0, 1] refused.
+        let mut ci = args("");
+        ci.cash_interest = Some("tbill_3m".into());
+        let (paid, notes) = backtest_report(&ci, p()).await.unwrap();
+        assert_eq!(paid.fills, none.fills);
+        let span =
+            paid.equity_curve.last().unwrap().0.as_millis() - paid.equity_curve[0].0.as_millis();
+        let want = dec!(50) * Decimal::from(span) / Decimal::from(365 * DAY);
+        assert_eq!(paid.cash_interest.get().round_dp(12), want.round_dp(12));
+        assert_eq!(
+            paid.final_equity.get().round_dp(12),
+            (dec!(1000) + want).round_dp(12)
+        );
+        assert!(
+            notes
+                .iter()
+                .any(|n| n.contains("idle cash earns 1 of tbill_3m")),
+            "{notes:?}"
+        );
+        ci.cash_share = Some(dec!(0));
+        let e = backtest_report(&ci, p()).await.unwrap_err();
+        assert!(format!("{e:#}").contains("(0, 1]"), "{e:#}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

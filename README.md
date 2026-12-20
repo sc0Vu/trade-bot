@@ -570,7 +570,13 @@ the market, fees paid and rejected signals, all as exact decimals. Sharpe
 is measured over a zero rate. `--risk-free tbill_3m` adds Sharpe over the
 3-month T-bill rate, which is what cash earned instead (about 5% in
 2023–24). That shows whether a strategy beat simply holding bills, and not
-only whether it beat zero. The fill model is stated, not hidden; see
+only whether it beat zero. `--cash-interest tbill_3m` goes further and
+credits uninvested cash with that rate (`--cash-share 0.5` for half of
+it): a trend rule out of the market earns something while it waits.
+It is an assumption, labelled in the report: whether your broker pays
+interest on a balance, and how much, isn't measured. Spot only. On SPY
+2019–2026 the full rate lifts sma_trend from +65% to +81% and holding
+from +190% to +194%, so trend still trails holding by a wide margin. The fill model is stated, not hidden; see
 [doc/architecture.md](doc/architecture.md#backtest-fill-model). Two
 approximations to keep in mind: instrument filters are today's, not
 historical (on old, low prices today's coarser tick makes taker fills

@@ -19,7 +19,7 @@ pub async fn run_backtest(
     config: &EngineConfig,
 ) -> Result<Report, BacktestError> {
     let run = engine::run(provider, strategy, params, config).await?;
-    Ok(Report::compute_with_dividends(
+    Ok(Report::compute_with_cash(
         &run,
         provider.candles(),
         provider.events(),
@@ -27,6 +27,7 @@ pub async fn run_backtest(
         provider.initial_cash(),
         provider.earn(),
         provider.dividend_terms(),
+        provider.cash_interest(),
     ))
 }
 

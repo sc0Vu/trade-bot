@@ -651,6 +651,8 @@ async fn run_backtest(
             clearance: None,
             indicators: r.indicators.clone(),
             risk_free: r.risk_free.clone().filter(|k| !k.trim().is_empty()),
+            cash_interest: None,
+            cash_share: None,
         })
     };
     if r.symbols.is_empty() {
@@ -1232,6 +1234,8 @@ mod tests {
             rejected_signals: 0,
             earn: None,
             earn_interest: Notional::ZERO,
+            cash_rate: None,
+            cash_interest: Notional::ZERO,
             funding: Notional::ZERO,
             dividends: Notional::ZERO,
             equity_curve: curve,

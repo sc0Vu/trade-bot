@@ -669,6 +669,8 @@ mod tests {
                 history_len: 20,
                 indicators: Vec::new(),
                 risk_free: None,
+                cash_interest: None,
+                cash_share: None,
                 data_dir: dir.clone(),
                 leverage: None,
                 margin: MarginArg::Isolated,

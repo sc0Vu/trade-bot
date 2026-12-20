@@ -50,6 +50,8 @@ pub struct BacktestProvider {
     hedge: Option<HedgeSetup>,
     /// Share of a dividend booked (`with_dividends`); gross by default.
     dividend_terms: bot_core::DividendTerms,
+    /// Interest credited on idle cash by the report (`with_cash_interest`).
+    cash_interest: Option<crate::CashInterest>,
 }
 
 /// The futures side of a spot + perpetual backtest (see
@@ -83,6 +85,7 @@ impl BacktestProvider {
             paper,
             earn: None,
             dividend_terms: bot_core::DividendTerms::GROSS,
+            cash_interest: None,
             touch_fills: false,
             max_volume_share: None,
             perp: None,
@@ -260,6 +263,20 @@ impl BacktestProvider {
         self.events.sort_by_key(bot_core::MarketEvent::ts);
         self.dividend_terms = terms;
         (self, notes)
+    }
+
+    /// Credits the report's idle cash with `rate` (see
+    /// [`crate::Report::compute_with_cash`]). The broker and the strategy
+    /// never see it: interest a broker pays changes no order (a strategy
+    /// sizing from its own books can't spend it, live or here).
+    pub fn with_cash_interest(mut self, rate: crate::CashInterest) -> Self {
+        self.cash_interest = Some(rate);
+        self
+    }
+
+    /// The idle-cash rate, if any (for the report).
+    pub fn cash_interest(&self) -> Option<&crate::CashInterest> {
+        self.cash_interest.as_ref()
     }
 
     /// The dividend terms the broker books with (for the report).

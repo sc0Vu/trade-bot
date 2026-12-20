@@ -90,6 +90,11 @@ pub struct Report {
     pub earn: Option<EarnModel>,
     /// Interest from it, included in equity (simple, not reinvested).
     pub earn_interest: Notional,
+    /// The rate idle cash was credited with ([`CashInterest`]), shown as
+    /// `<series> × <share>`; `None`: cash earned nothing.
+    pub cash_rate: Option<String>,
+    /// Interest from it, included in equity (simple, not reinvested).
+    pub cash_interest: Notional,
     /// Perpetual funding received (negative: paid), in realized P&L.
     pub funding: Notional,
     /// Dividends received (negative: paid by shorts), in realized P&L.
@@ -111,6 +116,19 @@ pub struct EarnModel {
     pub ratio: Decimal,
     /// Annual rate as a fraction (`0.05` = 5%), simple interest.
     pub apr: Decimal,
+}
+
+/// Interest a broker pays on idle cash, as a share of a market rate:
+/// eToro pays some account tiers interest on their balance, most brokers
+/// pay a cut of the bill rate. Which share any account gets isn't
+/// measured: the report states it as an assumption. A report, never a
+/// decision: the strategy can't see it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CashInterest {
+    /// Annual rates in percent by day (`tbill_3m`, `fed_funds`).
+    pub rate: RiskFree,
+    /// Share of the rate paid, in (0, 1].
+    pub share: Decimal,
 }
 
 /// Milliseconds in a 365-day year: the APR's year.
@@ -178,6 +196,35 @@ impl Report {
         earn: Option<EarnModel>,
         terms: DividendTerms,
     ) -> Self {
+        Self::compute_with_cash(
+            run,
+            candles,
+            events,
+            instruments,
+            initial_cash,
+            earn,
+            terms,
+            None,
+        )
+    }
+
+    /// [`compute_with_dividends`](Self::compute_with_dividends), crediting
+    /// idle cash with `cash`: between two close times the ledger's positive
+    /// cash after the earlier one's fills (less the share kept in Simple
+    /// Earn, which earns `earn`'s rate instead) earns the rate in force at
+    /// the earlier one × share for the time between them. Simple, never
+    /// reinvested or spent: like earn interest it adds to equity, not cash.
+    #[allow(clippy::too_many_arguments)]
+    pub fn compute_with_cash(
+        run: &RunReport,
+        candles: &[Candle],
+        events: &[MarketEvent],
+        instruments: &[Instrument],
+        initial_cash: Notional,
+        earn: Option<EarnModel>,
+        terms: DividendTerms,
+        cash: Option<&CashInterest>,
+    ) -> Self {
         let by_id: HashMap<&InstrumentId, &Instrument> =
             instruments.iter().map(|i| (&i.id, i)).collect();
         let mut sorted: Vec<&Candle> = candles.iter().collect();
@@ -234,6 +281,7 @@ impl Report {
         let mut curve = Vec::new();
         let mut exposed = 0usize;
         let mut interest = Notional::ZERO;
+        let mut cash_interest = Notional::ZERO;
         let mut prev: Option<bot_core::Timestamp> = None;
         let mut i = 0;
         while i < sorted.len() {
@@ -241,6 +289,14 @@ impl Report {
             if let (Some(e), Some(p)) = (earn, prev) {
                 let years = Decimal::from(t.as_millis() - p.as_millis()) / Decimal::from(YEAR_MS);
                 interest += ledger.cash * (e.ratio * e.apr * years);
+            }
+            if let (Some(c), Some(p)) = (cash, prev)
+                && ledger.cash.is_positive()
+                && let Some(rate) = c.rate.at(p)
+            {
+                let years = Decimal::from(t.as_millis() - p.as_millis()) / Decimal::from(YEAR_MS);
+                let idle = ledger.cash * (Decimal::ONE - earn.map_or(Decimal::ZERO, |e| e.ratio));
+                cash_interest += idle * (rate / Decimal::ONE_HUNDRED * c.share * years);
             }
             prev = Some(t);
             // Funding up to this close came before its candle (module docs).
@@ -282,7 +338,7 @@ impl Report {
                 ledger.marks.insert(c.instrument.clone(), close);
                 i += 1;
             }
-            equity.push(ledger.equity(&by_id) + interest);
+            equity.push(ledger.equity(&by_id) + interest + cash_interest);
             curve.push(t);
             if ledger.exposed(&by_id) {
                 exposed += 1;
@@ -298,7 +354,7 @@ impl Report {
         ledger.instant_done();
 
         let realized_pnl = ledger.positions.values().map(Position::realized_pnl).sum();
-        let final_equity = ledger.equity(&by_id) + interest;
+        let final_equity = ledger.equity(&by_id) + interest + cash_interest;
         let win_rate =
             (ledger.closed > 0).then(|| Decimal::from(ledger.wins) / Decimal::from(ledger.closed));
         Self {
@@ -320,6 +376,8 @@ impl Report {
             rejected_signals: run.rejections.len(),
             earn,
             earn_interest: interest,
+            cash_rate: cash.map(|c| format!("{} × {}", c.rate.name, c.share.normalize())),
+            cash_interest,
             funding: ledger.funding,
             dividends: ledger.dividends,
             equity_curve: curve.into_iter().zip(equity).collect(),
@@ -705,6 +763,13 @@ impl fmt::Display for Report {
                 pct(e.apr)
             )?;
         }
+        if let Some(rate) = &self.cash_rate {
+            write!(
+                f,
+                "\ncash interest    {} (idle cash at {rate}: an assumption, not measured)",
+                self.cash_interest.get().round_dp(8)
+            )?;
+        }
         if let Some(why) = &self.killed {
             write!(
                 f,
@@ -984,6 +1049,59 @@ mod tests {
     /// Cash 1000, no trades, 10% in Earn at an assumed 8.76% APR: each
     /// hour earns 1000 · 0.1 · 0.0876 / 8760 = 0.001. Three closes an hour
     /// apart: two hours, 0.002, in final equity and the equity curve.
+    /// Cash 1000 over closes at hours 1, 2, 3 (−1 ms), 10% in earn at
+    /// 8.76% (1000·0.1·0.0876/8760 = 0.001 an hour: 0.002). The bill rate
+    /// starts between the first two closes (ms 7,000,000, 17.52%): the
+    /// first hour has no rate in force at its start, so cash earns
+    /// nothing; the second earns half the rate on the 900 outside earn:
+    /// 900·0.1752·0.5/8760 = 0.009. Equity 1000.011; the report says so.
+    #[test]
+    fn idle_cash_earns_the_rate_in_force_at_each_step_start() {
+        let id = btcusdt().id.clone();
+        let candles: Vec<Candle> = (0..3)
+            .map(|i| candle(&id, i, ["100", "100", "100", "100"]))
+            .collect();
+        let cash = CashInterest {
+            rate: RiskFree {
+                name: "tbill_3m".into(),
+                daily: vec![(bot_core::Timestamp::from_millis(7_000_000), dec!(17.52))],
+            },
+            share: dec!(0.5),
+        };
+        let r = Report::compute_with_cash(
+            &RunReport::default(),
+            &candles,
+            &[],
+            &[btcusdt()],
+            Notional::new(dec!(1000)),
+            Some(EarnModel {
+                ratio: dec!(0.1),
+                apr: dec!(0.0876),
+            }),
+            DividendTerms::GROSS,
+            Some(&cash),
+        );
+        assert_eq!(r.earn_interest, Notional::new(dec!(0.002)));
+        assert_eq!(r.cash_interest, Notional::new(dec!(0.009)));
+        assert_eq!(r.final_equity, Notional::new(dec!(1000.011)));
+        assert_eq!(r.cash_rate.as_deref(), Some("tbill_3m × 0.5"));
+        assert!(
+            r.to_string()
+                .contains("cash interest    0.00900000 (idle cash at tbill_3m × 0.5")
+        );
+        let none = Report::compute(
+            &RunReport::default(),
+            &candles,
+            &[btcusdt()],
+            Notional::new(dec!(1000)),
+        );
+        assert_eq!(
+            (none.cash_interest, none.cash_rate.as_deref()),
+            (Notional::ZERO, None)
+        );
+        assert!(!none.to_string().contains("cash interest"));
+    }
+
     #[test]
     fn earn_interest_accrues_on_the_cash_share() {
         let id = btcusdt().id.clone();
