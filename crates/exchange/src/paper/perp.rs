@@ -208,6 +208,41 @@ impl PerpPaperBroker {
         self.wallet
     }
 
+    /// Takes `amount` (> 0) out of the wallet (a transfer to another
+    /// wallet): at most what no margin needs, i.e. the available balance
+    /// with unrealized profit left out (Binance lets no unrealized profit
+    /// leave the futures wallet). Isolated margins aren't in the wallet,
+    /// so they're never touched.
+    pub fn withdraw(&mut self, amount: Notional) -> Result<(), ExchangeError> {
+        if !amount.is_positive() {
+            return Err(ExchangeError::Rejected("transfer amount must be positive"));
+        }
+        let (_, _, upnl) = self.cross_others(None);
+        let profit = if upnl.is_positive() {
+            upnl
+        } else {
+            Notional::ZERO
+        };
+        if amount > self.available() - profit {
+            return Err(ExchangeError::Rejected(
+                "transfer exceeds what the futures wallet can spare",
+            ));
+        }
+        self.wallet -= amount;
+        Ok(())
+    }
+
+    /// Adds `amount` (> 0) to the wallet (a transfer in): cross positions
+    /// and new orders can use it; an isolated position only through
+    /// [`Broker::adjust_margin`].
+    pub fn deposit(&mut self, amount: Notional) -> Result<(), ExchangeError> {
+        if !amount.is_positive() {
+            return Err(ExchangeError::Rejected("transfer amount must be positive"));
+        }
+        self.wallet += amount;
+        Ok(())
+    }
+
     /// Margin held by an isolated position.
     pub fn isolated_margin(&self, id: &InstrumentId) -> Notional {
         self.isolated.get(id).copied().unwrap_or(Notional::ZERO)
@@ -1216,6 +1251,42 @@ mod tests {
         let mut e = etoro_cfd_broker();
         let cfd_id = cfd().id.clone();
         assert!(e.adjust_margin(&cfd_id, n(dec!(100))).await.is_err(), "CFD");
+    }
+
+    /// Wallet 10,000, 10x, long 1 @ 30,000 (fee 15). Cross: wallet 9,985,
+    /// initial margin 3,000 → 6,985 may leave at 30,000; at 31,000 still
+    /// 6,985 (the +1,000 unrealized stays); at 29,000 only 5,985.
+    /// Isolated: the 3,000 sits in the position, the wallet's 6,985 is
+    /// free. A deposit adds to the wallet.
+    #[tokio::test]
+    async fn transfers_leave_margin_and_unrealized_profit_behind() {
+        let n = |x: Decimal| Notional::new(x);
+        let mut c = broker(dec!(10000), 10, MarginMode::Cross);
+        bar(&mut c, 0, ["30000", "30000", "30000", "30000"]).await;
+        c.submit(market(1, Side::Buy, dec!(1), 0)).await.unwrap();
+        bar(&mut c, 1, ["30000", "30000", "30000", "30000"]).await;
+        assert_eq!(c.wallet(), n(dec!(9985)));
+        assert!(c.withdraw(n(dec!(6985.01))).is_err());
+        bar(&mut c, 2, ["30000", "31000", "30000", "31000"]).await;
+        assert!(c.withdraw(n(dec!(6985.01))).is_err(), "profit stays");
+        bar(&mut c, 3, ["31000", "31000", "29000", "29000"]).await;
+        assert!(c.withdraw(n(dec!(5985.01))).is_err());
+        c.withdraw(n(dec!(5985))).unwrap();
+        assert_eq!(c.wallet(), n(dec!(4000)));
+        c.deposit(n(dec!(500))).unwrap();
+        assert_eq!(c.wallet(), n(dec!(4500)));
+        assert!(c.withdraw(Notional::ZERO).is_err());
+
+        let mut i = broker(dec!(10000), 10, MarginMode::Isolated);
+        bar(&mut i, 0, ["30000", "30000", "30000", "30000"]).await;
+        i.submit(market(1, Side::Buy, dec!(1), 0)).await.unwrap();
+        bar(&mut i, 1, ["30000", "30000", "30000", "30000"]).await;
+        assert!(i.withdraw(n(dec!(6985.01))).is_err());
+        i.withdraw(n(dec!(6985))).unwrap();
+        assert_eq!(
+            (i.wallet(), i.isolated_margin(&perp().id)),
+            (Notional::ZERO, n(dec!(3000)))
+        );
     }
 
     /// Per-symbol terms: AAA isolated 10x, ZZZ cross 10x, wallet 8,000.

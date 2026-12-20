@@ -964,4 +964,128 @@ mod tests {
         assert_eq!(report.final_equity, Notional::new(dec!(2001)));
         assert_eq!(report.rejected_signals, 0);
     }
+
+    /// Two wallets of 1,000, nothing traded. Bar 0: 500 spot → futures
+    /// (spot 500, futures 1,500); 600 more refused (spot has 500 left);
+    /// spot → spot refused by the engine. Bar 1: 1,400 futures → spot
+    /// passes (only because the wallet now holds 1,500); 2,000 back
+    /// refused (spot 1,900). Three refusals, equity 2,000 throughout:
+    /// the report counts both wallets as one cash.
+    #[tokio::test]
+    async fn transfers_move_cash_between_the_hedge_wallets() {
+        use bot_core::margin::{Bracket, Brackets, MarginMode};
+        use bot_core::{AssetClass, Instrument, InstrumentSpec, Signal, VenueId};
+        use exchange::paper::PerpTerms;
+        use std::collections::HashMap;
+        use strategy::{Context, Strategy};
+        let spot = btcusdt();
+        let perp = Instrument::new(InstrumentSpec {
+            id: "binance-usdm:BTCUSDT".parse().unwrap(),
+            class: AssetClass::Perpetual,
+            ..(*btcusdt()).clone()
+        })
+        .unwrap();
+        let mut bars = Vec::new();
+        for i in 0..3 {
+            for id in [&spot.id, &perp.id] {
+                bars.push(candle(id, i, ["100", "100", "100", "100"]));
+            }
+        }
+        let brackets = Brackets::new(vec![Bracket {
+            floor: Notional::ZERO,
+            cap: Notional::new(dec!(1000000)),
+            max_leverage: 20,
+            rate: dec!(0.004),
+            cum: dec!(0),
+        }])
+        .unwrap();
+        let zero = RateFee::new(dec!(0), dec!(0), FeeAsset::Quote).unwrap();
+        let provider = BacktestProvider::new(
+            vec![spot.clone(), perp.clone()],
+            bars,
+            PaperConfig {
+                fees: zero,
+                slippage: BpsSlippage::zero(),
+                initial_cash: Notional::new(dec!(1000)),
+            },
+        )
+        .with_hedge(crate::HedgeSetup {
+            perp: crate::PerpSetup {
+                terms: HashMap::from([(
+                    perp.id.clone(),
+                    PerpTerms {
+                        leverage: 1,
+                        mode: MarginMode::Isolated,
+                        brackets,
+                        close_out: None,
+                    },
+                )]),
+                clearance: dec!(0.0125),
+            },
+            wallet: Notional::new(dec!(1000)),
+            fees: zero,
+        });
+
+        struct Mover(bot_core::InstrumentId);
+        impl Strategy for Mover {
+            fn name(&self) -> &str {
+                "mover"
+            }
+            fn on_candle(&mut self, _: &mut Context, c: &bot_core::Candle) -> Vec<Signal> {
+                if c.instrument != self.0 {
+                    return vec![];
+                }
+                let v = |s: &str| s.parse::<VenueId>().unwrap();
+                let t = |from: &str, to: &str, x: bot_core::Decimal| Signal::Transfer {
+                    from: v(from),
+                    to: v(to),
+                    amount: Notional::new(x),
+                };
+                match c.open_time.as_millis() / crate::test_support::HOUR {
+                    0 => vec![
+                        t("binance", "binance-usdm", dec!(500)),
+                        t("binance", "binance-usdm", dec!(600)),
+                        t("binance", "binance", dec!(1)),
+                    ],
+                    1 => vec![
+                        t("binance-usdm", "binance", dec!(1400)),
+                        t("binance-usdm", "binance", dec!(2000)),
+                    ],
+                    _ => vec![],
+                }
+            }
+        }
+        let mut s = Mover(perp.id.clone());
+        let config = EngineConfig {
+            whitelist: vec![spot.id.clone(), perp.id.clone()],
+            history_len: 10,
+            ..Default::default()
+        };
+        let run = engine::run(&provider, &mut s, Params::default(), &config)
+            .await
+            .unwrap();
+        let reasons: Vec<&str> = run.rejections.iter().map(|r| r.reason.as_str()).collect();
+        assert_eq!(reasons.len(), 3, "{reasons:?}");
+        assert!(reasons[0].contains("free spot balance"), "{reasons:?}");
+        assert!(reasons[1].contains("two venues"), "{reasons:?}");
+        assert!(
+            reasons[2].contains("futures wallet can spare"),
+            "{reasons:?}"
+        );
+        let report = run_backtest(
+            &provider,
+            &mut Mover(perp.id.clone()),
+            Params::default(),
+            &config,
+        )
+        .await
+        .unwrap();
+        assert_eq!(report.final_equity, Notional::new(dec!(2000)));
+        assert!(
+            report
+                .equity_curve
+                .iter()
+                .all(|(_, e)| *e == Notional::new(dec!(2000)))
+        );
+    }
 }

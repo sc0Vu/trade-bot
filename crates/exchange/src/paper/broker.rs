@@ -203,6 +203,41 @@ impl PaperBroker {
         self.cash.as_ref().map(|c| c.balance)
     }
 
+    /// Takes `amount` (> 0) out of the cash balance (a transfer to another
+    /// wallet): at most what buys could spend now (balance less the earn
+    /// share and pending buys' reservations), so no order already accepted
+    /// is left unfunded. Without a balance: refused.
+    pub fn withdraw(&mut self, amount: Notional) -> Result<(), ExchangeError> {
+        if !amount.is_positive() {
+            return Err(ExchangeError::Rejected("transfer amount must be positive"));
+        }
+        if self.cash.is_none() {
+            return Err(ExchangeError::Rejected("this broker keeps no cash balance"));
+        }
+        if amount > self.spendable() {
+            return Err(ExchangeError::Rejected(
+                "transfer exceeds the free spot balance",
+            ));
+        }
+        if let Some(c) = &mut self.cash {
+            c.balance -= amount;
+        }
+        Ok(())
+    }
+
+    /// Adds `amount` (> 0) to the cash balance (a transfer in). Without a
+    /// balance: refused.
+    pub fn deposit(&mut self, amount: Notional) -> Result<(), ExchangeError> {
+        if !amount.is_positive() {
+            return Err(ExchangeError::Rejected("transfer amount must be positive"));
+        }
+        let Some(c) = &mut self.cash else {
+            return Err(ExchangeError::Rejected("this broker keeps no cash balance"));
+        };
+        c.balance += amount;
+        Ok(())
+    }
+
     /// The larger of the maker and taker fee on a buy, where it is paid in
     /// quote; zero where it is taken from the base received.
     fn worst_quote_fee(&self, instrument: &Instrument, q: Qty, price: Price) -> Notional {
@@ -1070,6 +1105,32 @@ mod tests {
         b.submit(limit_buy("o-2", dec!(1), dec!(100)))
             .await
             .unwrap();
+    }
+
+    /// Cash 1,000, fee 0.1%. A resting buy of 9 @ 100 reserves 900 + 0.9
+    /// fee: 99.1 may leave (99.11 refused) → balance 900.9; 50 in → 950.9.
+    /// No balance kept, or a zero amount: refused.
+    #[tokio::test]
+    async fn transfers_take_only_free_cash() {
+        let mut b = PaperBroker::new(
+            vec![btcusdt()],
+            Box::new(NextOpenFillModel),
+            Box::new(BpsSlippage::zero()),
+            Box::new(RateFee::new(dec!(0.001), dec!(0.001), FeeAsset::Quote).unwrap()),
+        )
+        .with_cash(btcusdt().quote.clone(), Notional::new(dec!(1000)));
+        b.submit(limit_buy("o-1", dec!(9), dec!(100)))
+            .await
+            .unwrap();
+        assert!(b.withdraw(Notional::new(dec!(99.11))).is_err());
+        assert!(b.withdraw(Notional::ZERO).is_err());
+        b.withdraw(Notional::new(dec!(99.1))).unwrap();
+        assert_eq!(b.cash(), Some(Notional::new(dec!(900.9))));
+        b.deposit(Notional::new(dec!(50))).unwrap();
+        assert_eq!(b.cash(), Some(Notional::new(dec!(950.9))));
+        let mut none = broker(dec!(0));
+        assert!(none.withdraw(Notional::new(dec!(1))).is_err());
+        assert!(none.deposit(Notional::new(dec!(1))).is_err());
     }
 
     /// Cash 2000, fee 0.1% in the received asset. Buy 10 @ 101 (base fee):

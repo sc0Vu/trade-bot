@@ -127,4 +127,20 @@ pub trait Broker: Send {
             "this broker holds no isolated margin to adjust",
         ))
     }
+
+    /// Moves `amount` (> 0) of quote from venue `from`'s wallet to `to`'s
+    /// ([`bot_core::Signal::Transfer`]), at once. Refused when the broker
+    /// holds no such pair of wallets or `from` can't spare it. Default:
+    /// refused (one wallet; no live broker transfers yet).
+    async fn transfer(
+        &mut self,
+        from: &bot_core::VenueId,
+        to: &bot_core::VenueId,
+        amount: Notional,
+    ) -> Result<(), ExchangeError> {
+        let _ = (from, to, amount);
+        Err(ExchangeError::Rejected(
+            "this broker can't move funds between wallets",
+        ))
+    }
 }

@@ -451,6 +451,8 @@ impl Provider for BacktestProvider {
                 spot,
                 perp,
                 perps: perps.iter().map(|i| i.id.clone()).collect(),
+                spot_venue: spots.first().map(|i| i.id.venue().clone()),
+                perp_venue: perps.first().map(|i| i.id.venue().clone()),
             }));
         }
         if let Some(perp) = &self.perp {

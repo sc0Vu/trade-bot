@@ -754,25 +754,29 @@ fn register_signals(e: &mut Engine) {
                 Signal::Reduce { .. } => "reduce".into(),
                 Signal::Cancel(_) => "cancel".into(),
                 Signal::AdjustMargin { .. } => "adjust_margin".into(),
+                Signal::Transfer { .. } => "transfer".into(),
             }
         })
         .register_get("instrument", |s: &mut Signal| match s {
             Signal::Submit { instrument, .. }
             | Signal::Reduce { instrument, .. }
             | Signal::AdjustMargin { instrument, .. } => Dynamic::from(instrument.to_string()),
-            Signal::Cancel(_) => Dynamic::UNIT,
+            Signal::Cancel(_) | Signal::Transfer { .. } => Dynamic::UNIT,
         })
         .register_get("side", |s: &mut Signal| match s {
             Signal::Submit { side, .. } | Signal::Reduce { side, .. } => {
                 Dynamic::from(side_str(*side))
             }
-            Signal::Cancel(_) | Signal::AdjustMargin { .. } => Dynamic::UNIT,
+            Signal::Cancel(_) | Signal::AdjustMargin { .. } | Signal::Transfer { .. } => {
+                Dynamic::UNIT
+            }
         })
         .register_get("order_id", |s: &mut Signal| match s {
             Signal::Cancel(id) => Dynamic::from(id.to_string()),
-            Signal::Submit { .. } | Signal::Reduce { .. } | Signal::AdjustMargin { .. } => {
-                Dynamic::UNIT
-            }
+            Signal::Submit { .. }
+            | Signal::Reduce { .. }
+            | Signal::AdjustMargin { .. }
+            | Signal::Transfer { .. } => Dynamic::UNIT,
         });
 
     // Isolated margin in (+) or out (−) of a position (`Signal::AdjustMargin`).

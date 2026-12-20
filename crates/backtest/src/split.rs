@@ -1,7 +1,7 @@
 //! Spot and perpetuals in one backtest, each in its own paper broker and
-//! wallet, as Binance keeps the spot and USDⓈ-M wallets apart (the bot
-//! never transfers between them; a hedge's spot gains can't top up its
-//! short's margin).
+//! wallet, as Binance keeps the spot and USDⓈ-M wallets apart. Money moves
+//! between them only when the strategy asks (`Signal::Transfer`), at once,
+//! as Binance's universal transfer does.
 
 use async_trait::async_trait;
 use bot_core::{Fill, InstrumentId, MarketEvent, Order, OrderId, Position};
@@ -17,6 +17,10 @@ pub(crate) struct SplitBroker {
     pub perp: PerpPaperBroker,
     /// The instruments `perp` trades.
     pub perps: HashSet<InstrumentId>,
+    /// The venue of the spot instruments (`binance`) and of the perps
+    /// (`binance-usdm`): the two wallets a transfer names.
+    pub spot_venue: Option<bot_core::VenueId>,
+    pub perp_venue: Option<bot_core::VenueId>,
 }
 
 impl SplitBroker {
@@ -48,6 +52,29 @@ impl Broker for SplitBroker {
             self.perp.adjust_margin(instrument, delta).await
         } else {
             self.spot.adjust_margin(instrument, delta).await
+        }
+    }
+
+    /// Spot → futures or back, refused unless `from` and `to` are the two
+    /// wallets' venues; the withdrawal is checked first (nothing moves on
+    /// a refusal).
+    async fn transfer(
+        &mut self,
+        from: &bot_core::VenueId,
+        to: &bot_core::VenueId,
+        amount: bot_core::Notional,
+    ) -> Result<(), ExchangeError> {
+        let (spot, perp) = (self.spot_venue.as_ref(), self.perp_venue.as_ref());
+        if spot == Some(from) && perp == Some(to) {
+            self.spot.withdraw(amount)?;
+            self.perp.deposit(amount)
+        } else if perp == Some(from) && spot == Some(to) {
+            self.perp.withdraw(amount)?;
+            self.spot.deposit(amount)
+        } else {
+            Err(ExchangeError::Rejected(
+                "a transfer goes between this run's spot and futures wallets",
+            ))
         }
     }
 

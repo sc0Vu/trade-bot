@@ -745,6 +745,28 @@ impl Run<'_> {
                         }
                     }
                 }
+                // No order: the broker moves cash between two wallets at
+                // once (or refuses). Both venues must be the universe's.
+                Signal::Transfer { from, to, amount } => {
+                    let ours = |v: &bot_core::VenueId| ctx.instruments().any(|i| i.id.venue() == v);
+                    if from == to || !amount.is_positive() || !ours(from) || !ours(to) {
+                        metrics::counter!(m::REJECTED, "source" => "risk", "code" => "risk")
+                            .increment(1);
+                        Err(format!(
+                            "a transfer needs a positive amount between two venues of the \
+                             whitelist (got {from} to {to})"
+                        ))
+                    } else {
+                        match self.broker.transfer(from, to, *amount).await {
+                            Ok(()) => {
+                                tracing::info!(%from, %to, "funds transferred");
+                                tracing::debug!(%from, %to, amount = %amount.get(), "transfer");
+                                Ok(())
+                            }
+                            Err(e) => Err(refusal(e)?),
+                        }
+                    }
+                }
                 Signal::Submit { instrument, .. } | Signal::Reduce { instrument, .. }
                     if ctx.halted(instrument) =>
                 {
@@ -774,7 +796,9 @@ impl Run<'_> {
                             qty,
                             kind,
                         } => (instrument, side, &Size::Base(*qty), kind, true),
-                        Signal::Cancel(_) | Signal::AdjustMargin { .. } => continue,
+                        Signal::Cancel(_)
+                        | Signal::AdjustMargin { .. }
+                        | Signal::Transfer { .. } => continue,
                     };
                     let reference = ctx.last_candle(instrument).map(|c| c.close);
                     let now = ctx.now().unwrap_or(Timestamp::from_millis(i64::MIN));

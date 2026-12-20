@@ -927,6 +927,7 @@ impl UserData for LuaSignal {
                 Signal::Reduce { .. } => "reduce",
                 Signal::Cancel(_) => "cancel",
                 Signal::AdjustMargin { .. } => "adjust_margin",
+                Signal::Transfer { .. } => "transfer",
             })
         });
         f.add_field_method_get("instrument", |_, s| {
@@ -934,7 +935,7 @@ impl UserData for LuaSignal {
                 Signal::Submit { instrument, .. }
                 | Signal::Reduce { instrument, .. }
                 | Signal::AdjustMargin { instrument, .. } => Some(instrument.to_string()),
-                Signal::Cancel(_) => None,
+                Signal::Cancel(_) | Signal::Transfer { .. } => None,
             })
         });
         f.add_field_method_get("side", |_, s| {
@@ -942,7 +943,7 @@ impl UserData for LuaSignal {
                 Signal::Submit { side, .. } | Signal::Reduce { side, .. } => {
                     Some(super::side_name(*side))
                 }
-                Signal::Cancel(_) | Signal::AdjustMargin { .. } => None,
+                Signal::Cancel(_) | Signal::AdjustMargin { .. } | Signal::Transfer { .. } => None,
             })
         });
         f.add_field_method_get("order_id", |_, s| {

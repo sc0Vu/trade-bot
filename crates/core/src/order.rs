@@ -1,4 +1,4 @@
-use crate::{Error, InstrumentId, Notional, Price, Qty, Timestamp};
+use crate::{Error, InstrumentId, Notional, Price, Qty, Timestamp, VenueId};
 use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::ops::Deref;
@@ -141,6 +141,19 @@ pub enum Signal {
     AdjustMargin {
         instrument: InstrumentId,
         delta: Notional,
+    },
+    /// Move `amount` (> 0) of quote from the wallet of venue `from` to
+    /// that of `to`: Binance keeps spot (`binance`) and USDⓈ-M futures
+    /// (`binance-usdm`) cash apart, and a hedge's gains land in one while
+    /// the other needs margin. No order: applied at once by the broker,
+    /// which refuses it when it holds no such pair of wallets or `from`
+    /// can't spare it (spot: free cash; futures: what no margin needs,
+    /// unrealized profit excluded). Backtest only so far
+    /// (`Broker::transfer` defaults to refused).
+    Transfer {
+        from: VenueId,
+        to: VenueId,
+        amount: Notional,
     },
 }
 
