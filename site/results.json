@@ -1,5 +1,5 @@
 {
- "updated": "2026-12-17",
+ "updated": "2026-12-20",
  "about": "Every measured result, kept whether or not it worked. Backtests are a stated fill model's output under the costs shown, never verified against live trading, and not financial advice.",
  "results": [
   {
@@ -983,6 +983,54 @@
     "trade-bot fetch-data --venue binance-usdm --symbol BTCUSDT --interval 4h --from 2021-06-01"
    ],
    "source": "site/results.json"
+  },
+  {
+   "id": "cash-interest-spy",
+   "title": "Trend on SPY with idle cash earning the bill rate",
+   "question": "A trend rule sits in cash a third of the time or more. If that cash earned the 3-month Treasury bill rate, would the rule catch up with holding?",
+   "measured": "2026-12-20",
+   "market": "eToro SPY (24/5 session), daily bars",
+   "window": [
+    "2019-01-01",
+    "2026-12-01"
+   ],
+   "method": "backtest",
+   "costs": "fee 0.02%, slippage 5 bps; dividends replayed (longs 70%); uninvested cash credited with the full 3-month bill rate (FRED DTB3), simple interest, an upper bound: whether and how much eToro pays on a balance isn't measured",
+   "sizing": "$9,000 per entry out of $10,000 (the $1,000 never invested earns the rate in both rows)",
+   "rows": [
+    {
+     "name": "SPY · buy and hold, cash at the bill rate",
+     "role": "benchmark",
+     "final": "29420.98",
+     "start": "10000",
+     "return_pct": "+194.2",
+     "max_drawdown_pct": "30.59",
+     "sharpe": "0.88",
+     "strategy": "buy_and_hold",
+     "params": "coin = \"SPY\"\nquote_amount = \"9000\"\nfee = \"0.0002\"\nslippage_bps = \"5\"\n",
+     "command": "trade-bot backtest --venue etoro --strategy buy_and_hold --symbol SPY --interval 1d --from 2019-01-01 --to 2026-12-01 --initial-cash 10000 --fee 0.0002 --slippage-bps 5 --history-len 300 --params p.toml --cash-interest tbill_3m"
+    },
+    {
+     "name": "SPY · sma_trend 50, cash at the bill rate",
+     "role": "strategy",
+     "final": "18111.12",
+     "start": "10000",
+     "return_pct": "+81.1",
+     "max_drawdown_pct": "12.61",
+     "sharpe": "0.97",
+     "strategy": "sma_trend",
+     "params": "coin = \"SPY\"\nsma_period = 50\nband_pct = \"0\"\nquote_amount = \"9000\"\nfee = \"0.0002\"\nslippage_bps = \"5\"\n",
+     "command": "trade-bot backtest --venue etoro --strategy sma_trend --symbol SPY --interval 1d --from 2019-01-01 --to 2026-12-01 --initial-cash 10000 --fee 0.0002 --slippage-bps 5 --history-len 300 --params p.toml --cash-interest tbill_3m",
+     "note": "1,595.63 of interest (half the rate: 17,313.30); without it 16,515.48"
+    }
+   ],
+   "verdict": "no-edge",
+   "finding": "Interest on idle cash adds about 16 points to the trend rule (cash interest 1,596 on 10,000) and 4 to holding, so trend still trails holding by over 110 points. Its better Sharpe and shallower drawdown come from time out of the market, not from extra return.",
+   "setup": [
+    "trade-bot fetch-macro",
+    "trade-bot fetch-data --venue etoro --symbol SPY --interval 1d --from 2018-08-01"
+   ],
+   "source": "README.md"
   },
   {
    "id": "volume-cap-max",
