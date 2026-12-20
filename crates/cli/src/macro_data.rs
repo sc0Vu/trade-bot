@@ -1273,6 +1273,22 @@ fn from_parts(
     }
 }
 
+/// How long a first-release file counts as current: first releases never
+/// change once out, only new days join (weekly or daily), and a full
+/// download takes ~30 s (stlfsi's every vintage: 329k rows, 2026-12-20).
+const FIRST_FRESH: Duration = Duration::from_secs(24 * 3600);
+
+/// Whether `ind`'s first-release file was written less than
+/// [`FIRST_FRESH`] before `now` (no file: not fresh; stamped after `now`,
+/// clock skew: fresh).
+fn first_fresh(data_dir: &Path, ind: Indicator, now: std::time::SystemTime) -> bool {
+    std::fs::metadata(first_path(data_dir, ind))
+        .and_then(|m| m.modified())
+        .ok()
+        .map(|t| now.duration_since(t).unwrap_or_default())
+        .is_some_and(|age| age < FIRST_FRESH)
+}
+
 /// Downloads `ind`'s FRED series as first published ([`first_releases`])
 /// and writes them to [`first_path`], whole. A backtest then reads those
 /// instead of today's revised values ([`events`]). Needs a key; a series
@@ -1761,6 +1777,10 @@ pub(crate) async fn fetch_command(a: FetchMacroArgs) -> anyhow::Result<()> {
     if sources.fred_key.is_some() {
         let http = client()?;
         for ind in revisable {
+            if first_fresh(&a.data_dir, *ind, std::time::SystemTime::now()) {
+                println!("{}: first releases fetched within a day; kept", ind.key());
+                continue;
+            }
             match fetch_first(&http, &sources, &a.data_dir, *ind).await {
                 Ok(n) => println!("{}: {n} first releases (FRED API)", ind.key()),
                 Err(e) => {
@@ -2210,6 +2230,29 @@ pub(crate) mod tests {
         assert!(FredKey::parse("ABCDEFGHIJKLMNOPQRSTUVWXYZ123456").is_none());
         assert!(FredKey::parse("abc&series_id=x").is_none());
         assert!(FredKey::parse("").is_none());
+    }
+
+    /// A first-release file written now is fresh for a day; one written 25
+    /// hours ago, or none, isn't.
+    #[test]
+    fn first_releases_are_kept_for_a_day() {
+        let d = temp("first-fresh");
+        let now = std::time::SystemTime::now();
+        assert!(!first_fresh(&d, Indicator::Stlfsi, now), "no file");
+        let rows: BTreeMap<String, Decimal> = [("2023-01-06".to_owned(), dec!(-0.21))].into();
+        write_rows(&first_path(&d, Indicator::Stlfsi), &rows).unwrap();
+        assert!(first_fresh(&d, Indicator::Stlfsi, now));
+        assert!(first_fresh(
+            &d,
+            Indicator::Stlfsi,
+            now + Duration::from_secs(23 * 3600)
+        ));
+        assert!(!first_fresh(
+            &d,
+            Indicator::Stlfsi,
+            now + Duration::from_secs(25 * 3600)
+        ));
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     /// WTREGEN as FRED served it (2026-12-20): billions until 2025-11-12,

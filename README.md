@@ -874,7 +874,9 @@ To replay the FRED ones as first published, get a free API key at
 fred.stlouisfed.org (My Account, API Keys) and put it in `FRED_API_KEY`.
 `fetch-macro` then also stores each day's first release of `stlfsi`,
 `usd_broad` and `net_liquidity` under `data/macro/first/`, and backtests
-replay those instead (a backtest asking for one downloads it once). Days
+replay those instead (a backtest asking for one downloads it once; a
+`fetch-macro` within a day of the last download keeps them, since first
+releases never change once out). Days
 before FRED's archive starts come as its earliest copy (stress index
 2022, dollar index 2019, net liquidity parts 2008–2016). The key is read
 from the environment only and never printed. With the key, today's FRED

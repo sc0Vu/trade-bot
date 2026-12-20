@@ -398,7 +398,8 @@ printed, cached ones never refreshed → reruns offline/repeatable;
 // (known_at rule + launch unchanged), else warns with the hint. Key set → current FRED
 // values via the API too (fredgraph.csv answered 403 on 2026-12-20). Measured first vs
 // today (2026-12-20): stlfsi median 13.9% (2.2% since 2023), usd_broad 1.4% (0.2%),
-// net_liquidity max $5 bn. Live unchanged. Live: config
+// net_liquidity max $5 bn. `fetch-macro` skips a first-release file written < 24 h ago
+// (`FIRST_FRESH`; full download ~30 s). Live unchanged. Live: config
 // `[indicators] series, poll_minutes (60, ≥ 5), data_dir` → `cli::macro_live::
 // WithIndicators` wraps every run's provider (feed only): poller downloads into
 // the cache (failure = warning), whole cache queued before the first event; day D
