@@ -868,9 +868,19 @@ starts earlier sees none and warns. Four series are also revised after
 publication (`stlfsi` re-estimates its whole history every week;
 `usd_broad` reweights yearly; `net_liquidity` and `stablecoins` restate now
 and then). The cache keeps only today's values, so a backtest using them
-reads revisions made after each decision and warns that it does. Keeping
-each value as first published needs FRED's API (free key) for the FRED
-ones; DefiLlama keeps no such record.
+reads revisions made after each decision and warns that it does.
+
+To replay the FRED ones as first published, get a free API key at
+fred.stlouisfed.org (My Account, API Keys) and put it in `FRED_API_KEY`.
+`fetch-macro` then also stores each day's first release of `stlfsi`,
+`usd_broad` and `net_liquidity` under `data/macro/first/`, and backtests
+replay those instead (a backtest asking for one downloads it once). Days
+before FRED's archive starts come as its earliest copy (stress index
+2022, dollar index 2019, net liquidity parts 2008–2016). The key is read
+from the environment only and never printed. `stablecoins` stays as
+revised: DefiLlama keeps no record of first releases. Live runs are
+unchanged: a run sees each value when it comes out, which is the first
+release.
 
 **Rates.** Nine more FRED series, all with full histories:
 

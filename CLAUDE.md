@@ -386,7 +386,13 @@ printed, cached ones never refreshed → reruns offline/repeatable;
 // earlier history computed later with hindsight) → known ≥ launch + 1 d, warning;
 // `Indicator::revised` (stlfsi weekly re-estimate: 1,457/1,719 values moved in 5 d;
 // usd_broad yearly weights; net_liquidity, stablecoins) → warning: cache = today's
-// values, first releases not kept (FRED API key would allow it)), note per series. Live: config
+// values, first releases not kept (unless `FRED_API_KEY`)), note per series.
+// First releases: env `FRED_API_KEY` (`FredKey`: [a-z0-9]{32}, Debug hidden, URLs
+// never in errors: reqwest `without_url`) → `fetch-macro` / `fetch_missing` also
+// `fetch_first` (`api.stlouisfed.org/fred/series/observations` output_type=4, all
+// vintages) for `Indicator::first_ids` (stlfsi, usd_broad, net_liquidity parts) →
+// `data/macro/first/<key>.csv`; `events` replays it instead of the cache when present
+// (known_at rule + launch unchanged), else warns with the hint. Live unchanged. Live: config
 // `[indicators] series, poll_minutes (60, ≥ 5), data_dir` → `cli::macro_live::
 // WithIndicators` wraps every run's provider (feed only): poller downloads into
 // the cache (failure = warning), whole cache queued before the first event; day D

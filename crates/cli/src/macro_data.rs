@@ -62,8 +62,10 @@
 //! from the day after it (`Indicator::launched`, in [`known_at`]: backtest
 //! and live alike). Sources that revise published values
 //! (`Indicator::revised`) get a warning on every replay: the cache holds
-//! today's values, not first releases. Keeping first releases would need
-//! FRED's API (a key; ALFRED's keyless downloads are a web form).
+//! today's values, not first releases. With a FRED API key in
+//! [`FRED_KEY_ENV`] the revised FRED series are also fetched as first
+//! published ([`fetch_first`]) and a backtest replays those instead
+//! (ALFRED's keyless downloads are a web form, so the key is the way).
 //!
 //! History (checked 2026-12-06): Cboe serves VIX from 1990-01-02; FRED
 //! serves `SP500` for the last 10 years and the ICE spread for the last 3
@@ -248,6 +250,17 @@ impl Indicator {
                 Some("the H.4.1 and reverse-repo figures are restated now and then")
             }
             _ => None,
+        }
+    }
+
+    /// The FRED series to keep as first published ([`fetch_first`]): the
+    /// revised ones FRED archives. Stablecoins: DefiLlama keeps no record.
+    fn first_ids(self) -> &'static [&'static str] {
+        match self {
+            Indicator::Stlfsi => &["STLFSI4"],
+            Indicator::UsdBroad => &["DTWEXBGS"],
+            Indicator::NetLiquidity => &NET_LIQUIDITY_PARTS,
+            _ => &[],
         }
     }
 
@@ -546,11 +559,58 @@ impl Indicator {
     }
 }
 
+/// Env var naming a FRED API key (optional; free from fred.stlouisfed.org).
+/// With it, the revised FRED series are also kept as first published
+/// ([`fetch_first`]).
+pub(crate) const FRED_KEY_ENV: &str = "FRED_API_KEY";
+
+/// A FRED API key: 32 lowercase letters or digits (FRED's form, checked so
+/// nothing else lands in a URL). Never shown: `Debug` hides it and the
+/// URLs it goes into are never put in an error.
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct FredKey(String);
+
+impl FredKey {
+    /// The key in `s`, if it has FRED's form.
+    pub(crate) fn parse(s: &str) -> Option<Self> {
+        let s = s.trim();
+        (s.len() == 32
+            && s.bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit()))
+        .then(|| Self(s.to_owned()))
+    }
+
+    /// The key from [`FRED_KEY_ENV`]: unset or empty = none; set but not a
+    /// key = none, warned (without the value).
+    fn from_env() -> Option<Self> {
+        let v = std::env::var(FRED_KEY_ENV)
+            .ok()
+            .filter(|v| !v.trim().is_empty())?;
+        let key = Self::parse(&v);
+        if key.is_none() {
+            tracing::warn!(
+                "{FRED_KEY_ENV} is set but isn't a FRED key (32 lowercase letters or digits); ignored"
+            );
+        }
+        key
+    }
+}
+
+impl std::fmt::Debug for FredKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("FredKey(hidden)")
+    }
+}
+
 /// Base URLs (tests point them at a local server).
 #[derive(Clone, Debug)]
 pub(crate) struct Sources {
     pub(crate) cboe: String,
     pub(crate) fred: String,
+    /// FRED's API (first releases; needs `fred_key`).
+    pub(crate) fred_api: String,
+    /// From [`FRED_KEY_ENV`] by default; none = today's values only.
+    pub(crate) fred_key: Option<FredKey>,
     /// The Crypto Fear & Greed API.
     pub(crate) alternative: String,
     /// DefiLlama's stablecoin API.
@@ -564,6 +624,8 @@ impl Sources {
         Self {
             cboe: base.into(),
             fred: base.into(),
+            fred_api: base.into(),
+            fred_key: None,
             alternative: base.into(),
             llama: base.into(),
         }
@@ -576,6 +638,8 @@ impl Default for Sources {
             // cdn.cboe.com redirects here (307, 2026-12-15).
             cboe: "https://cdn-api.cboe.com".into(),
             fred: "https://fred.stlouisfed.org".into(),
+            fred_api: "https://api.stlouisfed.org".into(),
+            fred_key: FredKey::from_env(),
             alternative: "https://api.alternative.me".into(),
             llama: "https://stablecoins.llama.fi".into(),
         }
@@ -759,7 +823,29 @@ pub(crate) fn read_cache(
     data_dir: &Path,
     ind: Indicator,
 ) -> anyhow::Result<BTreeMap<String, Decimal>> {
-    let path = cache_path(data_dir, ind);
+    read_rows(&cache_path(data_dir, ind))
+}
+
+/// `<data_dir>/macro/first/<key>.csv`: the series as first published
+/// ([`fetch_first`]), same format as the cache.
+pub(crate) fn first_path(data_dir: &Path, ind: Indicator) -> PathBuf {
+    data_dir
+        .join("macro")
+        .join("first")
+        .join(format!("{}.csv", ind.key()))
+}
+
+/// The first-release rows of `ind`, by date; none fetched = empty.
+pub(crate) fn read_first(
+    data_dir: &Path,
+    ind: Indicator,
+) -> anyhow::Result<BTreeMap<String, Decimal>> {
+    read_rows(&first_path(data_dir, ind))
+}
+
+/// A `date,value` file's rows (missing file = empty; a bad row = error).
+fn read_rows(path: &Path) -> anyhow::Result<BTreeMap<String, Decimal>> {
+    let path = path.to_path_buf();
     let text = match std::fs::read_to_string(&path) {
         Ok(t) => t,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(BTreeMap::new()),
@@ -787,8 +873,12 @@ fn write_cache(
     ind: Indicator,
     rows: &BTreeMap<String, Decimal>,
 ) -> anyhow::Result<()> {
-    let path = cache_path(data_dir, ind);
-    let dir = path.parent().unwrap_or(data_dir);
+    write_rows(&cache_path(data_dir, ind), rows)
+}
+
+/// Writes a `date,value` file whole (temp file, then rename).
+fn write_rows(path: &Path, rows: &BTreeMap<String, Decimal>) -> anyhow::Result<()> {
+    let dir = path.parent().unwrap_or(Path::new("."));
     std::fs::create_dir_all(dir).with_context(|| dir.display().to_string())?;
     let mut text = String::from("date,value\n");
     for (d, v) in rows {
@@ -796,7 +886,7 @@ fn write_cache(
     }
     let tmp = path.with_extension("csv.tmp");
     std::fs::write(&tmp, text).with_context(|| tmp.display().to_string())?;
-    std::fs::rename(&tmp, &path).with_context(|| path.display().to_string())?;
+    std::fs::rename(&tmp, path).with_context(|| path.display().to_string())?;
     Ok(())
 }
 
@@ -870,6 +960,106 @@ pub(crate) async fn fetch(
     merge(data_dir, ind, rows)
 }
 
+/// FRED's API answer for `series/observations`: `{"observations":
+/// [{"date", "value", "realtime_start", ..}], "count", ..}`, values as text
+/// (`.` = none that day), or `{"error_code", "error_message"}`. Returns the
+/// rows and the total count the API reports (for paging).
+fn parse_fred_api(body: &str, id: &str) -> anyhow::Result<(Vec<(String, Decimal)>, usize)> {
+    let v: serde_json::Value =
+        serde_json::from_str(body).with_context(|| format!("FRED API {id}: not JSON"))?;
+    if let Some(msg) = v["error_message"].as_str() {
+        bail!("FRED API {id}: {msg}");
+    }
+    let obs = v["observations"]
+        .as_array()
+        .with_context(|| format!("FRED API {id}: no observations list"))?;
+    let count = v["count"]
+        .as_u64()
+        .and_then(|c| usize::try_from(c).ok())
+        .with_context(|| format!("FRED API {id}: no count"))?;
+    let mut out = Vec::with_capacity(obs.len());
+    for o in obs {
+        let (Some(d), Some(value)) = (o["date"].as_str(), o["value"].as_str()) else {
+            bail!("FRED API {id}: observation {o}: want date and value as text");
+        };
+        if value.trim() == "." || value.trim().is_empty() {
+            continue;
+        }
+        out.push((day(d)?, number(value)?));
+    }
+    Ok((out, count))
+}
+
+/// Rows per FRED API request (its maximum).
+const FRED_API_LIMIT: usize = 100_000;
+
+/// Downloads `ind`'s FRED series as first published (`output_type=4`: each
+/// day's value in its initial release, over every vintage) and writes them
+/// to [`first_path`], whole. A backtest then reads those instead of today's
+/// revised values ([`events`]). Days before FRED's archive starts come as
+/// the archive's first vintage (the earliest copy kept). Needs a key; a
+/// series without revisions to undo (`first_ids` empty) is refused. Errors
+/// never carry the URL (it holds the key). Returns the rows written.
+pub(crate) async fn fetch_first(
+    http: &reqwest::Client,
+    sources: &Sources,
+    data_dir: &Path,
+    ind: Indicator,
+) -> anyhow::Result<usize> {
+    let key = sources
+        .fred_key
+        .as_ref()
+        .with_context(|| format!("first releases need a FRED API key in {FRED_KEY_ENV}"))?;
+    anyhow::ensure!(
+        !ind.first_ids().is_empty(),
+        "{}: no first releases to fetch",
+        ind.key()
+    );
+    let mut parts = Vec::new();
+    for id in ind.first_ids() {
+        let mut rows = Vec::new();
+        let mut offset = 0;
+        loop {
+            let url = format!(
+                "{}/fred/series/observations?series_id={id}&file_type=json&output_type=4\
+                 &realtime_start=1776-07-04&realtime_end=9999-12-31\
+                 &limit={FRED_API_LIMIT}&offset={offset}&api_key={}",
+                sources.fred_api, key.0
+            );
+            let what = || format!("FRED API {id} (first releases)");
+            let res = http
+                .get(&url)
+                .send()
+                .await
+                .map_err(reqwest::Error::without_url)
+                .with_context(what)?;
+            let status = res.status();
+            let body = res
+                .text()
+                .await
+                .map_err(reqwest::Error::without_url)
+                .with_context(what)?;
+            let (page, count) =
+                parse_fred_api(&body, id).with_context(|| format!("{} (HTTP {status})", what()))?;
+            let got = page.len();
+            rows.extend(page);
+            offset += FRED_API_LIMIT;
+            if got == 0 || offset >= count {
+                break;
+            }
+        }
+        parts.push(rows);
+    }
+    let rows = match ind {
+        Indicator::NetLiquidity => net_liquidity(&parts[0], &parts[1], &parts[2])?,
+        _ => parts.pop().unwrap_or_default(),
+    };
+    anyhow::ensure!(!rows.is_empty(), "{}: no first releases", ind.key());
+    let rows: BTreeMap<String, Decimal> = rows.into_iter().collect();
+    write_rows(&first_path(data_dir, ind), &rows)?;
+    Ok(rows.len())
+}
+
 /// Downloads each of `keys` that has nothing cached, so a backtest asking
 /// for a series never fetched works without a separate `fetch-macro`. A
 /// series already cached is left alone, never refreshed: a backtest stays
@@ -882,6 +1072,7 @@ pub(crate) async fn fetch_missing(
     keys: &[String],
 ) -> anyhow::Result<Vec<String>> {
     let mut missing = Vec::new();
+    let mut first = Vec::new();
     for key in keys {
         let ind = Indicator::from_key(key).with_context(|| {
             let known: Vec<&str> = Indicator::ALL.iter().map(|i| i.key()).collect();
@@ -890,12 +1081,34 @@ pub(crate) async fn fetch_missing(
         if read_cache(data_dir, ind)?.is_empty() && !missing.contains(&ind) {
             missing.push(ind);
         }
+        if sources.fred_key.is_some()
+            && !ind.first_ids().is_empty()
+            && read_first(data_dir, ind)?.is_empty()
+            && !first.contains(&ind)
+        {
+            first.push(ind);
+        }
     }
-    if missing.is_empty() {
+    if missing.is_empty() && first.is_empty() {
         return Ok(Vec::new());
     }
     let http = client()?;
     let mut notes = Vec::new();
+    for ind in first {
+        let n = fetch_first(&http, sources, data_dir, ind)
+            .await
+            .with_context(|| {
+                format!(
+                    "{}: first releases not cached and their download failed; retry with \
+                     `trade-bot fetch-macro`, or unset {FRED_KEY_ENV}",
+                    ind.key()
+                )
+            })?;
+        notes.push(format!(
+            "note: {}: downloaded {n} first releases from FRED's API (later runs reuse them)",
+            ind.key()
+        ));
+    }
     for ind in missing {
         let u = fetch(&http, sources, data_dir, ind)
             .await
@@ -1167,7 +1380,13 @@ pub(crate) fn events(
             let known: Vec<&str> = Indicator::ALL.iter().map(|i| i.key()).collect();
             format!("unknown indicator {key:?}; one of {}", known.join(", "))
         })?;
-        let rows = read_cache(data_dir, ind)?;
+        let first = read_first(data_dir, ind)?;
+        let as_first = !first.is_empty();
+        let rows = if as_first {
+            first
+        } else {
+            read_cache(data_dir, ind)?
+        };
         if rows.is_empty() {
             bail!(
                 "no {key} cached at {}; run `trade-bot fetch-macro` first",
@@ -1213,10 +1432,19 @@ pub(crate) fn events(
                  only from the day after (a backtest before {l} sees none)"
             ));
         }
-        if let Some(how) = ind.revised() {
+        if as_first {
+            notes.push(format!(
+                "note: {key}: values as first published (FRED API), not today's revisions"
+            ));
+        } else if let Some(how) = ind.revised() {
+            let fix = if ind.first_ids().is_empty() {
+                String::new()
+            } else {
+                format!("; set {FRED_KEY_ENV} to replay first releases")
+            };
             notes.push(format!(
                 "warning: {key}: {how}; the cache holds today's values, so the backtest \
-                 reads revisions made after each decision (first releases aren't kept)"
+                 reads revisions made after each decision (first releases aren't kept){fix}"
             ));
         }
         if matches!(ind, Indicator::Nasdaq | Indicator::Baa10y) {
@@ -1259,7 +1487,8 @@ pub(crate) struct FetchMacroArgs {
 /// console shows; fails if any failed (after trying them all).
 pub(crate) async fn fetch_command(a: FetchMacroArgs) -> anyhow::Result<()> {
     let mut failed = 0;
-    let fetched = fetch_all(&Sources::default(), &a.data_dir).await;
+    let sources = Sources::default();
+    let fetched = fetch_all(&sources, &a.data_dir).await;
     let shown = readings(&a.data_dir);
     for ((ind, res), r) in fetched.into_iter().zip(shown) {
         match res {
@@ -1280,8 +1509,26 @@ pub(crate) async fn fetch_command(a: FetchMacroArgs) -> anyhow::Result<()> {
             }
         }
     }
+    let revisable = Indicator::ALL.iter().filter(|i| !i.first_ids().is_empty());
+    if sources.fred_key.is_some() {
+        let http = client()?;
+        for ind in revisable {
+            match fetch_first(&http, &sources, &a.data_dir, *ind).await {
+                Ok(n) => println!("{}: {n} first releases (FRED API)", ind.key()),
+                Err(e) => {
+                    failed += 1;
+                    eprintln!("{} first releases: {e:#}", ind.key());
+                }
+            }
+        }
+    } else {
+        println!(
+            "note: {FRED_KEY_ENV} not set: revised series ({}) cached as revised today only",
+            revisable.map(|i| i.key()).collect::<Vec<_>>().join(", ")
+        );
+    }
     if failed > 0 {
-        bail!("{failed} of {} indicators failed", Indicator::ALL.len());
+        bail!("{failed} downloads failed");
     }
     Ok(())
 }
@@ -1707,6 +1954,112 @@ pub(crate) mod tests {
 
     /// The fetch against a local stand-in for Cboe and FRED: VIX and the
     /// spread land in the cache; a source answering 404 fails alone.
+    /// A key only in FRED's form; never printed.
+    #[test]
+    fn a_fred_key_is_checked_and_hidden() {
+        let k = FredKey::parse(" abcdefghijklmnopqrstuvwxyz123456\n").unwrap();
+        assert_eq!(format!("{k:?}"), "FredKey(hidden)");
+        assert!(FredKey::parse("ABCDEFGHIJKLMNOPQRSTUVWXYZ123456").is_none());
+        assert!(FredKey::parse("abc&series_id=x").is_none());
+        assert!(FredKey::parse("").is_none());
+    }
+
+    /// The stress index as first published: FRED's API answer (shape of
+    /// its docs, `output_type=4`); `.` skipped. Today's revised value of
+    /// 2023-01-06 is -0.25, the first release -0.21: the backtest replays
+    /// -0.21 and says so; without the first-release file it warns and
+    /// points at the key. A refused key: the error has FRED's message and
+    /// never the key.
+    #[tokio::test]
+    async fn first_releases_replace_revised_values_in_a_backtest() {
+        use axum::Router;
+        use axum::extract::Query;
+        use axum::routing::get;
+        const KEY: &str = "abcdefghijklmnopqrstuvwxyz123456";
+        let app = Router::new().route(
+            "/fred/series/observations",
+            get(
+                |Query(q): Query<std::collections::HashMap<String, String>>| async move {
+                    let ok = q.get("api_key").map(String::as_str) == Some(KEY)
+                        && q.get("output_type").map(String::as_str) == Some("4")
+                        && q.get("series_id").map(String::as_str) == Some("STLFSI4");
+                    if ok {
+                        r#"{"realtime_start":"1776-07-04","realtime_end":"9999-12-31","output_type":4,
+                           "count":3,"offset":0,"limit":100000,"observations":[
+                           {"realtime_start":"2023-01-11","realtime_end":"2023-01-17","date":"2023-01-06","value":"-0.21"},
+                           {"realtime_start":"2023-01-18","realtime_end":"2023-01-24","date":"2023-01-13","value":"."},
+                           {"realtime_start":"2023-01-25","realtime_end":"2023-01-31","date":"2023-01-20","value":"-0.3"}]}"#
+                    } else {
+                        r#"{"error_code":400,"error_message":"Bad Request.  The value for variable api_key is not registered."}"#
+                    }
+                },
+            ),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        let d = temp("first");
+        merge(
+            &d,
+            Indicator::Stlfsi,
+            vec![("2023-01-06".into(), dec!(-0.25))],
+        )
+        .unwrap();
+        let to = crate::date::parse("2023-02-01").unwrap();
+        let value = |e: &bot_core::MarketEvent| match e {
+            bot_core::MarketEvent::Indicator(v) => v.value,
+            _ => panic!("not an indicator"),
+        };
+        let (today, notes) = events(&d, &["stlfsi".into()], to).unwrap();
+        assert_eq!(
+            today.iter().map(value).collect::<Vec<_>>(),
+            vec![dec!(-0.25)]
+        );
+        assert!(
+            notes.iter().any(|n| n.contains("set FRED_API_KEY")),
+            "{notes:?}"
+        );
+
+        let mut sources = Sources::at(&format!("http://{addr}"));
+        sources.fred_key = FredKey::parse(KEY);
+        let notes = fetch_missing(&sources, &d, &["stlfsi".into()])
+            .await
+            .unwrap();
+        assert!(
+            notes
+                .iter()
+                .any(|n| n.contains("downloaded 2 first releases")),
+            "{notes:?}"
+        );
+        let (first, notes) = events(&d, &["stlfsi".into()], to).unwrap();
+        assert_eq!(
+            first.iter().map(value).collect::<Vec<_>>(),
+            vec![dec!(-0.21), dec!(-0.3)]
+        );
+        assert!(
+            notes.iter().any(|n| n.contains("as first published")),
+            "{notes:?}"
+        );
+        assert!(
+            !notes.iter().any(|n| n.contains("re-estimated")),
+            "{notes:?}"
+        );
+
+        let other = "zyxwvutsrqponmlkjihgfedcba654321";
+        sources.fred_key = FredKey::parse(other);
+        let e = fetch_first(&client().unwrap(), &sources, &d, Indicator::Stlfsi)
+            .await
+            .unwrap_err();
+        let e = format!("{e:#}");
+        assert!(e.contains("not registered") && !e.contains(other), "{e}");
+        sources.fred_key = None;
+        let e = fetch_first(&client().unwrap(), &sources, &d, Indicator::Stlfsi)
+            .await
+            .unwrap_err();
+        assert!(format!("{e:#}").contains("FRED_API_KEY"));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
     #[tokio::test]
     async fn fetch_all_updates_each_source_on_its_own() {
         use axum::Router;
