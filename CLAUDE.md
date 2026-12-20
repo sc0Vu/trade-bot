@@ -1620,6 +1620,7 @@ crates/
                decision bars only, `meaningful` flag) / backtest via
                `backtest_report` (= `backtest` command) + buy_and_hold benchmark
                (both with `risk_free`, page default `tbill_3m`: sortino, exposure, fees, excess Sharpe;
+               optional `cash_interest` + `cash_share` = `--cash-interest`, row "Cash interest (assumed)";
                strategy also `Report::versus` benchmark: beta, correlation over shared close times);
                guard: Host = own loopback addr, Origin same, writes JSON only;
                installable (PWA: `api::app` manifest + icons, shared with the

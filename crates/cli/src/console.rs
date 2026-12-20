@@ -567,6 +567,13 @@ struct BacktestRequest {
     /// the benchmark too; `None`: over zero only.
     #[serde(default)]
     risk_free: Option<String>,
+    /// Rate idle cash earns (`backtest --cash-interest`), applied to the
+    /// benchmark too; `None` or empty: none.
+    #[serde(default)]
+    cash_interest: Option<String>,
+    /// Share of that rate (`--cash-share`, decimal text); `None`: 1.
+    #[serde(default)]
+    cash_share: Option<String>,
 }
 
 /// One run's figures for the page; money and ratios as exact strings.
@@ -582,6 +589,8 @@ struct Outcome {
     /// Share of the run spent holding a position, %.
     exposure_pct: Option<String>,
     fees: String,
+    /// Interest credited on idle cash, if a rate was asked for.
+    cash_interest: Option<String>,
     /// Against the benchmark run (strategy column only).
     beta: Option<String>,
     correlation: Option<String>,
@@ -651,8 +660,14 @@ async fn run_backtest(
             clearance: None,
             indicators: r.indicators.clone(),
             risk_free: r.risk_free.clone().filter(|k| !k.trim().is_empty()),
-            cash_interest: None,
-            cash_share: None,
+            cash_interest: r.cash_interest.clone().filter(|k| !k.trim().is_empty()),
+            cash_share: r
+                .cash_share
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| parse_decimal(s).map_err(|e| bad(format!("cash share: {e:#}"))))
+                .transpose()?,
         })
     };
     if r.symbols.is_empty() {
@@ -927,6 +942,10 @@ fn outcome(r: &backtest::Report, notes: Vec<String>) -> Outcome {
         sortino: r.sortino.map(|s| format!("{s:.2}")),
         exposure_pct: r.exposure.map(|x| format!("{:.1}", x * hundred)),
         fees: format!("{:.2}", r.fees.get()),
+        cash_interest: r
+            .cash_rate
+            .is_some()
+            .then(|| format!("{:.2}", r.cash_interest.get())),
         beta: None,
         correlation: None,
         fills: r.fills,
@@ -1255,6 +1274,17 @@ mod tests {
         assert_eq!(o.curve.len(), 1668);
         assert_eq!(o.curve.first().unwrap().0, 0);
         assert_eq!(o.curve.last().unwrap().0, 4999);
+        // No rate asked: no cash interest row value; asked: to the cent.
+        assert_eq!(o.cash_interest, None);
+        let paid = backtest::Report {
+            cash_rate: Some("tbill_3m × 1".into()),
+            cash_interest: Notional::new(dec!(389.731)),
+            ..r
+        };
+        assert_eq!(
+            outcome(&paid, vec![]).cash_interest.as_deref(),
+            Some("389.73")
+        );
     }
 
     /// The page's two indicator routes: the cache as is, and a refresh

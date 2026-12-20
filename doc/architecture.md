@@ -1089,7 +1089,9 @@ the same function, and the benchmark is the `buy_and_hold` strategy on
 the same dates and costs. So a result on the page is the CLI's result.
 Both columns also show Sortino, time in market, fees paid and Sharpe
 over a rate series (`tbill_3m` by default; empty means Sharpe over zero
-only), the same figures as `backtest --risk-free`. The strategy column
+only), the same figures as `backtest --risk-free`. An optional rate for
+idle cash (and its share) is `backtest --cash-interest`, applied to both
+columns and shown as an assumed line. The strategy column
 adds beta and correlation of its per-step returns against the benchmark's
 (`Report::versus`, over the close times both curves share). Beta near 1
 with correlation near 1 means the strategy is the benchmark with costs.
