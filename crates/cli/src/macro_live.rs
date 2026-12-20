@@ -452,13 +452,16 @@ mod tests {
     }
 
     /// A run releases the weekly stress index by the backtest's rule:
-    /// day 1's value not at day 7, at day 8 (vix: day 3).
+    /// day 1's value not at day 7, at day 8 (vix: day 3). Days counted
+    /// from 2023-01-01, after the index's launch (2022-11-10).
     #[test]
     fn the_weekly_stress_index_waits_a_week_live_too() {
+        let base = crate::date::parse("2023-01-01").unwrap().as_millis() / DAY_MS;
+        let on = |d: i64| Timestamp::from_millis((base + d) * DAY_MS);
         let mut q = Queue::new(5);
-        q.offer(&"stlfsi".parse().unwrap(), day(1), dec!(0.5));
-        q.offer(&vix(), day(1), dec!(20));
-        let at = |d: i64| Timestamp::from_millis(d * DAY_MS);
+        q.offer(&"stlfsi".parse().unwrap(), on(1), dec!(0.5));
+        q.offer(&vix(), on(1), dec!(20));
+        let at = on;
         let got = q.release(at(7), None).unwrap();
         assert_eq!(got.len(), 1);
         assert_eq!(got[0].series.to_string(), "vix");

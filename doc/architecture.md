@@ -149,7 +149,9 @@ business day), 2 days after the next weekday; the weekly dollar index (H.10,
 Mondays), 2 days after the following Monday; Crypto Fear & Greed,
 published just after 00:00 UTC on its own day, D + 1; net liquidity
 (Wednesday levels of the H.4.1, out Thursday or Friday), D + 3; one function,
-`macro_data::known_at`, for both) (ties go
+`macro_data::known_at`, for both; a value dated before its series was
+first published (`stlfsi` 2022-11-10, `usd_broad` 2019-02-04: built later
+with hindsight) counts as known only from the day after the launch) (ties go
 to the indicator, as in the backtest's merge), so live and backtest show
 the strategy the same value at the same decision. A value downloaded
 after that time goes out before the next event, stamped with the previous

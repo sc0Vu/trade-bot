@@ -55,6 +55,16 @@
 //!   billions, weekly from 2003. H.4.1 is out Thursday 16:30 ET (Friday in
 //!   a holiday week): D + 3, a Saturday.
 //!
+//! Hindsight and revisions (checked 2026-12-20, ALFRED's archive of past
+//! FRED releases): `STLFSI4` was first published on 2022-11-10 and the
+//! broad dollar index rebuilt on 2019-02-04; their earlier history was
+//! computed afterwards, so a value dated before the launch is known only
+//! from the day after it (`Indicator::launched`, in [`known_at`]: backtest
+//! and live alike). Sources that revise published values
+//! (`Indicator::revised`) get a warning on every replay: the cache holds
+//! today's values, not first releases. Keeping first releases would need
+//! FRED's API (a key; ALFRED's keyless downloads are a web form).
+//!
 //! History (checked 2026-12-06): Cboe serves VIX from 1990-01-02; FRED
 //! serves `SP500` for the last 10 years and the ICE spread for the last 3
 //! (their licenses). The cache keeps every row it has seen, so it grows
@@ -206,6 +216,38 @@ impl Indicator {
             // holiday week: Saturday 00:00 UTC is after either.
             Indicator::NetLiquidity => Release::DaysAfter(3),
             _ => Release::DaysAfter(KNOWN_AFTER_DAYS),
+        }
+    }
+
+    /// The day the source first published this series, when its history
+    /// before then was computed afterwards (with hindsight: today's
+    /// method and weights). ALFRED's first vintage, read 2026-12-20:
+    /// `STLFSI4` replaced the earlier stress indexes on 2022-11-10 and
+    /// the broad dollar index was rebuilt on 2019-02-04 (back to 2006). A
+    /// value dated before this counts as known only from the day after
+    /// ([`known_at`]): nobody had it before.
+    fn launched(self) -> Option<&'static str> {
+        match self {
+            Indicator::Stlfsi => Some("2022-11-10"),
+            Indicator::UsdBroad => Some("2019-02-04"),
+            _ => None,
+        }
+    }
+
+    /// How the source revises values already published, if it does: the
+    /// cache holds today's history, so a backtest reads revised values a
+    /// strategy at the time never saw (noted on every replay). Checked
+    /// 2026-12-15 vs 12-20: of the FRED series only `STLFSI4` changed (1,457
+    /// of 1,719 values, by ≤ 0.004); the others below revise less often.
+    fn revised(self) -> Option<&'static str> {
+        match self {
+            Indicator::Stlfsi => Some("re-estimated every week, its whole history moving slightly"),
+            Indicator::UsdBroad => Some("its trade weights are revised each year"),
+            Indicator::Stablecoins => Some("DefiLlama corrects past values now and then"),
+            Indicator::NetLiquidity => {
+                Some("the H.4.1 and reverse-repo figures are restated now and then")
+            }
+            _ => None,
         }
     }
 
@@ -1098,7 +1140,11 @@ pub(crate) fn known_at(ind: Indicator, day: bot_core::Timestamp) -> bot_core::Ti
         }
         Release::WeeklyMonday => d + (7 - weekday(d)) + 2,
     };
-    bot_core::Timestamp::from_millis(known * DAY_MS)
+    let launch = ind
+        .launched()
+        .and_then(|l| crate::date::parse(l).ok())
+        .map_or(i64::MIN, |l| l.as_millis().div_euclid(DAY_MS) + 1);
+    bot_core::Timestamp::from_millis(known.max(launch) * DAY_MS)
 }
 
 /// The cached series named by `keys` as `MarketEvent::Indicator`s for a
@@ -1131,9 +1177,16 @@ pub(crate) fn events(
         let series = bot_core::SeriesId::new(key.as_str())?;
         let mut last_day = None;
         let mut n = 0;
+        let mut held = 0;
         for (d, value) in rows {
             let day = crate::date::parse(&d)?;
             let known_at = known_at(ind, day);
+            if ind
+                .launched()
+                .is_some_and(|l| d.as_str() < l && known_at < to)
+            {
+                held += 1;
+            }
             if known_at >= to {
                 break;
             }
@@ -1153,6 +1206,19 @@ pub(crate) fn events(
              (an assumed publication delay)",
             ind.release_text()
         ));
+        if let (Some(l), true) = (ind.launched(), held > 0) {
+            notes.push(format!(
+                "warning: {key}: the source first published it on {l}; its {held} values \
+                 dated before were computed later, with hindsight, so they count as known \
+                 only from the day after (a backtest before {l} sees none)"
+            ));
+        }
+        if let Some(how) = ind.revised() {
+            notes.push(format!(
+                "warning: {key}: {how}; the cache holds today's values, so the backtest \
+                 reads revisions made after each decision (first releases aren't kept)"
+            ));
+        }
         if matches!(ind, Indicator::Nasdaq | Indicator::Baa10y) {
             notes.push(format!(
                 "note: {key} stands in for {}: a different series, same direction in stress",
@@ -1368,6 +1434,62 @@ pub(crate) mod tests {
         assert!(r[0].fetched_at.is_some());
         // Nothing cached: empty, no error.
         assert!(r[1].value.is_none() && r[1].error.is_none() && r[1].fetched_at.is_none());
+    }
+
+    /// Series built later with hindsight: `STLFSI4` first published
+    /// 2022-11-10, so its 2008-10-17 value (rule: + 7 d) is known only at
+    /// 2022-11-11; the dollar index's 2010-01-04 at 2019-02-05 (the day
+    /// after its launch), its 2026-12-07 by the weekly rule as before. A replay before
+    /// the launch sees nothing and warns; both warn that the source
+    /// revises; VIX neither.
+    #[test]
+    fn values_dated_before_a_series_existed_wait_for_its_launch() {
+        let ts = |s: &str| crate::date::parse(s).unwrap();
+        assert_eq!(
+            known_at(Indicator::Stlfsi, ts("2008-10-17")),
+            ts("2022-11-11")
+        );
+        assert_eq!(
+            known_at(Indicator::UsdBroad, ts("2010-01-04")),
+            ts("2019-02-05")
+        );
+        assert_eq!(
+            known_at(Indicator::UsdBroad, ts("2026-12-07")),
+            ts("2026-12-16")
+        );
+
+        let d = temp("events-launch");
+        merge(
+            &d,
+            Indicator::Stlfsi,
+            vec![
+                ("2008-10-17".into(), dec!(5.1)),
+                ("2023-01-06".into(), dec!(-0.2)),
+            ],
+        )
+        .unwrap();
+        merge(&d, Indicator::Vix, vec![("2008-10-17".into(), dec!(70))]).unwrap();
+        let (none, notes) = events(&d, &["stlfsi".into()], ts("2020-01-01")).unwrap();
+        assert!(none.is_empty(), "nothing known before the launch");
+        assert!(
+            notes
+                .iter()
+                .any(|n| n.contains("no value known before --to"))
+        );
+        let (both, notes) = events(&d, &["stlfsi".into()], ts("2024-01-01")).unwrap();
+        assert_eq!(both.len(), 2);
+        assert_eq!(both[0].ts(), ts("2022-11-11"));
+        assert!(
+            notes
+                .iter()
+                .any(|n| n.contains("first published it on 2022-11-10; its 1 values"))
+        );
+        assert!(notes.iter().any(|n| n.contains("re-estimated every week")));
+        let (_, vix) = events(&d, &["vix".into()], ts("2024-01-01")).unwrap();
+        assert!(
+            !vix.iter()
+                .any(|n| n.contains("first published") || n.contains("cache holds"))
+        );
     }
 
     /// The weekly stress index: FRED posted the value of Friday 2026-12-04

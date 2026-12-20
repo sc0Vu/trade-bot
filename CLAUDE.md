@@ -381,7 +381,12 @@ printed, cached ones never refreshed → reruns offline/repeatable;
 // evening, FRED next US morning → D+1 early; early = backtest trades unknown
 // news, late = ≤ 1 d slower → err late; weekly stlfsi = day + 7 d: dated
 // Friday, FRED posts Wed 9:00 CT / Thu in holiday weeks, calendar read
-// 2026-12-14; `macro_data::known_at`, shared with live), note per series. Live: config
+// 2026-12-14; `macro_data::known_at`, shared with live; `Indicator::launched`:
+// stlfsi 2022-11-10, usd_broad 2019-02-04 (ALFRED first vintage, read 2026-12-20:
+// earlier history computed later with hindsight) → known ≥ launch + 1 d, warning;
+// `Indicator::revised` (stlfsi weekly re-estimate: 1,457/1,719 values moved in 5 d;
+// usd_broad yearly weights; net_liquidity, stablecoins) → warning: cache = today's
+// values, first releases not kept (FRED API key would allow it)), note per series. Live: config
 // `[indicators] series, poll_minutes (60, ≥ 5), data_dir` → `cli::macro_live::
 // WithIndicators` wraps every run's provider (feed only): poller downloads into
 // the cache (failure = warning), whole cache queued before the first event; day D

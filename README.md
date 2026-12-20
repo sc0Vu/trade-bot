@@ -852,6 +852,20 @@ Friday ending its week and posts it the next Wednesday (Thursday in a
 holiday week), so it counts as known at **D + 7 days**. A backtest prints
 the delay as a note for every series it replays.
 
+Two series didn't exist for most of their history. `STLFSI4` was first
+published on 2022-11-10 and the broad dollar index (`usd_broad`) on
+2019-02-04 (FRED's archive of past releases, ALFRED, starts there); their
+earlier values were computed afterwards with today's method, which
+nobody could have used at the time. A value dated before the launch
+therefore counts as known only from the day after it, so a backtest that
+starts earlier sees none and warns. Four series are also revised after
+publication (`stlfsi` re-estimates its whole history every week;
+`usd_broad` reweights yearly; `net_liquidity` and `stablecoins` restate now
+and then). The cache keeps only today's values, so a backtest using them
+reads revisions made after each decision and warns that it does. Keeping
+each value as first published needs FRED's API (free key) for the FRED
+ones; DefiLlama keeps no such record.
+
 **Rates.** Nine more FRED series, all with full histories:
 
 | key | FRED | from |
@@ -871,8 +885,8 @@ Friday's value appears on Monday. Each value therefore counts as known 2
 days after the next weekday, 00:00 UTC. That is a day late in a normal
 week and still after the posting when that weekday is a holiday. The
 dollar index comes out weekly on Mondays, so a value counts as known 2
-days after the Monday that follows its week. These rates are market
-prices and are never revised. Monthly figures (CPI, payrolls) are left
+days after the Monday that follows its week. The rates are market prices
+and are never revised (the dollar index is: see above). Monthly figures (CPI, payrolls) are left
 out: they are revised after first release, and using them without each
 release's first-printed numbers would leak later knowledge into the past.
 As trading signals, the rates offer few episodes to test on: about one
