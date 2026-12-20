@@ -766,10 +766,36 @@
      "strategy": "funding_carry",
      "params": "spot = \"binance:BTCUSDT\"\nperp = \"binance-usdm:BTCUSDT\"\nnotional = \"950\"\nspot_capital = \"1000\"\nperp_capital = \"500\"\nleverage = 2\nwindow = 21\nenter_apr = \"0.08\"\nexit_apr = \"0.02\"\nmax_rise = \"0.3\"\nfee = \"0.001\"\nslippage_bps = \"2\"\n",
      "command": "trade-bot backtest --venue binance --symbol BTCUSDT --perp-symbol BTCUSDT --strategy funding_carry --params p.toml --interval 4h --from 2022-01-01 --to 2026-11-01 --initial-cash 1000 --perp-cash 500 --leverage 2 --fee 0.001 --perp-fee 0.0005 --slippage-bps 2 --risk-free tbill_3m"
+    },
+    {
+     "name": "funding_carry, transfers between wallets",
+     "role": "strategy",
+     "final": "1677.04",
+     "start": "1500",
+     "return_pct": "+11.8",
+     "max_drawdown_pct": "1.28",
+     "sharpe": "2.56",
+     "note": "measured 2026-12-20: before each entry cash moves between the spot and futures wallets so both legs fit",
+     "strategy": "funding_carry",
+     "params": "spot = \"binance:BTCUSDT\"\nperp = \"binance-usdm:BTCUSDT\"\nnotional = \"950\"\nspot_capital = \"1000\"\nperp_capital = \"500\"\nleverage = 2\nwindow = 21\nenter_apr = \"0.08\"\nexit_apr = \"0.02\"\nmax_rise = \"0.3\"\nfee = \"0.001\"\nslippage_bps = \"2\"\ntransfer = true\n",
+     "command": "trade-bot backtest --venue binance --symbol BTCUSDT --perp-symbol BTCUSDT --strategy funding_carry --params p.toml --interval 4h --from 2022-01-01 --to 2026-11-01 --initial-cash 1000 --perp-cash 500 --leverage 2 --fee 0.001 --perp-fee 0.0005 --slippage-bps 2 --risk-free tbill_3m"
+    },
+    {
+     "name": "funding_carry, transfers, no notional cap",
+     "role": "strategy",
+     "final": "1688.38",
+     "start": "1500",
+     "return_pct": "+12.6",
+     "max_drawdown_pct": "1.31",
+     "sharpe": "2.62",
+     "note": "measured 2026-12-20: before each entry cash moves between the spot and futures wallets so both legs fit",
+     "strategy": "funding_carry",
+     "params": "spot = \"binance:BTCUSDT\"\nperp = \"binance-usdm:BTCUSDT\"\nnotional = \"5000\"\nspot_capital = \"1000\"\nperp_capital = \"500\"\nleverage = 2\nwindow = 21\nenter_apr = \"0.08\"\nexit_apr = \"0.02\"\nmax_rise = \"0.3\"\nfee = \"0.001\"\nslippage_bps = \"2\"\ntransfer = true\n",
+     "command": "trade-bot backtest --venue binance --symbol BTCUSDT --perp-symbol BTCUSDT --strategy funding_carry --params p.toml --interval 4h --from 2022-01-01 --to 2026-11-01 --initial-cash 1000 --perp-cash 500 --leverage 2 --fee 0.001 --perp-fee 0.0005 --slippage-bps 2 --risk-free tbill_3m"
     }
    ],
    "verdict": "no-edge",
-   "finding": "Smooth (1% drawdown) but it earned less than T-bills: funding paid ~7% a year of notional while in, but it was in only half the time, and rallies that end a hedge leave the gain in spot and the loss in the futures wallet.",
+   "finding": "Smooth (1% drawdown) but it earned less than T-bills: funding paid ~7% a year of notional while in, but it was in only half the time, and rallies that end a hedge leave the gain in spot and the loss in the futures wallet. Moving cash between the wallets before each entry (transfer = true) lifts it to 1,677 (1,688 with no notional cap): the hedge no longer shrinks, but it is still under T-bills.",
    "setup": [
     "trade-bot fetch-data --symbol BTCUSDT --interval 4h --from 2021-06-01",
     "trade-bot fetch-data --venue binance-usdm --symbol BTCUSDT --interval 4h --from 2021-06-01",

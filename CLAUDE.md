@@ -477,7 +477,14 @@ Live `UsdmBroker`: `POST /fapi/v1/positionMargin` (amount = |delta|, type
 1 add / 2 reduce; `margin::transfer_amount`: 8 dp toward zero, paper too), flat/zero refused locally, `-4049 -4050 -4051 -4054
 -4055` = rejections (demo 2026-12-17: codes, reply, LP moved), nothing booked (books hold no margin; align/audit
 compare qty only). Report unaffected (margin moves, equity doesn't). Rhai/Lua
-`adjust_margin(id, delta)`. Backtest caution: adding margin defers
+`adjust_margin(id, delta)`.
+`Signal::Transfer { from: VenueId, to: VenueId, amount }` (> 0): quote between two
+venues' wallets, no order, at once; engine refuses same venue / venue outside the
+whitelist, else `Broker::transfer` (default refused: no live broker transfers);
+`SplitBroker` (hedge) = spot `PaperBroker::withdraw` (≤ spendable: balance − earn −
+reservations) → `PerpPaperBroker::deposit`, or perp `withdraw` (≤ available − positive
+cross UPNL; isolated margins untouched) → spot `deposit`. Report unaffected (one cash).
+Scripts can't emit it (getters only). Backtest caution: adding margin defers
 liquidation by risking more wallet (a larger loss, later).
 Risk v1: whitelist, only reducing orders on a delisting instrument, sizing (quote → base
 at order price, except market buy keeps quote budget; market reference =
@@ -1497,6 +1504,12 @@ routed by instrument; report starts from both wallets); CLI `backtest
 --venue binance --perp-symbol S --perp-cash N --perp-fee r --leverage L`
 (`perp_setup` shared with `--venue binance-usdm`). Restart property: unit
 test (window saved/restored); the generic restart harness has no funding.
+`transfer = true` (default false): before each entry `Signal::Transfer` splits its
+books' total cash T so both legs fit the same notional (wallet = T·spot_use /
+(spot_use + perp_use), spot_use = (1 − fee)·0.99, perp_use = leverage·0.9; skipped
+within 1% of T; 8 dp toward zero); state `moved` (net to futures, refusal taken back in
+on_rejected; old state = 0). Measured same window: 1677.04 (notional 950), 1688.38
+(uncapped) vs 1601.37 without, T-bills 1817.73: still no edge.
 
 `dual_ma_cross` — `sma_trend` skeleton, two averages: flat and SMA(fast) >
 SMA(slow) → buy; long and fast < slow → sell; equal → nothing. Level rule, not

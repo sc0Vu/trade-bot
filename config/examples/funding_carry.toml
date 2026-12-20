@@ -36,5 +36,6 @@ window = 21             # settlements averaged: 7 days at 8 h
 enter_apr = "0.08"      # open when the week's funding annualizes to 8% or more
 exit_apr = "0.02"       # close below 2%
 max_rise = "0.3"        # close if the perp rises 30% over the short's entry (2x isolated liquidates near +50%)
+# transfer = true       # before each entry, move cash between the spot and futures wallets so both legs fit (backtest only)
 fee = "0.001"
 slippage_bps = "2"

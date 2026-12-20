@@ -25,8 +25,16 @@
 //!   close has risen `max_rise` above the short's entry → close the short
 //!   (reduce-only) and sell the spot. The second rule is the margin guard:
 //!   the spot gain sits in the spot wallet and the short's loss in the
-//!   futures wallet, and nothing moves money between them, so a long rally
-//!   would otherwise liquidate the short (at 2x isolated, about +50%).
+//!   futures wallet, and nothing moves money between them while hedged, so
+//!   a long rally would otherwise liquidate the short (at 2x isolated,
+//!   about +50%).
+//! - **transfer** (`transfer = true`, backtest only): before an entry,
+//!   move cash between the two wallets (`Signal::Transfer`) so both legs
+//!   reach the same notional: wallet = total · spot_use / (spot_use +
+//!   perp_use), spot_use = (1 − fee) · 0.99, perp_use = leverage · 0.9
+//!   (the same spares as above), skipped within 1% of the total. Undoes
+//!   the shrinking the rally exits cause. Off by default: Binance needs a
+//!   universal-transfer permission, and no live broker sends one yet.
 //! - **one leg only** (the other refused or liquidated): close it. A
 //!   refused order backs off entries (`portfolio::Backoff`: 2^k − 1
 //!   evaluations after k refusals in a row), so a partial entry can't loop.
@@ -42,7 +50,9 @@
 //! Edge measured on one coin's history only; unverified live.
 //!
 //! State: the funding window (time and rate per settlement), saved and
-//! restored, since a live feed delivers funding only from its start.
+//! restored, since a live feed delivers funding only from its start; and
+//! `moved`, the net cash it transferred to futures (its books' split of
+//! the two wallets).
 //! Positions are rebuilt from the books.
 
 use super::portfolio::{self, Backoff};
@@ -92,6 +102,11 @@ struct FundingCarryParams {
     /// Slippage per market trade assumed (bps); required, unused.
     #[serde(deserialize_with = "exact_decimal")]
     slippage_bps: Decimal,
+    /// Before each entry, move cash between the spot and futures wallets
+    /// (`Signal::Transfer`) so both legs can take the same notional
+    /// (module docs). Default false: the wallets stay apart, as before.
+    #[serde(default)]
+    transfer: bool,
 }
 
 /// See the module docs.
@@ -101,6 +116,9 @@ pub struct FundingCarry {
     rates: VecDeque<(i64, Decimal)>,
     /// Entries skipped after refusals (not saved: a restart retries).
     backoff: Backoff,
+    /// Net quote this strategy moved from spot to futures (negative: back),
+    /// refused transfers excluded: its own books' share of each wallet.
+    moved: Decimal,
 }
 
 impl FundingCarry {
@@ -143,6 +161,7 @@ impl FundingCarry {
             p,
             rates: VecDeque::new(),
             backoff: Backoff::default(),
+            moved: Decimal::ZERO,
         }))
     }
 
@@ -166,16 +185,70 @@ impl FundingCarry {
     /// Quote one leg may take: `notional`, capped by the spot cash and the
     /// futures wallet as this strategy's books put them (module docs).
     fn affordable(&self, ctx: &Context) -> Decimal {
-        let s = ctx.position(&self.p.spot);
-        let spot_cash = self.p.spot_capital.get() - (s.cost_basis().get() - s.realized_pnl().get());
-        let wallet = self.p.perp_capital.get() + ctx.position(&self.p.perp).realized_pnl().get();
-        let spot_cap = spot_cash * (Decimal::ONE - self.p.fee) * Decimal::new(99, 2);
-        let perp_cap = wallet * Decimal::from(self.p.leverage) * Decimal::new(9, 1);
+        let (spot_cash, wallet) = self.wallets(ctx);
+        let spot_cap = spot_cash * self.spot_use();
+        let perp_cap = wallet * self.perp_use();
         self.p.notional.get().min(spot_cap).min(perp_cap)
     }
 
+    /// Spot cash and futures wallet as this strategy's books put them:
+    /// capital, less spot cost still held, plus realized P&L, plus or
+    /// minus what it transferred.
+    fn wallets(&self, ctx: &Context) -> (Decimal, Decimal) {
+        let s = ctx.position(&self.p.spot);
+        let spot_cash = self.p.spot_capital.get()
+            - (s.cost_basis().get() - s.realized_pnl().get())
+            - self.moved;
+        let wallet = self.p.perp_capital.get()
+            + ctx.position(&self.p.perp).realized_pnl().get()
+            + self.moved;
+        (spot_cash, wallet)
+    }
+
+    /// Notional a unit of spot cash buys: less the fee, 1% spare.
+    fn spot_use(&self) -> Decimal {
+        (Decimal::ONE - self.p.fee) * Decimal::new(99, 2)
+    }
+
+    /// Notional a unit of futures wallet margins: × leverage, 10% spare.
+    fn perp_use(&self) -> Decimal {
+        Decimal::from(self.p.leverage) * Decimal::new(9, 1)
+    }
+
+    /// With `transfer` on, the move that splits the books' total cash T so
+    /// both legs reach the same notional: wallet·perp_use = spot·spot_use
+    /// → wallet = T·spot_use / (spot_use + perp_use). `None` when off,
+    /// within 1% of T already, or the amount truncates to zero (8 dp, as
+    /// Binance takes it). Counted as moved at once (the broker applies it
+    /// at once; a refusal is taken back in `on_rejected`).
+    fn rebalance(&mut self, ctx: &Context) -> Option<Signal> {
+        if !self.p.transfer {
+            return None;
+        }
+        let (spot_cash, wallet) = self.wallets(ctx);
+        let total = spot_cash + wallet;
+        if total <= Decimal::ZERO {
+            return None;
+        }
+        let target = total * self.spot_use() / (self.spot_use() + self.perp_use());
+        let delta = target - wallet;
+        let amount = bot_core::margin::transfer_amount(Notional::new(delta.abs()));
+        if delta.abs() <= total / Decimal::ONE_HUNDRED || !amount.is_positive() {
+            return None;
+        }
+        let (spot, perp) = (self.p.spot.venue().clone(), self.p.perp.venue().clone());
+        let (from, to) = if delta.is_sign_positive() {
+            self.moved += amount.get();
+            (spot, perp)
+        } else {
+            self.moved -= amount.get();
+            (perp, spot)
+        };
+        Some(Signal::Transfer { from, to, amount })
+    }
+
     fn decide(&mut self, ctx: &Context, c: &Candle) -> Vec<Signal> {
-        let (spot, perp) = (&self.p.spot, &self.p.perp);
+        let (spot, perp) = (&self.p.spot.clone(), &self.p.perp.clone());
         if c.instrument != *perp
             || !completes(ctx, c, [spot, perp].into_iter())
             || !portfolio::idle(ctx, [spot, perp])
@@ -225,6 +298,7 @@ impl FundingCarry {
                 if !apr.is_some_and(|a| a >= self.p.enter_apr) || self.backoff.hold() {
                     return Vec::new();
                 }
+                let moved = self.rebalance(ctx);
                 let budget = self.affordable(ctx);
                 if budget <= Decimal::ZERO {
                     return Vec::new();
@@ -238,20 +312,23 @@ impl FundingCarry {
                 {
                     return Vec::new();
                 }
-                vec![
-                    Signal::Submit {
-                        instrument: spot.clone(),
-                        side: Side::Buy,
-                        size: Size::Base(q),
-                        kind: OrderKind::Market,
-                    },
-                    Signal::Submit {
-                        instrument: perp.clone(),
-                        side: Side::Sell,
-                        size: Size::Base(q),
-                        kind: OrderKind::Market,
-                    },
-                ]
+                moved
+                    .into_iter()
+                    .chain([
+                        Signal::Submit {
+                            instrument: spot.clone(),
+                            side: Side::Buy,
+                            size: Size::Base(q),
+                            kind: OrderKind::Market,
+                        },
+                        Signal::Submit {
+                            instrument: perp.clone(),
+                            side: Side::Sell,
+                            size: Size::Base(q),
+                            kind: OrderKind::Market,
+                        },
+                    ])
+                    .collect()
             }
             (Some(s), Some((q, Side::Buy))) => {
                 // Entry price of the short: |basis| / |qty|.
@@ -312,7 +389,15 @@ impl Strategy for FundingCarry {
     }
 
     /// A refused leg (margin, balance): wait longer before entering again.
-    fn on_rejected(&mut self, ctx: &mut Context, _s: &Signal, reason: &str) {
+    fn on_rejected(&mut self, ctx: &mut Context, s: &Signal, reason: &str) {
+        // A refused transfer moved nothing: out of the books again.
+        if let Signal::Transfer { to, amount, .. } = s {
+            if to == self.p.perp.venue() {
+                self.moved -= amount.get();
+            } else {
+                self.moved += amount.get();
+            }
+        }
         tracing::warn!(
             strategy = NAME,
             reason,
@@ -328,7 +413,11 @@ impl Strategy for FundingCarry {
             .iter()
             .map(|(t, r)| serde_json::json!([t, r.to_string()]))
             .collect();
-        Some(serde_json::json!({ "v": super::STATE_VERSION, "rates": rates }))
+        Some(serde_json::json!({
+            "v": super::STATE_VERSION,
+            "rates": rates,
+            "moved": self.moved.normalize().to_string(),
+        }))
     }
 
     /// Takes the window as saved (the newest `window` of it).
@@ -351,7 +440,16 @@ impl Strategy for FundingCarry {
         while rates.len() > self.p.window {
             rates.pop_front();
         }
+        // Saved before transfers existed: nothing moved.
+        let moved = match state.get("moved") {
+            None => Decimal::ZERO,
+            Some(m) => m
+                .as_str()
+                .and_then(|s| Decimal::from_str_exact(s).ok())
+                .ok_or_else(|| super::state_error(NAME, "bad moved"))?,
+        };
         self.rates = rates;
+        self.moved = moved;
         Ok(())
     }
 }
@@ -517,6 +615,101 @@ slippage_bps = "5""#
         assert!(bar(s.as_mut(), &mut ctx, 17, "100").is_empty());
     }
 
+    /// Spot 1500, futures 100, 2x, notional cap 5000 (fee 0.001): alone
+    /// the wallet margins 100·2·0.9 = 180 → 1.8 units. With `transfer`:
+    /// wallet target = 1600·0.98901 / (0.98901 + 1.8) = 567.3755203…, so
+    /// 467.37552034 (8 dp, toward zero) moves to futures first; then both
+    /// legs fit ≈ 1021.2759 (perp 567.37552034·1.8 = 1021.275936612, the
+    /// smaller) → 10.21275 units on the 0.00001 lot. The other way (spot
+    /// 100, futures 1500): 932.62447965 back to spot. A refused transfer
+    /// leaves the books as they were: the next entry asks again.
+    #[test]
+    fn moves_cash_between_wallets_before_an_entry_when_asked() {
+        let wallets = |spot: &str, fut: &str, extra: &str| {
+            Params::from_toml(&format!(
+                r#"spot = "binance:BTCUSDT"
+                   perp = "binance-usdm:BTCUSDT"
+                   notional = "5000"
+                   spot_capital = "{spot}"
+                   perp_capital = "{fut}"
+                   leverage = 2
+                   window = 3
+                   enter_apr = "0.1"
+                   exit_apr = "0.02"
+                   max_rise = "0.3"
+                   fee = "0.001"
+                   slippage_bps = "5"
+                   {extra}"#
+            ))
+            .unwrap()
+        };
+        let entry = |p: Params| {
+            let mut s = build(NAME, &p).unwrap();
+            let mut ctx = ctx();
+            for h in [0, 8, 16] {
+                funding(s.as_mut(), &mut ctx, h, dec!(0.0001));
+            }
+            let out = bar(s.as_mut(), &mut ctx, 17, "100");
+            (s, ctx, out)
+        };
+        let to_futures = Signal::Transfer {
+            from: "binance".parse().unwrap(),
+            to: "binance-usdm".parse().unwrap(),
+            amount: Notional::new(dec!(467.37552034)),
+        };
+        let legs = |q: Decimal| {
+            vec![
+                submit(&btcusdt().id, Side::Buy, q),
+                submit(&perp().id, Side::Sell, q),
+            ]
+        };
+        let (_, _, alone) = entry(wallets("1500", "100", ""));
+        assert_eq!(alone, legs(dec!(1.8)));
+
+        let (mut s, mut ctx, moved) = entry(wallets("1500", "100", "transfer = true"));
+        let mut want = vec![to_futures.clone()];
+        want.extend(legs(dec!(10.21275)));
+        assert_eq!(moved, want);
+        assert_eq!(
+            s.save_state().unwrap()["moved"].as_str(),
+            Some("467.37552034")
+        );
+        s.on_rejected(&mut ctx, &to_futures, "refused");
+        assert_eq!(s.save_state().unwrap()["moved"].as_str(), Some("0"));
+
+        let (_, _, back) = entry(wallets("100", "1500", "transfer = true"));
+        assert_eq!(
+            back[0],
+            Signal::Transfer {
+                from: "binance-usdm".parse().unwrap(),
+                to: "binance".parse().unwrap(),
+                amount: Notional::new(dec!(932.62447965)),
+            }
+        );
+        assert_eq!(back[1..], legs(dec!(10.21275))[..]);
+    }
+
+    /// A state saved before transfers existed restores with nothing moved;
+    /// a saved amount comes back exactly.
+    #[test]
+    fn restores_what_it_moved() {
+        let mut s = build(NAME, &params("transfer = true")).unwrap();
+        let ctx = ctx();
+        s.restore_state(serde_json::json!({"v": 1, "rates": []}), &ctx)
+            .unwrap();
+        assert_eq!(s.save_state().unwrap()["moved"].as_str(), Some("0"));
+        s.restore_state(
+            serde_json::json!({"v": 1, "rates": [], "moved": "-12.5"}),
+            &ctx,
+        )
+        .unwrap();
+        assert_eq!(s.save_state().unwrap()["moved"].as_str(), Some("-12.5"));
+        assert!(
+            s.restore_state(serde_json::json!({"v": 1, "rates": [], "moved": 3}), &ctx)
+                .is_err()
+        );
+    }
+
     /// Hedged 10 / −10 from 100. Funding turns: −0.0001 three times → mean
     /// −10.95% < 2% → close the short (reduce-only) and sell the spot.
     /// Separately, still paying, but the perp at 130 = 100 · 1.3: the
@@ -588,7 +781,7 @@ slippage_bps = "5""#
         let state = s.save_state().unwrap();
         assert_eq!(
             state,
-            serde_json::json!({ "v": 1, "rates": [
+            serde_json::json!({ "v": 1, "moved": "0", "rates": [
                 [0, "0.0001"], [8 * HOUR, "0.0001"], [16 * HOUR, "0.0001"]
             ]})
         );

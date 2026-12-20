@@ -167,7 +167,11 @@ the position it faces, and never refused as opening on a delisting coin.
 `AdjustMargin` moves quote into or out of an isolated perpetual's margin
 (no order; the broker applies or refuses it at once). More margin pushes
 the liquidation price away, so a backtest that adds it loses later and
-more, not less.
+more, not less. `Transfer { from, to, amount }` moves quote between two
+venues' wallets (spot `binance` and futures `binance-usdm`), also at once;
+the engine refuses venues outside the whitelist, and only the backtest's
+hedge broker implements it (every other broker refuses: no live transfer
+yet).
 
 ## The engine loop
 
@@ -543,11 +547,14 @@ A backtest can trade spot and perpetuals together
 (`BacktestProvider::with_hedge`): a routing broker sends each order to a
 spot paper broker or a perpetual one by instrument, each with its own
 wallet and fees, as Binance keeps the spot and futures wallets apart. The
-report values both in one ledger and starts from both wallets. Nothing
-transfers between them, because the bot can't live; that is what limits
-`funding_carry`: the rally exit that protects its short leaves the loss in
-the futures wallet and the matching gain in the spot one, and later
-entries shrink. Live runs trade one venue, so hedges are backtest only.
+report values both in one ledger and starts from both wallets. Money moves
+between them only on a `Signal::Transfer` (spot cash up to what pending
+buys leave free; futures wallet up to what no margin needs, unrealized
+profit excluded), so the report's equity never moves on one.
+`funding_carry` with `transfer = true` uses it: before each entry it splits
+its total cash so both legs reach the same notional, undoing the rally
+exits that leave the short's loss in the futures wallet and the gain in
+the spot one. Live runs trade one venue, so hedges are backtest only.
 
 ## eToro
 
