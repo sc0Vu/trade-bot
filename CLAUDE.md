@@ -1687,7 +1687,8 @@ site/          static project page (index.html, no build; install.sh,
                `Cli`, params built per strategy: `cli::results_page` test) → new
                measurement = add an entry there, not only prose
 research/      scripts behind published results no example covers (term_hold.rhai,
-               fng.rhai, vix_term_nasdaq.py); not strategies to run
+               fng.rhai, vix_term_nasdaq.py, macro_gates.rhai: curve / real-yield / Baa
+               gates on sma_trend, no edge 2026-12-20); not strategies to run
 Dockerfile     debian + rustup (toolchain pin), system libssl, `--features rhai`
                (+ `strategies/` at /app/strategies); `run --paper` default,
                books in volume /app/data; live only via typed command (invariant 7)

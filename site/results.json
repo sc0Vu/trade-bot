@@ -441,6 +441,168 @@
    "source": "config/examples/macro/README.md"
   },
   {
+   "id": "macro-gates",
+   "title": "Rate and credit gates on a trend rule",
+   "question": "Does stepping out of a trend position while the yield curve is inverted, real yields are climbing, or corporate credit spreads are wide improve it?",
+   "measured": "2026-12-20",
+   "market": "eToro SPY daily (2019 – Dec 2026, dividends replayed) and Binance BTC 4h (2018 – Dec 2026)",
+   "window": [
+    "2018-01-01",
+    "2026-12-01"
+   ],
+   "method": "backtest",
+   "costs": "SPY fee 0.02%, BTC fee 0.1%; slippage 5 bps; macro values taken as known after their publication delay (H.15 rates: 2 days after the next weekday; Baa: 2 days)",
+   "sizing": "SPY $9,000 per entry of $10,000; BTC $1,000 per entry of $3,000",
+   "rows": [
+    {
+     "name": "SPY · buy and hold",
+     "role": "benchmark",
+     "final": "29031.24",
+     "start": "10000",
+     "return_pct": "+190.3",
+     "max_drawdown_pct": "30.65",
+     "sharpe": "0.87",
+     "strategy": "buy_and_hold",
+     "params": "coin = \"SPY\"\nquote_amount = \"9000\"\nfee = \"0.0002\"\nslippage_bps = \"5\"\n",
+     "command": "trade-bot backtest --venue etoro --strategy buy_and_hold --symbol SPY --interval 1d --from 2019-01-01 --to 2026-12-01 --initial-cash 10000 --fee 0.0002 --slippage-bps 5 --history-len 300 --params p.toml"
+    },
+    {
+     "name": "SPY · sma_trend 50, no gate",
+     "role": "benchmark",
+     "final": "16515.48",
+     "start": "10000",
+     "return_pct": "+65.2",
+     "max_drawdown_pct": "14.43",
+     "sharpe": "0.81",
+     "strategy": "rhai",
+     "params": "script = \"research/macro_gates.rhai\"\ncoin = \"SPY\"\nsma_period = 50\nquote_amount = \"9000\"\nmax_age_days = 10\ncurve_min = \"0\"\nreal_days = 60\nreal_rise = \"0.5\"\nbaa_max = \"2.5\"\nfee = \"0.0002\"\nslippage_bps = \"5\"\ngate = \"none\"\n",
+     "command": "trade-bot backtest --venue etoro --strategy rhai --symbol SPY --interval 1d --from 2019-01-01 --to 2026-12-01 --initial-cash 10000 --fee 0.0002 --slippage-bps 5 --history-len 300 --params p.toml --indicators curve_10y3m,real_10y,baa10y"
+    },
+    {
+     "name": "SPY · sma_trend 50, curve gate (10y−3m < 0 = out)",
+     "role": "strategy",
+     "final": "13734.51",
+     "start": "10000",
+     "return_pct": "+37.3",
+     "max_drawdown_pct": "11.28",
+     "sharpe": "0.60",
+     "strategy": "rhai",
+     "params": "script = \"research/macro_gates.rhai\"\ncoin = \"SPY\"\nsma_period = 50\nquote_amount = \"9000\"\nmax_age_days = 10\ncurve_min = \"0\"\nreal_days = 60\nreal_rise = \"0.5\"\nbaa_max = \"2.5\"\nfee = \"0.0002\"\nslippage_bps = \"5\"\ngate = \"curve\"\n",
+     "command": "trade-bot backtest --venue etoro --strategy rhai --symbol SPY --interval 1d --from 2019-01-01 --to 2026-12-01 --initial-cash 10000 --fee 0.0002 --slippage-bps 5 --history-len 300 --params p.toml --indicators curve_10y3m,real_10y,baa10y"
+    },
+    {
+     "name": "SPY · sma_trend 50, real-yield gate (10y TIPS up > 0.5 in 60 readings = out)",
+     "role": "strategy",
+     "final": "16210.76",
+     "start": "10000",
+     "return_pct": "+62.1",
+     "max_drawdown_pct": "15.24",
+     "sharpe": "0.80",
+     "strategy": "rhai",
+     "params": "script = \"research/macro_gates.rhai\"\ncoin = \"SPY\"\nsma_period = 50\nquote_amount = \"9000\"\nmax_age_days = 10\ncurve_min = \"0\"\nreal_days = 60\nreal_rise = \"0.5\"\nbaa_max = \"2.5\"\nfee = \"0.0002\"\nslippage_bps = \"5\"\ngate = \"real\"\n",
+     "command": "trade-bot backtest --venue etoro --strategy rhai --symbol SPY --interval 1d --from 2019-01-01 --to 2026-12-01 --initial-cash 10000 --fee 0.0002 --slippage-bps 5 --history-len 300 --params p.toml --indicators curve_10y3m,real_10y,baa10y"
+    },
+    {
+     "name": "SPY · sma_trend 50, credit gate (Baa spread > 2.5 = out)",
+     "role": "strategy",
+     "final": "15170.55",
+     "start": "10000",
+     "return_pct": "+51.7",
+     "max_drawdown_pct": "15.92",
+     "sharpe": "0.72",
+     "strategy": "rhai",
+     "params": "script = \"research/macro_gates.rhai\"\ncoin = \"SPY\"\nsma_period = 50\nquote_amount = \"9000\"\nmax_age_days = 10\ncurve_min = \"0\"\nreal_days = 60\nreal_rise = \"0.5\"\nbaa_max = \"2.5\"\nfee = \"0.0002\"\nslippage_bps = \"5\"\ngate = \"credit\"\n",
+     "command": "trade-bot backtest --venue etoro --strategy rhai --symbol SPY --interval 1d --from 2019-01-01 --to 2026-12-01 --initial-cash 10000 --fee 0.0002 --slippage-bps 5 --history-len 300 --params p.toml --indicators curve_10y3m,real_10y,baa10y"
+    },
+    {
+     "name": "BTC 4h · buy and hold",
+     "role": "benchmark",
+     "final": "6430.23",
+     "start": "3000",
+     "return_pct": "+114.3",
+     "max_drawdown_pct": "55.31",
+     "sharpe": "0.43",
+     "strategy": "buy_and_hold",
+     "params_file": "config/examples/macro/params/buy_and_hold-btc.toml",
+     "command": "make macro-backtest"
+    },
+    {
+     "name": "BTC 4h · sma_trend 50, no gate",
+     "role": "benchmark",
+     "final": "4473.35",
+     "start": "3000",
+     "return_pct": "+49.1",
+     "max_drawdown_pct": "24.65",
+     "sharpe": "0.42",
+     "strategy": "rhai",
+     "params": "script = \"research/macro_gates.rhai\"\ncoin = \"BTCUSDT\"\nsma_period = 50\nquote_amount = \"1000\"\nmax_age_days = 10\ncurve_min = \"0\"\nreal_days = 60\nreal_rise = \"0.5\"\nbaa_max = \"2.5\"\nfee = \"0.001\"\nslippage_bps = \"5\"\ngate = \"none\"\n",
+     "command": "trade-bot backtest --venue binance --strategy rhai --symbol BTCUSDT --interval 4h --from 2018-01-01 --to 2026-12-01 --initial-cash 3000 --fee 0.001 --slippage-bps 5 --params p.toml --indicators curve_10y3m,real_10y,baa10y"
+    },
+    {
+     "name": "BTC 4h · sma_trend 50, curve gate (10y−3m < 0 = out)",
+     "role": "strategy",
+     "final": "3393.28",
+     "start": "3000",
+     "return_pct": "+13.1",
+     "max_drawdown_pct": "33.97",
+     "sharpe": "0.18",
+     "strategy": "rhai",
+     "params": "script = \"research/macro_gates.rhai\"\ncoin = \"BTCUSDT\"\nsma_period = 50\nquote_amount = \"1000\"\nmax_age_days = 10\ncurve_min = \"0\"\nreal_days = 60\nreal_rise = \"0.5\"\nbaa_max = \"2.5\"\nfee = \"0.001\"\nslippage_bps = \"5\"\ngate = \"curve\"\n",
+     "command": "trade-bot backtest --venue binance --strategy rhai --symbol BTCUSDT --interval 4h --from 2018-01-01 --to 2026-12-01 --initial-cash 3000 --fee 0.001 --slippage-bps 5 --params p.toml --indicators curve_10y3m,real_10y,baa10y"
+    },
+    {
+     "name": "BTC 4h · sma_trend 50, real-yield gate (10y TIPS up > 0.5 in 60 readings = out)",
+     "role": "strategy",
+     "final": "4933.99",
+     "start": "3000",
+     "return_pct": "+64.5",
+     "max_drawdown_pct": "24.65",
+     "sharpe": "0.52",
+     "strategy": "rhai",
+     "params": "script = \"research/macro_gates.rhai\"\ncoin = \"BTCUSDT\"\nsma_period = 50\nquote_amount = \"1000\"\nmax_age_days = 10\ncurve_min = \"0\"\nreal_days = 60\nreal_rise = \"0.5\"\nbaa_max = \"2.5\"\nfee = \"0.001\"\nslippage_bps = \"5\"\ngate = \"real\"\n",
+     "command": "trade-bot backtest --venue binance --strategy rhai --symbol BTCUSDT --interval 4h --from 2018-01-01 --to 2026-12-01 --initial-cash 3000 --fee 0.001 --slippage-bps 5 --params p.toml --indicators curve_10y3m,real_10y,baa10y"
+    },
+    {
+     "name": "BTC 4h · sma_trend 50, credit gate (Baa spread > 2.5 = out)",
+     "role": "strategy",
+     "final": "3984.45",
+     "start": "3000",
+     "return_pct": "+32.8",
+     "max_drawdown_pct": "24.65",
+     "sharpe": "0.32",
+     "strategy": "rhai",
+     "params": "script = \"research/macro_gates.rhai\"\ncoin = \"BTCUSDT\"\nsma_period = 50\nquote_amount = \"1000\"\nmax_age_days = 10\ncurve_min = \"0\"\nreal_days = 60\nreal_rise = \"0.5\"\nbaa_max = \"2.5\"\nfee = \"0.001\"\nslippage_bps = \"5\"\ngate = \"credit\"\n",
+     "command": "trade-bot backtest --venue binance --strategy rhai --symbol BTCUSDT --interval 4h --from 2018-01-01 --to 2026-12-01 --initial-cash 3000 --fee 0.001 --slippage-bps 5 --params p.toml --indicators curve_10y3m,real_10y,baa10y"
+    },
+    {
+     "name": "BTC 4h · sma_trend walk-forward, picks chained",
+     "role": "benchmark",
+     "return_pct": "+109.9",
+     "note": "grid sma_period {20, 50, 100}; median combination +63.8%; pick beat the median in 18 of 32",
+     "strategy": "sma_trend",
+     "params": "coin = \"BTCUSDT\"\nquote_amount = \"1000\"\nband_pct = \"0\"\nfee = \"0.001\"\nslippage_bps = \"5\"\n[sweep]\nsma_period = [20, 50, 100]\n",
+     "command": "trade-bot sweep --venue binance --strategy sma_trend --params grid.toml --symbol BTCUSDT --interval 4h --from 2018-01-01 --to 2026-12-01 --initial-cash 3000 --fee 0.001 --slippage-bps 5 --train-days 365 --test-days 90 --objective sharpe"
+    },
+    {
+     "name": "BTC 4h · real-yield gate walk-forward, picks chained",
+     "role": "strategy",
+     "return_pct": "+102.4",
+     "note": "grid sma_period {20, 50, 100} × real_days {20, 60, 120} × real_rise {0.25, 0.5, 1}; median combination +75.4%; pick beat the median in 17 of 32; train +17.4% → test +2.7% per window",
+     "strategy": "rhai",
+     "params": "script = \"research/macro_gates.rhai\"\ncoin = \"BTCUSDT\"\nquote_amount = \"1000\"\ngate = \"real\"\nmax_age_days = 10\ncurve_min = \"0\"\nbaa_max = \"2.5\"\nfee = \"0.001\"\nslippage_bps = \"5\"\n[sweep]\nsma_period = [20, 50, 100]\nreal_days = [20, 60, 120]\nreal_rise = [\"0.25\", \"0.5\", \"1\"]\n",
+     "command": "trade-bot sweep --venue binance --strategy rhai --params grid.toml --symbol BTCUSDT --interval 4h --from 2018-01-01 --to 2026-12-01 --initial-cash 3000 --fee 0.001 --slippage-bps 5 --train-days 365 --test-days 90 --objective sharpe --indicators real_10y"
+    }
+   ],
+   "verdict": "no-edge",
+   "finding": "The curve and credit gates cut return on both markets (the curve stayed inverted from late 2022 into 2024, a span both markets rose through). The real-yield gate helped BTC at the threshold first tried (4,934 vs 4,473), but chosen out of sample it trailed the plain trend's walk-forward (+102% vs +110%), and on SPY it changed little. Holding beat every variant. Few rate episodes in these windows (one inversion, one hiking cycle): weak evidence either way.",
+   "setup": [
+    "trade-bot fetch-macro",
+    "trade-bot fetch-data --venue etoro --symbol SPY --interval 1d --from 2018-08-01",
+    "trade-bot fetch-data --symbol BTCUSDT --interval 4h --from 2017-09-07"
+   ],
+   "source": "research/README.md"
+  },
+  {
    "id": "sma-trend-btc-walk-forward",
    "title": "Tuning the BTC trend rule",
    "question": "Do sma_trend's best parameters on the past year carry into the next quarter?",
