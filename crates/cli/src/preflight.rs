@@ -182,6 +182,9 @@ pub fn route(cfg: &Config, live: bool, i_understand: bool) -> anyhow::Result<Rou
             )?;
             Route::Spot(network)
         }
+        Venue::RevolutX => anyhow::bail!(
+            "Revolut X runs are not built yet: fetch-data and backtest --venue revolut-x only"
+        ),
         // No testnet: a fake-money run is local paper on its live prices;
         // orders are real money, through the same three locks.
         Venue::BinanceUs if !live && cfg.mode == config::Mode::Paper => Route::BinanceUsPaper,
@@ -224,6 +227,7 @@ pub fn books_route(cfg: &Config) -> anyhow::Result<Route> {
         Venue::BinanceUsdm | Venue::Max | Venue::BinanceUs => {
             anyhow::bail!("a local paper run keeps its books in memory: nothing on disk to audit")
         }
+        Venue::RevolutX => anyhow::bail!("Revolut X runs keep no books yet"),
     })
 }
 
@@ -323,6 +327,12 @@ mod tests {
         assert!(route(&us_live, false, false).is_err(), "no --live");
         assert!(route(&us_live, true, false).is_err(), "no --i-understand");
         assert_eq!(route(&us_live, true, true).unwrap(), Route::BinanceUsOrders);
+        // Revolut X: data and backtests only so far, no run of any kind.
+        let revx = cfg("", "revolut-x:BTCUSD", "[exchange]\nvenue = \"revolut-x\"");
+        let e = route(&revx, false, false).unwrap_err().to_string();
+        assert!(e.contains("not built yet"), "{e}");
+        assert!(route(&revx, true, true).is_err());
+        assert!(books_route(&revx).is_err());
         assert!(Route::BinanceUsOrders.is_live());
         assert_eq!(
             Route::BinanceUsOrders

@@ -789,6 +789,26 @@ by signed `GET /api/v3/account` + `canTrade`, bad key = error before first candl
    host; `gate::is_mainnet_host` counts `*.binance.us`. NEVER run against
    Binance.US (no account, no testnet): only a dummy-key start (`-2014`
    before any order) checked.
+1e. **Revolut X** — `exchange::revolut_x` (venue `revolut-x`, `revolut-x:BTCUSD`
+   = pair `BTC/USD`, path `BTC-USD`; reference github.com/revolut-engineering/
+   revolut-x-api `revolut-x-api-for-llm.md`, read 2026-12-21). One host
+   `revx.revolut.com/api/1.0`, no sandbox, no WebSocket; candles and pairs
+   signed (keyless = last 100 trades + 5 book levels: `/candles` 401 keyless,
+   checked). `RevxKeys` (env `REVOLUT_X_API_KEY` + `REVOLUT_X_PRIVATE_KEY`:
+   PEM text or base64 body, `\n` escapes ok; key alnum only; Debug hidden):
+   Ed25519 (`ring`, PKCS#8 v1/v2) over `ts + METHOD + /api path + query + body`,
+   base64; test vector from OpenSSL. `RevxClient`: limiter 1000/min, query
+   string built once (signed = sent), 401/403 → `Credentials`, 429 → hold 60 s;
+   `pairs` (map; lot base_step, min qty min_order_size, min notional
+   min_order_size_quote, tick = quote_step: unverified reading), symbol =
+   base+quote (two pairs spelling it → refused); `candles` (100 per request:
+   reference says 100 and 50,000; start ms, close = start + iv − 1, forming
+   dropped, quote volume estimated as MAX, no-trade bar = mid, volume 0);
+   `spot_fee` (fee tiers: current_tier, null → tier from 0). `HistorySource`
+   (fee = account tier) → `fetch-data`/`backtest --venue revolut-x`; fee asset
+   Received (unknown). Runs refused (`preflight`). Dummy key 2026-12-21 → 401
+   "Unable to resolve API key" (form accepted). NOT run with a real key:
+   `cargo test -p exchange live_revolut_x -- --ignored --nocapture`.
 1c. **eToro** — `exchange::etoro` (docs api-portal.etoro.com, read
    2026-11-18; OpenAPI v1.417.0). A broker: positions, not an order book.
    Keys `ETORO_PUBLIC_KEY` (x-api-key) + `ETORO_PRIVATE_KEY` (x-user-key),

@@ -961,6 +961,7 @@ fn data_url(venue: Venue) -> &'static str {
         Venue::BinanceUsdm => exchange::binance::usdm::LIVE_URL,
         Venue::Etoro => exchange::etoro::REST_URL,
         Venue::BinanceUs => exchange::binance::US_REST_URL,
+        Venue::RevolutX => exchange::revolut_x::REST_URL,
     }
 }
 
@@ -1630,6 +1631,11 @@ async fn fetch_data(a: FetchArgs) -> anyhow::Result<()> {
         Venue::Max => Box::new(MaxPublicClient::new(base.clone())),
         Venue::BinanceUsdm => Box::new(PublicClient::usdm(base.clone())),
         Venue::BinanceUs => Box::new(PublicClient::binance_us(base.clone())),
+        // Revolut X serves candles only to a signed request.
+        Venue::RevolutX => Box::new(exchange::revolut_x::RevxClient::new(
+            base.clone(),
+            exchange::revolut_x::RevxKeys::from_env()?,
+        )),
         // eToro serves data only to a keyed account; a demo key will do.
         Venue::Etoro => Box::new(exchange::etoro::EtoroClient::new(
             base.clone(),
@@ -2213,6 +2219,38 @@ mod tests {
             panic!("not fetch-data");
         };
         assert_eq!((a.venue, a.base_url), (Venue::Max, None));
+    }
+
+    /// Revolut X: its own ids and host; its candles need a key, so
+    /// `fetch-data` without one names the variable before any request.
+    #[tokio::test]
+    async fn revolut_x_fetch_needs_its_key() {
+        assert_eq!(Venue::RevolutX.id().as_str(), "revolut-x");
+        assert_eq!(data_url(Venue::RevolutX), "https://revx.revolut.com");
+        let cli = Cli::try_parse_from([
+            "cli",
+            "fetch-data",
+            "--venue",
+            "revolut-x",
+            "--symbol",
+            "BTCUSD",
+            "--from",
+            "2024-01-01",
+            "--base-url",
+            "http://127.0.0.1:9",
+        ])
+        .unwrap();
+        let Command::FetchData(a) = cli.command else {
+            panic!("not fetch-data");
+        };
+        assert_eq!(a.venue, Venue::RevolutX);
+        if std::env::var_os(exchange::revolut_x::API_KEY_VAR).is_none() {
+            let e = fetch_data(a).await.unwrap_err();
+            assert!(
+                format!("{e:#}").contains("REVOLUT_X_API_KEY is not set"),
+                "{e:#}"
+            );
+        }
     }
 
     #[test]

@@ -37,6 +37,7 @@ clap = { version = "4.6.7", features = ["derive"] }
 figment = { version = "0.10.19", features = ["toml", "env"] }
 futures-util = { version = "0.3.34", default-features = false, features = ["sink", "std"] }
 hex = "0.4.3"
+base64 = "0.22.1"
 hmac = "0.13.0"
 inventory = "0.3.25"
 metrics = "0.24.6"
@@ -53,6 +54,7 @@ rhai = { version = "1.27.0", features = ["sync", "no_float", "decimal", "no_time
 # is Send. Lua numbers are f64/i64, so money crosses as a decimal userdata
 # (invariant 1; see strategy::script::lua).
 mlua = { version = "0.12.3", features = ["lua54", "vendored", "send"] }
+ring = "0.17.14"
 reqwest = { version = "0.13.5", default-features = false, features = ["native-tls", "http2", "query"] }
 rust_decimal = "1.43.0"
 rust_decimal_macros = "1.40.0"

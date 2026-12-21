@@ -1091,6 +1091,7 @@ name = "exchange"
 version = "0.6.0"
 dependencies = [
  "async-trait",
+ "base64 0.22.1",
  "bot-core",
  "futures-util",
  "hex",
@@ -1098,6 +1099,7 @@ dependencies = [
  "metrics",
  "metrics-util",
  "reqwest",
+ "ring",
  "rust_decimal",
  "rust_decimal_macros",
  "serde",

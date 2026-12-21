@@ -189,7 +189,7 @@ are errors, so a typo fails loudly instead of falling back to a default.
 | top level | `mode` | `"paper"` (default) or `"live"` |
 | top level | `name` | Optional bot name (`a-z 0-9 _ -`, up to 64). Several bots on one machine each get their own default database (`data/<network>[-usdm\|-etoro]-<name>.db`) and kill-switch marker; also give each its own `[api] listen` port if the API is on. Two runs on the same database are refused: the second names the first's process id (lock file `<db>.lock`, freed when that run ends, even by a crash) |
 | top level | `whitelist` | The only instruments the bot may trade, bare symbols on `exchange.venue`, e.g. `["BTCUSDT"]`, or full ids (`["binance:BTCUSDT"]`). In strategy params, a string naming a whitelisted symbol (`coin = "BTCUSDT"`, `coins = [...]`, map keys) gets its venue too; a symbol on two venues (a spot + perpetual hedge) must be written in full |
-| `[exchange]` | `venue` | `"binance"` (default, spot), `"binance-usdm"` (perpetuals), `"etoro"` or `"max"`; the whitelist must use the same venue |
+| `[exchange]` | `venue` | `"binance"` (default, spot), `"binance-usdm"` (perpetuals), `"etoro"`, `"max"`, `"binance-us"` or `"revolut-x"` (data and backtests only); the whitelist must use the same venue |
 | `[exchange]` | `network` | `"testnet"` (default), `"demo"` or `"live"` |
 | `[exchange]` | `interval` | Candle width: `1s`, `1m`, `5m`, `15m`, `1h`, `4h`, `1d` |
 | `[exchange]` | `http_timeout_secs` | Longest one REST request may take (default 10) |
@@ -464,6 +464,33 @@ far thinner than Binance's (BTCUSDT traded about 300 BTC a day in December
 cargo run -p cli -- fetch-data --venue binance-us --symbol BTCUSD --interval 1d --from 2025-02-20
 cargo run -p cli -- backtest --venue binance-us --strategy sma_trend --params p.toml \
     --symbol BTCUSD --interval 1d --from 2025-03-01 --to 2026-12-01 --slippage-bps 10
+```
+
+`--venue revolut-x` reads Revolut X, Revolut's crypto exchange
+(`revolut-x:BTCUSD` = its pair `BTC/USD`). Unlike the others, even its
+candles need a key: create one in Revolut X (an Ed25519 key pair; the
+API key is 64 characters) and set `REVOLUT_X_API_KEY` plus
+`REVOLUT_X_PRIVATE_KEY`, either the PEM file's text or its base64 body
+on one line. `fetch-data` records your account's fee tier (maker and
+taker, by 30-day volume), so a backtest without `--fee` charges that.
+Its candles come 100 to a request (the reference gives two different
+caps; the smaller is used), and an hour with no trade is a bar at the
+mid price with volume 0. Runs (paper or orders) are not built yet.
+
+**Not yet run with a real key.** Checked on 2026-12-21: signing matches
+OpenSSL's Ed25519, and the real host accepted the request's form and
+refused a made-up key ("Unable to resolve API key"). With your key,
+`cargo test -p exchange live_revolut_x -- --ignored --nocapture` prints
+the fee tier, BTC/USD's filters and a 100-hour fetch: run it first. The
+price step is read from `quote_step`; the reference's wording leaves
+that open. The fee is charged on the received asset, as on Binance,
+until a real fill shows which currency Revolut X uses.
+
+```sh
+export REVOLUT_X_API_KEY=... REVOLUT_X_PRIVATE_KEY="$(cat private.pem)"
+cargo run -p cli -- fetch-data --venue revolut-x --symbol BTCUSD --interval 1h --from 2026-01-01
+cargo run -p cli -- backtest --venue revolut-x --strategy sma_trend --params p.toml \
+    --symbol BTCUSD --from 2026-02-01 --to 2026-12-01 --slippage-bps 10
 ```
 
 Before it runs, a backtest warns about any bar whose price moved more
@@ -1437,8 +1464,8 @@ deploy/       Prometheus, Alertmanager, Loki + Alloy, Grafana (compose) and aler
   single-asset margin, market and limit orders; not yet run with real money). eToro: the real
   asset, long only, USD-priced instruments, market orders plus
   market-if-touched buys and take-profit sells (demo-tested; not yet run
-  with real money). MAX is paper only; options are planned but not
-  implemented.
+  with real money). MAX is paper only; Revolut X backtests only (and not
+  yet run with a real key); options are planned but not implemented.
 - A market-data outage longer than `exchange.max_outage_secs` (default 10
   min) stops the run. Bars missed during a shorter one are backfilled as
   history; only the newest is traded on.

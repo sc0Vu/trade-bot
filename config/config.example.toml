@@ -51,6 +51,8 @@ whitelist = ["BTCUSDT", "ETHUSDT"]
 # --i-understand, keys BINANCE_US_API_KEY / BINANCE_US_API_SECRET; never
 # run against Binance.US by this project. Whitelist binance-us:
 # instruments (binance-us:BTCUSD).
+# "revolut-x" (Revolut X): fetch-data and backtest only, no run yet; its
+# candles need REVOLUT_X_API_KEY + REVOLUT_X_PRIVATE_KEY (README).
 # "binance-usdm" (USDⓈ-M perpetuals): whitelist binance-usdm: instruments,
 # [perp] required. [perp] fills = "local" (default): paper on live futures
 # prices with local fills ([paper] required); "venue": orders on

@@ -300,6 +300,30 @@ impl HistorySource for MaxPublicClient {
     }
 }
 
+#[async_trait]
+impl HistorySource for exchange::revolut_x::RevxClient {
+    async fn instrument(&self, symbol: &Symbol) -> Result<Instrument, ExchangeError> {
+        exchange::revolut_x::RevxClient::instrument(self, symbol).await
+    }
+    async fn klines(
+        &self,
+        symbol: &Symbol,
+        interval: Interval,
+        start: Timestamp,
+        end: Timestamp,
+    ) -> Result<Vec<Candle>, ExchangeError> {
+        self.candles(symbol, interval, start, end).await
+    }
+    /// The key's account tier, the same for every pair.
+    async fn fee(&self, _symbol: &Symbol) -> Result<Option<VenueFee>, ExchangeError> {
+        let (maker, taker, tier) = self.spot_fee().await?;
+        Ok(Some(VenueFee {
+            kind: FeeKind::Rate { maker, taker },
+            source: format!("Revolut X fee tiers, your spot tier {tier}"),
+        }))
+    }
+}
+
 /// What one `fetch` did.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FetchSummary {

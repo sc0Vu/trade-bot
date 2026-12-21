@@ -18,6 +18,7 @@ pub mod max;
 pub mod metrics;
 pub mod paper;
 pub mod rate_limit;
+pub mod revolut_x;
 pub mod split_watch;
 pub mod streak;
 #[cfg(test)]

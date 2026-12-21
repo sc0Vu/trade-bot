@@ -339,6 +339,13 @@ pub enum Venue {
     #[serde(rename = "binance-us")]
     #[value(name = "binance-us")]
     BinanceUs,
+    /// Revolut X (`revolut-x:BTCUSD`), Revolut's crypto exchange: no
+    /// sandbox, and even its candles need a key (`REVOLUT_X_API_KEY` +
+    /// `REVOLUT_X_PRIVATE_KEY`). `fetch-data` and backtests only; runs are
+    /// refused until paper and orders are built.
+    #[serde(rename = "revolut-x")]
+    #[value(name = "revolut-x")]
+    RevolutX,
 }
 
 impl Venue {
@@ -350,6 +357,7 @@ impl Venue {
             Self::BinanceUsdm => exchange::binance::usdm::VENUE,
             Self::Etoro => exchange::etoro::VENUE,
             Self::BinanceUs => exchange::binance::US_VENUE,
+            Self::RevolutX => exchange::revolut_x::VENUE,
         };
         VenueId::new(name).unwrap_or_else(|_| unreachable!("valid venue id"))
     }
@@ -717,6 +725,10 @@ impl ExchangeSection {
             // Not Binance's: a binance.com key is refused there, and a
             // shared name would invite pasting one for the other.
             Venue::BinanceUs => (US_KEY_VAR, US_SECRET_VAR),
+            Venue::RevolutX => (
+                exchange::revolut_x::API_KEY_VAR,
+                exchange::revolut_x::PRIVATE_KEY_VAR,
+            ),
             Venue::Etoro => (ETORO_KEY, ETORO_USER),
             Venue::Max => return None,
         };
