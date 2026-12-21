@@ -919,6 +919,26 @@ mod tests {
         assert_eq!(f.fee, Fee::Quote(Notional::new(dec!(0.999))));
     }
 
+    /// Budget 1000 at open 100, flat $1 per fill (eToro stocks): 10 BTC
+    /// would cost 1000 + 1 = 1001. Largest fitting lot multiple: 9.99 ->
+    /// 999 + 1 = 1000 exactly; one more lot (9.99001) costs 1000.001.
+    #[tokio::test]
+    async fn quote_budget_counts_a_flat_fee_as_spend() {
+        let mut b = PaperBroker::new(
+            vec![btcusdt()],
+            Box::new(NextOpenFillModel),
+            Box::new(BpsSlippage::zero()),
+            Box::new(crate::paper::FlatFee::new(Notional::new(dec!(1))).unwrap()),
+        );
+        b.submit(budget_buy(dec!(1000))).await.unwrap();
+        let f = &b
+            .settle(&ev(1, ["100", "100", "100", "100"]))
+            .await
+            .unwrap()[0];
+        assert_eq!(f.qty, Qty::new(dec!(9.99)));
+        assert_eq!(f.fee, Fee::Quote(Notional::new(dec!(1))));
+    }
+
     #[tokio::test]
     async fn budget_below_min_notional_is_dropped() {
         let mut b = broker(dec!(0));

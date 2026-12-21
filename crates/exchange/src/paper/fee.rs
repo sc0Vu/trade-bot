@@ -1,4 +1,5 @@
-use bot_core::{Decimal, Fee, Instrument, Liquidity, Price, Qty, Side};
+use bot_core::{Decimal, Fee, Instrument, InstrumentId, Liquidity, Notional, Price, Qty, Side};
+use std::collections::BTreeMap;
 
 /// What the venue charges for one fill.
 pub trait FeeModel: Send + Sync {
@@ -81,6 +82,78 @@ impl Default for RateFee {
     }
 }
 
+/// A fixed amount of quote per fill, whatever its size: eToro charges $1
+/// for each stock or ETF order (the what-if `costs` endpoint answers
+/// `transactionFee` 1.0 at any amount). The paper brokers fill an order
+/// whole, so per fill is per order; a venue that splits an order into many
+/// fills would charge less than this model.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FlatFee {
+    per_fill: Notional,
+}
+
+impl FlatFee {
+    /// `None` for a negative amount (a hidden rebate edge).
+    pub fn new(per_fill: Notional) -> Option<Self> {
+        (!per_fill.is_negative()).then_some(Self { per_fill })
+    }
+}
+
+impl FeeModel for FlatFee {
+    fn fee(&self, _: &Instrument, _: Side, _: Qty, _: Price, _: Liquidity) -> Fee {
+        Fee::Quote(self.per_fill)
+    }
+}
+
+/// One instrument's fee: a rate of the amount or a flat amount per fill.
+#[derive(Clone, Copy, Debug)]
+pub enum FeeRule {
+    Rate(RateFee),
+    Flat(FlatFee),
+}
+
+impl FeeModel for FeeRule {
+    fn fee(&self, i: &Instrument, side: Side, qty: Qty, price: Price, l: Liquidity) -> Fee {
+        match self {
+            FeeRule::Rate(r) => r.fee(i, side, qty, price, l),
+            FeeRule::Flat(f) => f.fee(i, side, qty, price, l),
+        }
+    }
+}
+
+/// Fees per instrument, with a default for the rest: one universe can mix
+/// fee structures (eToro: $1 per stock order, a rate on crypto).
+#[derive(Clone, Debug)]
+pub struct FeeTable {
+    default: FeeRule,
+    by_instrument: BTreeMap<InstrumentId, FeeRule>,
+}
+
+impl FeeTable {
+    /// Every instrument charged `default`.
+    pub fn new(default: FeeRule) -> Self {
+        Self {
+            default,
+            by_instrument: BTreeMap::new(),
+        }
+    }
+
+    /// `id` charged `rule` instead of the default.
+    pub fn with(mut self, id: InstrumentId, rule: FeeRule) -> Self {
+        self.by_instrument.insert(id, rule);
+        self
+    }
+}
+
+impl FeeModel for FeeTable {
+    fn fee(&self, i: &Instrument, side: Side, qty: Qty, price: Price, l: Liquidity) -> Fee {
+        self.by_instrument
+            .get(&i.id)
+            .unwrap_or(&self.default)
+            .fee(i, side, qty, price, l)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -122,5 +195,39 @@ mod tests {
     fn rates_must_be_in_unit_interval() {
         assert!(RateFee::new(dec!(-0.001), dec!(0.001), FeeAsset::Quote).is_none());
         assert!(RateFee::new(dec!(0.001), dec!(1), FeeAsset::Quote).is_none());
+    }
+
+    #[test]
+    fn flat_fee_ignores_size_and_liquidity() {
+        let f = FlatFee::new(Notional::new(dec!(1))).unwrap();
+        let i = btcusdt();
+        for (q, l) in [
+            (dec!(0.001), Liquidity::Taker),
+            (dec!(50), Liquidity::Maker),
+        ] {
+            assert_eq!(
+                f.fee(&i, Side::Buy, Qty::new(q), Price::new(dec!(101)), l),
+                Fee::Quote(Notional::new(dec!(1)))
+            );
+        }
+        assert!(FlatFee::new(Notional::new(dec!(-1))).is_none());
+    }
+
+    #[test]
+    fn table_picks_the_instruments_rule_else_the_default() {
+        let flat = FeeRule::Flat(FlatFee::new(Notional::new(dec!(1))).unwrap());
+        let rate = FeeRule::Rate(RateFee::new(dec!(0.01), dec!(0.01), FeeAsset::Quote).unwrap());
+        let i = btcusdt();
+        let (q, p) = (Qty::new(dec!(2)), Price::new(dec!(100)));
+        let listed = FeeTable::new(flat).with(i.id.clone(), rate);
+        // 1% of 2 × 100 = 2.
+        assert_eq!(
+            listed.fee(&i, Side::Sell, q, p, Liquidity::Taker),
+            Fee::Quote(Notional::new(dec!(2)))
+        );
+        assert_eq!(
+            FeeTable::new(flat).fee(&i, Side::Sell, q, p, Liquidity::Taker),
+            Fee::Quote(Notional::new(dec!(1)))
+        );
     }
 }
