@@ -169,6 +169,9 @@ pub fn route(cfg: &Config, live: bool, i_understand: bool) -> anyhow::Result<Rou
             )?;
             Route::Spot(network)
         }
+        Venue::BinanceUs => {
+            anyhow::bail!("binance-us: backtest and fetch-data only so far, no runs")
+        }
     })
 }
 
@@ -200,7 +203,7 @@ pub fn books_route(cfg: &Config) -> anyhow::Result<Route> {
         {
             Route::UsdmOrders(network)
         }
-        Venue::BinanceUsdm | Venue::Max => {
+        Venue::BinanceUsdm | Venue::Max | Venue::BinanceUs => {
             anyhow::bail!("a local paper run keeps its books in memory: nothing on disk to audit")
         }
     })

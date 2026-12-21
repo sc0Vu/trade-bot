@@ -332,6 +332,13 @@ pub enum Venue {
     /// `run --paper` = the demo account (`exchange.network` testnet or
     /// demo), real money through the live gate's three locks.
     Etoro,
+    /// Binance.US (`binance-us:BTCUSD`), the US exchange: Binance's spot
+    /// API on its own host, books and accounts. No testnet: backtest,
+    /// `fetch-data` and paper runs (live Binance.US bars, local fills);
+    /// real orders only through the live gate's three locks.
+    #[serde(rename = "binance-us")]
+    #[value(name = "binance-us")]
+    BinanceUs,
 }
 
 impl Venue {
@@ -342,6 +349,7 @@ impl Venue {
             Self::Max => exchange::max::VENUE,
             Self::BinanceUsdm => exchange::binance::usdm::VENUE,
             Self::Etoro => exchange::etoro::VENUE,
+            Self::BinanceUs => exchange::binance::US_VENUE,
         };
         VenueId::new(name).unwrap_or_else(|_| unreachable!("valid venue id"))
     }
@@ -701,7 +709,7 @@ impl ExchangeSection {
         let (key, secret) = match self.venue {
             Venue::Binance | Venue::BinanceUsdm => (API_KEY_VAR, API_SECRET_VAR),
             Venue::Etoro => (ETORO_KEY, ETORO_USER),
-            Venue::Max => return None,
+            Venue::Max | Venue::BinanceUs => return None,
         };
         Some((
             self.key_env.clone().unwrap_or_else(|| key.to_owned()),

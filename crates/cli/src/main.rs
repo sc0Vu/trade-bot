@@ -898,6 +898,7 @@ fn data_url(venue: Venue) -> &'static str {
         Venue::Max => exchange::max::REST_URL,
         Venue::BinanceUsdm => exchange::binance::usdm::LIVE_URL,
         Venue::Etoro => exchange::etoro::REST_URL,
+        Venue::BinanceUs => exchange::binance::US_REST_URL,
     }
 }
 
@@ -1566,6 +1567,7 @@ async fn fetch_data(a: FetchArgs) -> anyhow::Result<()> {
         Venue::Binance => Box::new(PublicClient::new(base.clone())),
         Venue::Max => Box::new(MaxPublicClient::new(base.clone())),
         Venue::BinanceUsdm => Box::new(PublicClient::usdm(base.clone())),
+        Venue::BinanceUs => Box::new(PublicClient::binance_us(base.clone())),
         // eToro serves data only to a keyed account; a demo key will do.
         Venue::Etoro => Box::new(exchange::etoro::EtoroClient::new(
             base.clone(),
@@ -1612,6 +1614,12 @@ const ETORO_CFD_FEE: Decimal = Decimal::from_parts(15, 0, 0, false, 4);
 /// `--venue binance` without `--fee` (a VIP tier or BNB pays less).
 const BINANCE_SPOT_FEE: Decimal = Decimal::from_parts(1, 0, 0, false, 3);
 
+/// Binance.US spot taker rate for every pair and volume below $500M, maker
+/// 0, as announced 2026-04-22 (BusinessWire; Binance.US fee page cited by
+/// Coinranking, 2026-12). Read from press, not from the venue: its fee
+/// endpoint needs a key.
+const BINANCE_US_TAKER_FEE: Decimal = Decimal::from_parts(2, 0, 0, false, 4);
+
 /// The fee of each of `ids` when `--fee` is omitted, with one note per
 /// symbol saying what is charged and where it came from: the venue's cached
 /// fee (`fetch-data`), eToro `--cfd` [`ETORO_CFD_FEE`], else Binance spot's
@@ -1646,6 +1654,15 @@ fn venue_fees(
                 None if venue == Venue::Binance => (
                     rate(BINANCE_SPOT_FEE),
                     "0.1% (Binance spot base rate; a VIP tier or BNB pays less)".to_owned(),
+                ),
+                None if venue == Venue::BinanceUs => (
+                    FeeRule::Rate(
+                        RateFee::new(Decimal::ZERO, BINANCE_US_TAKER_FEE, asset)
+                            .unwrap_or_else(RateFee::zero),
+                    ),
+                    "0% maker / 0.02% taker (Binance.US, announced 2026-04-22; unverified: \
+                     its fee endpoint needs a key)"
+                        .to_owned(),
                 ),
                 None => anyhow::bail!(
                     "no fee cached for {id}: run fetch-data (it records the venue's fee) or \
@@ -2468,6 +2485,26 @@ mod tests {
         .unwrap_err()
         .to_string();
         assert!(e.contains("needs --fee"), "{e}");
+        // Binance.US: maker 0, taker 0.02% of the 2,000 sold = 0.4.
+        let t = venue_fees(
+            &dir,
+            &args("binance-us", &[]),
+            &[id("binance-us:BTCUSD")],
+            FeeAsset::Received,
+            &mut notes,
+        )
+        .unwrap();
+        let sell = |l| {
+            t.fee(
+                &inst("binance-us:BTCUSD"),
+                Side::Sell,
+                Qty::new(dec!(10)),
+                Price::new(dec!(200)),
+                l,
+            )
+        };
+        assert_eq!(sell(Liquidity::Taker), Fee::Quote(Notional::new(dec!(0.4))));
+        assert_eq!(sell(Liquidity::Maker), Fee::Quote(Notional::ZERO));
         let e = venue_fees(
             &dir,
             &args("max", &[]),

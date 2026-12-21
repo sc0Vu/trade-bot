@@ -66,6 +66,16 @@ impl PublicClient {
         c
     }
 
+    /// A client of Binance.US's keyless REST at `base` (normally
+    /// [`super::US_REST_URL`]): the spot API, instruments tagged venue
+    /// [`super::US_VENUE`]. Binance.US returns a bar for every interval,
+    /// empty ones included (SOLUSD 1m: 327 of 1000 had no trade, 2026-12-21).
+    pub fn binance_us(base: impl Into<String>) -> Self {
+        let mut c = Self::new(base);
+        c.venue = VenueId::new(super::US_VENUE).unwrap_or_else(|_| unreachable!("valid venue id"));
+        c
+    }
+
     pub(crate) fn venue(&self) -> &VenueId {
         &self.venue
     }
@@ -436,6 +446,22 @@ fn parse_price_band(
 
 #[cfg(test)]
 mod tests {
+
+    /// Binance.US's BTCUSD exchangeInfo (2026-12-21, filters as sent):
+    /// legacy `MIN_NOTIONAL` read as the minimum, the venue id is
+    /// `binance-us`, the quote USD.
+    #[test]
+    fn binance_us_instruments_carry_their_own_venue() {
+        let body = r#"{"symbols": [{"symbol": "BTCUSD", "status": "TRADING", "baseAsset": "BTC", "quoteAsset": "USD", "filters": [{"filterType": "PRICE_FILTER", "minPrice": "0.01000000", "maxPrice": "1000000.00000000", "tickSize": "0.01000000"}, {"filterType": "PERCENT_PRICE", "multiplierUp": "5", "multiplierDown": "0.2", "avgPriceMins": 5}, {"filterType": "LOT_SIZE", "minQty": "0.00001000", "maxQty": "9000.00000000", "stepSize": "0.00001000"}, {"filterType": "MIN_NOTIONAL", "minNotional": "1.00000000", "applyToMarket": true, "avgPriceMins": 5}, {"filterType": "MAX_NUM_ORDERS", "maxNumOrders": 200}, {"filterType": "MAX_NUM_ALGO_ORDERS", "maxNumAlgoOrders": 5}]}]}"#;
+        let c = PublicClient::binance_us(super::super::US_REST_URL);
+        let info: Value = serde_json::from_str(body).unwrap();
+        let i = parse_exchange_info(&info, c.venue()).unwrap();
+        assert_eq!(i.id.to_string(), "binance-us:BTCUSD");
+        assert_eq!(i.quote.as_str(), "USD");
+        assert_eq!(i.min_notional, Notional::new(rust_decimal_macros::dec!(1)));
+        assert_eq!(i.max_open_orders, Some(200));
+    }
+
     use super::*;
     use rust_decimal_macros::dec;
 

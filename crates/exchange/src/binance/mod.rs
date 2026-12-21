@@ -53,3 +53,14 @@ pub const TESTNET_WS_URL: &str = "wss://stream.testnet.binance.vision";
 pub const DEMO_REST_URL: &str = "https://demo-api.binance.com";
 /// Spot demo-trading market-data WebSocket host.
 pub const DEMO_WS_URL: &str = "wss://demo-stream.binance.com";
+
+/// Venue id of Binance.US (`binance-us:BTCUSD`): a separate exchange for
+/// US residents with its own books, pairs (USD quotes) and accounts, on the
+/// same spot API as Binance. No testnet (`testnet.binance.us` 404,
+/// 2026-12-21): its only host is real money.
+pub const US_VENUE: &str = "binance-us";
+/// Binance.US REST host: keyless market data and, with a key, real orders.
+pub const US_REST_URL: &str = "https://api.binance.us";
+/// Binance.US market-data WebSocket host (combined `/stream`, same kline
+/// frames as Binance; checked 2026-12-21).
+pub const US_WS_URL: &str = "wss://stream.binance.us:9443";

@@ -767,6 +767,14 @@ by signed `GET /api/v3/account` + `canTrade`, bad key = error before first candl
    `--live` refused (`gate::decide_max`); `exchange.network` ignored.
    `cli::run_max_paper`: no creds, no db, API over in-memory books (as perp paper), no state resume
    (would contradict a flat broker), no close-out (nothing on MAX).
+1d. **Binance.US** — venue `binance-us` (`exchange::binance::{US_VENUE,
+   US_REST_URL, US_WS_URL}`; `PublicClient::binance_us`): same spot API,
+   own host/books/accounts, no testnet (`testnet.binance.us` 404, 2026-12-21).
+   Keyless REST + ws checked 2026-12-21 (same frames; legacy `MIN_NOTIONAL`;
+   empty bars returned, not skipped). USD pairs halted 2023-07-14 →
+   2025-02-19 (gap = delisting cut). `fetch-data` / `backtest --venue
+   binance-us`; fee default (no key → no endpoint) 0 maker / 0.0002 taker
+   from the 2026-04-22 announcement (press, unverified). Runs: not yet.
 1c. **eToro** — `exchange::etoro` (docs api-portal.etoro.com, read
    2026-11-18; OpenAPI v1.417.0). A broker: positions, not an order book.
    Keys `ETORO_PUBLIC_KEY` (x-api-key) + `ETORO_PRIVATE_KEY` (x-user-key),

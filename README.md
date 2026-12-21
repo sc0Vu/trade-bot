@@ -449,6 +449,23 @@ cargo run -p cli -- backtest --venue max --strategy sma_trend --params p.toml \
     --symbol BTCTWD --from 2024-01-01 --to 2026-10-01 --slippage-bps 20
 ```
 
+`--venue binance-us` does the same against Binance.US (`binance-us:BTCUSD`,
+`binance-us:BTCUSDT`), the separate exchange for US residents: Binance's
+spot API on `api.binance.us`, no key needed for data. Without `--fee` it
+charges 0% maker and 0.02% taker, the rates Binance.US announced on
+2026-04-22; that figure comes from press reports, not from the venue (its
+fee endpoint needs a key), so pass `--fee` if yours differ. Its books are
+far thinner than Binance's (BTCUSDT traded about 300 BTC a day in December
+2026; a third of SOLUSD's 1m bars had no trade), so consider
+`--max-volume-share`. Its USD pairs stopped trading from 2023-07-14 to
+2025-02-19: a backtest across that gap cuts the coin as delisted.
+
+```sh
+cargo run -p cli -- fetch-data --venue binance-us --symbol BTCUSD --interval 1d --from 2025-02-20
+cargo run -p cli -- backtest --venue binance-us --strategy sma_trend --params p.toml \
+    --symbol BTCUSD --interval 1d --from 2025-03-01 --to 2026-12-01 --slippage-bps 10
+```
+
 Before it runs, a backtest warns about any bar whose price moved more
 than 30% from the previous close or within the bar (warm-up included):
 usually a split the history doesn't adjust for (eToro's isn't) or a bad
