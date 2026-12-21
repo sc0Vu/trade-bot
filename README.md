@@ -1190,11 +1190,31 @@ venue = "max"
 interval = "1m"
 [paper]
 initial_cash = "30000"   # TWD, the first instrument's quote
-fee = "0.0015"           # your MAX fee rate (placeholder)
+fee = "0.0016"           # MAX VIP 0 taker; yours if lower
 slippage_bps = "20"
 ```
 
 `mode = "live"` or `--live` with MAX is refused.
+
+### Binance.US (paper)
+
+Binance.US has no testnet either, so `exchange.venue = "binance-us"` runs
+the same way as MAX: Binance.US's live bars (its WebSocket, warm-up and
+gap backfill over REST, pair status followed), the local paper broker, no
+key read, nothing sent. `[paper]` is required; Binance.US serves no 1s bars.
+
+```toml
+whitelist = ["BTCUSD"]
+[exchange]
+venue = "binance-us"
+interval = "1m"
+[paper]
+initial_cash = "1000"    # USD, the first instrument's quote
+fee = "0.0002"           # announced taker (maker 0); yours if different
+slippage_bps = "10"
+```
+
+`mode = "live"` or `--live` with Binance.US is refused for now.
 
 ### Auditing the books
 

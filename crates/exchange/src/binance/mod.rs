@@ -15,6 +15,7 @@ pub mod public;
 pub mod reconcile;
 pub mod signed;
 pub mod status;
+pub mod us_paper;
 pub mod usdm;
 pub mod usdm_live;
 pub mod usdm_paper;

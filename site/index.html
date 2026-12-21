@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>trade-bot</title>
-<meta name="description" content="An event-driven trading bot in Rust. Backtests and live runs execute the same strategy code through the same engine loop. Binance spot and perpetuals, eToro, MAX.">
+<meta name="description" content="An event-driven trading bot in Rust. Backtests and live runs execute the same strategy code through the same engine loop. Binance spot and perpetuals, Binance.US, eToro, MAX.">
 <meta name="theme-color" content="#0a0e14">
 <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><rect width='32' height='32' rx='7' fill='%230a0e14'/><path d='M6 22l6-7 5 4 9-11' stroke='%2334d399' stroke-width='3' fill='none' stroke-linecap='round' stroke-linejoin='round'/></svg>">
 <style>
@@ -306,6 +306,12 @@ footer .wrap { display: flex; justify-content: space-between; gap: 16px; flex-wr
         <h3>MAX (MaiCoin)</h3>
         <p class="what">No testnet exists, so the bot never sends MAX an order: backtests on MAX history and paper
           trading on MAX's live bars with the local fill model.</p>
+        <div class="caps"><span class="cap ok">backtest</span><span class="cap ok">paper</span><span class="cap no">orders</span></div>
+      </div>
+      <div class="venue">
+        <h3>Binance.US</h3>
+        <p class="what">Binance's spot API on its own exchange for US residents, with no testnet: backtests on its
+          history and paper trading on its live bars with the local fill model.</p>
         <div class="caps"><span class="cap ok">backtest</span><span class="cap ok">paper</span><span class="cap no">orders</span></div>
       </div>
     </div>

@@ -108,7 +108,7 @@ pub async fn run(a: AuditArgs) -> anyhow::Result<()> {
     let route = preflight::books_route(&cfg)?;
     let network = match route {
         Route::Spot(n) | Route::UsdmOrders(n) | Route::Etoro(n) | Route::EtoroCfd(n) => n,
-        Route::UsdmPaper | Route::MaxPaper | Route::EtoroCfdPaper(_) => {
+        Route::UsdmPaper | Route::MaxPaper | Route::BinanceUsPaper | Route::EtoroCfdPaper(_) => {
             unreachable!("books_route refuses paper runs")
         }
     };
@@ -272,7 +272,7 @@ pub async fn run(a: AuditArgs) -> anyhow::Result<()> {
                 );
             }
         }
-        Route::UsdmPaper | Route::MaxPaper | Route::EtoroCfdPaper(_) => {
+        Route::UsdmPaper | Route::MaxPaper | Route::BinanceUsPaper | Route::EtoroCfdPaper(_) => {
             unreachable!("books_route refuses paper runs")
         }
     }

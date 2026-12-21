@@ -72,8 +72,14 @@ impl PublicClient {
     /// empty ones included (SOLUSD 1m: 327 of 1000 had no trade, 2026-12-21).
     pub fn binance_us(base: impl Into<String>) -> Self {
         let mut c = Self::new(base);
-        c.venue = VenueId::new(super::US_VENUE).unwrap_or_else(|_| unreachable!("valid venue id"));
+        c.set_venue(super::US_VENUE);
         c
+    }
+
+    /// Tags this client's instruments with `venue` (a valid venue id
+    /// constant): Binance's API served by another exchange.
+    pub(crate) fn set_venue(&mut self, venue: &'static str) {
+        self.venue = VenueId::new(venue).unwrap_or_else(|_| unreachable!("valid venue id"));
     }
 
     pub(crate) fn venue(&self) -> &VenueId {

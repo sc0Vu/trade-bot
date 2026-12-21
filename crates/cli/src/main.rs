@@ -191,6 +191,14 @@ async fn run_bot(a: RunArgs, cfg: config::Config) -> anyhow::Result<()> {
             }
             run_max_paper(cfg).await
         }
+        Route::BinanceUsPaper => {
+            if a.cancel_orphans {
+                tracing::warn!(
+                    "--cancel-orphans ignored: a Binance.US paper run places no orders on Binance.US"
+                );
+            }
+            run_binance_us_paper(cfg).await
+        }
         Route::Spot(network) => run_spot(cfg, network, a.cancel_orphans).await,
     }
 }
@@ -303,8 +311,53 @@ async fn run_max_paper(cfg: config::Config) -> anyhow::Result<()> {
         },
         cfg.whitelist.clone(),
     );
-    let indicators = macro_live::Setup::from_config(&cfg)?;
-    let fed = macro_live::WithIndicators::new(&provider, indicators);
+    run_local_paper(
+        &cfg,
+        &provider,
+        "starting: MAX prices, local paper fills, nothing sent to MAX",
+    )
+    .await
+}
+
+/// A Binance.US paper run: as [`run_max_paper`] on Binance.US's live bars
+/// (no testnet, so no orders); fees in the received asset.
+async fn run_binance_us_paper(cfg: config::Config) -> anyhow::Result<()> {
+    use exchange::binance::us_paper::{UsPaperConfig, UsPaperProvider};
+    let paper = cfg
+        .paper
+        .as_ref()
+        .context("exchange.venue = \"binance-us\" needs a [paper] section")?;
+    let provider = UsPaperProvider::new(
+        UsPaperConfig {
+            interval: cfg.exchange.interval,
+            warmup: cfg.engine.history_len,
+            max_outage: std::time::Duration::from_secs(cfg.exchange.max_outage_secs),
+            http_timeout: std::time::Duration::from_secs(cfg.exchange.http_timeout_secs),
+            fees: RateFee::new(paper.fee, paper.fee, FeeAsset::Received)
+                .context("paper.fee must be in [0, 1)")?,
+            slippage: paper.slippage()?,
+            initial_cash: paper.initial_cash,
+        },
+        cfg.whitelist.clone(),
+    );
+    run_local_paper(
+        &cfg,
+        &provider,
+        "starting: Binance.US prices, local paper fills, nothing sent to Binance.US",
+    )
+    .await
+}
+
+/// The engine over a local paper `provider` (live prices, in-memory paper
+/// broker): indicators, observer (API over in-memory books), no state
+/// resume (the broker starts flat), stop on a signal, kill switch.
+async fn run_local_paper<P: exchange::Provider + Sync>(
+    cfg: &config::Config,
+    provider: &P,
+    start: &'static str,
+) -> anyhow::Result<()> {
+    let indicators = macro_live::Setup::from_config(cfg)?;
+    let fed = macro_live::WithIndicators::new(provider, indicators);
     let params = Params::new(cfg.strategy.params.clone());
     let mut strategy = strategy::build(&cfg.strategy.name, &params)?;
     let engine_cfg = EngineConfig {
@@ -314,11 +367,11 @@ async fn run_max_paper(cfg: config::Config) -> anyhow::Result<()> {
         kill_switch: cfg.engine.kill_switch(),
     };
     telemetry::start(&cfg.metrics);
-    let mut observer = paper_observer(&cfg).await?;
+    let mut observer = paper_observer(cfg).await?;
     tracing::info!(
         provider = provider.id(),
         strategy = %cfg.strategy.name,
-        "starting: MAX prices, local paper fills, nothing sent to MAX"
+        "{start}"
     );
     let outcome = tokio::select! {
         r = engine::run_observed(&fed, strategy.as_mut(), params, &engine_cfg, &mut observer, None) => r.map(Some),

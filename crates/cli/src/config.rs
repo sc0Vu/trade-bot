@@ -1013,6 +1013,24 @@ impl Config {
         } else if self.perp.is_some() {
             bail!("[perp] is for exchange.venue = \"binance-usdm\"");
         }
+        if self.exchange.venue == Venue::BinanceUs {
+            if self.paper.is_none() {
+                bail!(
+                    "exchange.venue = \"binance-us\" needs a [paper] section (initial_cash, fee, slippage_bps)"
+                );
+            }
+            if self.exchange.interval == Interval::S1 {
+                bail!("Binance.US serves no 1s klines; set exchange.interval to 1m or longer");
+            }
+            if self.exchange.rest_url.is_some() || self.exchange.ws_url.is_some() {
+                bail!(
+                    "exchange.rest_url and ws_url are Binance overrides; remove them for binance-us"
+                );
+            }
+            if self.exchange.key_env.is_some() || self.exchange.secret_env.is_some() {
+                bail!("a Binance.US paper run takes no key; remove exchange.key_env / secret_env");
+            }
+        }
         if self.exchange.venue == Venue::Max {
             if self.mode == Mode::Live {
                 bail!("live orders on MAX are not supported yet; use mode = \"paper\"");
@@ -1389,6 +1407,44 @@ mod tests {
                 "venue = \"max\"\nrest_url = \"https://example.com\"",
             );
             assert!(parse(&override_url).is_err());
+            Ok(())
+        });
+    }
+
+    /// Binance.US: a paper run needs `[paper]`; no 1s bars, no URL
+    /// overrides, no key variables (it reads no key); bare symbols take its
+    /// venue, never binance.com's.
+    #[test]
+    fn binance_us_refuses_what_it_cannot_do() {
+        const US: &str = r#"
+            whitelist = ["BTCUSD"]
+            [exchange]
+            venue = "binance-us"
+            [paper]
+            initial_cash = "1000"
+            fee = "0.0002"
+            slippage_bps = "10"
+            [strategy]
+            name = "buy_and_hold"
+            params = { coin = "BTCUSD", quote_amount = "100", fee = "0.0002", slippage_bps = "10" }
+        "#;
+        Jail::expect_with(|_| {
+            let c = parse(US).unwrap();
+            assert_eq!(c.whitelist[0].to_string(), "binance-us:BTCUSD");
+            let start = US.find("[paper]").unwrap();
+            let end = US.find("[strategy]").unwrap();
+            let without = format!("{}{}", &US[..start], &US[end..]);
+            let err = parse(&without).unwrap_err().to_string();
+            assert!(err.contains("[paper]"), "{err}");
+            let venue = "venue = \"binance-us\"";
+            for extra in [
+                "interval = \"1s\"",
+                "rest_url = \"https://api.binance.us\"",
+                "key_env = \"US_KEY\"",
+            ] {
+                let bad = US.replace(venue, &format!("{venue}\n{extra}"));
+                assert!(parse(&bad).is_err(), "{extra}");
+            }
             Ok(())
         });
     }

@@ -45,6 +45,9 @@ whitelist = ["BTCUSDT", "ETHUSDT"]
 # "etoro": eToro's demo account under --paper (network "demo"), real money
 # through the live gate; whitelist etoro: instruments (etoro:AAPL); keys
 # ETORO_PUBLIC_KEY / ETORO_PRIVATE_KEY from env (README, "eToro").
+# "binance-us" (Binance.US): no testnet, so paper runs only, as MAX: its
+# live prices, the local paper broker ([paper] required, no key read, no
+# 1s bars); whitelist binance-us: instruments (binance-us:BTCUSD).
 # "binance-usdm" (USDⓈ-M perpetuals): whitelist binance-usdm: instruments,
 # [perp] required. [perp] fills = "local" (default): paper on live futures
 # prices with local fills ([paper] required); "venue": orders on
@@ -157,7 +160,7 @@ limit_timeout = 3
 # is not resumed. Money values are strings.
 # [paper]
 # initial_cash = "30000"   # in the first whitelisted instrument's quote (TWD here)
-# fee = "0.0015"           # your MAX fee rate (placeholder, not verified)
+# fee = "0.0016"           # MAX VIP 0 taker (/api/v2/vip_levels/0); yours if lower
 # slippage_bps = "20"      # required; MAX books are thinner than Binance's
 # slippage_extended_bps = "6"    # optional: US pre/after-market (4:00-9:30,
 #                                # 16:00-20:00 New York); default slippage_bps

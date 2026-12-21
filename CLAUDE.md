@@ -774,7 +774,13 @@ by signed `GET /api/v3/account` + `canTrade`, bad key = error before first candl
    empty bars returned, not skipped). USD pairs halted 2023-07-14 →
    2025-02-19 (gap = delisting cut). `fetch-data` / `backtest --venue
    binance-us`; fee default (no key → no endpoint) 0 maker / 0.0002 taker
-   from the 2026-04-22 announcement (press, unverified). Runs: not yet.
+   from the 2026-04-22 announcement (press, unverified). Paper run:
+   `Route::BinanceUsPaper` → `binance::us_paper::UsPaperProvider` (ws
+   `US_WS_URL` + REST backfill in `ReconnectingFeed`, `StatusWatch`,
+   PaperBroker over its filters; `[paper]` required, no 1s, no URL
+   overrides, no key vars; `cli::run_local_paper` shared with MAX). Live
+   orders refused (`mode = "live"` / `--live`). Smoke 2026-12-21: 1m
+   buy_and_hold, buy on first bar, fill at next open.
 1c. **eToro** — `exchange::etoro` (docs api-portal.etoro.com, read
    2026-11-18; OpenAPI v1.417.0). A broker: positions, not an order book.
    Keys `ETORO_PUBLIC_KEY` (x-api-key) + `ETORO_PRIVATE_KEY` (x-user-key),

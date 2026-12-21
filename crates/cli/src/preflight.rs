@@ -27,6 +27,8 @@ pub enum Route {
     Etoro(Network),
     /// MAX prices, local paper fills (MAX has no testnet).
     MaxPaper,
+    /// Binance.US prices, local paper fills (Binance.US has no testnet).
+    BinanceUsPaper,
     /// eToro prices (the network's account), local CFD paper fills
     /// (`[etoro] cfd`).
     EtoroCfdPaper(Network),
@@ -48,7 +50,9 @@ impl Route {
             Self::UsdmOrders(n) => (n, "-usdm"),
             Self::Etoro(n) => (n, "-etoro"),
             Self::EtoroCfd(n) => (n, "-etoro-cfd"),
-            Self::UsdmPaper | Self::MaxPaper | Self::EtoroCfdPaper(_) => return None,
+            Self::UsdmPaper | Self::MaxPaper | Self::BinanceUsPaper | Self::EtoroCfdPaper(_) => {
+                return None;
+            }
         };
         Some(db.url.clone().unwrap_or_else(|| {
             let bot = name.map(|n| format!("-{n}")).unwrap_or_default();
@@ -86,6 +90,9 @@ impl Route {
             }
             Self::EtoroCfd(_) => "orders on the eToro demo account, CFD shorts included".into(),
             Self::MaxPaper => "MAX prices, local paper fills; nothing sent to MAX".into(),
+            Self::BinanceUsPaper => {
+                "Binance.US prices, local paper fills; nothing sent to Binance.US".into()
+            }
             Self::EtoroCfdPaper(_) => {
                 "eToro prices, local CFD paper fills (shorts, 1x); nothing sent to eToro".into()
             }
@@ -169,8 +176,13 @@ pub fn route(cfg: &Config, live: bool, i_understand: bool) -> anyhow::Result<Rou
             )?;
             Route::Spot(network)
         }
+        // No testnet: a fake-money run is local paper on its live prices.
         Venue::BinanceUs => {
-            anyhow::bail!("binance-us: backtest and fetch-data only so far, no runs")
+            anyhow::ensure!(
+                !live && cfg.mode != config::Mode::Live,
+                "live orders on Binance.US are not supported yet; use mode = \"paper\" and run --paper"
+            );
+            Route::BinanceUsPaper
         }
     })
 }
@@ -284,6 +296,18 @@ mod tests {
         );
         assert_eq!(route(&max, false, false).unwrap(), Route::MaxPaper);
         assert!(route(&max, true, true).is_err(), "MAX has no live orders");
+
+        // Binance.US: no testnet, so paper is local fills on live prices;
+        // no books on disk, nothing to audit.
+        let us = cfg(
+            "",
+            "binance-us:BTCUSD",
+            &format!("[exchange]\nvenue = \"binance-us\"\n{PAPER}"),
+        );
+        assert_eq!(route(&us, false, false).unwrap(), Route::BinanceUsPaper);
+        assert!(route(&us, true, true).is_err(), "no Binance.US orders yet");
+        assert_eq!(Route::BinanceUsPaper.books_url(&us.db, None), None);
+        assert!(books_route(&us).is_err());
 
         let etoro = cfg(
             "",

@@ -465,7 +465,7 @@ fn pick_strategy(p: &mut Prompt) -> anyhow::Result<String> {
     })
 }
 
-const VENUES: [&str; 4] = ["binance", "binance-usdm", "max", "etoro"];
+const VENUES: [&str; 5] = ["binance", "binance-usdm", "max", "etoro", "binance-us"];
 
 /// Default tickers for an eToro stock config: broad ETFs, then large caps
 /// (the set `make etoro-stocks-data` caches), none near a split.
@@ -612,15 +612,18 @@ fn ask_all(p: &mut Prompt, doc: &mut DocumentMut) -> anyhow::Result<()> {
             p.say("  eToro paper = the demo account (keys from it)")?;
         }
         _ => {
-            // MAX and local perp fills ignore it: nothing is sent.
+            // MAX, Binance.US and local perp fills ignore it: nothing is sent.
             table(doc, "exchange").remove("network");
         }
     }
 
-    let paper = venue == "max" || (usdm && fills == "local");
+    let paper = venue == "max" || venue == "binance-us" || (usdm && fills == "local");
     let fee_default = match venue.as_str() {
         "binance-usdm" => "0.0005",
-        "max" => "0.0015",
+        // VIP 0 taker (a paper fee is one rate for both sides).
+        "max" => "0.0016",
+        // Announced taker; maker is 0.
+        "binance-us" => "0.0002",
         _ => "0.001",
     };
     let mut paper_costs = None;
@@ -1165,6 +1168,29 @@ mod tests {
         assert_eq!(p.initial_cash.to_string(), "30000");
         assert_eq!(param(&c, "fee").as_str(), Some("0.0015"));
         assert_eq!(param(&c, "slippage_bps").as_str(), Some("20"));
+        assert!(!r.text().contains("network"), "{}", r.text());
+    }
+
+    /// Binance.US: a local paper run (no testnet), fee default its
+    /// announced taker, no network question.
+    #[test]
+    fn binance_us_asks_for_a_paper_broker() {
+        let mut a = vec![
+            "buy_and_hold",
+            "binance-us",
+            "BTCUSD",
+            "1h",
+            "1000",
+            "",
+            "10",
+            "",
+        ];
+        a.extend([""; 5]); // coin, quote_amount, fee, slippage_bps, name
+        let r = drive("binance-us", None, &a, false);
+        let c = r.cfg();
+        assert_eq!(route(&c), Route::BinanceUsPaper);
+        assert_eq!(c.whitelist[0].to_string(), "binance-us:BTCUSD");
+        assert_eq!(c.paper.as_ref().unwrap().fee.to_string(), "0.0002");
         assert!(!r.text().contains("network"), "{}", r.text());
     }
 
