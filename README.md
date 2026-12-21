@@ -618,8 +618,11 @@ volume is often missing, so `avwap` has no data there.
 Without `--fee`, each symbol pays what eToro says it charges:
 `fetch-data` prices two what-if buys of $1,000 and $10,000 through eToro's
 costs endpoint (nothing is placed). The same fee at both is a flat fee per
-order, charged on every buy and sell ($1 on stocks and ETFs on the demo
-account); ten times as much is a rate (0.99% on BTC). The endpoint prices
+order, charged on every buy and sell; ten times as much is a rate. On
+the demo account 2026-12-21: $1 on stocks (AAPL, PCAR), nothing on ETFs
+(SPY: no fee line, and the bot's real SPY buy was charged 0), 0.99% on
+BTC. The published eToro results charged SPY 0.02% a trade as if it paid
+$1, which slightly overstates the cost of trading it. The endpoint prices
 only buys, so a sell is assumed to cost the same. A demo key reads the demo
 account's fees. `--fee` overrides this with one rate for every symbol.
 

@@ -1124,7 +1124,8 @@ by signed `GET /api/v3/account` + `canTrade`, bad key = error before first candl
    `/api/v2/vip_levels/0` (VIP 0: maker 0.0008, taker 0.0016, 2026-12-21; fee
    page 403s bots), eToro `EtoroClient::order_fee` = what-if costs at $1,000 +
    $10,000 (same fee = `PerOrder`, ×10 = rate; sell assumed = buy; demo key =
-   demo's schedule); eToro `--cfd` 0.15%; Binance spot nothing cached → 0.1%;
+   demo's schedule; demo 2026-12-21: stocks $1, ETFs 0 (SPY real buy fee 0),
+   BTC 0.9901); eToro `--cfd` 0.15%; Binance spot nothing cached → 0.1%;
    binance-usdm / unfetched MAX/eToro symbol → refused. One note per symbol.
    `BacktestProvider::with_fees(FeeTable)` (spot + perp broker, not a hedge's
    futures side); `exchange::paper::{FlatFee, FeeRule, FeeTable}` (flat = quote
