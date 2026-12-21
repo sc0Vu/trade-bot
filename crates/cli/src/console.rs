@@ -274,6 +274,18 @@ fn bad(msg: impl ToString) -> Failure {
     Failure(StatusCode::BAD_REQUEST, msg.to_string())
 }
 
+/// The form's fee: blank = `None` (the backtest takes the venue's own fee,
+/// as `backtest` without `--fee`), else an exact decimal.
+fn optional_fee(text: &str) -> Result<Option<Decimal>, Failure> {
+    let t = text.trim();
+    if t.is_empty() {
+        return Ok(None);
+    }
+    parse_decimal(t)
+        .map(Some)
+        .map_err(|e| bad(format!("fee: {e:#}")))
+}
+
 /// Refuses requests that didn't come from this console's own page: wrong
 /// `Host` (DNS rebinding), foreign `Origin`, or a write that isn't JSON.
 async fn guard(State(c): State<Console>, req: Request, next: Next) -> Response {
@@ -549,6 +561,8 @@ struct BacktestRequest {
     to: String,
     /// Money and rates as strings (invariant 1).
     initial_cash: String,
+    /// Blank: the venue's own fee (see `backtest --fee`).
+    #[serde(default)]
     fee: String,
     slippage_bps: String,
     #[serde(default)]
@@ -635,7 +649,7 @@ async fn run_backtest(
             from: date::parse(&r.from).map_err(bad)?,
             to: date::parse(&r.to).map_err(bad)?,
             initial_cash: parse_decimal(&r.initial_cash).map_err(|e| bad(format!("{e:#}")))?,
-            fee: parse_decimal(&r.fee).map_err(|e| bad(format!("{e:#}")))?,
+            fee: optional_fee(&r.fee)?,
             slippage_bps: parse_decimal(&r.slippage_bps).map_err(|e| bad(format!("{e:#}")))?,
             slippage_extended_bps: None,
             slippage_overnight_bps: None,
@@ -688,7 +702,8 @@ async fn run_backtest(
             let text = format!(
                 "coin = {coin}\nquote_amount = \"{budget}\"\nfee = \"{fee}\"\nslippage_bps = \"{slip}\"\n",
                 coin = toml::Value::String(format!("{}:{sym}", r.venue.id())),
-                fee = b.fee,
+                // Stated, unused in buy_and_hold's decision.
+                fee = b.fee.unwrap_or_default(),
                 slip = b.slippage_bps,
             );
             match Params::from_toml(&text) {
@@ -758,7 +773,9 @@ fn check_input(c: &Console, r: &BacktestRequest) -> Result<CheckInput, Failure> 
         return Err(bad("pick at least one symbol"));
     }
     let (name, params) = resolve_in(c, &r.choice, &ids)?;
-    let fee = parse_decimal(&r.fee).map_err(|e| bad(format!("{e:#}")))?;
+    // Blank: no fee. These checks compare a run with itself (cut and
+    // uninterrupted, or future rewritten), so the fee doesn't decide them.
+    let fee = optional_fee(&r.fee)?.unwrap_or_default();
     let quote_fee = matches!(r.venue, Venue::Etoro | Venue::BinanceUsdm);
     let fees = exchange::paper::RateFee::new(
         fee,

@@ -649,7 +649,7 @@ mod tests {
                 from: day(1),
                 to: day(10),
                 initial_cash: dec!(1000),
-                fee: dec!(0.001),
+                fee: Some(dec!(0.001)),
                 slippage_bps: dec!(5),
                 slippage_extended_bps: None,
                 slippage_overnight_bps: None,

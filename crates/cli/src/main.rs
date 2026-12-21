@@ -41,7 +41,7 @@ use exchange::binance::{
 };
 use exchange::max::paper::{MaxPaperConfig, MaxPaperProvider};
 use exchange::max::public::MaxPublicClient;
-use exchange::paper::{BpsSlippage, FeeAsset, RateFee};
+use exchange::paper::{BpsSlippage, FeeAsset, FeeTable, RateFee};
 use preflight::Route;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -928,10 +928,13 @@ struct BacktestArgs {
     #[arg(long, default_value = "1000", value_parser = parse_decimal)]
     initial_cash: Decimal,
     /// Maker and taker fee as a fraction (`0.001` = 0.1%), charged in the
-    /// received asset like Binance spot. The default is Binance's base
-    /// rate; pass the venue's own rate for another venue.
-    #[arg(long, default_value = "0.001", value_parser = parse_decimal)]
-    fee: Decimal,
+    /// received asset like Binance spot (quote on futures and eToro), on
+    /// every symbol. Omitted: each symbol's fee as `fetch-data` cached it
+    /// from the venue (MAX: VIP 0 maker / taker; eToro: $1 per stock order
+    /// or a crypto rate), eToro `--cfd` 0.15%, Binance spot its base 0.1%;
+    /// `binance-usdm` has no keyless source and needs it.
+    #[arg(long, value_parser = parse_decimal)]
+    fee: Option<Decimal>,
     /// Taker slippage in basis points. Required, no default: a market order
     /// never fills at the price the decision saw, and a silent 0 would hide
     /// that cost.
@@ -1140,7 +1143,27 @@ async fn backtest_report(
     } else {
         FeeAsset::Received
     };
-    let fees = RateFee::new(a.fee, a.fee, fee_asset).context("fee must be in [0, 1)")?;
+    let (fees, fee_table) = match a.fee {
+        Some(f) => (
+            RateFee::new(f, f, fee_asset).context("fee must be in [0, 1)")?,
+            None,
+        ),
+        None => {
+            let spot: Vec<InstrumentId> = ids
+                .iter()
+                .filter(|i| !hedged.contains(i))
+                .cloned()
+                .collect();
+            let table = venue_fees(
+                &DataDir::new(a.data_dir.clone()),
+                a,
+                &spot,
+                fee_asset,
+                &mut notes,
+            )?;
+            (RateFee::zero(), Some(table))
+        }
+    };
     let slippage = BpsSlippage::new(a.slippage_bps)
         .and_then(|s| s.with_sessions(a.slippage_extended_bps, a.slippage_overnight_bps))
         .context("slippage must be >= 0")?;
@@ -1159,6 +1182,10 @@ async fn backtest_report(
     )?
     // As `run` warms up `history_len` bars before its first decision.
     .warm_up_from_cache(&dir, a.interval, a.from, a.history_len)?;
+    let provider = match fee_table {
+        Some(t) => provider.with_fees(t),
+        None => provider,
+    };
     let reference = a
         .delistings
         .clone()
@@ -1577,6 +1604,67 @@ async fn fetch_data(a: FetchArgs) -> anyhow::Result<()> {
 /// rewritten every fetch (eToro adds the next one when declared). A
 /// symbol and its `.RTH` twin share one list. Not a stock (an ETF, crypto)
 /// → none written, a note: eToro lists no ETF's dividends.
+/// eToro's CFD fee per side (probe on demo, 2026-11-23): `--cfd` without
+/// `--fee`. The what-if costs endpoint prices only the real asset.
+const ETORO_CFD_FEE: Decimal = Decimal::from_parts(15, 0, 0, false, 4);
+
+/// Binance spot's base maker and taker rate, keyless backtests' default on
+/// `--venue binance` without `--fee` (a VIP tier or BNB pays less).
+const BINANCE_SPOT_FEE: Decimal = Decimal::from_parts(1, 0, 0, false, 3);
+
+/// The fee of each of `ids` when `--fee` is omitted, with one note per
+/// symbol saying what is charged and where it came from: the venue's cached
+/// fee (`fetch-data`), eToro `--cfd` [`ETORO_CFD_FEE`], else Binance spot's
+/// [`BINANCE_SPOT_FEE`]. Refused where nothing states it: `binance-usdm`
+/// (no keyless source), or a MAX / eToro symbol never fetched.
+fn venue_fees(
+    dir: &DataDir,
+    a: &BacktestArgs,
+    ids: &[InstrumentId],
+    asset: FeeAsset,
+    notes: &mut Vec<String>,
+) -> anyhow::Result<FeeTable> {
+    use exchange::paper::FeeRule;
+    let rate = |r: Decimal| FeeRule::Rate(RateFee::new(r, r, asset).unwrap_or_else(RateFee::zero));
+    let mut rules = Vec::new();
+    for id in ids {
+        let (rule, what) = match a.venue {
+            Venue::BinanceUsdm => anyhow::bail!(
+                "--venue binance-usdm needs --fee: Binance publishes the futures fee only to a \
+                 signed request (your account's rate)"
+            ),
+            Venue::Etoro if a.cfd => (
+                rate(ETORO_CFD_FEE),
+                "0.15% (eToro CFD, demo probe)".to_owned(),
+            ),
+            venue => match dir.read_fee(id)? {
+                Some(f) => (
+                    f.rule(asset)
+                        .with_context(|| format!("cached fee of {id} out of range"))?,
+                    f.describe(),
+                ),
+                None if venue == Venue::Binance => (
+                    rate(BINANCE_SPOT_FEE),
+                    "0.1% (Binance spot base rate; a VIP tier or BNB pays less)".to_owned(),
+                ),
+                None => anyhow::bail!(
+                    "no fee cached for {id}: run fetch-data (it records the venue's fee) or \
+                     pass --fee"
+                ),
+            },
+        };
+        notes.push(format!("note: fee {id}: {what}"));
+        rules.push((id.clone(), rule));
+    }
+    let default = rules
+        .first()
+        .map(|(_, r)| *r)
+        .unwrap_or(FeeRule::Rate(RateFee::zero()));
+    Ok(rules
+        .into_iter()
+        .fold(FeeTable::new(default), |t, (id, r)| t.with(id, r)))
+}
+
 async fn fetch_etoro_dividends(
     base: &str,
     data_dir: &Path,
@@ -2245,5 +2333,151 @@ mod tests {
         assert!(e.contains("--perp-cash"), "{e}");
         let e = err(args(&["--perp-cash", "500"])).await;
         assert!(e.contains("--perp-cash is for --perp-symbol"), "{e}");
+    }
+
+    /// `--fee` omitted: each symbol's cached venue fee (eToro SPY $1 per
+    /// order, BTC 0.99%), eToro `--cfd` 0.15%, Binance spot 0.1% with
+    /// nothing cached; refused for binance-usdm and an unfetched symbol.
+    #[test]
+    fn venue_fees_charge_what_each_venue_states() {
+        use backtest::{FeeKind, VenueFee};
+        use bot_core::{Fee, Liquidity, Price, Qty, Side};
+        use exchange::paper::FeeModel;
+        use rust_decimal_macros::dec;
+        let root = std::env::temp_dir().join(format!("cli-fees-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let dir = DataDir::new(root.clone());
+        let id = |s: &str| -> InstrumentId { s.parse().unwrap() };
+        dir.write_fee(
+            &id("etoro:SPY"),
+            &VenueFee {
+                kind: FeeKind::PerOrder { amount: dec!(1) },
+                source: "eToro".into(),
+            },
+        )
+        .unwrap();
+        dir.write_fee(
+            &id("etoro:BTC"),
+            &VenueFee {
+                kind: FeeKind::Rate {
+                    maker: dec!(0.0099),
+                    taker: dec!(0.0099),
+                },
+                source: "eToro".into(),
+            },
+        )
+        .unwrap();
+        let args = |venue: &str, extra: &[&str]| {
+            let mut v = vec![
+                "cli",
+                "backtest",
+                "--strategy",
+                "buy_and_hold",
+                "--venue",
+                venue,
+                "--symbol",
+                "X",
+                "--interval",
+                "1d",
+                "--from",
+                "2024-01-01",
+                "--to",
+                "2024-02-01",
+                "--slippage-bps",
+                "0",
+            ];
+            v.extend_from_slice(extra);
+            let Command::Backtest(a) = Cli::parse_from(v).command else {
+                panic!("not backtest");
+            };
+            a
+        };
+        let inst = |s: &str| {
+            bot_core::Instrument::new(bot_core::InstrumentSpec {
+                id: id(s),
+                class: bot_core::AssetClass::Spot,
+                base: bot_core::Asset::new("B").unwrap(),
+                quote: bot_core::Asset::new("USD").unwrap(),
+                tick_size: Price::new(dec!(0.01)),
+                lot_size: Qty::new(dec!(0.000001)),
+                min_qty: Qty::new(dec!(0.000001)),
+                min_notional: Notional::new(dec!(1)),
+                max_open_orders: None,
+                max_open_stops: None,
+                price_band: None,
+            })
+            .unwrap()
+        };
+        // A $2,000 buy: 10 units at 200.
+        let charged = |t: &FeeTable, s: &str| {
+            t.fee(
+                &inst(s),
+                Side::Buy,
+                Qty::new(dec!(10)),
+                Price::new(dec!(200)),
+                Liquidity::Taker,
+            )
+        };
+        let mut notes = Vec::new();
+        let etoro = [id("etoro:SPY"), id("etoro:BTC")];
+        let t = venue_fees(
+            &dir,
+            &args("etoro", &[]),
+            &etoro,
+            FeeAsset::Quote,
+            &mut notes,
+        )
+        .unwrap();
+        assert_eq!(charged(&t, "etoro:SPY"), Fee::Quote(Notional::new(dec!(1))));
+        // 0.99% of 2,000 = 19.8.
+        assert_eq!(
+            charged(&t, "etoro:BTC"),
+            Fee::Quote(Notional::new(dec!(19.8)))
+        );
+        assert_eq!(notes[0], "note: fee etoro:SPY: 1 per order (eToro)");
+        // CFDs: 0.15% of 2,000 = 3, cache or not.
+        let t = venue_fees(
+            &dir,
+            &args("etoro", &["--cfd"]),
+            &etoro,
+            FeeAsset::Quote,
+            &mut notes,
+        )
+        .unwrap();
+        assert_eq!(charged(&t, "etoro:SPY"), Fee::Quote(Notional::new(dec!(3))));
+        // Binance spot, nothing cached: 0.1% of the 10 units bought = 0.01.
+        let t = venue_fees(
+            &dir,
+            &args("binance", &[]),
+            &[id("binance:BTCUSDT")],
+            FeeAsset::Received,
+            &mut notes,
+        )
+        .unwrap();
+        assert_eq!(
+            charged(&t, "binance:BTCUSDT"),
+            Fee::Base(Qty::new(dec!(0.01)))
+        );
+        let e = venue_fees(
+            &dir,
+            &args("binance-usdm", &[]),
+            &[id("binance-usdm:BTCUSDT")],
+            FeeAsset::Quote,
+            &mut notes,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(e.contains("needs --fee"), "{e}");
+        let e = venue_fees(
+            &dir,
+            &args("max", &[]),
+            &[id("max:BTCUSDT")],
+            FeeAsset::Received,
+            &mut notes,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(e.contains("run fetch-data"), "{e}");
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

@@ -436,15 +436,17 @@ labels the figure as an assumption.
 
 `--venue max` does the same against MAX (MaiCoin): `max:BTCUSDT`,
 `max:BTCTWD` and the other MAX markets, from 1m bars up (MAX has no 1s
-klines). Pass your MAX fee rate with `--fee` (the `0.0015` below is a
-placeholder, not a verified MAX rate), and expect more slippage
-than on Binance: MAX's USDT books are thin. MAX's REST klines carry no
+klines). Without `--fee` it charges MAX's VIP 0 rates, 0.08% maker and
+0.16% taker (read by `fetch-data` from MAX's keyless
+`/api/v2/vip_levels/0` on 2026-12-21); pass `--fee` for a higher level or
+the MAX-token discount. Expect more slippage than on Binance: MAX's USDT
+books are thin. MAX's REST klines carry no
 quote volume, so it is estimated from the bar's prices.
 
 ```sh
 cargo run -p cli -- fetch-data --venue max --symbol BTCTWD --interval 1h --from 2024-01-01
 cargo run -p cli -- backtest --venue max --strategy sma_trend --params p.toml \
-    --symbol BTCTWD --from 2024-01-01 --to 2026-10-01 --fee 0.0015 --slippage-bps 20
+    --symbol BTCTWD --from 2024-01-01 --to 2026-10-01 --slippage-bps 20
 ```
 
 Before it runs, a backtest warns about any bar whose price moved more
@@ -498,7 +500,8 @@ caches the funding history, the symbol's liquidation clearance fee and,
 when `BINANCE_API_KEY` / `BINANCE_API_SECRET` are set, your account's
 margin brackets (a signed call; `--brackets-from demo|testnet|live`
 names the host your key belongs to, default demo). The backtest refuses
-to run without brackets rather than guess them.
+to run without brackets rather than guess them, and without `--fee`:
+Binance tells the futures fee only to a signed request.
 
 Binance's stock, ETF and commodity perpetuals (`TRADIFI_PERPETUAL`:
 `binance-usdm:SPYUSDT`, `AAPLUSDT`, `QQQUSDT`, `XAUUSDT`, about 250) load
@@ -612,10 +615,18 @@ close over weekends and holidays, so a series is cut as delisted only
 after 120 hours without a bar. eToro publishes no tick or unit step and
 volume is often missing, so `avwap` has no data there.
 
+Without `--fee`, each symbol pays what eToro says it charges:
+`fetch-data` prices two what-if buys of $1,000 and $10,000 through eToro's
+costs endpoint (nothing is placed). The same fee at both is a flat fee per
+order, charged on every buy and sell ($1 on stocks and ETFs on the demo
+account); ten times as much is a rate (0.99% on BTC). The endpoint prices
+only buys, so a sell is assumed to cost the same. A demo key reads the demo
+account's fees. `--fee` overrides this with one rate for every symbol.
+
 `--cfd` backtests the symbols as eToro CFDs instead, so a strategy can
 short them (`long_short_momentum`, `tsmom_long_short`, `sma_long_short`).
 It is modelled on eToro's terms and a demo probe: 1x only, a fee rate each
-way (`--fee 0.0015` is eToro's 0.15%), and a short is closed where its
+way (0.15% unless `--fee` says otherwise), and a short is closed where its
 loss reaches half its margin (filled like a stop: at that price, or at the
 open after a gap). A 1x long is never closed out: eToro buys the real
 share for it. Dividends are replayed (see above; a short pays them). Not
@@ -654,8 +665,8 @@ make backtest VENUE=etoro STRATEGY=sma_trend SYMBOL=AAPL.RTH INTERVAL=1d \
 ```
 
 `config/examples/etoro/` has the params, two configs for your demo account,
-and what to know: eToro charges $1 per stock order (set `--fee` to $1 / your
-order size), `.RTH` symbols trade regular hours and start in mid-2023,
+and what to know: eToro charges $1 per stock order (charged as such when
+`--fee` is left out), `.RTH` symbols trade regular hours and start in mid-2023,
 plain symbols (`AAPL`, `SPY`) go back to 2018 daily.
 
 ## Console (web)
@@ -726,8 +737,9 @@ installer's copy isn't quarantined).
   script and its params, *Check* builds it as a run would (a script's
   `check_params` included), *Save* writes `strategies/<name>.rhai`.
   *New script* starts from a small template.
-- **Backtest**: any series `fetch-data` cached, with fee, slippage
-  (required) and starting cash; results beside buy-and-hold of a symbol you
+- **Backtest**: any series `fetch-data` cached, with fee (blank = the
+  venue's own, as `backtest` without `--fee`), slippage (required) and
+  starting cash; results beside buy-and-hold of a symbol you
   pick on the same dates and costs, with both equity curves. It runs the
   same code as `trade-bot backtest`, so the numbers match it exactly.
 - **Check lookahead**: reruns the strategy with every candle after a cut

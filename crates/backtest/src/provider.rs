@@ -4,8 +4,8 @@ use bot_core::{
     AssetClass, Candle, Instrument, InstrumentId, Interval, MarketEvent, Notional, Timestamp,
 };
 use exchange::paper::{
-    BpsSlippage, NextOpenFillModel, PaperBroker, PerpPaperBroker, PerpTerms, RateFee,
-    TouchFillModel, VolumeFillModel,
+    BpsSlippage, FeeModel, FeeTable, NextOpenFillModel, PaperBroker, PerpPaperBroker, PerpTerms,
+    RateFee, TouchFillModel, VolumeFillModel,
 };
 use exchange::{Broker, ExchangeError, InstrumentQuery, MarketData, Provider};
 use std::collections::HashMap;
@@ -52,6 +52,8 @@ pub struct BacktestProvider {
     dividend_terms: bot_core::DividendTerms,
     /// Interest credited on idle cash by the report (`with_cash_interest`).
     cash_interest: Option<crate::CashInterest>,
+    /// Fees per instrument (`with_fees`), in place of `paper.fees`.
+    fee_table: Option<FeeTable>,
 }
 
 /// The futures side of a spot + perpetual backtest (see
@@ -90,6 +92,24 @@ impl BacktestProvider {
             max_volume_share: None,
             perp: None,
             hedge: None,
+            fee_table: None,
+        }
+    }
+
+    /// Charges each instrument's fee from `table` instead of the one
+    /// rate in [`PaperConfig::fees`] (eToro: $1 per stock order, a rate on
+    /// crypto). Applies to the spot and the perpetual broker, not to a
+    /// hedge's futures side (its own fees).
+    pub fn with_fees(mut self, table: FeeTable) -> Self {
+        self.fee_table = Some(table);
+        self
+    }
+
+    /// The broker's fee model: the table if set, else the one rate.
+    fn fees(&self) -> Box<dyn FeeModel> {
+        match &self.fee_table {
+            Some(t) => Box::new(t.clone()),
+            None => Box::new(self.paper.fees),
         }
     }
 
@@ -440,7 +460,7 @@ impl Provider for BacktestProvider {
                 spots.clone(),
                 self.fill_model(),
                 Box::new(self.paper.slippage),
-                Box::new(self.paper.fees),
+                self.fees(),
             )
             .with_dividend_terms(self.dividend_terms);
             let spot = match spots.first() {
@@ -462,7 +482,7 @@ impl Provider for BacktestProvider {
                     perp.terms.clone(),
                     self.fill_model(),
                     Box::new(self.paper.slippage),
-                    Box::new(self.paper.fees),
+                    self.fees(),
                     self.paper.initial_cash,
                     perp.clearance,
                 )?
@@ -473,7 +493,7 @@ impl Provider for BacktestProvider {
             self.instruments.clone(),
             self.fill_model(),
             Box::new(self.paper.slippage),
-            Box::new(self.paper.fees),
+            self.fees(),
         )
         .with_dividend_terms(self.dividend_terms);
         Ok(Box::new(match self.instruments.first() {
