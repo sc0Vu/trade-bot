@@ -1111,7 +1111,7 @@ night and on weekends (`[paper] slippage_extended_bps` /
 SLIPPAGE_OVERNIGHT_BPS=12`).
 
 Measured on the demo account's quotes, read every 15 minutes, 2026-12-07
-to 12-18. A quote counts only if eToro had priced it within the last 5
+to 12-18, when the logger's last session closed. A quote counts only if eToro had priced it within the last 5
 minutes. The figures are half the median spread, in bps, so they compare
 directly with a slippage rate:
 
@@ -1119,15 +1119,15 @@ directly with a slippage rate:
 |---|---|---|---|
 | SPY, QQQ | 0.2 | 0.6 | 0.6 |
 | NVDA | 0.8 | 2.3 | 2.8 |
-| AAPL | 0.6 | 3.0 | 9.3 |
-| MSFT | 1.0 | 5.1 | 11.5 |
-| readings per symbol | 456 | 152 | 119 |
+| AAPL | 0.6 | 2.9 | 9.1 |
+| MSFT | 1.0 | 5.1 | 11.4 |
+| readings per symbol | 463 | 173 | 122 |
 
 The p90 spread is about 1.5× the median in regular hours (MSFT 2×) and
 1.2–1.5× overnight. The `.RTH` symbols quote the same spreads as the plain ones
 during regular hours. So 5 bps in regular hours is conservative for
 these large names; it is what the examples use. About 6 extended and 12
-overnight covers the single stocks (overnight p90: AAPL 11.9, MSFT
+overnight covers the single stocks (overnight p90: AAPL 11.7, MSFT
 13.7). The overnight readings come from five nights (December 8 and 15
 to 18), so treat them as a level, not a precise rate.
 Daily bars of the plain symbol run midnight to midnight UTC (19:00 New
