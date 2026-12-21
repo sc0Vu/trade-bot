@@ -6,6 +6,7 @@
 //! error, not a silently wrong backtest. After the first fetch, backtests
 //! run fully offline.
 
+use crate::fees::{FeeKind, VenueFee};
 use async_trait::async_trait;
 use bot_core::{Candle, Instrument, InstrumentId, Interval, Symbol, Timestamp};
 use exchange::ExchangeError;
@@ -217,6 +218,11 @@ pub trait HistorySource: Sync {
         start: Timestamp,
         end: Timestamp,
     ) -> Result<Vec<Candle>, ExchangeError>;
+    /// What the venue charges on `symbol`'s orders, where it says so
+    /// (cached for backtests run without `--fee`); `None`: it doesn't.
+    async fn fee(&self, _symbol: &Symbol) -> Result<Option<VenueFee>, ExchangeError> {
+        Ok(None)
+    }
 }
 
 #[async_trait]
@@ -257,6 +263,18 @@ impl HistorySource for exchange::etoro::EtoroClient {
         );
         self.history(id, &ours, interval, start, end).await
     }
+    async fn fee(&self, symbol: &Symbol) -> Result<Option<VenueFee>, ExchangeError> {
+        use exchange::etoro::market::EtoroFee;
+        let (id, _, _) = self.lookup(symbol).await?;
+        let kind = match self.order_fee(id).await? {
+            EtoroFee::PerOrder(amount) => FeeKind::PerOrder { amount },
+            EtoroFee::Rate(r) => FeeKind::Rate { maker: r, taker: r },
+        };
+        Ok(Some(VenueFee {
+            kind,
+            source: "eToro what-if costs, $1,000 and $10,000 buys".into(),
+        }))
+    }
 }
 
 #[async_trait]
@@ -272,6 +290,13 @@ impl HistorySource for MaxPublicClient {
         end: Timestamp,
     ) -> Result<Vec<Candle>, ExchangeError> {
         MaxPublicClient::klines(self, symbol, interval, start, end).await
+    }
+    async fn fee(&self, _symbol: &Symbol) -> Result<Option<VenueFee>, ExchangeError> {
+        let (maker, taker) = self.base_fees().await?;
+        Ok(Some(VenueFee {
+            kind: FeeKind::Rate { maker, taker },
+            source: "MAX /api/v2/vip_levels/0, VIP 0".into(),
+        }))
     }
 }
 
@@ -296,6 +321,9 @@ pub async fn fetch(
     to: Timestamp,
 ) -> Result<FetchSummary, DataError> {
     dir.write_instrument(&client.instrument(id.symbol()).await?)?;
+    if let Some(fee) = client.fee(id.symbol()).await? {
+        dir.write_fee(id, &fee)?;
+    }
     let mut series: BTreeMap<Timestamp, Candle> = dir
         .read_klines(id, interval)?
         .into_iter()
@@ -431,6 +459,54 @@ mod tests {
             }
         });
         format!("http://{addr}")
+    }
+
+    /// A venue that states a fee: `fetch` caches it beside the filters,
+    /// replacing an older one; one that doesn't leaves no file.
+    #[tokio::test]
+    async fn fetch_caches_the_venues_fee() {
+        struct Venue(Option<VenueFee>);
+        #[async_trait]
+        impl HistorySource for Venue {
+            async fn instrument(&self, _: &Symbol) -> Result<Instrument, ExchangeError> {
+                Ok(btcusdt())
+            }
+            async fn klines(
+                &self,
+                _: &Symbol,
+                _: Interval,
+                _: Timestamp,
+                _: Timestamp,
+            ) -> Result<Vec<Candle>, ExchangeError> {
+                Ok(Vec::new())
+            }
+            async fn fee(&self, _: &Symbol) -> Result<Option<VenueFee>, ExchangeError> {
+                Ok(self.0.clone())
+            }
+        }
+        let dir = DataDir::new(temp_dir("fee"));
+        let id = btcusdt().id.clone();
+        let (t0, t1) = (Timestamp::from_millis(0), Timestamp::from_millis(3_600_000));
+        fetch(&Venue(None), &dir, &id, Interval::H1, t0, t1)
+            .await
+            .unwrap();
+        assert_eq!(dir.read_fee(&id).unwrap(), None);
+        let fee = |maker| VenueFee {
+            kind: FeeKind::Rate {
+                maker,
+                taker: rust_decimal_macros::dec!(0.0016),
+            },
+            source: "test".into(),
+        };
+        for maker in [
+            rust_decimal_macros::dec!(0.001),
+            rust_decimal_macros::dec!(0.0008),
+        ] {
+            fetch(&Venue(Some(fee(maker))), &dir, &id, Interval::H1, t0, t1)
+                .await
+                .unwrap();
+            assert_eq!(dir.read_fee(&id).unwrap(), Some(fee(maker)));
+        }
     }
 
     /// An instrument file from before the price band existed is replaced

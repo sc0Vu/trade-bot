@@ -8,6 +8,7 @@
 mod data;
 mod dividends;
 mod feed;
+mod fees;
 mod listing;
 mod lookahead;
 mod perp;
@@ -21,6 +22,7 @@ mod split;
 pub use data::{DataDir, DataError, FetchSummary, HistorySource, fetch};
 pub use dividends::{DividendList, parse_dividends, read_dividends};
 pub use feed::KlineFeed;
+pub use fees::{FeeKind, VenueFee};
 pub use listing::{Delisting, cut_at_gaps, parse_splits, read_delistings, read_splits};
 pub use lookahead::{
     BuildStrategy, LookaheadError, LookaheadReport, check_lookahead, check_lookahead_with_events,

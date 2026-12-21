@@ -305,6 +305,19 @@ pub struct EtoroCost {
     pub value: Decimal,
 }
 
+/// How eToro charges an order on one real asset, as [`EtoroClient::order_fee`]
+/// measured it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EtoroFee {
+    /// The same USD amount whatever the order's size (stocks, ETFs: $1).
+    PerOrder(Decimal),
+    /// A fraction of the amount (crypto: 0.0099).
+    Rate(Decimal),
+}
+
+/// The two what-if amounts [`EtoroClient::order_fee`] prices (USD).
+pub const FEE_PROBE_AMOUNTS: [i64; 2] = [1_000, 10_000];
+
 impl EtoroClient {
     /// Bid and ask of `ids` now (at most 1000), in one request; an id eToro
     /// has no price for is left out (HTTP 206).
@@ -347,6 +360,43 @@ impl EtoroClient {
             .await?;
         parse_costs(&ok(&path, reply)?)
     }
+
+    /// eToro's fee on an order of `etoro_id`'s real asset, from what-if
+    /// buys of [`FEE_PROBE_AMOUNTS`] (places nothing): see [`fee_structure`].
+    /// The endpoint prices openings only, so a close is assumed to pay the
+    /// same (unverified; the demo's $1 stock closes agree). What the key's
+    /// account pays: a demo key reads demo's schedule.
+    pub async fn order_fee(&self, etoro_id: i64) -> Result<EtoroFee, ExchangeError> {
+        let [small, large] = FEE_PROBE_AMOUNTS;
+        let a = self.buy_costs(etoro_id, Decimal::from(small)).await?;
+        let b = self.buy_costs(etoro_id, Decimal::from(large)).await?;
+        fee_structure(&a, &b)
+    }
+}
+
+/// The fee structure behind two what-if replies for [`FEE_PROBE_AMOUNTS`]:
+/// the same `transactionFee` at both → [`EtoroFee::PerOrder`] (no line = 0);
+/// ten times as much, to the cent → [`EtoroFee::Rate`] (from the larger,
+/// more exact one). Anything else is refused, not guessed.
+pub fn fee_structure(small: &[EtoroCost], large: &[EtoroCost]) -> Result<EtoroFee, ExchangeError> {
+    let fee = |c: &[EtoroCost]| {
+        c.iter()
+            .filter(|l| l.kind == "transactionFee")
+            .map(|l| l.value)
+            .sum::<Decimal>()
+    };
+    let (a, b) = (fee(small), fee(large));
+    let [lo, hi] = FEE_PROBE_AMOUNTS.map(Decimal::from);
+    if a == b {
+        return Ok(EtoroFee::PerOrder(a));
+    }
+    let rate = b / hi;
+    if (rate * lo - a).abs() <= Decimal::new(1, 2) {
+        return Ok(EtoroFee::Rate(rate));
+    }
+    Err(decode(format!(
+        "costs: transactionFee {a} on {lo} and {b} on {hi} is neither flat nor a rate"
+    )))
 }
 
 /// A v2 rates reply → quotes (numbers read exactly from the text).
@@ -953,6 +1003,33 @@ mod tests {
             }
         );
         assert!(!q[1].realtime);
+    }
+
+    fn fee_line(v: Decimal) -> Vec<EtoroCost> {
+        vec![EtoroCost {
+            kind: "transactionFee".into(),
+            value: v,
+        }]
+    }
+
+    /// AAPL on demo: $1 at any amount. BTC: 0.99% (9.90 on 1,000, 99.00 on
+    /// 10,000). No fee line at all = free. 1 then 5 = neither: refused.
+    #[test]
+    fn fee_structure_tells_flat_from_rate() {
+        use rust_decimal_macros::dec;
+        assert_eq!(
+            fee_structure(&fee_line(dec!(1.0)), &fee_line(dec!(1.0))).unwrap(),
+            EtoroFee::PerOrder(dec!(1))
+        );
+        assert_eq!(
+            fee_structure(&fee_line(dec!(9.90)), &fee_line(dec!(99.00))).unwrap(),
+            EtoroFee::Rate(dec!(0.0099))
+        );
+        assert_eq!(
+            fee_structure(&[], &[]).unwrap(),
+            EtoroFee::PerOrder(dec!(0))
+        );
+        assert!(fee_structure(&fee_line(dec!(1)), &fee_line(dec!(5))).is_err());
     }
 
     /// The demo reply for a $1,000 AAPL buy (2026-12-07 08:55 UTC); a

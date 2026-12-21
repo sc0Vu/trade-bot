@@ -92,6 +92,15 @@ impl MaxPublicClient {
         Ok(body)
     }
 
+    /// Spot maker and taker fee of a VIP 0 account (MAX's base level, no
+    /// MAX-token discount), as fractions, from the keyless
+    /// `/api/v2/vip_levels/0`: maker 0.0008, taker 0.0016 on 2026-12-21. A
+    /// higher level pays less; the fee page (max.maicoin.com/docs/fees)
+    /// refuses non-browser clients, so this endpoint is the source.
+    pub async fn base_fees(&self) -> Result<(Decimal, Decimal), ExchangeError> {
+        parse_vip_level(&self.get("/api/v2/vip_levels/0", &[]).await?)
+    }
+
     /// Every MAX market, with its filters and status.
     pub async fn markets(&self) -> Result<Vec<Market>, ExchangeError> {
         let body = self.get("/api/v3/markets", &[]).await?;
@@ -179,6 +188,29 @@ fn now_millis() -> i64 {
 
 fn decode(what: impl Into<String>) -> ExchangeError {
     ExchangeError::Decode(what.into())
+}
+
+/// `(maker_fee, taker_fee)` of one `/api/v2/vip_levels/<n>` reply, read
+/// from the numbers' text (never `f64`). Refuses a negative or ≥ 1 rate:
+/// a rebate (level 9's maker) isn't a base fee.
+pub(crate) fn parse_vip_level(body: &str) -> Result<(Decimal, Decimal), ExchangeError> {
+    #[derive(Deserialize)]
+    struct Level<'a> {
+        #[serde(borrow)]
+        maker_fee: &'a RawValue,
+        #[serde(borrow)]
+        taker_fee: &'a RawValue,
+    }
+    let l: Level = serde_json::from_str(body).map_err(|e| decode(format!("vip_levels: {e}")))?;
+    let maker = raw_decimal(l.maker_fee, "maker_fee")?;
+    let taker = raw_decimal(l.taker_fee, "taker_fee")?;
+    let ok = |r: Decimal| r >= Decimal::ZERO && r < Decimal::ONE;
+    if !(ok(maker) && ok(taker)) {
+        return Err(decode(format!(
+            "vip_levels: fee {maker} / {taker} out of [0, 1)"
+        )));
+    }
+    Ok((maker, taker))
 }
 
 /// Exact decimal from a JSON number's text (`0.0001`, `28.0`, `1e-05`) or a
@@ -302,6 +334,18 @@ pub fn parse_klines(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The live reply of 2026-12-21, numbers kept as written.
+    #[test]
+    fn vip_level_zero_fees_read_exactly() {
+        let body = r#"{"level":0,"minimum_trading_volume":0,"minimum_staking_volume":0,"maker_fee":0.0008,"taker_fee":0.0016}"#;
+        assert_eq!(
+            parse_vip_level(body).unwrap(),
+            (Decimal::new(8, 4), Decimal::new(16, 4))
+        );
+        let rebate = r#"{"level":9,"maker_fee":-0.00008,"taker_fee":0.00045}"#;
+        assert!(parse_vip_level(rebate).is_err());
+    }
     use rust_decimal_macros::dec;
 
     fn max() -> VenueId {
