@@ -49,9 +49,34 @@ impl Network {
     }
 }
 
-/// Where and how to reach Binance spot.
+/// Which exchange a spot run trades: Binance, or Binance.US (the same API
+/// on its own hosts, books and accounts).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SpotExchange {
+    #[default]
+    Binance,
+    /// Real money only (no testnet): the network is always live, the hosts
+    /// [`super::US_REST_URL`] / [`super::US_WS_URL`]. Never run against
+    /// Binance.US by this project (no account): the API is Binance's, but
+    /// untested there.
+    BinanceUs,
+}
+
+impl SpotExchange {
+    /// The venue part of its instrument ids.
+    pub fn venue(self) -> &'static str {
+        match self {
+            Self::Binance => "binance",
+            Self::BinanceUs => super::US_VENUE,
+        }
+    }
+}
+
+/// Where and how to reach Binance spot (or Binance.US).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BinanceConfig {
+    /// Binance or Binance.US.
+    pub exchange: SpotExchange,
     pub network: Network,
     /// REST host override; default follows `network`.
     pub rest_url: Option<String>,
@@ -79,6 +104,9 @@ pub struct BinanceConfig {
 
 impl BinanceConfig {
     pub fn rest_url(&self) -> &str {
+        if self.exchange == SpotExchange::BinanceUs {
+            return self.rest_url.as_deref().unwrap_or(super::US_REST_URL);
+        }
         self.rest_url.as_deref().unwrap_or(match self.network {
             Network::Testnet => TESTNET_REST_URL,
             Network::Demo => DEMO_REST_URL,
@@ -87,6 +115,9 @@ impl BinanceConfig {
     }
 
     pub fn ws_url(&self) -> &str {
+        if self.exchange == SpotExchange::BinanceUs {
+            return self.ws_url.as_deref().unwrap_or(super::US_WS_URL);
+        }
         self.ws_url.as_deref().unwrap_or(match self.network {
             Network::Testnet => TESTNET_WS_URL,
             Network::Demo => DEMO_WS_URL,
@@ -96,8 +127,11 @@ impl BinanceConfig {
 
     /// The WebSocket API host the user data stream connects to, or `None`
     /// when the stream is off (see [`user_stream`](Self::user_stream)).
+    /// Off on Binance.US: its WebSocket API's user data subscription is
+    /// unverified, so its broker polls every working order each event.
     pub fn ws_api_url(&self) -> Option<&str> {
-        (self.user_stream && self.rest_url.is_none()).then_some(match self.network {
+        let on = self.user_stream && self.rest_url.is_none();
+        (on && self.exchange == SpotExchange::Binance).then_some(match self.network {
             Network::Testnet => TESTNET_WS_API_URL,
             Network::Demo => DEMO_WS_API_URL,
             Network::Live => LIVE_WS_API_URL,
@@ -179,7 +213,18 @@ impl BinanceSpotProvider {
     /// against its real host only (demo and testnet don't serve it; an
     /// overridden host would be someone else's).
     fn watches_delistings(&self) -> bool {
-        self.config.network == Network::Live && self.config.rest_url.is_none()
+        self.config.exchange == SpotExchange::Binance
+            && self.config.network == Network::Live
+            && self.config.rest_url.is_none()
+    }
+
+    /// A keyless client of this exchange's REST, its instruments tagged
+    /// with its venue.
+    fn public(&self) -> PublicClient {
+        let mut c = PublicClient::with_timeout(self.config.rest_url(), self.config.http_timeout)
+            .with_limiter(self.limiter.clone());
+        c.set_venue(self.config.exchange.venue());
+        c
     }
 
     async fn client(&self) -> Result<SignedClient, ExchangeError> {
@@ -210,6 +255,9 @@ impl BinanceSpotProvider {
 #[async_trait]
 impl Provider for BinanceSpotProvider {
     fn id(&self) -> &str {
+        if self.config.exchange == SpotExchange::BinanceUs {
+            return super::US_VENUE;
+        }
         match self.config.network {
             Network::Testnet => "binance-testnet",
             Network::Demo => "binance-demo",
@@ -230,8 +278,7 @@ impl Provider for BinanceSpotProvider {
             interval: self.config.interval,
         };
         let source = RestKlines {
-            client: PublicClient::with_timeout(self.config.rest_url(), self.config.http_timeout)
-                .with_limiter(self.limiter.clone()),
+            client: self.public(),
             interval: self.config.interval,
         };
         let feed: Box<dyn MarketData> = Box::new(ReconnectingFeed::new(
@@ -243,16 +290,13 @@ impl Provider for BinanceSpotProvider {
         ));
         let feed: Box<dyn MarketData> = Box::new(StatusWatch::new(
             feed,
-            Box::new(BinanceStatus(
-                PublicClient::with_timeout(self.config.rest_url(), self.config.http_timeout)
-                    .with_limiter(self.limiter.clone()),
-            )),
+            Box::new(BinanceStatus(self.public())),
             self.universe.clone(),
             STATUS_POLL,
         ));
         if !self.watches_delistings() {
             tracing::info!(
-                "delisting schedule not watched: Binance publishes it on the live host only"
+                "delisting schedule not watched: Binance publishes it on its live host only"
             );
             return Ok(feed);
         }
@@ -330,11 +374,10 @@ impl Provider for BinanceSpotProvider {
 
     async fn resolve(&self, query: &InstrumentQuery) -> Result<Vec<Instrument>, ExchangeError> {
         let InstrumentQuery::Ids(ids) = query;
-        let public = PublicClient::with_timeout(self.config.rest_url(), self.config.http_timeout)
-            .with_limiter(self.limiter.clone());
+        let public = self.public();
         let mut out = Vec::with_capacity(ids.len());
         for id in ids {
-            if id.venue().as_str() != "binance" {
+            if id.venue().as_str() != self.config.exchange.venue() {
                 return Err(ExchangeError::UnknownInstrument(id.clone()));
             }
             out.push(public.instrument(id.symbol()).await?);
@@ -349,6 +392,7 @@ mod tests {
 
     fn cfg(network: Network) -> BinanceConfig {
         BinanceConfig {
+            exchange: SpotExchange::Binance,
             network,
             rest_url: None,
             ws_url: None,
@@ -439,5 +483,30 @@ mod tests {
             rest_url: Some("http://localhost:1".into()),
             ..cfg(Network::Live)
         }));
+    }
+
+    /// Binance.US: its own hosts whatever the network, no user stream (its
+    /// subscription is unverified: every working order is polled), no
+    /// delisting schedule (Binance's `sapi` endpoint), its own venue: a
+    /// binance.com id is refused, never priced on Binance.US.
+    #[tokio::test]
+    async fn binance_us_uses_its_own_hosts_and_venue() {
+        let us = BinanceConfig {
+            exchange: SpotExchange::BinanceUs,
+            ..cfg(Network::Live)
+        };
+        assert_eq!(us.rest_url(), "https://api.binance.us");
+        assert_eq!(us.ws_url(), "wss://stream.binance.us:9443");
+        assert_eq!(us.ws_api_url(), None);
+        let db = crate::test_db::TempDb::new().await;
+        let p = BinanceSpotProvider::new(us, Credentials::new("k", "s"), vec![], db.store.clone());
+        assert_eq!(p.id(), "binance-us");
+        assert!(!p.watches_delistings());
+        let r = p
+            .resolve(&InstrumentQuery::Ids(vec![
+                "binance:BTCUSDT".parse().unwrap(),
+            ]))
+            .await;
+        assert!(matches!(r, Err(ExchangeError::UnknownInstrument(_))));
     }
 }

@@ -1196,10 +1196,10 @@ slippage_bps = "20"
 
 `mode = "live"` or `--live` with MAX is refused.
 
-### Binance.US (paper)
+### Binance.US
 
-Binance.US has no testnet either, so `exchange.venue = "binance-us"` runs
-the same way as MAX: Binance.US's live bars (its WebSocket, warm-up and
+Binance.US has no testnet either, so a paper run on
+`exchange.venue = "binance-us"` works the same way as MAX: Binance.US's live bars (its WebSocket, warm-up and
 gap backfill over REST, pair status followed), the local paper broker, no
 key read, nothing sent. `[paper]` is required; Binance.US serves no 1s bars.
 
@@ -1214,7 +1214,27 @@ fee = "0.0002"           # announced taker (maker 0); yours if different
 slippage_bps = "10"
 ```
 
-`mode = "live"` or `--live` with Binance.US is refused for now.
+**Real orders** use the Binance spot code unchanged, pointed at
+`api.binance.us` and `stream.binance.us`, behind the same three locks as
+Binance (`mode = "live"`, `exchange.network = "live"`, `run --live
+--i-understand`). The keys come from `BINANCE_US_API_KEY` /
+`BINANCE_US_API_SECRET` (or `key_env` / `secret_env`), never from the
+binance.com variables. The books go to `data/live-binance-us.db`, apart
+from Binance's. Three things differ from a Binance run:
+
+- No user-data stream: the broker polls every working order on every bar
+  (Binance's pre-stream behaviour), since the stream's subscription is
+  untested on Binance.US.
+- No delisting schedule watch: that is a Binance endpoint. Pair halts are
+  still followed.
+- No Simple Earn.
+
+**This path has never been run against Binance.US.** The project has no
+account there and Binance.US has no test environment. What is checked
+(2026-12-21): public data, the WebSocket, and a signed request with a
+dummy key, which Binance.US refused with `-2014` before anything else
+ran. Start with the smallest order your strategy allows, and read
+`trade-bot audit` after the first fills.
 
 ### Auditing the books
 

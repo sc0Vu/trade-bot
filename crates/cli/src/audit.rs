@@ -108,6 +108,7 @@ pub async fn run(a: AuditArgs) -> anyhow::Result<()> {
     let route = preflight::books_route(&cfg)?;
     let network = match route {
         Route::Spot(n) | Route::UsdmOrders(n) | Route::Etoro(n) | Route::EtoroCfd(n) => n,
+        Route::BinanceUsOrders => Network::Live,
         Route::UsdmPaper | Route::MaxPaper | Route::BinanceUsPaper | Route::EtoroCfdPaper(_) => {
             unreachable!("books_route refuses paper runs")
         }
@@ -167,13 +168,20 @@ pub async fn run(a: AuditArgs) -> anyhow::Result<()> {
     let timeout = Duration::from_secs(cfg.exchange.http_timeout_secs);
     let mut findings = Vec::new();
     match route {
-        Route::Spot(n) => {
-            let rest = cfg
-                .exchange
-                .rest_url
-                .clone()
-                .unwrap_or_else(|| spot_rest(n).to_owned());
-            let public = PublicClient::with_timeout(rest.clone(), timeout);
+        Route::Spot(_) | Route::BinanceUsOrders => {
+            let us = route == Route::BinanceUsOrders;
+            let rest = cfg.exchange.rest_url.clone().unwrap_or_else(|| {
+                if us {
+                    exchange::binance::US_REST_URL.to_owned()
+                } else {
+                    spot_rest(network).to_owned()
+                }
+            });
+            let public = if us {
+                PublicClient::binance_us(rest.clone())
+            } else {
+                PublicClient::with_timeout(rest.clone(), timeout)
+            };
             let resolved = resolve(&ids, &mut findings, |id| public.instrument(id.symbol())).await;
             findings.extend(check_books(
                 &trades,

@@ -45,9 +45,12 @@ whitelist = ["BTCUSDT", "ETHUSDT"]
 # "etoro": eToro's demo account under --paper (network "demo"), real money
 # through the live gate; whitelist etoro: instruments (etoro:AAPL); keys
 # ETORO_PUBLIC_KEY / ETORO_PRIVATE_KEY from env (README, "eToro").
-# "binance-us" (Binance.US): no testnet, so paper runs only, as MAX: its
-# live prices, the local paper broker ([paper] required, no key read, no
-# 1s bars); whitelist binance-us: instruments (binance-us:BTCUSD).
+# "binance-us" (Binance.US): no testnet. mode = "paper" = as MAX: its live
+# prices, the local paper broker ([paper] required, no key read, no 1s
+# bars). Real orders: mode = "live" + network = "live" + run --live
+# --i-understand, keys BINANCE_US_API_KEY / BINANCE_US_API_SECRET; never
+# run against Binance.US by this project. Whitelist binance-us:
+# instruments (binance-us:BTCUSD).
 # "binance-usdm" (USDⓈ-M perpetuals): whitelist binance-usdm: instruments,
 # [perp] required. [perp] fills = "local" (default): paper on live futures
 # prices with local fills ([paper] required); "venue": orders on

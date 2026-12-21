@@ -14,7 +14,8 @@ use exchange::binance::Network;
 const DEMO_HOSTS: [&str; 2] = ["demo-api.binance.com", "demo-stream.binance.com"];
 
 /// True if `url`'s host is a Binance real-money host: `binance.com` or a
-/// subdomain, except the demo-trading hosts. Testnet lives on
+/// subdomain, except the demo-trading hosts, or Binance.US (`binance.us`:
+/// no testnet, all real money). Testnet lives on
 /// `binance.vision`. Parsed as a URL, as the HTTP client will, so
 /// credentials before the host, percent-encoding or a trailing dot can't
 /// disguise it; an override that doesn't parse is an error.
@@ -26,7 +27,10 @@ fn is_mainnet_host(url: &str) -> anyhow::Result<bool> {
         .unwrap_or("")
         .trim_end_matches('.')
         .to_ascii_lowercase();
-    Ok((host == "binance.com" || host.ends_with(".binance.com")) && !DEMO_HOSTS.contains(&&*host))
+    let us = host == "binance.us" || host.ends_with(".binance.us");
+    let com =
+        (host == "binance.com" || host.ends_with(".binance.com")) && !DEMO_HOSTS.contains(&&*host);
+    Ok(com || us)
 }
 
 /// Refuses URL overrides that would send a fake-money run to mainnet
@@ -151,6 +155,9 @@ mod tests {
             assert!(check_overrides(n, &[None, Some("wss://stream.binance.com:9443")]).is_err());
             assert!(check_overrides(n, &[Some("https://API.BINANCE.COM/")]).is_err());
             assert!(check_overrides(n, &[Some("https://api1.binance.com")]).is_err());
+            // Binance.US has no testnet: all of it is real money.
+            assert!(check_overrides(n, &[Some("https://api.binance.us")]).is_err());
+            assert!(check_overrides(n, &[Some("wss://stream.binance.us:9443")]).is_err());
             // A lookalike of a demo host is still mainnet.
             assert!(
                 check_overrides(n, &[Some("https://demo-api.binance.com.binance.com")]).is_err()

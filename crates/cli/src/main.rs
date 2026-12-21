@@ -38,6 +38,7 @@ use exchange::Provider;
 use exchange::binance::reconcile::Orphans;
 use exchange::binance::{
     BinanceConfig, BinanceSpotProvider, Credentials, Network, PUBLIC_DATA_URL, PublicClient,
+    SpotExchange,
 };
 use exchange::max::paper::{MaxPaperConfig, MaxPaperProvider};
 use exchange::max::public::MaxPublicClient;
@@ -199,23 +200,25 @@ async fn run_bot(a: RunArgs, cfg: config::Config) -> anyhow::Result<()> {
             }
             run_binance_us_paper(cfg).await
         }
-        Route::Spot(network) => run_spot(cfg, network, a.cancel_orphans).await,
+        Route::Spot(_) | Route::BinanceUsOrders => run_spot(cfg, route, a.cancel_orphans).await,
     }
 }
 
 /// A Binance spot run on `network` (gated by [`preflight::route`]).
-async fn run_spot(
-    cfg: config::Config,
-    network: Network,
-    cancel_orphans: bool,
-) -> anyhow::Result<()> {
+async fn run_spot(cfg: config::Config, route: Route, cancel_orphans: bool) -> anyhow::Result<()> {
+    let (exchange, network) = match route {
+        Route::BinanceUsOrders => (SpotExchange::BinanceUs, Network::Live),
+        Route::Spot(n) => (SpotExchange::Binance, n),
+        other => anyhow::bail!("not a spot route: {other:?}"),
+    };
     // Hard error in every mode: fake-money networks need their own keys too.
     let creds = cfg.exchange.binance_credentials()?;
-    let (books, _books_lock) = open_books(&cfg, Route::Spot(network), network).await?;
+    let (books, _books_lock) = open_books(&cfg, route, network).await?;
     // Fail before connecting: a public API without a token is refused.
     config::api_token(&cfg.api, std::env::var(config::API_TOKEN_VAR).ok())?;
     let provider = BinanceSpotProvider::new(
         BinanceConfig {
+            exchange,
             network,
             rest_url: cfg.exchange.rest_url.clone(),
             ws_url: cfg.exchange.ws_url.clone(),
@@ -254,8 +257,14 @@ async fn run_spot(
         delist_exit: cfg.engine.delist_exit(),
         kill_switch: cfg.engine.kill_switch(),
     };
-    if network == Network::Live {
-        eprintln!("LIVE: sending real orders to Binance mainnet");
+    match (exchange, network) {
+        (SpotExchange::BinanceUs, _) => eprintln!(
+            "LIVE: sending real orders to Binance.US (this bot has never been run against it)"
+        ),
+        (SpotExchange::Binance, Network::Live) => {
+            eprintln!("LIVE: sending real orders to Binance mainnet")
+        }
+        _ => {}
     }
     tracing::info!(provider = provider.id(), strategy = %cfg.strategy.name, run_tag = provider.run_tag(), "starting");
     let outcome = tokio::select! {

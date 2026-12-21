@@ -778,9 +778,17 @@ by signed `GET /api/v3/account` + `canTrade`, bad key = error before first candl
    `Route::BinanceUsPaper` → `binance::us_paper::UsPaperProvider` (ws
    `US_WS_URL` + REST backfill in `ReconnectingFeed`, `StatusWatch`,
    PaperBroker over its filters; `[paper]` required, no 1s, no URL
-   overrides, no key vars; `cli::run_local_paper` shared with MAX). Live
-   orders refused (`mode = "live"` / `--live`). Smoke 2026-12-21: 1m
-   buy_and_hold, buy on first bar, fill at next open.
+   overrides; `cli::run_local_paper` shared with MAX). Smoke 2026-12-21: 1m
+   buy_and_hold, buy on first bar, fill at next open. Orders:
+   `Route::BinanceUsOrders` (mode live + network live + `--live
+   --i-understand`; `gate::decide`) → `run_spot` with
+   `BinanceConfig.exchange = SpotExchange::BinanceUs` (US hosts whatever the
+   network, venue `binance-us`, no user stream: polls all working orders,
+   no delist watch, no earn), keys `BINANCE_US_API_KEY` / `_SECRET`
+   (`config::US_KEY_VAR`), books `data/live-binance-us.db`, audit on the US
+   host; `gate::is_mainnet_host` counts `*.binance.us`. NEVER run against
+   Binance.US (no account, no testnet): only a dummy-key start (`-2014`
+   before any order) checked.
 1c. **eToro** — `exchange::etoro` (docs api-portal.etoro.com, read
    2026-11-18; OpenAPI v1.417.0). A broker: positions, not an order book.
    Keys `ETORO_PUBLIC_KEY` (x-api-key) + `ETORO_PRIVATE_KEY` (x-user-key),

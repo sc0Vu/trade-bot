@@ -29,6 +29,9 @@ pub enum Route {
     MaxPaper,
     /// Binance.US prices, local paper fills (Binance.US has no testnet).
     BinanceUsPaper,
+    /// Orders on Binance.US: real money only (no testnet), through all
+    /// three locks; never run by this project (no account).
+    BinanceUsOrders,
     /// eToro prices (the network's account), local CFD paper fills
     /// (`[etoro] cfd`).
     EtoroCfdPaper(Network),
@@ -47,6 +50,7 @@ impl Route {
     pub fn books_url(self, db: &config::DbSection, name: Option<&str>) -> Option<String> {
         let (network, family) = match self {
             Self::Spot(n) => (n, ""),
+            Self::BinanceUsOrders => (Network::Live, "-binance-us"),
             Self::UsdmOrders(n) => (n, "-usdm"),
             Self::Etoro(n) => (n, "-etoro"),
             Self::EtoroCfd(n) => (n, "-etoro-cfd"),
@@ -68,6 +72,7 @@ impl Route {
         matches!(
             self,
             Self::Spot(Network::Live)
+                | Self::BinanceUsOrders
                 | Self::UsdmOrders(Network::Live)
                 | Self::Etoro(Network::Live)
                 | Self::EtoroCfd(Network::Live)
@@ -93,6 +98,7 @@ impl Route {
             Self::BinanceUsPaper => {
                 "Binance.US prices, local paper fills; nothing sent to Binance.US".into()
             }
+            Self::BinanceUsOrders => "orders on Binance.US (real money; never tested there)".into(),
             Self::EtoroCfdPaper(_) => {
                 "eToro prices, local CFD paper fills (shorts, 1x); nothing sent to eToro".into()
             }
@@ -176,13 +182,12 @@ pub fn route(cfg: &Config, live: bool, i_understand: bool) -> anyhow::Result<Rou
             )?;
             Route::Spot(network)
         }
-        // No testnet: a fake-money run is local paper on its live prices.
+        // No testnet: a fake-money run is local paper on its live prices;
+        // orders are real money, through the same three locks.
+        Venue::BinanceUs if !live && cfg.mode == config::Mode::Paper => Route::BinanceUsPaper,
         Venue::BinanceUs => {
-            anyhow::ensure!(
-                !live && cfg.mode != config::Mode::Live,
-                "live orders on Binance.US are not supported yet; use mode = \"paper\" and run --paper"
-            );
-            Route::BinanceUsPaper
+            gate::decide(cfg.mode, cfg.exchange.network, live, i_understand)?;
+            Route::BinanceUsOrders
         }
     })
 }
@@ -215,6 +220,7 @@ pub fn books_route(cfg: &Config) -> anyhow::Result<Route> {
         {
             Route::UsdmOrders(network)
         }
+        Venue::BinanceUs if cfg.mode == config::Mode::Live => Route::BinanceUsOrders,
         Venue::BinanceUsdm | Venue::Max | Venue::BinanceUs => {
             anyhow::bail!("a local paper run keeps its books in memory: nothing on disk to audit")
         }
@@ -305,9 +311,32 @@ mod tests {
             &format!("[exchange]\nvenue = \"binance-us\"\n{PAPER}"),
         );
         assert_eq!(route(&us, false, false).unwrap(), Route::BinanceUsPaper);
-        assert!(route(&us, true, true).is_err(), "no Binance.US orders yet");
+        assert!(route(&us, true, true).is_err(), "--live on a paper config");
         assert_eq!(Route::BinanceUsPaper.books_url(&us.db, None), None);
         assert!(books_route(&us).is_err());
+        // Its orders are real money: all three locks, books of their own.
+        let us_live = cfg(
+            "mode = \"live\"",
+            "binance-us:BTCUSD",
+            "[exchange]\nvenue = \"binance-us\"\nnetwork = \"live\"",
+        );
+        assert!(route(&us_live, false, false).is_err(), "no --live");
+        assert!(route(&us_live, true, false).is_err(), "no --i-understand");
+        assert_eq!(route(&us_live, true, true).unwrap(), Route::BinanceUsOrders);
+        assert!(Route::BinanceUsOrders.is_live());
+        assert_eq!(
+            Route::BinanceUsOrders
+                .books_url(&us_live.db, None)
+                .as_deref(),
+            Some("sqlite://data/live-binance-us.db?mode=rwc")
+        );
+        assert_eq!(books_route(&us_live).unwrap(), Route::BinanceUsOrders);
+        let demo = cfg(
+            "mode = \"live\"",
+            "binance-us:BTCUSD",
+            "[exchange]\nvenue = \"binance-us\"\nnetwork = \"demo\"",
+        );
+        assert!(route(&demo, true, true).is_err(), "network must say live");
 
         let etoro = cfg(
             "",

@@ -373,8 +373,9 @@ impl SignedClient {
                     ExchangeError::Credentials(format!(
                         "Binance refused the API key ({code}: {msg}); check the key, \
                          its IP whitelist and spot permission, and that it belongs to \
-                         the configured exchange.network (testnet.binance.vision, \
-                         demo.binance.com and binance.com keys are not interchangeable)"
+                         the configured exchange.venue and network (testnet.binance.vision, \
+                         demo.binance.com, binance.com and binance.us keys are not \
+                         interchangeable)"
                     ))
                 }
                 other => other,

@@ -700,16 +700,25 @@ pub struct ExchangeSection {
     pub rate_budget: Option<Decimal>,
 }
 
+/// Default environment variables of a Binance.US key and secret.
+pub const US_KEY_VAR: &str = "BINANCE_US_API_KEY";
+/// See [`US_KEY_VAR`].
+pub const US_SECRET_VAR: &str = "BINANCE_US_API_SECRET";
+
 impl ExchangeSection {
     /// The two variables a run on this venue reads its keys from (key,
-    /// secret); `None` for MAX, which takes no key.
+    /// secret); `None` for MAX, which takes no key. A Binance.US paper run
+    /// reads none either, but its orders do.
     pub fn key_vars(&self) -> Option<(String, String)> {
         use exchange::binance::signed::{API_KEY_VAR, API_SECRET_VAR};
         use exchange::etoro::client::{API_KEY_VAR as ETORO_KEY, USER_KEY_VAR as ETORO_USER};
         let (key, secret) = match self.venue {
             Venue::Binance | Venue::BinanceUsdm => (API_KEY_VAR, API_SECRET_VAR),
+            // Not Binance's: a binance.com key is refused there, and a
+            // shared name would invite pasting one for the other.
+            Venue::BinanceUs => (US_KEY_VAR, US_SECRET_VAR),
             Venue::Etoro => (ETORO_KEY, ETORO_USER),
-            Venue::Max | Venue::BinanceUs => return None,
+            Venue::Max => return None,
         };
         Some((
             self.key_env.clone().unwrap_or_else(|| key.to_owned()),
@@ -1014,7 +1023,7 @@ impl Config {
             bail!("[perp] is for exchange.venue = \"binance-usdm\"");
         }
         if self.exchange.venue == Venue::BinanceUs {
-            if self.paper.is_none() {
+            if self.mode == Mode::Paper && self.paper.is_none() {
                 bail!(
                     "exchange.venue = \"binance-us\" needs a [paper] section (initial_cash, fee, slippage_bps)"
                 );
@@ -1026,9 +1035,6 @@ impl Config {
                 bail!(
                     "exchange.rest_url and ws_url are Binance overrides; remove them for binance-us"
                 );
-            }
-            if self.exchange.key_env.is_some() || self.exchange.secret_env.is_some() {
-                bail!("a Binance.US paper run takes no key; remove exchange.key_env / secret_env");
             }
         }
         if self.exchange.venue == Venue::Max {
@@ -1266,6 +1272,14 @@ mod tests {
             let pair = |k: &str, s: &str| Some((k.to_owned(), s.to_owned()));
             assert_eq!(vars(MIN), pair("BINANCE_API_KEY", "BINANCE_API_SECRET"));
             assert_eq!(vars(MAX_PAPER), None);
+            // Binance.US: its own names, never a binance.com key by default.
+            let us = MAX_PAPER
+                .replace("max:BTCTWD", "binance-us:BTCUSD")
+                .replace("venue = \"max\"", "venue = \"binance-us\"");
+            assert_eq!(
+                vars(&us),
+                pair("BINANCE_US_API_KEY", "BINANCE_US_API_SECRET")
+            );
             let etoro = MIN
                 .replace("binance:BTCUSDT", "etoro:BTC")
                 .replace("[exchange]", "[exchange]\nvenue = \"etoro\"");
@@ -1412,8 +1426,7 @@ mod tests {
     }
 
     /// Binance.US: a paper run needs `[paper]`; no 1s bars, no URL
-    /// overrides, no key variables (it reads no key); bare symbols take its
-    /// venue, never binance.com's.
+    /// overrides; bare symbols take its venue, never binance.com's.
     #[test]
     fn binance_us_refuses_what_it_cannot_do() {
         const US: &str = r#"
@@ -1437,11 +1450,7 @@ mod tests {
             let err = parse(&without).unwrap_err().to_string();
             assert!(err.contains("[paper]"), "{err}");
             let venue = "venue = \"binance-us\"";
-            for extra in [
-                "interval = \"1s\"",
-                "rest_url = \"https://api.binance.us\"",
-                "key_env = \"US_KEY\"",
-            ] {
+            for extra in ["interval = \"1s\"", "rest_url = \"https://api.binance.us\""] {
                 let bad = US.replace(venue, &format!("{venue}\n{extra}"));
                 assert!(parse(&bad).is_err(), "{extra}");
             }

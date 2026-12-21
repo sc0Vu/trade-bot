@@ -23,7 +23,7 @@ pub mod user_stream;
 pub mod ws;
 
 pub use broker::{BinanceBroker, CLIENT_ID_PREFIX, run_tag};
-pub use provider::{BinanceConfig, BinanceSpotProvider, Network};
+pub use provider::{BinanceConfig, BinanceSpotProvider, Network, SpotExchange};
 pub use public::PublicClient;
 pub use signed::{
     Clock, Credentials, HttpRequest, HttpResponse, Method, ReqwestTransport, SignedClient,
