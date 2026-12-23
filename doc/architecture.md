@@ -19,6 +19,7 @@ that pins it is named.
 - [eToro](#etoro)
 - [MAX (MaiCoin)](#max-maicoin)
 - [OKX](#okx)
+- [Alpaca](#alpaca)
 - [Books: journal, ledger, holdings](#books-journal-ledger-holdings)
 - [Restarts](#restarts)
 - [Reconcile](#reconcile)
@@ -691,6 +692,27 @@ every whitelisted pair's `state` is read afresh
 `StatusWatch`; anything but `live` (`suspend`, `preopen`, `test`,
 `rebase`, `post_only`: market orders refused there too) is
 `TradingStatus { trading: false }`, back to `live` is `true`.
+
+## Alpaca
+
+`exchange::alpaca` (venue `alpaca`, `alpaca:AAPL`, class `UsEquity`)
+reads Alpaca's REST with a key even for data (`APCA-API-KEY-ID` /
+`APCA-API-SECRET-KEY`): assets from the key's account's trading host
+(paper or live), bars from `data.alpaca.markets`, always `feed=iex` and
+`adjustment=raw`. Raw because an adjusted history is rewritten with later
+corporate actions (a lookahead in the price scale) and live bars are raw;
+splits and dividends are replayed from `config/splits/alpaca.toml` and
+`config/dividends/alpaca.toml` instead, as on eToro. IEX because it is the
+free plan's only real-time feed, so paper and backtest share one source.
+Prices are JSON numbers, read from their text. A bar's `t` is its open;
+day bars open at New York midnight. A run is the backtest model on those
+bars: `AlpacaFeed` polls the bars endpoint 35 s after each boundary (an
+hour grid for 4h and 1d), not the WebSocket (minute bars only, silent while
+the market is closed, one connection on the free plan), behind
+`SplitWatch` and `DividendWatch`, with the local `PaperBroker`. The
+backtest provider serves `UsEquity` beside `Spot`; T+1 settlement is not
+modelled (proceeds spendable at once, as in a margin account). No order
+reaches Alpaca; never run against it (no key at hand).
 
 
 ## Books: journal, ledger, holdings

@@ -199,8 +199,9 @@ are errors, so a typo fails loudly instead of falling back to a default.
 | `[exchange]` | `key_env`, `secret_env`, `passphrase_env` (OKX only) | Names of the environment variables holding this run's keys (default `BINANCE_API_KEY` / `BINANCE_API_SECRET`, eToro `ETORO_PUBLIC_KEY` / `ETORO_PRIVATE_KEY`, OKX `OKX_API_KEY` / `OKX_API_SECRET` / `OKX_API_PASSPHRASE`). Name others to run several accounts, such as Binance sub-accounts (each has its own key), side by side: give each run its own `name` too, so each keeps its own books |
 | `[exchange]` | `rate_budget` | Share of the venue's request limits this run uses, as a string (default `"0.8"`). Binance limits per IP and eToro per key, whatever the process: runs sharing one should split it (`"0.4"` each for two) |
 | `[exchange]` | `user_stream` | Binance spot: learn of fills over the user-data WebSocket, REST still authoritative (default `true`) |
-| `[paper]` | `initial_cash`, `slippage_bps`, optional `fee` (omitted: the venue's own, read at start where published), optional `slippage_extended_bps` / `slippage_overnight_bps` (US pre/after-market and night, New York time) | Local paper broker for MAX, Binance.US, OKX, `binance-usdm` with `fills = "local"` and eToro CFD paper |
+| `[paper]` | `initial_cash`, `slippage_bps`, optional `fee` (omitted: the venue's own, read at start where published), optional `slippage_extended_bps` / `slippage_overnight_bps` (US pre/after-market and night, New York time) | Local paper broker for MAX, Binance.US, OKX, Alpaca, `binance-usdm` with `fills = "local"` and eToro CFD paper |
 | `[perp]` | `fills`, `leverage`, `margin`, `brackets_from`, `clearance`, `[perp.symbols.<SYMBOL>]` (`leverage`, `margin`) | Perpetuals (`binance-usdm`): local paper fills or venue orders, leverage, isolated or cross margin, per symbol if needed |
+| `[alpaca]` | `account`, `splits_file`, `dividend_tax` | Alpaca paper runs: whose key it is (`"paper"` default or `"live"`), more splits, share of a dividend withheld from a long (default `"0.3"`) |
 | `[etoro]` | `w8ben_signed` | Set `true` once your W-8BEN is on file; a real account refuses US stocks without it |
 | `[etoro]` | `dividend_tax` | Share of a dividend withheld from a long in a CFD paper run (string, default `"0.3"`); shorts pay it gross |
 | `[earn]` | `enabled`, `ratio`, `band`, `product`, `locked_days`, `interval_minutes` | Binance live only: keep a share of idle quote cash in Simple Earn |
@@ -495,6 +496,37 @@ OKX US charges more), in the received asset as OKX does.
 cargo run -p cli -- fetch-data --venue okx --symbol BTCUSDT --interval 1d --from 2025-01-01
 cargo run -p cli -- backtest --venue okx --strategy sma_trend --params p.toml \
     --symbol BTCUSDT --interval 1d --from 2025-03-01 --to 2026-12-01 --slippage-bps 5
+```
+
+`--venue alpaca` reads US stocks from Alpaca (`alpaca:AAPL`). Even its free
+bars need a key: set `ALPACA_API_KEY_ID` and `ALPACA_API_SECRET_KEY` (a free
+paper account's key will do; `--alpaca-account live` if the key is a live
+account's, whose trading host serves the asset filters). Bars are always
+Alpaca's IEX feed (the only real-time feed of its free plan, so a paper run
+sees the same source) and always unadjusted (`adjustment=raw`): an adjusted
+history is rewritten with splits and dividends that came later, and live
+bars are raw. Splits and dividends are replayed from
+`config/splits/alpaca.toml` (the same ten US splits as eToro's list, cut at
+20:00 New York, the end of after-hours) and `config/dividends/alpaca.toml`
+(SPY and QQQ only: any other stock is warned about, add its dividends
+there). Prices are read exactly from Alpaca's JSON numbers; quote volume is
+Alpaca's volume-weighted price times the shares. Filters follow Alpaca's
+published rules, not per-stock fields: a one-cent tick (Alpaca allows 4
+decimals under $1; the cent is stricter), fractionable stocks to 9 decimals
+from $1, others whole shares. Day bars run midnight to midnight New York
+time; extended-hours trades are in the bars. No 1s bars. Without `--fee` a
+backtest charges nothing (Alpaca takes no commission on stocks); the FINRA
+trading activity fee and CAT fee on sells are not modelled. A stock sale
+settles T+1, but proceeds are spendable at once, as in Alpaca's margin
+accounts. Series are cut as delisted after 120 h of silence, as on eToro.
+IEX is a small share of US volume, so `--max-volume-share` is strict.
+Never run against Alpaca by this project (no key at hand): tested on canned
+replies only.
+
+```sh
+cargo run -p cli -- fetch-data --venue alpaca --symbol SPY,AAPL --interval 1d --from 2020-01-01
+cargo run -p cli -- backtest --venue alpaca --strategy sma_trend --params p.toml \
+    --symbol SPY --interval 1d --from 2021-01-01 --to 2026-12-01 --slippage-bps 2
 ```
 
 `--venue revolut-x` reads Revolut X, Revolut's crypto exchange
@@ -1445,6 +1477,37 @@ interval = "1m"
 against the account's `cashBal`, stored trades against OKX's 3-month
 fills history.
 
+### Alpaca
+
+A run on `exchange.venue = "alpaca"` is local paper on Alpaca's IEX bars,
+the ones a backtest is fetched with: the bot polls Alpaca's bars endpoint
+35 s after each bar boundary (hourly for 4h and 1d bars, whose day closes
+at New York midnight), warms up `history_len` bars first, and trades
+against the local paper broker over Alpaca's filters. Polling, not
+Alpaca's WebSocket: the stream has minute bars only, goes silent whenever
+the market is closed, and the free plan allows one connection, which
+another app on the key may hold. The key is still needed (keys from
+`ALPACA_API_KEY_ID` / `ALPACA_API_SECRET_KEY`, or `exchange.key_env` /
+`secret_env`), but no order is sent: `mode = "live"` and `--live` are
+refused. `[paper]` is required; `[alpaca]` is optional (`account`, the
+key's account, default `"paper"`; `splits_file`; `dividend_tax`, default
+`"0.3"`). Known splits and the listed dividends are booked as in a
+backtest. Market hours aren't reported to the strategy: an order fills at
+the next bar's open, pre-market included, as in a backtest. Halts and
+delistings aren't followed during the run (an inactive or untradable
+asset is refused at start). Never run against Alpaca by this project.
+
+```toml
+whitelist = ["SPY"]
+[exchange]
+venue = "alpaca"
+interval = "1d"
+[paper]
+initial_cash = "10000"   # USD
+slippage_bps = "2"
+slippage_extended_bps = "6"
+```
+
 ### Auditing the books
 
 `trade-bot audit` checks a run's books after the fact (or while it runs),
@@ -1649,7 +1712,8 @@ deploy/       Prometheus, Alertmanager, Loki + Alloy, Grafana (compose) and aler
   market-if-touched buys and take-profit sells (demo-tested; not yet run
   with real money). OKX spot: market and limit orders, no stops (demo trading
   wired but not yet smoke-tested with a demo key; never run with real money).
-  MAX is paper only; Revolut X backtests only (and not
+  MAX and Alpaca are paper only (Alpaca never run against the venue: no key
+  at hand); Revolut X backtests only (and not
   yet run with a real key); options are planned but not implemented.
 - A market-data outage longer than `exchange.max_outage_secs` (default 10
   min) stops the run. Bars missed during a shorter one are backfilled as

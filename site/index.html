@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>trade-bot</title>
-<meta name="description" content="An event-driven trading bot in Rust. Backtests and live runs execute the same strategy code through the same engine loop. Binance spot and perpetuals, Binance.US, eToro, MAX, OKX, Revolut X.">
+<meta name="description" content="An event-driven trading bot in Rust. Backtests and live runs execute the same strategy code through the same engine loop. Binance spot and perpetuals, Binance.US, eToro, MAX, OKX, Alpaca, Revolut X.">
 <meta name="theme-color" content="#0a0e14">
 <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><rect width='32' height='32' rx='7' fill='%230a0e14'/><path d='M6 22l6-7 5 4 9-11' stroke='%2334d399' stroke-width='3' fill='none' stroke-linecap='round' stroke-linejoin='round'/></svg>">
 <style>
@@ -321,6 +321,13 @@ footer .wrap { display: flex; justify-content: space-between; gap: 16px; flex-wr
           included) with the local fill model; market and limit orders on demo trading or the real account,
           journaled, reconciled and audited like Binance spot. No stop orders yet.</p>
         <div class="caps"><span class="cap ok">backtest</span><span class="cap ok">paper</span><span class="cap part">orders: not yet run with a demo key</span></div>
+      </div>
+      <div class="venue">
+        <h3>Alpaca</h3>
+        <p class="what">US stocks. Its free IEX bars need an API key (a paper account's will do): backtests on raw
+          history with splits and dividends replayed, and paper trading on the same bars with the local fill model.
+          No orders yet, and never run against Alpaca by this project (no key at hand).</p>
+        <div class="caps"><span class="cap part">backtest: untested on Alpaca</span><span class="cap part">paper: untested on Alpaca</span><span class="cap no">orders</span></div>
       </div>
       <div class="venue">
         <h3>Revolut X</h3>
