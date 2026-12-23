@@ -50,7 +50,14 @@ use std::time::Duration;
 
 const FIRST_BACKOFF: Duration = Duration::from_secs(1);
 const MAX_BACKOFF: Duration = Duration::from_secs(60);
-/// Most bars one gap backfill fetches per coin (one Binance klines page).
+/// Fewest bars one gap backfill keeps per coin (one Binance klines page);
+/// the cap is this or the warm-up (`history_len`), whichever is larger.
+/// A longer gap's oldest bars are skipped with a warning. Keeping at
+/// least `history_len` bars means every bar from before the gap has left
+/// the strategy's history window once the backfill is in: the history
+/// never holds a hole it would read as contiguous. State folded over
+/// every bar (a trailing stop's peak) misses the skipped ones; the
+/// warning says how many.
 const MAX_GAP: usize = 1000;
 /// Extra bars per coin a warm-up fetches, so a coin still has `warmup`
 /// bars once those past the cutoff are left to the stream: room for that
@@ -148,6 +155,8 @@ impl ReconnectingFeed {
         // already emitted; the oldest of the trading ones bounds the
         // backfill.
         let mut newest_by: Vec<Timestamp> = Vec::new();
+        let gap_cap = MAX_GAP.max(self.warmup);
+        let mut skipped = 0usize;
         for id in &self.ids {
             let since = self.last.get(id).copied();
             if !first && since.is_none() {
@@ -159,13 +168,25 @@ impl ReconnectingFeed {
             let max = if first {
                 self.warmup + WARMUP_SLACK
             } else {
-                MAX_GAP
+                usize::MAX // every missed bar: the cap below counts what it skips
             };
-            let bars = self.source.recent(id, since, max).await?;
+            let mut bars = self.source.recent(id, since, max).await?;
+            if !first && bars.len() > gap_cap {
+                let n = bars.len() - gap_cap;
+                skipped += n;
+                bars.drain(..n);
+            }
             if let Some(newest) = bars.last().map(|c| c.close_time).or(since) {
                 newest_by.push(newest);
             }
             missed.extend(bars);
+        }
+        if skipped > 0 {
+            tracing::warn!(
+                skipped,
+                kept_per_coin = gap_cap,
+                "outage longer than the backfill keeps; its oldest bars are skipped"
+            );
         }
         let freshest = newest_by.iter().max().copied();
         let lag = i64::try_from(NOT_TRADING.as_millis()).unwrap_or(i64::MAX);
@@ -313,7 +334,12 @@ impl KlineSource for RestKlines {
         let bar = self.interval.as_millis();
         let start = match since {
             Some(t) => t.as_millis() + 1,
-            None => now - (max as i64 + 1) * bar,
+            None => now.saturating_sub(
+                i64::try_from(max)
+                    .unwrap_or(i64::MAX)
+                    .saturating_add(1)
+                    .saturating_mul(bar),
+            ),
         };
         let mut bars = self
             .client
@@ -524,6 +550,83 @@ mod tests {
             ]
         );
         assert_eq!(conns.attempts(), 2);
+    }
+
+    /// A gap of 1,200 bars (6..=1205) with warm-up 0: the newest 1,000
+    /// (`MAX_GAP`) are kept, 206 first; 6..=205 skipped (warned).
+    #[tokio::test(start_paused = true)]
+    async fn a_gap_past_the_cap_keeps_the_newest_bars() {
+        let conns = Connections::default();
+        conns.push(Ok(live(vec![bar("BTCUSDT", 5)], drop_err())));
+        conns.push(Ok(live(vec![], None)));
+        let mut f = feed(
+            &conns,
+            vec![("BTCUSDT", (0..=1205).collect())],
+            &["BTCUSDT"],
+            0,
+        );
+        assert_eq!(take(&mut f, 2).await, vec!["C:BTCUSDT@5", "B:BTCUSDT@206"]);
+        let rest = take(&mut f, 999).await;
+        assert_eq!(rest[0], "B:BTCUSDT@207");
+        assert_eq!(rest[998], "C:BTCUSDT@1205");
+    }
+
+    /// REST history that grows while the test runs (shared).
+    #[derive(Clone, Default)]
+    struct Growing(Arc<Mutex<Vec<Candle>>>);
+
+    #[async_trait]
+    impl KlineSource for Growing {
+        async fn recent(
+            &self,
+            _id: &InstrumentId,
+            since: Option<Timestamp>,
+            max: usize,
+        ) -> Result<Vec<Candle>, ExchangeError> {
+            let mut v: Vec<Candle> = self
+                .0
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|c| since.is_none_or(|s| c.close_time > s))
+                .cloned()
+                .collect();
+            let drop = v.len().saturating_sub(max);
+            v.drain(..drop);
+            Ok(v)
+        }
+    }
+
+    /// With a warm-up (history) of 1,100 > `MAX_GAP`, a gap of 1,200 bars
+    /// (6..=1205) keeps 1,100 (106..=1205): the whole history window is
+    /// post-gap.
+    #[tokio::test(start_paused = true)]
+    async fn a_long_history_widens_the_gap_cap() {
+        let conns = Connections::default();
+        conns.push(Ok(live(vec![bar("BTCUSDT", 5)], drop_err())));
+        conns.push(Ok(live(vec![], None)));
+        let history = Growing::default();
+        history
+            .0
+            .lock()
+            .unwrap()
+            .extend((0..=4).map(|n| bar("BTCUSDT", n)));
+        let mut f = ReconnectingFeed::new(
+            Box::new(conns.clone()),
+            Box::new(history.clone()),
+            vec![id("BTCUSDT")],
+            1100,
+            Duration::from_secs(600),
+        );
+        let warm = take(&mut f, 6).await;
+        assert_eq!(warm[0], "B:BTCUSDT@0");
+        assert_eq!(warm[5], "C:BTCUSDT@5");
+        history
+            .0
+            .lock()
+            .unwrap()
+            .extend((5..=1205).map(|n| bar("BTCUSDT", n)));
+        assert_eq!(take(&mut f, 1).await, vec!["B:BTCUSDT@106"]);
     }
 
     /// Two coins' missed bars interleave by close time, then instrument, as

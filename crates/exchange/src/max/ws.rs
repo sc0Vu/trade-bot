@@ -266,7 +266,12 @@ impl KlineSource for MaxRestKlines {
         let bar = self.interval.as_millis();
         let start = match since {
             Some(t) => t.as_millis() + 1,
-            None => now - (max as i64 + 1) * bar,
+            None => now.saturating_sub(
+                i64::try_from(max)
+                    .unwrap_or(i64::MAX)
+                    .saturating_add(1)
+                    .saturating_mul(bar),
+            ),
         };
         let mut bars = self
             .client
