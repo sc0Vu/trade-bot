@@ -20,6 +20,50 @@ use std::time::{SystemTime, UNIX_EPOCH};
 /// Binance's maximum klines per request.
 const KLINE_LIMIT: usize = 1000;
 
+/// How long after its close (server time) a REST bar is taken as final,
+/// on top of the round trip of the server-time read. The kline stream's
+/// own `"x": true` bar arrives about this long after a close; a REST read
+/// at the instant of the close could still miss the last trades.
+/// Unmeasured: chosen to exceed that lag, short enough that a reconnect
+/// waits it out once.
+pub const REST_SETTLE_MS: i64 = 2_000;
+
+/// A kline read's clock: server minus local time, the cut and the
+/// settle margin (see [`PublicClient::klines`]), from a server-time read
+/// sent at local `before`, answered `server`, received at local `after`.
+#[derive(Debug, PartialEq, Eq)]
+struct ReadWindow {
+    offset: i64,
+    cut: i64,
+    margin: i64,
+}
+
+impl ReadWindow {
+    fn new(before: i64, server: i64, after: i64) -> Self {
+        let rtt = (after - before).max(0);
+        let offset = server - (before + after) / 2;
+        Self {
+            offset,
+            cut: after + offset + rtt,
+            margin: REST_SETTLE_MS + 2 * rtt,
+        }
+    }
+}
+
+/// Which REST bars a read may return: those that closed before `cut`
+/// (the read's estimate of now). A bar closing at or after `cut` was
+/// still forming when read, or closed since; either way the live stream,
+/// subscribed before the read, delivers it, so it is dropped here.
+/// Returns the index of the first kept bar that closed within `margin`
+/// of `cut`: it may still be missing trades, and is read again once
+/// `margin` has passed (dropping it would lose a bar that closed just
+/// before the subscription, which the stream never sends).
+pub fn cut_closed(bars: &mut Vec<Candle>, cut: i64, margin: i64) -> Option<usize> {
+    bars.retain(|c| c.close_time.as_millis() < cut);
+    bars.iter()
+        .position(|c| c.close_time.as_millis() >= cut - margin)
+}
+
 /// Client for keyless Binance spot endpoints.
 pub struct PublicClient {
     http: reqwest::Client,
@@ -146,7 +190,7 @@ impl PublicClient {
 
     /// Closed candles for `symbol` with `start <= open_time < end`, oldest
     /// first. Paginates by 1000. The still-forming candle (close time not
-    /// yet passed) is never returned: a backtest must not see a bar the
+    /// yet passed on Binance's clock) is never returned: a backtest must not see a bar the
     /// live engine wouldn't have (invariant 2).
     pub async fn klines(
         &self,
@@ -178,6 +222,16 @@ impl PublicClient {
             .await
     }
 
+    /// Closed bars of `path`, judged by Binance's clock, not ours: a
+    /// local clock running ahead would take the forming bar (partial
+    /// OHLC) as closed, and the stream's final copy would then be dropped
+    /// as a duplicate. Reads `{prefix}/time` first: its estimate of
+    /// server now is off by at most half the round trip `rtt`. Cut = that
+    /// estimate + `rtt` (a bar that closed before the subscription is
+    /// before it whatever the error); margin = [`REST_SETTLE_MS`] + 2·`rtt`
+    /// (every bar that may still be forming or missing trades falls in
+    /// it); those are read again once the margin has passed
+    /// ([`cut_closed`]), when each has been closed ≥ `REST_SETTLE_MS`.
     async fn klines_at(
         &self,
         path: &str,
@@ -186,10 +240,51 @@ impl PublicClient {
         start: Timestamp,
         end: Timestamp,
     ) -> Result<Vec<Candle>, ExchangeError> {
+        let before = now_millis();
+        let time = self.get(&format!("{}/time", self.prefix), &[]).await?;
+        let server = time["serverTime"]
+            .as_i64()
+            .ok_or_else(|| ExchangeError::Decode("serverTime".into()))?;
+        let after = now_millis();
+        let ReadWindow {
+            offset,
+            cut,
+            margin,
+        } = ReadWindow::new(before, server, after);
+        let mut out = self
+            .klines_page_walk(path, symbol, interval, start.as_millis(), end, cut)
+            .await?;
+        if let Some(i) = cut_closed(&mut out, cut, margin) {
+            let settled_at = cut + margin - offset; // local clock
+            let wait = settled_at - now_millis();
+            if wait > 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(wait as u64)).await;
+            }
+            let from = out[i].open_time.as_millis();
+            out.truncate(i);
+            let mut again = self
+                .klines_page_walk(path, symbol, interval, from, end, cut)
+                .await?;
+            cut_closed(&mut again, cut, margin);
+            out.extend(again);
+        }
+        Ok(out)
+    }
+
+    /// Every bar with `from <= open_time < end` and close before `cut`,
+    /// page by page.
+    async fn klines_page_walk(
+        &self,
+        path: &str,
+        symbol: &Symbol,
+        interval: Interval,
+        from: i64,
+        end: Timestamp,
+        cut: i64,
+    ) -> Result<Vec<Candle>, ExchangeError> {
         let id = InstrumentId::new(self.venue.clone(), symbol.clone());
-        let now = now_millis();
         let mut out = Vec::new();
-        let mut cursor = start.as_millis();
+        let mut cursor = from;
         while cursor < end.as_millis() {
             let page = self
                 .get(
@@ -210,7 +305,7 @@ impl PublicClient {
                     return Err(ExchangeError::Decode("klines went backwards".into()));
                 }
                 cursor = c.open_time.as_millis() + 1;
-                if c.close_time.as_millis() < now && c.open_time < end {
+                if c.close_time.as_millis() < cut && c.open_time < end {
                     out.push(c);
                 }
             }
@@ -473,6 +568,53 @@ mod tests {
 
     fn btc() -> InstrumentId {
         "binance:BTCUSDT".parse().unwrap()
+    }
+
+    /// 1m bars opening at minute 0..n (close = open + 59,999 ms).
+    fn minutes(n: i64) -> Vec<Candle> {
+        let row = |m: i64| {
+            let o = m * 60_000;
+            format!(
+                r#"[{o},"1","1","1","1","1",{},"1",1,"0","0","0"]"#,
+                o + 59_999
+            )
+        };
+        let body = format!("[{}]", (0..n).map(row).collect::<Vec<_>>().join(","));
+        parse_klines(&serde_json::from_str(&body).unwrap(), &btc(), Interval::M1).unwrap()
+    }
+
+    /// Read at server time 180,500 (cut) with a 2,000 ms margin: bars 0
+    /// and 1 (closes 59,999, 119,999) are settled, bar 2 (close 179,999)
+    /// closed 501 ms ago, inside the margin → kept but read again (index
+    /// 2), bar 3 (close 239,999) still forming → dropped.
+    #[test]
+    fn a_bar_closed_inside_the_margin_is_read_again_the_forming_one_dropped() {
+        let mut bars = minutes(4);
+        assert_eq!(cut_closed(&mut bars, 180_500, 2_000), Some(2));
+        assert_eq!(bars.len(), 3);
+        // Past the margin: nothing to read again.
+        let mut bars = minutes(4);
+        assert_eq!(cut_closed(&mut bars, 182_000, 2_000), None);
+        assert_eq!(bars.len(), 3);
+        // Exactly at a close: that bar is not closed yet.
+        let mut bars = minutes(4);
+        assert_eq!(cut_closed(&mut bars, 179_999, 2_000), None);
+        assert_eq!(bars.len(), 2);
+    }
+
+    /// Sent at local 1,000, answered 10,000,500, back at 1,200: rtt 200,
+    /// offset 10,000,500 − 1,100 = 9,999,400; cut = 1,200 + offset + 200
+    /// = 10,000,800 (server time); margin 2,000 + 400.
+    #[test]
+    fn the_read_window_follows_the_server_clock() {
+        assert_eq!(
+            ReadWindow::new(1_000, 10_000_500, 1_200),
+            ReadWindow {
+                offset: 9_999_400,
+                cut: 10_000_800,
+                margin: 2_400,
+            }
+        );
     }
 
     /// Shape copied from Binance's API docs.

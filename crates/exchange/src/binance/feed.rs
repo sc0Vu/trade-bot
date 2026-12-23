@@ -17,7 +17,14 @@
 //! - **It subscribes before it backfills**, so no bar can close unseen
 //!   between the end of the backfill and the start of the stream, and it
 //!   drops any bar at or before the last one it emitted for that coin: the
-//!   overlap is expected.
+//!   overlap is expected. The REST side returns only bars closed by the
+//!   venue's clock (Binance: server time; MAX: local clock with an
+//!   allowed skew, [`crate::max::public::CLOCK_SKEW_MS`]); a bar closing
+//!   at or after the read's cut is left to the stream, which was
+//!   subscribed before the read began and so delivers every bar closing
+//!   after it. A bar that closed just before the read is read again once
+//!   settled ([`super::public::cut_closed`]), never dropped: the stream
+//!   doesn't resend a close it made before the subscription.
 //! - **The backfill stops at the oldest coin's newest bar.** Coins are
 //!   fetched one by one; at short intervals a bar closes in between, and a
 //!   later coin's extra bar queued ahead of the stream would make time run

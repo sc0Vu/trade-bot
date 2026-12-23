@@ -127,6 +127,15 @@ impl MaxPublicClient {
     /// first, paginated by 10,000 (MAX's largest page). The still-forming candle is
     /// never returned (invariant 2). Quote volume is an estimate: see
     /// [`parse_klines`].
+    ///
+    /// "Closed" is judged by the local clock: MAX publishes no server time
+    /// this client reads. To survive a clock off by up to [`CLOCK_SKEW_MS`]
+    /// either way, cut = now + skew (a bar closed before the stream's
+    /// subscription is before it), and bars closing within
+    /// [`crate::binance::public::REST_SETTLE_MS`] + 2·skew of the cut are
+    /// read again once that has passed
+    /// ([`crate::binance::public::cut_closed`]). A clock off by more can
+    /// still return a forming bar (ahead) or lose one (behind).
     pub async fn klines(
         &self,
         symbol: &Symbol,
@@ -134,12 +143,44 @@ impl MaxPublicClient {
         start: Timestamp,
         end: Timestamp,
     ) -> Result<Vec<Candle>, ExchangeError> {
+        use crate::binance::public::{REST_SETTLE_MS, cut_closed};
+        let cut = now_millis() + CLOCK_SKEW_MS;
+        let margin = REST_SETTLE_MS + 2 * CLOCK_SKEW_MS;
+        let mut out = self
+            .klines_from(symbol, interval, start, start, end, cut)
+            .await?;
+        if let Some(i) = cut_closed(&mut out, cut, margin) {
+            let wait = cut + margin - now_millis();
+            if wait > 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(wait as u64)).await;
+            }
+            let from = out[i].open_time;
+            out.truncate(i);
+            let mut again = self
+                .klines_from(symbol, interval, start, from, end, cut)
+                .await?;
+            cut_closed(&mut again, cut, margin);
+            out.extend(again);
+        }
+        Ok(out)
+    }
+
+    /// Bars with `start <= open_time < end` and close before `cut`, read
+    /// from `from` on, page by page.
+    async fn klines_from(
+        &self,
+        symbol: &Symbol,
+        interval: Interval,
+        start: Timestamp,
+        from: Timestamp,
+        end: Timestamp,
+        cut: i64,
+    ) -> Result<Vec<Candle>, ExchangeError> {
         let id = InstrumentId::new(self.venue.clone(), symbol.clone());
         let period = period_minutes(interval)?;
-        let now = now_millis();
         let mut out: Vec<Candle> = Vec::new();
         // `timestamp` is in seconds and returns bars opening at or after it.
-        let mut cursor = start.as_millis().div_euclid(1000);
+        let mut cursor = from.as_millis().div_euclid(1000);
         loop {
             let body = self
                 .get(
@@ -158,7 +199,10 @@ impl MaxPublicClient {
                 break;
             };
             out.extend(page.into_iter().filter(|c| {
-                c.open_time >= start && c.open_time < end && c.close_time.as_millis() < now
+                c.open_time >= start
+                    && c.open_time >= from
+                    && c.open_time < end
+                    && c.close_time.as_millis() < cut
             }));
             if !full || last + interval.as_millis() >= end.as_millis() {
                 break;
@@ -168,6 +212,12 @@ impl MaxPublicClient {
         Ok(out)
     }
 }
+
+/// How far the local clock may be off MAX's, either way, for a REST bar
+/// to be judged closed correctly ([`MaxPublicClient::klines`]). An
+/// NTP-synced machine is within milliseconds; this covers a drifting
+/// laptop. Assumed, not measured against MAX.
+pub const CLOCK_SKEW_MS: i64 = 2_000;
 
 /// MAX's `period` for `interval`, in minutes. MAX has no 1s klines.
 fn period_minutes(interval: Interval) -> Result<i64, ExchangeError> {
