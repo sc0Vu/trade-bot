@@ -10,12 +10,14 @@
 //! the engine). Orders: [`signed`] signs requests for one environment
 //! (demo trading or production), [`broker`] places and polls spot orders
 //! in `cash` mode through the books, [`reconcile`] squares the books with
-//! OKX at start and exit, [`provider`] puts them together.
+//! OKX at start and exit, [`provider`] puts them together; [`audit`] checks
+//! the books against the account (read-only).
 //!
 //! OKX sends every number as a JSON string (`"tickSz":"0.1"`,
 //! `["1798020000000","47167.6",…]`); they are parsed exactly into
 //! `Decimal` (invariant 1).
 
+pub mod audit;
 pub mod broker;
 pub mod paper;
 pub mod provider;

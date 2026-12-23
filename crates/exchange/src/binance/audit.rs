@@ -640,7 +640,7 @@ async fn history(
 
 /// Same trade: side, quantity, price, time, liquidity, and fee (a third
 /// asset's by asset and amount only; its value is the books' estimate).
-fn same(venue: &Fill, books: &Fill) -> bool {
+pub(crate) fn same(venue: &Fill, books: &Fill) -> bool {
     let fee = match (&venue.fee, &books.fee) {
         (
             Fee::Other {
@@ -663,7 +663,7 @@ fn same(venue: &Fill, books: &Fill) -> bool {
         && venue.liquidity == books.liquidity
 }
 
-fn describe(f: &Fill) -> String {
+pub(crate) fn describe(f: &Fill) -> String {
     format!(
         "{:?} {} @ {} fee {:?} at {} ({:?})",
         f.side,
