@@ -728,8 +728,9 @@ ends.
 For every order the journal hasn't closed:
 
 1. Find it on Binance by venue id, or by client id if the submit reply was
-   lost. A pending order Binance has never heard of (`-2013`) was never
-   placed, and is closed.
+   lost. At startup a pending order Binance has never heard of (`-2013`)
+   was never placed, and is closed. At exit it is left pending: a submit
+   that just timed out may still land, so the next startup looks again.
 2. Cancel it if it is still working. Strategy state isn't persisted, so a
    leftover order has no strategy to manage it.
 3. Wait until Binance reports it closed with every executed unit visible as

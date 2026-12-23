@@ -98,7 +98,11 @@ pub(crate) async fn reconcile_with(
         let inst = by_id
             .get(&order.instrument)
             .ok_or_else(|| ExchangeError::UnknownInstrument(order.instrument.clone()))?;
-        let fills = close_out(client, inst, books, &mut fees, &order, retry_delay).await?;
+        let Some(fills) =
+            close_out(client, inst, books, &mut fees, &order, phase, retry_delay).await?
+        else {
+            continue; // left for the next startup
+        };
         done.fills_recovered += fills.len();
         done.fills.extend(fills);
         done.orders_closed += 1;
@@ -118,15 +122,18 @@ pub(crate) async fn reconcile_with(
     Ok(done)
 }
 
-/// Settles one journal order; returns how many fills it recovered.
+/// Settles one journal order; returns the fills it recovered, or `None`
+/// when the row is left open for the next startup (see
+/// [`never_placed_closes`]).
 async fn close_out(
     client: &SignedClient,
     inst: &Instrument,
     books: &dyn Books,
     fees: &mut FeeValuer,
     order: &JournalOrder,
+    phase: Phase,
     retry_delay: Duration,
-) -> Result<Vec<bot_core::Fill>, ExchangeError> {
+) -> Result<Option<Vec<bot_core::Fill>>, ExchangeError> {
     let symbol = inst.id.symbol().to_string();
     // A pending order has no venue id yet: the reply to its submit was
     // lost. Its client id is unique (run tag), so it finds the order.
@@ -146,9 +153,16 @@ async fn close_out(
             code: NO_SUCH_ORDER,
             ..
         }) if order.venue_order_id.is_none() => {
+            if !never_placed_closes(phase) {
+                tracing::warn!(
+                    client_order_id = %order.client_order_id,
+                    "submit unanswered and not on Binance yet; left for the next startup"
+                );
+                return Ok(None);
+            }
             // The submit never reached Binance.
             books.mark_closed(&order.client_order_id).await?;
-            return Ok(Vec::new());
+            return Ok(Some(Vec::new()));
         }
         other => other?,
     };
@@ -207,13 +221,23 @@ async fn close_out(
         // every executed unit is visible as a trade.
         if is_terminal(&status) && seen.get() == executed_qty(&status)? {
             books.mark_closed(&order.client_order_id).await?;
-            return Ok(recovered);
+            return Ok(Some(recovered));
         }
     }
     Err(ExchangeError::Decode(format!(
         "order {} did not settle on Binance; check the account before restarting",
         order.client_order_id
     )))
+}
+
+/// Whether a pending row (submit sent, no reply) that the venue doesn't
+/// know (`-2013`) may be closed as never placed. At startup, yes: the
+/// previous process is gone and its request with it. At exit, no: the
+/// submit may have just timed out and still be in flight to the matching
+/// engine, so "unknown now" isn't "never". The row stays pending and the
+/// next startup looks it up again by its client id.
+pub(super) fn never_placed_closes(phase: Phase) -> bool {
+    matches!(phase, Phase::Startup(_))
 }
 
 /// After the journal is closed out, any order still open on a traded
@@ -431,13 +455,32 @@ mod tests {
         let (t, db) = (FakeTransport::default(), TempDb::new().await);
         journal(&db, None).await;
         t.reply(400, r#"{"code":-2013,"msg":"Order does not exist."}"#);
-        let r = run(&t, &db, Phase::Exit).await.unwrap();
+        t.reply(200, "[]"); // openOrders
+        t.reply(200, &account("0"));
+        let r = run(&t, &db, Phase::Startup(Orphans::Refuse)).await.unwrap();
         assert_eq!((r.orders_closed, r.fills_recovered), (1, 0));
         assert_eq!(
             param(&t.sent()[0].query, "origClientOrderId"),
             Some("tbold-o-3")
         );
         assert!(db.store.unfinished_orders().await.unwrap().is_empty());
+    }
+
+    /// At exit an unanswered submit Binance doesn't know yet may still be
+    /// in flight: the row stays pending (nothing closed) for the next
+    /// startup, which looks it up again.
+    #[tokio::test]
+    async fn exit_leaves_an_unanswered_submit_for_the_next_startup() {
+        let (t, db) = (FakeTransport::default(), TempDb::new().await);
+        journal(&db, None).await;
+        t.reply(400, r#"{"code":-2013,"msg":"Order does not exist."}"#);
+        let r = run(&t, &db, Phase::Exit).await.unwrap();
+        assert_eq!((r.orders_closed, r.fills_recovered), (0, 0));
+        assert_eq!(t.sent().len(), 1);
+        let left = db.store.unfinished_orders().await.unwrap();
+        assert_eq!(left.len(), 1);
+        assert_eq!(left[0].client_order_id, "tbold-o-3");
+        assert_eq!(left[0].venue_order_id, None);
     }
 
     #[tokio::test]

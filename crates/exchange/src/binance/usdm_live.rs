@@ -1029,6 +1029,18 @@ pub async fn reconcile(
             .await
         {
             Ok(s) => s,
+            Err(ExchangeError::Venue { code, .. })
+                if code == NO_SUCH_ORDER
+                    && order.venue_order_id.is_none()
+                    && !super::reconcile::never_placed_closes(phase) =>
+            {
+                // Unanswered submit at exit: may still land.
+                tracing::warn!(
+                    client_order_id = %order.client_order_id,
+                    "submit unanswered and not on Binance yet; left for the next startup"
+                );
+                continue;
+            }
             Err(ExchangeError::Venue { code, .. }) if code == NO_SUCH_ORDER => {
                 books.mark_closed(&order.client_order_id).await?;
                 done.orders_closed += 1;
@@ -2053,6 +2065,36 @@ mod tests {
             (Method::Delete, "/fapi/v1/algoOrder")
         );
         assert!(db.store.unfinished_orders().await.unwrap().is_empty());
+    }
+
+    /// At exit a pending row (submit unanswered) neither an algo order
+    /// nor an order yet (`-2013` twice) may still land: it stays pending
+    /// for the next startup, nothing closed.
+    #[tokio::test]
+    async fn exit_leaves_an_unanswered_submit_for_the_next_startup() {
+        use storage::OrderJournal;
+        let db = TempDb::new().await;
+        db.store
+            .insert_pending("tbold-o-5", &btc().id, Side::Buy, Timestamp::from_millis(0))
+            .await
+            .unwrap();
+        let t = FakeTransport::default();
+        t.reply(400, r#"{"code":-2013,"msg":"Order does not exist."}"#);
+        t.reply(400, r#"{"code":-2013,"msg":"Order does not exist."}"#);
+        let r = reconcile(
+            &client(&t),
+            &[btc()],
+            &*db.store,
+            Phase::Exit,
+            Duration::ZERO,
+        )
+        .await
+        .unwrap();
+        assert_eq!((r.orders_closed, r.fills_recovered), (0, 0));
+        assert_eq!(t.sent().len(), 2);
+        let left = db.store.unfinished_orders().await.unwrap();
+        assert_eq!(left.len(), 1);
+        assert_eq!(left[0].client_order_id, "tbold-o-5");
     }
 
     /// A margin change is `POST /fapi/v1/positionMargin`: +12.5 → amount
