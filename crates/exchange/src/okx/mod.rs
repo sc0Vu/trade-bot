@@ -1,19 +1,26 @@
 //! OKX spot (`okx:BTCUSDT` = instrument `BTC-USDT`). Reference: the v5 API
-//! docs, www.okx.com/docs-v5/en (read 2026-12-23).
+//! docs, www.okx.com/docs-v5/en (read 2026-12-23; trading endpoints
+//! 2026-12-24).
 //!
-//! Built so far: [`public`] reads instruments and candles without a key
-//! (`fetch-data`, backtests, paper warm-up); [`ws`] streams closed candles
-//! from the public business WebSocket; [`paper`] pairs them with the local
-//! paper broker; [`status`] follows each pair's `state` (a suspension
-//! halts the pair for the engine). No order reaches OKX: there is no
-//! signed client yet.
+//! [`public`] reads instruments and candles without a key (`fetch-data`,
+//! backtests, paper warm-up; demo trading's own with
+//! `OkxPublicClient::demo`); [`ws`] streams closed candles from the public
+//! business WebSocket; [`paper`] pairs them with the local paper broker;
+//! [`status`] follows each pair's `state` (a suspension halts the pair for
+//! the engine). Orders: [`signed`] signs requests for one environment
+//! (demo trading or production), [`broker`] places and polls spot orders
+//! in `cash` mode through the books, [`reconcile`] squares the books with
+//! OKX at start and exit, [`provider`] puts them together.
 //!
 //! OKX sends every number as a JSON string (`"tickSz":"0.1"`,
 //! `["1798020000000","47167.6",…]`); they are parsed exactly into
 //! `Decimal` (invariant 1).
 
+pub mod broker;
 pub mod paper;
+pub mod provider;
 pub mod public;
+pub mod reconcile;
 pub mod signed;
 pub mod status;
 pub mod ws;

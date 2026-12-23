@@ -251,7 +251,7 @@ async fn close_out(
 /// submit may have just timed out and still be in flight to the matching
 /// engine, so "unknown now" isn't "never". The row stays pending and the
 /// next startup looks it up again by its client id.
-pub(super) fn never_placed_closes(phase: Phase) -> bool {
+pub(crate) fn never_placed_closes(phase: Phase) -> bool {
     matches!(phase, Phase::Startup(_))
 }
 

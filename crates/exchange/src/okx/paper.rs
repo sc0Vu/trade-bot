@@ -1,6 +1,6 @@
 //! Paper trading on OKX: its live candles, the local [`PaperBroker`].
 //!
-//! No order reaches OKX (there is no signed client yet). As on MAX and
+//! No order reaches OKX (orders are [`super::provider`]'s). As on MAX and
 //! Binance.US, the engine sees OKX's real closed bars, through the same
 //! [`ReconnectingFeed`] (warm-up and gap backfill over REST), and trades
 //! against the paper broker with the backtest's [`NextOpenFillModel`]:
