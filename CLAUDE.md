@@ -854,8 +854,30 @@ by signed `GET /api/v3/account` + `canTrade`, bad key = error before first candl
    `OkxRestKlines` in `ReconnectingFeed`; PaperBroker over OKX filters, pair not `live`
    refused at start, state not followed during the run); `[paper]` required, 1s ok, no
    URL overrides / key vars, `mode = "live"` / `--live` refused. Smoke 2026-12-23: 1m
-   buy_and_hold, buy on first live bar, fill at next open. Not built: orders (signed
-   HMAC + passphrase; demo = header `x-simulated-trading: 1`), pair state watch.
+   buy_and_hold, buy on first live bar, fill at next open. Pair state (`okx::status`):
+   `StatusWatch(OkxStatus)` on every OKX feed (paper + orders), 60 s, `state` ≠ "live" →
+   `TradingStatus { trading: false }`; unknown pair (51001) = not trading. Orders (docs read
+   2026-12-24): config without `[paper]` → `Route::OkxOrders(network)` (`gate::decide`:
+   testnet/demo = OKX demo trading, live = three locks); books `data/<network>-okx.db`,
+   instrument lock as spot. Keys env `OKX_API_KEY` / `OKX_API_SECRET` / `OKX_API_PASSPHRASE`
+   (`exchange.key_env` / `secret_env` / `passphrase_env`, last OKX only). `okx::signed::
+   OkxSignedClient` (one `Env`: Demo = header `x-simulated-trading: 1` on EVERY request incl.
+   public reads (demo has own candles/pairs, 578 vs 1261 spot), Live never; demo ws
+   `wss://wspap.okx.com/ws/v5/business`): base64 HMAC-SHA256 of ts (ISO ms) + METHOD +
+   path?query + body; clock via `/public/time`; `check_credentials` `/account/config`: perm
+   `trade`, acctLv 1|2, 50100–50120 → Credentials; limiter 60/2 s; 429/50011/50013/50061 →
+   hold 5 s; `OKX_ORDER_REJECTIONS` (51008 funds, 51020 min, 51400/51410 cancel races, …) =
+   order rejections, 51149 (timed out) not. `okx::broker::OkxBroker` = BinanceBroker rules:
+   tdMode cash, clOrdId `tb<tag>o<N>`, journal before submit, market by base or quote budget
+   (8 dp toward zero), `banAmend=true`, limit GTC/IOC/FOK; stops refused locally (algo orders
+   not built: paper parity gap); settle polls `/trade/order` + fills by ordId (`/trade/fills`
+   ≤ 2 d else `/fills-history`), closed when ended and fills = accFillSz; 51603 = gone; fee =
+   −`fee` in feeCcy (base → Base, quote → Quote; rebate / third ccy → error); account check
+   (`cashBal` ≥ books per base) every 60 s idle. Reconcile (`okx::reconcile`, start + exit,
+   Binance's Orphans/Phase). Audit (`okx::audit::spot`): holdings vs cashBal, stored trades
+   vs fills-history (90 d), journaled orders' unstored fills = error. NOT run: the env keys
+   answered 50119 "API key doesn't exist" under the demo header (2026-12-24: not demo keys)
+   → no order ever sent.
 1c. **eToro** — `exchange::etoro` (docs api-portal.etoro.com, read
    2026-11-18; OpenAPI v1.417.0). A broker: positions, not an order book.
    Keys `ETORO_PUBLIC_KEY` (x-api-key) + `ETORO_PRIVATE_KEY` (x-user-key),
