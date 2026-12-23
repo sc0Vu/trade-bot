@@ -911,11 +911,14 @@ by signed `GET /api/v3/account` + `canTrade`, bad key = error before first candl
    o-N`, closes `.c<k>`, take-profits `.t<k>` with id = position), fills by
    `open-<order>-<pos>` / `close-<order>-<pos>`. Reconcile (start + exit):
    rows without id closed (can't look up); opens waiting (11, 12) cancelled
-   then polled to the end; TP rows cleared if the position is open, else
+   then polled to the end; a close at status 11 (WaitingForMarket) left open,
+   `EtoroBroker::open` adopts unfinished `.c` rows as a working market order (base
+   run-tagged id, size = books' holding, display only); TP rows cleared if the position is open, else
    recorded from history; positions in books but not in the account
    (closed outside: app, stop loss) booked from trade history (sell at
    closeRate, fee 0, warn, venue id `close-0-<pos>`, client `outside-<pos>`;
-   units per position count a partial close's child against its parent,
+   units per position (trade units before a stored split × its ratio:
+   `etoro::audit::split_scaled`, also in `etoro::audit::positions`) count a partial close's child against its parent,
    as the audit does: `audit::parents`,
    → recovered fills; not in history → stays a mismatch);
    then books ≠ account real units → refuse start
@@ -946,8 +949,11 @@ by signed `GET /api/v3/account` + `canTrade`, bad key = error before first candl
    on `market_feed`, so CFD paper too) delivers each just before the first
    event with ts ≥ at, drops those older than the first event; provider
    `broker()` books splits at ≤ now before reconcile; `EtoroBroker::settle`
-   on a Split books it (idempotent), refreshes position, last close ÷
-   ratio; `account_matches` accepts books = account·ratio or ·1/ratio
+   on a Split: last close ÷ ratio (once), booked when no order of ours on it is
+   working or just before a fill stamped ≥ at (position shows it meanwhile); a fill
+   within 7 d after at whose price reads old (`Split::is_old_scale` vs pre-split close
+   ÷ ratio, else latest close) booked rescaled (units × ratio, price ÷ ratio, fee
+   kept); fill stamped before an already-booked split → run stops; `account_matches` accepts books = account·ratio or ·1/ratio
    within `SPLIT_GRACE_MS` (7 d) of a split (eToro's own adjust time
    unmeasured). Unlisted split → account check stops the run. Examples avoid split windows (AMZN.RTH, not NVDA.RTH).
    `limitIOC` not used: on demo a buy limited 3% below the ask filled at the
