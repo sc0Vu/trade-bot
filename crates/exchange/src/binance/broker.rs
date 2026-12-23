@@ -191,12 +191,16 @@ impl BinanceBroker {
         self
     }
 
+    /// Base units our working sells on `id` may still sell: each one's
+    /// size less what has already filled. The filled part has left the
+    /// holding (books fold every recorded trade), so counting it again
+    /// would refuse a sell the account can cover.
     fn pending_sell_qty(&self, id: &InstrumentId) -> Qty {
         self.open
             .iter()
             .filter(|o| o.order.instrument == *id && o.order.side == Side::Sell)
             .map(|o| match o.order.size {
-                Size::Base(q) => q,
+                Size::Base(q) => Qty::new((q.get() - o.seen_qty.get()).max(Decimal::ZERO)),
                 Size::Quote(_) => Qty::ZERO,
             })
             .sum()
@@ -1023,6 +1027,80 @@ mod tests {
             Notional::new(dec!(200.2))
         );
         assert!(b.open_orders().is_empty());
+    }
+
+    /// Hold 3 BTC, a resting sell of 2 fills 0.5: 2.5 held, 1.5 still to
+    /// sell, so a further sell of 1 fits exactly (1.5 + 1 = 2.5) and one
+    /// of 1.00001 does not. Counting the resting sell at its full 2 would
+    /// refuse the sell of 1 (2 + 1 > 2.5).
+    #[tokio::test]
+    async fn a_partly_filled_sell_counts_only_its_unfilled_rest() {
+        let (mut b, t, _db) = broker().await;
+        t.reply(200, r#"{"orderId":28}"#);
+        b.submit(order(
+            "o-1",
+            Side::Buy,
+            Size::Base(Qty::new(dec!(3))),
+            OrderKind::Market,
+        ))
+        .await
+        .unwrap();
+        t.reply(200, r#"{"orderId":28,"status":"FILLED","executedQty":"3"}"#);
+        t.reply(
+            200,
+            &format!("[{}]", trade(1, "100", "3", "0.3", "USDT", true)),
+        );
+        assert_eq!(b.settle(&any_event()).await.unwrap().len(), 1);
+        assert_eq!(b.position(&btcusdt().id).qty(), Qty::new(dec!(3)));
+
+        t.reply(200, r#"{"orderId":29}"#);
+        let limit = Order::new(OrderSpec {
+            kind: OrderKind::Limit {
+                price: Price::new(dec!(110)),
+                tif: TimeInForce::Gtc,
+            },
+            ..order(
+                "o-2",
+                Side::Sell,
+                Size::Base(Qty::new(dec!(2))),
+                OrderKind::Market,
+            )
+            .into()
+        })
+        .unwrap();
+        b.submit(limit).await.unwrap();
+        t.reply(
+            200,
+            r#"{"orderId":29,"status":"PARTIALLY_FILLED","executedQty":"0.5"}"#,
+        );
+        t.reply(
+            200,
+            &format!("[{}]", trade(2, "110", "0.5", "0.055", "USDT", false)),
+        );
+        assert_eq!(b.settle(&any_event()).await.unwrap().len(), 1);
+        assert_eq!(b.position(&btcusdt().id).qty(), Qty::new(dec!(2.5)));
+
+        let too_much = b
+            .submit(order(
+                "o-3",
+                Side::Sell,
+                Size::Base(Qty::new(dec!(1.00001))),
+                OrderKind::Market,
+            ))
+            .await;
+        assert!(matches!(
+            too_much,
+            Err(ExchangeError::Rejected("sell exceeds holding"))
+        ));
+        t.reply(200, r#"{"orderId":30}"#);
+        b.submit(order(
+            "o-4",
+            Side::Sell,
+            Size::Base(Qty::new(dec!(1))),
+            OrderKind::Market,
+        ))
+        .await
+        .unwrap();
     }
 
     #[tokio::test]
