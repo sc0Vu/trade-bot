@@ -140,6 +140,13 @@ pub struct PerpPaperBroker {
     dividends: DividendTerms,
     /// Losses absorbed at forced closes ([`Broker::forgiven`]).
     forgiven: Vec<Forgiven>,
+    /// Scheduled delistings: from `at` the venue cancels the symbol's
+    /// orders and refuses new ones (as the spot paper broker).
+    delisting: HashMap<InstrumentId, bot_core::Timestamp>,
+    /// Symbols the venue reports halted: new orders refused.
+    halted: std::collections::HashSet<InstrumentId>,
+    /// Time of the latest event.
+    now: Option<bot_core::Timestamp>,
 }
 
 impl PerpPaperBroker {
@@ -193,6 +200,9 @@ impl PerpPaperBroker {
             mark_bars: HashMap::new(),
             next_liq: 1,
             forgiven: Vec::new(),
+            delisting: HashMap::new(),
+            halted: std::collections::HashSet::new(),
+            now: None,
             dividends: DividendTerms::GROSS,
         })
     }
@@ -726,6 +736,14 @@ impl Broker for PerpPaperBroker {
             .accepts(&order)
             .map_err(ExchangeError::Rejected)?;
         crate::check_open_count(&inst, self.pending.iter().map(|p| &p.order), &order)?;
+        if let (Some(at), Some(now)) = (self.delisting.get(&order.instrument), self.now)
+            && now >= *at
+        {
+            return Err(ExchangeError::Rejected("instrument delisted"));
+        }
+        if self.halted.contains(&order.instrument) {
+            return Err(ExchangeError::Rejected("instrument halted"));
+        }
         let reference = self
             .marks
             .get(&order.instrument)
@@ -812,6 +830,42 @@ impl Broker for PerpPaperBroker {
     }
 
     async fn settle(&mut self, event: &MarketEvent) -> Result<Vec<Fill>, ExchangeError> {
+        // Venue status first, as the spot paper broker: a delisting from
+        // its time cancels the symbol's orders; a halt refuses new ones.
+        match event {
+            MarketEvent::Delisting { instrument, at, .. } => match at {
+                Some(at) => {
+                    self.delisting.insert(instrument.clone(), *at);
+                }
+                None => {
+                    self.delisting.remove(instrument);
+                }
+            },
+            MarketEvent::TradingStatus {
+                instrument,
+                trading,
+                ..
+            } => {
+                if *trading {
+                    self.halted.remove(instrument);
+                } else {
+                    self.halted.insert(instrument.clone());
+                }
+            }
+            _ => {}
+        }
+        let now = event.ts();
+        self.now = Some(now);
+        let delisting = &self.delisting;
+        self.pending.retain(|p| {
+            let gone = delisting
+                .get(&p.order.instrument)
+                .is_some_and(|at| now >= *at);
+            if gone {
+                tracing::warn!(order = %p.order.id, instrument = %p.order.instrument, "instrument delisted; order cancelled");
+            }
+            !gone
+        });
         match event {
             MarketEvent::Funding {
                 instrument,
@@ -1206,6 +1260,51 @@ mod tests {
         assert_eq!(f[0].order_id.as_str(), "o-2");
         assert_eq!(f[0].qty, Qty::new(dec!(0.04)));
         assert!(b.open_orders().is_empty());
+    }
+
+    /// Halted: a new order refused, back to trading: accepted. A
+    /// delisting at 3h: a resting order survives until an event at or
+    /// after 3h cancels it, then new orders are refused (spot parity).
+    #[tokio::test]
+    async fn halts_and_delistings_refuse_and_cancel_orders() {
+        let id = perp().id.clone();
+        let limit = |n: u32, after: i64| {
+            Order::new(OrderSpec {
+                id: OrderId::new(format!("o-{n}")).unwrap(),
+                instrument: id.clone(),
+                side: Side::Buy,
+                size: Size::Base(Qty::new(dec!(0.01))),
+                kind: OrderKind::Limit {
+                    price: Price::new(dec!(20000)),
+                    tif: bot_core::TimeInForce::Gtc,
+                },
+                created_at: candle(after, ["1", "1", "1", "1"]).close_time,
+            })
+            .unwrap()
+        };
+        let mut b = broker(dec!(10000), 10, MarginMode::Isolated);
+        bar(&mut b, 0, ["30000", "30000", "30000", "30000"]).await;
+        let status = |trading| MarketEvent::TradingStatus {
+            instrument: id.clone(),
+            trading,
+            ts: candle(0, ["1", "1", "1", "1"]).close_time,
+        };
+        b.settle(&status(false)).await.unwrap();
+        assert!(b.submit(limit(1, 0)).await.is_err());
+        b.settle(&status(true)).await.unwrap();
+        b.submit(limit(2, 0)).await.unwrap();
+        b.settle(&MarketEvent::Delisting {
+            instrument: id.clone(),
+            at: Some(Timestamp::from_millis(3 * 3_600_000)),
+            ts: candle(0, ["1", "1", "1", "1"]).close_time,
+        })
+        .await
+        .unwrap();
+        bar(&mut b, 1, ["30000", "30000", "30000", "30000"]).await;
+        assert_eq!(b.open_orders().len(), 1, "not yet");
+        bar(&mut b, 3, ["30000", "30000", "30000", "30000"]).await;
+        assert!(b.open_orders().is_empty(), "cancelled at 3h");
+        assert!(b.submit(limit(3, 3)).await.is_err());
     }
 
     /// Same long, LP 27,108.43. A stop sell at 26,000 (below LP) and a

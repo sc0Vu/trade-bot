@@ -216,6 +216,7 @@ Insurance only past the account's equity: cross floors the wallet at −(other c
 UPNL), CFD close-out at −Σ other positions' (margin + UPNL); what was absorbed →
 `Broker::forgiven` (`Forgiven { at, instrument, amount }`) → `RunReport.forgiven` →
 report adds it to cash right after that liq fill (`Report.forgiven`, line "loss absorbed").
+Halts refuse new orders, a delisting cancels from `at` + refuses (spot parity).
 Backtest: `BacktestProvider::with_perp(PerpSetup { terms, clearance })`
 → PerpPaperBroker (wallet = initial cash; asset classes = Perpetual only),
 `with_events` merges `Funding` (engine: Funding → ctx position refreshed,
