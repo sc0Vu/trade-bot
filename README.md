@@ -1061,8 +1061,16 @@ trade-bot research --symbol NVDA                # writes data/research/NVDA-<dat
    like `[F3]`. It gives no price targets and no trade advice, and it
    labels its interpretation as opinion.
 3. **A checker.** Every number in a sentence must appear in a fact that
-   sentence cites. A draft that fails is sent back once with the list of
-   problems. If the second draft fails too, it is saved as
+   sentence cites. A Markdown table row counts as one sentence. Currency
+   signs, units and words around a number don't matter (`$243.31`,
+   `243.31 USD`, `25.0 percent`); neither do thousands separators,
+   parentheses or ranges (`2023–2026` is two numbers). A number written
+   without a sign matches the fact either way ("fell 25.0%" for
+   `-25.0%`). A number written with a minus (`-` or `−`) needs a negative
+   fact, and one with a plus needs a fact that isn't negative. So a sign
+   flipped in writing fails, but one flipped in words ("rose 25.0%" for
+   `-25.0%`) gets through. A draft that fails is sent back once with the
+   list of problems. If the second draft fails too, it is saved as
    `<note>.rejected.md` and the command exits 1.
 
 The fact table and the data notes close the note, so a reader can check

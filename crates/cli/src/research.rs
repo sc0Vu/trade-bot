@@ -1049,8 +1049,21 @@ pub async fn gather(a: &ResearchArgs) -> anyhow::Result<Facts> {
 
 // ---- the checker ----
 
-/// A number in prose: digits, with `,` or `.` between digits.
-fn numbers(s: &str) -> Vec<String> {
+/// The sign written right before a number.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Sign {
+    None,
+    Plus,
+    Minus,
+}
+
+/// Numbers in prose: digits, with `,` or `.` between digits (thousands
+/// separators dropped), each with the sign written right before it: `-`
+/// (hyphen-minus) or `−` (U+2212) is minus, `+` plus, when nothing
+/// alphanumeric precedes the sign (`2023-2026` and `10-K` carry none). An
+/// en dash is never a sign (`2023–2026` is a range), and parentheses are
+/// plain (not an accounting negative).
+fn numbers(s: &str) -> Vec<(Sign, String)> {
     let b: Vec<char> = s.chars().collect();
     let mut out = Vec::new();
     let mut i = 0;
@@ -1066,7 +1079,15 @@ fn numbers(s: &str) -> Vec<String> {
             {
                 i += 1;
             }
-            out.push(b[start..i].iter().filter(|c| **c != ',').collect());
+            let sign = match start.checked_sub(1).map(|j| (b[j], j)) {
+                Some((c, j)) if j == 0 || !b[j - 1].is_alphanumeric() => match c {
+                    '-' | '\u{2212}' => Sign::Minus,
+                    '+' => Sign::Plus,
+                    _ => Sign::None,
+                },
+                _ => Sign::None,
+            };
+            out.push((sign, b[start..i].iter().filter(|c| **c != ',').collect()));
         } else {
             i += 1;
         }
@@ -1106,10 +1127,16 @@ fn citations(s: &str) -> (Vec<String>, String) {
 
 /// Sentences: split at `.`/`!`/`?` followed by whitespace, and at line
 /// ends, after an ordered-list marker is stripped from each line. A
-/// decimal point is followed by a digit, so it never splits.
+/// decimal point is followed by a digit, so it never splits. A Markdown
+/// table row (a line starting with `|`) is one sentence, never split.
 fn sentences(text: &str) -> Vec<String> {
     let mut out = Vec::new();
     for line in text.lines() {
+        // A Markdown table row is one sentence: its cells read together.
+        if line.trim_start().starts_with('|') {
+            out.push(line.to_owned());
+            continue;
+        }
         let mut cur = String::new();
         let mut chars = strip_list_marker(line).chars().peekable();
         while let Some(c) = chars.next() {
@@ -1140,6 +1167,12 @@ fn strip_list_marker(s: &str) -> &str {
 /// must appear in the label, value or date of a fact that sentence cites
 /// (`[F3]`), and every citation must name a fact. Empty = accepted.
 ///
+/// Signs: a number written without one matches the cited number of
+/// either sign ("fell 25.0%" for a fact of `-25.0%`); one written with a
+/// minus (`-` or `−`) needs a cited negative, one with a plus a cited
+/// number that isn't negative. So a sign flipped in writing is refused;
+/// one flipped in words ("rose 25.0%" for `-25.0%`) is not caught.
+///
 /// This proves each figure was copied from a cited fact. It can't prove
 /// the sentence around it reads the fact right: that is what the table at
 /// the end of the note is for.
@@ -1147,7 +1180,7 @@ pub fn check(text: &str, facts: &[Fact]) -> Vec<String> {
     let mut problems = Vec::new();
     for sentence in sentences(text) {
         let (ids, rest) = citations(&sentence);
-        let mut allowed: BTreeSet<String> = BTreeSet::new();
+        let mut allowed: BTreeSet<(Sign, String)> = BTreeSet::new();
         for id in &ids {
             match facts.iter().find(|f| &f.id == id) {
                 Some(f) => {
@@ -1158,13 +1191,33 @@ pub fn check(text: &str, facts: &[Fact]) -> Vec<String> {
                 None => problems.push(format!("[{id}] names no fact: \"{}\"", sentence.trim())),
             }
         }
-        for n in numbers(&rest) {
-            if !allowed.contains(&n) {
-                problems.push(format!(
-                    "{n} is in no fact this sentence cites: \"{}\"",
-                    sentence.trim()
-                ));
+        for (sign, n) in numbers(&rest) {
+            let cited = |s: Sign| allowed.contains(&(s, n.clone()));
+            let ok = match sign {
+                Sign::None => cited(Sign::None) || cited(Sign::Plus) || cited(Sign::Minus),
+                Sign::Plus => cited(Sign::Plus) || cited(Sign::None),
+                Sign::Minus => cited(Sign::Minus),
+            };
+            if ok {
+                continue;
             }
+            let shown = match sign {
+                Sign::None => n.clone(),
+                Sign::Plus => format!("+{n}"),
+                Sign::Minus => format!("-{n}"),
+            };
+            let flipped = cited(Sign::None) || cited(Sign::Plus) || cited(Sign::Minus);
+            problems.push(if flipped {
+                format!(
+                    "{shown} has the opposite sign of the fact this sentence cites: \"{}\"",
+                    sentence.trim()
+                )
+            } else {
+                format!(
+                    "{shown} is in no fact this sentence cites: \"{}\"",
+                    sentence.trim()
+                )
+            });
         }
     }
     problems
@@ -1884,9 +1937,90 @@ mod tests {
     }
 
     #[test]
-    fn numbers_keep_decimals_and_drop_thousands_separators() {
+    fn numbers_read_the_sign_written_before_them() {
+        use Sign::*;
+        let n = |s: &str| numbers(s);
+        let v = |x: &[(Sign, &str)]| -> Vec<(Sign, String)> {
+            x.iter().map(|(s, d)| (*s, (*d).to_owned())).collect()
+        };
         assert_eq!(
-            numbers("Revenue was 1,234.5 bn, up 12% in 2024. End."),
+            n("-25.0% and \u{2212}3 and +1.5"),
+            v(&[(Minus, "25.0"), (Minus, "3"), (Plus, "1.5")])
+        );
+        // Ranges, dates, form names, en dashes, parentheses, currency.
+        assert_eq!(
+            n("2023-2026, 2025-12-21, 10-K, 2023\u{2013}2026, (25.0%), $243.31"),
+            v(&[
+                (None, "2023"),
+                (None, "2026"),
+                (None, "2025"),
+                (None, "12"),
+                (None, "21"),
+                (None, "10"),
+                (None, "2023"),
+                (None, "2026"),
+                (None, "25.0"),
+                (None, "243.31"),
+            ])
+        );
+        // A bullet's dash is followed by a space, not a digit.
+        assert_eq!(n("- 25.0%"), v(&[(None, "25.0")]));
+    }
+
+    #[test]
+    fn the_checker_reads_the_forms_prose_writes_numbers_in() {
+        let mut f = table();
+        f.add(
+            "NVDA revenue growth, 2023 to 2026",
+            "+12.5%".into(),
+            "2023-01-29 to 2026-01-25".into(),
+            "SEC",
+        );
+        let ok = "NVDA fell \u{2212}25.0% over the year [F1]. \
+                  It fell -25.0% [F1]. It fell 25.0 percent [F1]. \
+                  The high was $243.31 [F2]. The high was 243.31 USD [F2]. \
+                  The high (243.31 USD) came on 2026-10-05 [F2]. \
+                  Revenue grew +12.5% from 2023\u{2013}2026 [F3]. Revenue grew 12.5% in 2023-2026 [F3].\n\
+                  | measure | value | source |\n\
+                  |---|---|---|\n\
+                  | 1-year return | -25.0%. A fall. | [F1] |\n\
+                  | 52-week high | $243.31 | [F2] |";
+        assert_eq!(check(ok, &f.list), Vec::<String>::new());
+
+        // A sign flipped in writing is refused, either way; a table row
+        // citing another fact is refused like a sentence.
+        let bad = "It rose +25.0% [F1]. Revenue fell -12.5% [F3].\n\
+                   | 52-week high | 243.31 | [F1] |";
+        let problems = check(bad, &f.list);
+        assert_eq!(problems.len(), 4, "{problems:#?}");
+        assert!(
+            problems[0].starts_with("+25.0 has the opposite sign"),
+            "{problems:#?}"
+        );
+        assert!(
+            problems[1].starts_with("-12.5 has the opposite sign"),
+            "{problems:#?}"
+        );
+        // "52" (in F2's label) and 243.31 (F2's value), not F1's.
+        assert!(problems[2].starts_with("52 is in no fact"), "{problems:#?}");
+        assert!(
+            problems[3].starts_with("243.31 is in no fact"),
+            "{problems:#?}"
+        );
+    }
+
+    #[test]
+    fn numbers_keep_decimals_and_drop_thousands_separators() {
+        let plain = |v: Vec<(Sign, String)>| -> Vec<String> {
+            v.into_iter()
+                .map(|(s, n)| {
+                    assert_eq!(s, Sign::None);
+                    n
+                })
+                .collect()
+        };
+        assert_eq!(
+            plain(numbers("Revenue was 1,234.5 bn, up 12% in 2024. End.")),
             ["1234.5", "12", "2024"]
         );
     }
