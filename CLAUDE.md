@@ -1630,7 +1630,7 @@ anchor / order open / zero Σquote_volume (eToro: quote volume 0) → no decisio
 `grid` — one coin, spot grid. `grids + 1` levels split [`lower`, `upper`]
 (`spacing` `arithmetic` | `geometric`, required); gap i buys
 `quote_per_grid` at Lᵢ (GTC limit), its lot (net of base fee) sells at
-Lᵢ₊₁. Build refuses a grid whose levels overflow Decimal, or whose narrowest step doesn't clear two `fee`s
+Lᵢ₊₁. Build refuses `grids` outside 2..=1000, a grid whose levels overflow Decimal, or whose narrowest step doesn't clear two `fee`s
 (Lᵢ₊₁·(1−fee)² > Lᵢ); `on_start` re-checks on the tick (levels rounded at
 12 dp then floored, `powd` approximate), that each buy passes filters and
 `grids` ≤ `max_open_orders` (one order per gap), else Stopped

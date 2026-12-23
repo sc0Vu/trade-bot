@@ -55,6 +55,9 @@ use std::collections::{HashMap, VecDeque};
 const NAME: &str = "grid";
 
 /// How the levels split the range.
+/// Most gaps a grid may have (see the build check).
+const MAX_GRIDS: usize = 1000;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "lowercase")]
 enum Spacing {
@@ -199,8 +202,11 @@ impl Grid {
         if !p.lower.is_positive() || p.upper <= p.lower {
             return bad("need 0 < lower < upper");
         }
-        if p.grids < 2 {
-            return bad("grids must be >= 2");
+        // One working order per gap: no venue takes more than a few
+        // hundred open orders per symbol (Binance MAX_NUM_ORDERS 200),
+        // and a huge count would allocate before on_start's cap check.
+        if !(2..=MAX_GRIDS).contains(&p.grids) {
+            return bad("grids must be in 2..=1000");
         }
         if !p.quote_per_grid.is_positive() {
             return bad("quote_per_grid must be positive");
@@ -864,6 +870,8 @@ mod tests {
         assert!(build(NAME, &with("100", "101", 10, "geometric")).is_err());
         assert!(build(NAME, &with("110", "90", 4, "arithmetic")).is_err());
         assert!(build(NAME, &with("90", "110", 1, "arithmetic")).is_err());
+        assert!(build(NAME, &with("90", "110", 1001, "arithmetic")).is_err());
+        assert!(build(NAME, &with("1", "100000", 1000, "geometric")).is_ok());
         assert!(build(NAME, &with("90", "110", 4, "linear")).is_err());
         assert!(build(NAME, &with("90", "110", 4, "geometric")).is_ok());
         // upper / lower = 1e21 / 1e-10 = 1e31, past Decimal's ~7.9e28: a
