@@ -1075,7 +1075,7 @@ by signed `GET /api/v3/account` + `canTrade`, bad key = error before first candl
    committed `config/delistings/<venue>.toml` (UTC `announced`, `at`,
    required `source`; replayed at announcement, candles from `at` dropped:
    reused symbol); unannounced stops: any gap > `--max-gap-hours` (48) or
-   early end → cut, `Delisting { at: last close + 1 ms }` at that close (no
+   early end → cut (gaps starting before `--from` not: `cut_at_gaps_from`, halt the series came back from), `Delisting { at: last close + 1 ms }` at that close (no
    notice, holding stuck at last price; LUNA classic/2.0 splice, FTT halt,
    SRM end). Earn: `--earn-ratio r` → `PaperBroker::with_earn_ratio` keeps
    r·balance unspendable (as live `[earn]` sweep holds it); `--earn-apr`

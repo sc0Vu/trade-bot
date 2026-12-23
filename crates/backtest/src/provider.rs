@@ -306,13 +306,14 @@ impl BacktestProvider {
 
     /// Cuts each series at its first gap longer than `max_gap`, or at an
     /// end that comes more than `max_gap` before `to`, and delists it right
-    /// there with no notice (see [`crate::cut_at_gaps`]). Warm-up and
-    /// backtest bars are cut as one series.
+    /// there with no notice (see [`crate::cut_at_gaps`]). Gaps starting
+    /// before the first backtest bar (inside the warm-up) are not cuts:
+    /// the series came back, as a live run would see.
     pub fn cut_at_gaps(mut self, max_gap: Duration, to: Timestamp) -> Self {
         let start = self.candles.iter().map(|c| c.open_time).min();
         let mut all = std::mem::take(&mut self.warmup);
         all.append(&mut self.candles);
-        let (kept, events) = listing::cut_at_gaps(all, max_gap, to);
+        let (kept, events) = listing::cut_at_gaps_from(all, max_gap, start, to);
         let (warmup, candles): (Vec<Candle>, Vec<Candle>) = kept
             .into_iter()
             .partition(|c| start.is_some_and(|s| c.open_time < s));

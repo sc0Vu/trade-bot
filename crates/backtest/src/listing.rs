@@ -221,6 +221,21 @@ pub fn cut_at_gaps(
     max_gap: Duration,
     to: Timestamp,
 ) -> (Vec<Candle>, Vec<MarketEvent>) {
+    cut_at_gaps_from(candles, max_gap, None, to)
+}
+
+/// [`cut_at_gaps`], ignoring gaps that start before `from` (the
+/// backtest's first bar): a gap inside the warm-up, or between it and the
+/// first backtest bar, is a halt the series came back from, and a live run
+/// started then warms up across it and trades. Cutting there would drop
+/// the whole backtest window (Binance.US USD pairs: halted 2023-07 →
+/// 2025-02, a 2025 backtest with 200 daily warm-up bars was never traded).
+pub fn cut_at_gaps_from(
+    candles: Vec<Candle>,
+    max_gap: Duration,
+    from: Option<Timestamp>,
+    to: Timestamp,
+) -> (Vec<Candle>, Vec<MarketEvent>) {
     let gap = i64::try_from(max_gap.as_millis()).unwrap_or(i64::MAX);
     let mut by: BTreeMap<InstrumentId, Vec<Candle>> = BTreeMap::new();
     for c in candles {
@@ -232,7 +247,10 @@ pub fn cut_at_gaps(
         series.sort_by_key(|c| c.open_time);
         let cut = series
             .windows(2)
-            .position(|w| w[1].open_time.as_millis() - w[0].close_time.as_millis() > gap)
+            .position(|w| {
+                from.is_none_or(|f| w[0].close_time >= f)
+                    && w[1].open_time.as_millis() - w[0].close_time.as_millis() > gap
+            })
             .map(|i| i + 1)
             .or_else(|| {
                 let last = series.last()?;
@@ -386,5 +404,38 @@ mod tests {
             Timestamp::from_millis(40 * HOUR),
         );
         assert_eq!((kept.len(), events.len()), (5, 1), "ends 28h early");
+    }
+
+    /// Warm-up bars 0..2, a 7h halt, backtest from bar 10: the halt starts
+    /// before the backtest, so nothing is cut and nothing delisted (a live
+    /// run started at 10 warms up across it). A gap inside the window
+    /// (after 11) still cuts.
+    #[test]
+    fn a_gap_before_the_backtest_start_cuts_nothing() {
+        let id = btcusdt().id.clone();
+        let bars: Vec<Candle> = [0, 1, 2, 10, 11, 20]
+            .into_iter()
+            .map(|i| candle(&id, i, ["1"; 4]))
+            .collect();
+        let to = Timestamp::from_millis(21 * HOUR);
+        let from = Some(Timestamp::from_millis(10 * HOUR));
+        let two_h = Duration::from_secs(2 * 3600);
+        let (kept, events) = cut_at_gaps_from(
+            bars.clone()[..5].to_vec(),
+            two_h,
+            from,
+            Timestamp::from_millis(12 * HOUR),
+        );
+        assert_eq!((kept.len(), events.len()), (5, 0));
+        let (kept, events) = cut_at_gaps_from(bars, two_h, from, to);
+        assert_eq!(kept.len(), 5, "cut after bar 11");
+        assert_eq!(
+            events,
+            vec![MarketEvent::Delisting {
+                instrument: id,
+                at: Some(Timestamp::from_millis(12 * HOUR)),
+                ts: Timestamp::from_millis(12 * HOUR - 1),
+            }]
+        );
     }
 }
