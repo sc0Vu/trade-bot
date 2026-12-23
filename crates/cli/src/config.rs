@@ -347,9 +347,11 @@ pub enum Venue {
     #[value(name = "revolut-x")]
     RevolutX,
     /// OKX spot (`okx:BTCUSDT` = OKX's `BTC-USDT`): keyless candles and
-    /// filters, so `fetch-data` and backtests need no account; paper runs
-    /// on OKX's live candles with local fills (`[paper]` required, no
-    /// key). No order is sent to OKX: live mode is refused.
+    /// filters, so `fetch-data` and backtests need no account. With
+    /// `[paper]`: local paper fills on OKX's live candles, no key. Without:
+    /// orders on OKX (keys `OKX_API_KEY`, `OKX_API_SECRET`,
+    /// `OKX_API_PASSPHRASE`): `run --paper` = demo trading (network testnet
+    /// or demo), real money through the live gate's three locks.
     Okx,
 }
 
@@ -711,6 +713,9 @@ pub struct ExchangeSection {
     /// The variable holding the secret (eToro: the private key). Default
     /// `BINANCE_API_SECRET` / `ETORO_PRIVATE_KEY`.
     pub secret_env: Option<String>,
+    /// OKX only: the variable holding the key's passphrase (set when the
+    /// key was made; OKX signs with it too). Default `OKX_API_PASSPHRASE`.
+    pub passphrase_env: Option<String>,
     /// Share of the venue's published request limits this run uses, as a
     /// string (`"0.4"`). Default 0.8. Binance limits per IP and eToro per
     /// key: runs sharing one split it so together they stay under it.
@@ -740,12 +745,46 @@ impl ExchangeSection {
                 exchange::revolut_x::PRIVATE_KEY_VAR,
             ),
             Venue::Etoro => (ETORO_KEY, ETORO_USER),
-            Venue::Max | Venue::Okx => return None,
+            // A paper run reads none; orders do.
+            Venue::Okx => (
+                exchange::okx::signed::API_KEY_VAR,
+                exchange::okx::signed::API_SECRET_VAR,
+            ),
+            Venue::Max => return None,
         };
         Some((
             self.key_env.clone().unwrap_or_else(|| key.to_owned()),
             self.secret_env.clone().unwrap_or_else(|| secret.to_owned()),
         ))
+    }
+
+    /// The variable holding OKX's passphrase (`passphrase_env`, default
+    /// `OKX_API_PASSPHRASE`); `None` on every other venue.
+    pub fn passphrase_var(&self) -> Option<String> {
+        (self.venue == Venue::Okx).then(|| {
+            self.passphrase_env
+                .clone()
+                .unwrap_or_else(|| exchange::okx::signed::PASSPHRASE_VAR.to_owned())
+        })
+    }
+
+    /// Every variable this venue's orders read their keys from: the
+    /// [`key_vars`](Self::key_vars) pair, plus OKX's passphrase.
+    pub fn all_key_vars(&self) -> Vec<String> {
+        let mut v: Vec<String> = self.key_vars().map(|(k, s)| vec![k, s]).unwrap_or_default();
+        v.extend(self.passphrase_var());
+        v
+    }
+
+    /// OKX's key, secret and passphrase from their variables.
+    pub fn okx_credentials(&self) -> anyhow::Result<exchange::okx::signed::OkxCredentials> {
+        let (k, s) = self.key_vars().context("this venue takes no key")?;
+        let p = self
+            .passphrase_var()
+            .context("only OKX takes a passphrase")?;
+        Ok(exchange::okx::signed::OkxCredentials::from_env_named(
+            &k, &s, &p,
+        )?)
     }
 
     /// Binance's API key and secret from [`key_vars`](Self::key_vars).
@@ -764,13 +803,17 @@ impl ExchangeSection {
 
     /// Checks the key names and the rate budget.
     fn validate(&self) -> anyhow::Result<()> {
-        for (field, name) in [("key_env", &self.key_env), ("secret_env", &self.secret_env)] {
+        if self.passphrase_env.is_some() && self.venue != Venue::Okx {
+            bail!("exchange.passphrase_env: only OKX keys have a passphrase");
+        }
+        for (field, name) in [
+            ("key_env", &self.key_env),
+            ("secret_env", &self.secret_env),
+            ("passphrase_env", &self.passphrase_env),
+        ] {
             let Some(name) = name else { continue };
             if self.venue == Venue::Max {
                 bail!("exchange.{field}: MAX takes no key");
-            }
-            if self.venue == Venue::Okx {
-                bail!("exchange.{field}: an OKX run reads no key (no orders on OKX yet)");
             }
             let ok = !name.is_empty()
                 && name
@@ -791,6 +834,11 @@ impl ExchangeSection {
             && k == s
         {
             bail!("exchange.key_env and secret_env name the same variable {k}");
+        }
+        if let (Some((k, s)), Some(p)) = (self.key_vars(), self.passphrase_var())
+            && (p == k || p == s)
+        {
+            bail!("exchange.passphrase_env names the same variable {p} as the key or secret");
         }
         if let Some(r) = self.rate_budget
             && (r <= Decimal::ZERO || r > Decimal::ONE)
@@ -1065,15 +1113,11 @@ impl Config {
             }
         }
         if self.exchange.venue == Venue::Okx {
-            if self.mode == Mode::Live {
+            // [paper] = local fills on OKX's prices; without it, orders on
+            // OKX (demo trading on a fake-money network).
+            if self.mode == Mode::Live && self.paper.is_some() {
                 bail!(
-                    "live orders on OKX are not supported yet; use mode = \"paper\" (OKX prices, \
-                     local fills)"
-                );
-            }
-            if self.paper.is_none() {
-                bail!(
-                    "exchange.venue = \"okx\" needs a [paper] section (initial_cash, fee, slippage_bps)"
+                    "[paper] makes an OKX run local paper fills; remove it for live orders on OKX"
                 );
             }
             if self.exchange.rest_url.is_some() || self.exchange.ws_url.is_some() {
@@ -1509,8 +1553,12 @@ mod tests {
         });
     }
 
+    /// OKX: `[paper]` = local paper (keys unread, live refused); without
+    /// it, orders (live allowed, gated at run). Keys default to OKX's own
+    /// three names, each renamable; a passphrase name off OKX, or equal to
+    /// the key's, is refused.
     #[test]
-    fn okx_is_paper_only() {
+    fn okx_paper_or_orders() {
         const OKX: &str = r#"
             whitelist = ["BTCUSDT"]
             [exchange]
@@ -1526,26 +1574,46 @@ mod tests {
         Jail::expect_with(|_| {
             let c = parse(OKX).unwrap();
             assert_eq!(c.whitelist[0].to_string(), "okx:BTCUSDT");
-            assert_eq!(c.exchange.key_vars(), None);
+            assert_eq!(
+                c.exchange.all_key_vars(),
+                ["OKX_API_KEY", "OKX_API_SECRET", "OKX_API_PASSPHRASE"]
+            );
             // OKX serves 1s bars.
             let venue = "venue = \"okx\"";
             let s1 = OKX.replace(venue, &format!("{venue}\ninterval = \"1s\""));
             assert_eq!(parse(&s1).unwrap().exchange.interval, Interval::S1);
             let start = OKX.find("[paper]").unwrap();
             let end = OKX.find("[strategy]").unwrap();
-            let without = format!("{}{}", &OKX[..start], &OKX[end..]);
-            let err = parse(&without).unwrap_err().to_string();
-            assert!(err.contains("[paper]"), "{err}");
+            let orders = format!("{}{}", &OKX[..start], &OKX[end..]);
+            assert!(parse(&orders).unwrap().paper.is_none());
             let live = format!("mode = \"live\"\n{OKX}");
             let err = parse(&live).unwrap_err().to_string();
-            assert!(err.contains("not supported yet"), "{err}");
+            assert!(err.contains("remove it for live orders"), "{err}");
+            let live_orders = format!("mode = \"live\"\n{orders}")
+                .replace(venue, &format!("{venue}\nnetwork = \"live\""));
+            assert!(parse(&live_orders).is_ok());
+            let named = OKX.replace(
+                venue,
+                &format!(
+                    "{venue}\nkey_env = \"OKX_APIKEY\"\nsecret_env = \"OKX_SECRET\"\n\
+                     passphrase_env = \"OKX_PASSWORD\""
+                ),
+            );
+            assert_eq!(
+                parse(&named).unwrap().exchange.all_key_vars(),
+                ["OKX_APIKEY", "OKX_SECRET", "OKX_PASSWORD"]
+            );
             for extra in [
                 "rest_url = \"https://www.okx.com\"",
-                "key_env = \"OKX_KEY\"",
+                "passphrase_env = \"OKX_API_KEY\"",
+                "passphrase_env = \"okx_pass\"",
             ] {
                 let bad = OKX.replace(venue, &format!("{venue}\n{extra}"));
                 assert!(parse(&bad).is_err(), "{extra}");
             }
+            let off_okx = MIN.replace("[exchange]", "[exchange]\npassphrase_env = \"P\"");
+            assert!(parse(&off_okx).is_err());
+            assert_eq!(parse(MIN).unwrap().exchange.passphrase_var(), None);
             Ok(())
         });
     }

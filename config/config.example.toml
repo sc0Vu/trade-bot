@@ -53,9 +53,14 @@ whitelist = ["BTCUSDT", "ETHUSDT"]
 # instruments (binance-us:BTCUSD).
 # "revolut-x" (Revolut X): fetch-data and backtest only, no run yet; its
 # candles need REVOLUT_X_API_KEY + REVOLUT_X_PRIVATE_KEY (README).
-# "okx" (OKX spot, okx:BTCUSDT = OKX's BTC-USDT): keyless. mode = "paper" =
-# as MAX: OKX's live candles (1s allowed), local fills, [paper] required;
-# mode = "live" is refused (no orders on OKX yet).
+# "okx" (OKX spot, okx:BTCUSDT = OKX's BTC-USDT). With [paper]: as MAX,
+# OKX's live candles (1s allowed), local fills, no key read. Without
+# [paper]: orders on OKX, spot cash mode: run --paper = OKX demo trading
+# (network "testnet" or "demo"; demo trading's own candles and filters),
+# real money = mode "live" + network "live" + run --live --i-understand.
+# Keys OKX_API_KEY / OKX_API_SECRET / OKX_API_PASSPHRASE (a demo trading
+# key for --paper, a production key for live: not interchangeable); books
+# data/<network>-okx.db. Stop orders are refused (not built).
 # "binance-usdm" (USDⓈ-M perpetuals): whitelist binance-usdm: instruments,
 # [perp] required. [perp] fills = "local" (default): paper on live futures
 # prices with local fills ([paper] required); "venue": orders on
@@ -98,6 +103,9 @@ user_stream = true
 # environment, each run with its own `name` (own books). Not BOT_*.
 # key_env = "SUB1_BINANCE_KEY"
 # secret_env = "SUB1_BINANCE_SECRET"
+# OKX only: the variable holding the key's passphrase (default
+# OKX_API_PASSPHRASE).
+# passphrase_env = "OKX_PASSWORD"
 # Share of the venue's request limits this run uses (string; default
 # "0.8"). Binance counts per IP and eToro per key, across processes: two
 # runs on one IP at "0.4" each stay under Binance's limit together.

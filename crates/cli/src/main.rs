@@ -217,6 +217,7 @@ async fn run_bot(a: RunArgs, cfg: config::Config) -> anyhow::Result<()> {
             }
             run_okx_paper(cfg).await
         }
+        Route::OkxOrders(network) => run_okx(cfg, network, a.cancel_orphans).await,
         Route::Spot(_) | Route::BinanceUsOrders => run_spot(cfg, route, a.cancel_orphans).await,
     }
 }
@@ -232,7 +233,11 @@ fn instrument_locks(
     route: Route,
 ) -> anyhow::Result<Vec<books_lock::BooksLock>> {
     let network = match route {
-        Route::Spot(n) | Route::UsdmOrders(n) | Route::Etoro(n) | Route::EtoroCfd(n) => n,
+        Route::Spot(n)
+        | Route::UsdmOrders(n)
+        | Route::Etoro(n)
+        | Route::EtoroCfd(n)
+        | Route::OkxOrders(n) => n,
         Route::BinanceUsOrders => Network::Live,
         Route::UsdmPaper
         | Route::MaxPaper
@@ -332,6 +337,93 @@ async fn run_spot(cfg: config::Config, route: Route, cancel_orphans: bool) -> an
         shutdown::CloseOut::Done(r) => r.map_err(anyhow::Error::from),
         shutdown::CloseOut::Abandoned(s) => Err(anyhow::anyhow!(
             "{s} during close-out: abandoned; orders may still be open on Binance \
+             until the next start reconciles them"
+        )),
+    };
+    match &closed {
+        Ok(c) => tracing::info!(
+            orders_closed = c.orders_closed,
+            fills_recovered = c.fills_recovered,
+            "closed out open orders"
+        ),
+        Err(e) => eprintln!("could not close out open orders: {e}; check the account"),
+    }
+    observer.finish_state().await;
+    let killed = finish_run(outcome?);
+    closed?;
+    tripped(killed)
+}
+
+/// Orders on OKX spot on `network` (gated by [`preflight::route`]):
+/// demo trading on testnet / demo, production on live. Books per
+/// network (`data/<network>-okx.db`), reconcile at start and at exit,
+/// strategy state and the API as on Binance spot.
+async fn run_okx(
+    cfg: config::Config,
+    network: Network,
+    cancel_orphans: bool,
+) -> anyhow::Result<()> {
+    use exchange::okx::provider::{OkxConfig, OkxProvider};
+    use exchange::okx::signed::Env;
+    let creds = cfg.exchange.okx_credentials()?;
+    let route = Route::OkxOrders(network);
+    let (books, _books_lock) = open_books(&cfg, route, network).await?;
+    config::api_token(&cfg.api, std::env::var(config::API_TOKEN_VAR).ok())?;
+    let env = if network == Network::Live {
+        Env::Live
+    } else {
+        Env::Demo
+    };
+    let provider = OkxProvider::new(
+        OkxConfig {
+            env,
+            interval: cfg.exchange.interval,
+            warmup: cfg.engine.history_len,
+            max_outage: std::time::Duration::from_secs(cfg.exchange.max_outage_secs),
+            http_timeout: std::time::Duration::from_secs(cfg.exchange.http_timeout_secs),
+        },
+        creds,
+        cfg.whitelist.clone(),
+        books.clone(),
+    )
+    .with_orphans(if cancel_orphans {
+        Orphans::Cancel
+    } else {
+        Orphans::Refuse
+    });
+    let (mut observer, resume) = observe_run(&cfg, books.clone(), network, None).await?;
+    let indicators = macro_live::Setup::from_config(&cfg)?;
+    let fed = macro_live::WithIndicators::new(&provider, indicators);
+    let fed = exchange::fills_mark::WithFillsMark::new(
+        &fed,
+        books.clone(),
+        resume.as_ref().and_then(|r| r.fills_mark),
+        cfg.whitelist.clone(),
+    );
+    let resume = resume.map(|r| r.state);
+    let params = Params::new(cfg.strategy.params);
+    let mut strategy = strategy::build(&cfg.strategy.name, &params)?;
+    let engine_cfg = EngineConfig {
+        whitelist: cfg.whitelist,
+        history_len: cfg.engine.history_len,
+        delist_exit: cfg.engine.delist_exit(),
+        kill_switch: cfg.engine.kill_switch(),
+    };
+    if env == Env::Live {
+        eprintln!("LIVE: sending real orders to OKX");
+    }
+    tracing::info!(provider = provider.id(), strategy = %cfg.strategy.name, run_tag = provider.run_tag(), "starting");
+    let outcome = tokio::select! {
+        r = engine::run_observed(&fed, strategy.as_mut(), params, &engine_cfg, &mut observer, resume) => r.map(Some),
+        s = shutdown::signal() => {
+            eprintln!("{}: stopping; cancelling open orders (signal again to skip)", s?);
+            Ok(None)
+        }
+    };
+    let closed = match shutdown::close_out_unless(provider.close_out(), shutdown::signal()).await {
+        shutdown::CloseOut::Done(r) => r.map_err(anyhow::Error::from),
+        shutdown::CloseOut::Abandoned(s) => Err(anyhow::anyhow!(
+            "{s} during close-out: abandoned; orders may still be open on OKX \
              until the next start reconciles them"
         )),
     };

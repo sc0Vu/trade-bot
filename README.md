@@ -190,13 +190,13 @@ are errors, so a typo fails loudly instead of falling back to a default.
 | top level | `mode` | `"paper"` (default) or `"live"` |
 | top level | `name` | Optional bot name (`a-z 0-9 _ -`, up to 64). Several bots on one machine each get their own default database (`data/<network>[-usdm\|-etoro]-<name>.db`) and kill-switch marker; also give each its own `[api] listen` port if the API is on. Two runs on the same database are refused: the second names the first's process id (lock file `<db>.lock`, freed when that run ends, even by a crash). Two bots sending orders on the same symbol of the same account and network are refused too, whatever their databases (other sub-account keys are fine; local paper runs aren't locked) |
 | top level | `whitelist` | The only instruments the bot may trade, bare symbols on `exchange.venue`, e.g. `["BTCUSDT"]`, or full ids (`["binance:BTCUSDT"]`). In strategy params, a string naming a whitelisted symbol (`coin = "BTCUSDT"`, `coins = [...]`, map keys) gets its venue too; a symbol on two venues (a spot + perpetual hedge) must be written in full |
-| `[exchange]` | `venue` | `"binance"` (default, spot), `"binance-usdm"` (perpetuals), `"etoro"`, `"max"`, `"binance-us"`, `"okx"` (paper only) or `"revolut-x"` (data and backtests only); the whitelist must use the same venue |
+| `[exchange]` | `venue` | `"binance"` (default, spot), `"binance-usdm"` (perpetuals), `"etoro"`, `"max"`, `"binance-us"`, `"okx"` (spot: local paper with `[paper]`, orders on demo trading or production without) or `"revolut-x"` (data and backtests only); the whitelist must use the same venue |
 | `[exchange]` | `network` | `"testnet"` (default), `"demo"` or `"live"` |
 | `[exchange]` | `interval` | Candle width: `1s`, `1m`, `5m`, `15m`, `1h`, `4h`, `1d` |
 | `[exchange]` | `http_timeout_secs` | Longest one REST request may take (default 10) |
 | `[exchange]` | `rest_url`, `ws_url` | Host overrides; a paper run refuses real-money hosts |
 | `[exchange]` | `max_outage_secs` | Longest market-data outage before the run stops (default 600) |
-| `[exchange]` | `key_env`, `secret_env` | Names of the environment variables holding this run's keys (default `BINANCE_API_KEY` / `BINANCE_API_SECRET`, eToro `ETORO_PUBLIC_KEY` / `ETORO_PRIVATE_KEY`). Name others to run several accounts, such as Binance sub-accounts (each has its own key), side by side: give each run its own `name` too, so each keeps its own books |
+| `[exchange]` | `key_env`, `secret_env`, `passphrase_env` (OKX only) | Names of the environment variables holding this run's keys (default `BINANCE_API_KEY` / `BINANCE_API_SECRET`, eToro `ETORO_PUBLIC_KEY` / `ETORO_PRIVATE_KEY`, OKX `OKX_API_KEY` / `OKX_API_SECRET` / `OKX_API_PASSPHRASE`). Name others to run several accounts, such as Binance sub-accounts (each has its own key), side by side: give each run its own `name` too, so each keeps its own books |
 | `[exchange]` | `rate_budget` | Share of the venue's request limits this run uses, as a string (default `"0.8"`). Binance limits per IP and eToro per key, whatever the process: runs sharing one should split it (`"0.4"` each for two) |
 | `[exchange]` | `user_stream` | Binance spot: learn of fills over the user-data WebSocket, REST still authoritative (default `true`) |
 | `[paper]` | `initial_cash`, `slippage_bps`, optional `fee` (omitted: the venue's own, read at start where published), optional `slippage_extended_bps` / `slippage_overnight_bps` (US pre/after-market and night, New York time) | Local paper broker for MAX, Binance.US, OKX, `binance-usdm` with `fills = "local"` and eToro CFD paper |
@@ -1380,12 +1380,13 @@ ran. Start with the smallest order your strategy allows, and read
 
 ### OKX
 
-A run on `exchange.venue = "okx"` is local paper on OKX's live candles:
+With a `[paper]` section, a run on `exchange.venue = "okx"` is local paper
+on OKX's live candles:
 its public WebSocket (closed bars only; the bot pings after 20 s of
 silence, as OKX asks), warm-up and gap backfill over REST, the local
-paper broker over OKX's filters. No key is read and no order is sent:
-the bot has no signed OKX client yet, so `mode = "live"` and `--live` are
-refused. `[paper]` is required; 1s bars work (OKX streams them). A pair
+paper broker over OKX's filters. No key is read and no order is sent
+(`mode = "live"` and `--live` are refused while `[paper]` is there); 1s
+bars work (OKX streams them). A pair
 not `live` is refused at start, and each pair's state is read every
 minute during the run: a pair OKX suspends (any state but `live`:
 `suspend`, `preopen`, `test`, `rebase`, `post_only`) is halted for the
@@ -1402,6 +1403,47 @@ initial_cash = "1000"    # USDT, the first instrument's quote
 fee = "0.001"            # Regular-user taker (maker 0.0008); yours if lower
 slippage_bps = "5"
 ```
+
+Without `[paper]` the run sends orders to OKX, spot in `cash` mode, the
+Binance spot way: each order journaled before it is sent, client order
+ids `tb<run tag>o<N>` (OKX takes letters and digits only), every working
+order and its fills polled at each event, books per network
+(`data/<network>-okx.db`), reconcile at start and at exit, the bot's
+orders the books don't know refused at start (`--cancel-orphans`), the
+books never above the account's cash balance (checked at start and once a
+minute while idle), one bot per symbol of one account. `run --paper`
+(network `testnet` or `demo`) trades OKX demo trading: every request
+carries `x-simulated-trading: 1`, and the candles and filters are demo
+trading's own (its order book is not production's). Real money takes all
+three locks: `mode = "live"`, `exchange.network = "live"`, `run --live
+--i-understand`.
+
+Keys from the environment only: `OKX_API_KEY`, `OKX_API_SECRET`,
+`OKX_API_PASSPHRASE` (or `key_env` / `secret_env` / `passphrase_env`). A
+demo trading key (created under Demo Trading, "Demo Trading API") works
+only with `--paper`, a production key only live; the start checks the key
+(`/account/config`: trade permission, account mode spot or futures, which
+trade spot in cash mode) before anything else. Market orders: by base
+size, or a quote budget for buys (rounded down to 8 decimals), always
+with `banAmend` (OKX would otherwise shrink an order the balance can't
+cover and fill the rest silently); limit GTC / IOC / FOK. Not built:
+stop orders (OKX places them as algo orders; refused before sending),
+maker rebates and fees in a third currency (the run stops on one). Read
+from OKX's v5 docs on 2026-12-24; not yet run against demo trading with
+a demo key, never with real money.
+
+```toml
+whitelist = ["BTCUSDT"]
+[exchange]
+venue = "okx"
+network = "demo"         # run --paper: OKX demo trading
+interval = "1m"
+# key_env = "OKX_APIKEY"; secret_env = "OKX_SECRET"; passphrase_env = "OKX_PASSWORD"
+```
+
+`trade-bot audit` reads an OKX run's books too: each coin's holding
+against the account's `cashBal`, stored trades against OKX's 3-month
+fills history.
 
 ### Auditing the books
 
@@ -1605,7 +1647,9 @@ deploy/       Prometheus, Alertmanager, Loki + Alloy, Grafana (compose) and aler
   single-asset margin, market and limit orders; not yet run with real money). eToro: the real
   asset, long only, USD-priced instruments, market orders plus
   market-if-touched buys and take-profit sells (demo-tested; not yet run
-  with real money). MAX and OKX are paper only; Revolut X backtests only (and not
+  with real money). OKX spot: market and limit orders, no stops (demo trading
+  wired but not yet smoke-tested with a demo key; never run with real money).
+  MAX is paper only; Revolut X backtests only (and not
   yet run with a real key); options are planned but not implemented.
 - A market-data outage longer than `exchange.max_outage_secs` (default 10
   min) stops the run. Bars missed during a shorter one are backfilled as

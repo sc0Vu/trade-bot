@@ -91,6 +91,23 @@ impl Keys {
         Ok(Credentials::new(k, s))
     }
 
+    /// OKX's key, secret and passphrase (`passphrase_env`, default
+    /// `OKX_API_PASSPHRASE`).
+    fn okx(
+        &self,
+        exchange: &config::ExchangeSection,
+    ) -> anyhow::Result<exchange::okx::signed::OkxCredentials> {
+        let (k, s) = self.pair(exchange)?;
+        let p = exchange
+            .passphrase_var()
+            .context("only OKX takes a passphrase")?;
+        Ok(exchange::okx::signed::OkxCredentials::new(
+            k,
+            s,
+            self.need(&p)?,
+        ))
+    }
+
     fn etoro(
         &self,
         exchange: &config::ExchangeSection,
@@ -107,7 +124,11 @@ pub async fn run(a: AuditArgs) -> anyhow::Result<()> {
     let keys = Keys::load(a.env_file.as_deref())?;
     let route = preflight::books_route(&cfg)?;
     let network = match route {
-        Route::Spot(n) | Route::UsdmOrders(n) | Route::Etoro(n) | Route::EtoroCfd(n) => n,
+        Route::Spot(n)
+        | Route::UsdmOrders(n)
+        | Route::Etoro(n)
+        | Route::EtoroCfd(n)
+        | Route::OkxOrders(n) => n,
         Route::BinanceUsOrders => Network::Live,
         Route::UsdmPaper
         | Route::MaxPaper
@@ -286,6 +307,51 @@ pub async fn run(a: AuditArgs) -> anyhow::Result<()> {
                         &holdings,
                         &splits,
                         &crate::etoro_splits(&cfg)?,
+                    )
+                    .await?,
+                );
+            }
+        }
+        Route::OkxOrders(n) => {
+            use exchange::okx::signed::{Env, OkxSignedClient, ReqwestOkx};
+            let env = if n == Network::Live {
+                Env::Live
+            } else {
+                Env::Demo
+            };
+            let public =
+                exchange::okx::OkxPublicClient::with_timeout(exchange::okx::REST_URL, timeout);
+            let public = if env == Env::Demo {
+                public.demo()
+            } else {
+                public
+            };
+            let resolved = resolve(&ids, &mut findings, |id| public.instrument(id.symbol())).await;
+            findings.extend(check_books(
+                &trades,
+                &funding,
+                &splits,
+                &holdings,
+                &orders,
+                &by_id(&resolved),
+            ));
+            if !a.books_only {
+                let mut client = OkxSignedClient::new(
+                    exchange::okx::REST_URL,
+                    Box::new(ReqwestOkx::new(timeout)?),
+                    keys.okx(&cfg.exchange)?,
+                    Box::new(SystemClock),
+                    env,
+                );
+                client.sync_time().await?;
+                findings.extend(
+                    exchange::okx::audit::spot(
+                        &client,
+                        &resolved,
+                        &trades,
+                        &holdings,
+                        &orders,
+                        crate::now(),
                     )
                     .await?,
                 );

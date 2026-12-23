@@ -675,7 +675,17 @@ on OKX's live bars, like MAX: the business WebSocket's closed candles
 (`confirm` "1", pushed once per bar, empty bars included) behind
 `ReconnectingFeed`, a text `ping` after 20 s of silence (OKX closes a
 connection silent for 30 s), and the local `PaperBroker`. No signed
-client: no order reaches OKX. Pair state (`okx::status`): each minute
+client there. Orders (`okx::{signed, broker, reconcile, provider,
+audit}`, route `OkxOrders(network)`, a config without `[paper]`): an
+`OkxSignedClient` bound to one environment (demo trading puts
+`x-simulated-trading: 1` on every request; production never), signing
+timestamp + method + path?query + body (HMAC-SHA256, base64) with key,
+passphrase and ISO-ms timestamp headers; `OkxBroker` follows
+`BinanceBroker`'s rules (journal before submit, `clOrdId` `tb<tag>o<N>`,
+poll order + fills each settle, close only when ended and fills =
+`accFillSz`, account check while idle); reconcile and orphans as Binance
+(51603 = never placed / forgotten). A demo run reads demo trading's own
+candles and filters. Pair state (`okx::status`): each minute
 every whitelisted pair's `state` is read afresh
 (`/public/instruments?instId=`, weight 2) through the shared
 `StatusWatch`; anything but `live` (`suspend`, `preopen`, `test`,

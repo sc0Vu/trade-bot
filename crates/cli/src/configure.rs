@@ -357,11 +357,12 @@ pub fn check_loaded(
         Err(e) => found.push(Finding::Fail(format!("{e:#}"))),
     }
     let set = |name: &str| env(name).is_some_and(|v| !v.trim().is_empty());
-    let keys: Vec<String> = cfg
-        .exchange
-        .key_vars()
-        .map(|(k, s)| vec![k, s])
-        .unwrap_or_default();
+    // A local paper run that reads no key needs none set.
+    let keys: Vec<String> = if route.as_ref().is_ok_and(|r| !r.reads_keys()) {
+        Vec::new()
+    } else {
+        cfg.exchange.all_key_vars()
+    };
     let missing: Vec<&str> = keys
         .iter()
         .map(String::as_str)
