@@ -56,6 +56,21 @@ const BINANCE_ORDER_REJECTIONS: [i64; 12] = [
     -1013, -2010, -2011, -2019, -2027, -2028, -4164, -4049, -4050, -4051, -4054, -4055,
 ];
 
+/// OKX codes (positive, five digits: no clash with Binance's negative
+/// ones) that refuse one order or cancel and say nothing about the account
+/// (docs, Error Code, read 2026-12-24): 50122 / 51020 / 51120 below the
+/// minimum amount, 51005 / 51201 / 51202 / 51203 above a maximum, 51006 /
+/// 51116 / 51137 / 51138 price outside the limit, 51008 / 51127 / 51131
+/// insufficient balance, 51121 not a lot multiple, 51150 too many
+/// decimals; cancel: 51400 already filled, cancelled or unknown, 51410
+/// already being cancelled. Not here: 51149 (order timed out: placed or
+/// not unknown, the run stops and reconcile decides) and every 50xxx
+/// account, key, rate and system code.
+const OKX_ORDER_REJECTIONS: [i64; 18] = [
+    50122, 51005, 51006, 51008, 51020, 51116, 51120, 51121, 51127, 51131, 51137, 51138, 51150,
+    51201, 51202, 51203, 51400, 51410,
+];
+
 impl ExchangeError {
     /// True when the venue refused this one order or cancel and the next
     /// one may well succeed, so the engine records it and keeps running.
@@ -69,7 +84,9 @@ impl ExchangeError {
     pub fn is_order_rejection(&self) -> bool {
         match self {
             Self::Rejected(_) | Self::UnknownOrder(_) | Self::UnknownInstrument(_) => true,
-            Self::Venue { code, .. } => BINANCE_ORDER_REJECTIONS.contains(code),
+            Self::Venue { code, .. } => {
+                BINANCE_ORDER_REJECTIONS.contains(code) || OKX_ORDER_REJECTIONS.contains(code)
+            }
             Self::DuplicateOrder(_)
             | Self::Feed(_)
             | Self::Http(_)
@@ -212,5 +229,17 @@ mod tests {
         assert!(!ExchangeError::Http("timeout".into()).is_order_rejection());
         assert!(!ExchangeError::Credentials("BINANCE_API_KEY".into()).is_order_rejection());
         assert!(!ExchangeError::Decode("bad".into()).is_order_rejection());
+    }
+
+    /// OKX: an order's own refusals go on; key, rate, system codes and an
+    /// order that timed out (placed or not unknown) stop the run.
+    #[test]
+    fn okx_order_refusals_are_rejections_account_codes_are_not() {
+        for code in [51008, 51020, 51121, 51400] {
+            assert!(venue(code).is_order_rejection(), "{code}");
+        }
+        for code in [50011, 50101, 50102, 50113, 50119, 51149, 51001, 1] {
+            assert!(!venue(code).is_order_rejection(), "{code}");
+        }
     }
 }

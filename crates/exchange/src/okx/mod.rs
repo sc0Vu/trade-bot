@@ -14,6 +14,7 @@
 
 pub mod paper;
 pub mod public;
+pub mod signed;
 pub mod status;
 pub mod ws;
 
