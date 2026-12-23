@@ -9,8 +9,10 @@
 //! its loss reaches half its margin (eToro's rule), the wallet never below
 //! zero. Fills follow eToro's model ([`TouchFillModel`]: a resting limit is
 //! market-if-touched), as the backtest's do. Like the backtest: 1x only
-//! (leveraged CFDs pay overnight fees, not modelled), dividends not paid
-//! or received, books in memory (every run starts flat).
+//! (leveraged CFDs pay overnight fees, not modelled), and dividends the
+//! feed delivers are booked on the position and the wallet, each side's
+//! share per [`CfdPaper::dividend_terms`] (`[etoro] dividend_tax` withheld
+//! from longs; shorts pay gross). Books in memory (every run starts flat).
 
 use super::EtoroClient;
 use super::feed::{EtoroConfig, market_feed, resolve_universe};
