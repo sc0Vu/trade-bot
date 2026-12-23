@@ -189,7 +189,7 @@ are errors, so a typo fails loudly instead of falling back to a default.
 | top level | `mode` | `"paper"` (default) or `"live"` |
 | top level | `name` | Optional bot name (`a-z 0-9 _ -`, up to 64). Several bots on one machine each get their own default database (`data/<network>[-usdm\|-etoro]-<name>.db`) and kill-switch marker; also give each its own `[api] listen` port if the API is on. Two runs on the same database are refused: the second names the first's process id (lock file `<db>.lock`, freed when that run ends, even by a crash) |
 | top level | `whitelist` | The only instruments the bot may trade, bare symbols on `exchange.venue`, e.g. `["BTCUSDT"]`, or full ids (`["binance:BTCUSDT"]`). In strategy params, a string naming a whitelisted symbol (`coin = "BTCUSDT"`, `coins = [...]`, map keys) gets its venue too; a symbol on two venues (a spot + perpetual hedge) must be written in full |
-| `[exchange]` | `venue` | `"binance"` (default, spot), `"binance-usdm"` (perpetuals), `"etoro"`, `"max"`, `"binance-us"` or `"revolut-x"` (data and backtests only); the whitelist must use the same venue |
+| `[exchange]` | `venue` | `"binance"` (default, spot), `"binance-usdm"` (perpetuals), `"etoro"`, `"max"`, `"binance-us"`, `"okx"` (paper only) or `"revolut-x"` (data and backtests only); the whitelist must use the same venue |
 | `[exchange]` | `network` | `"testnet"` (default), `"demo"` or `"live"` |
 | `[exchange]` | `interval` | Candle width: `1s`, `1m`, `5m`, `15m`, `1h`, `4h`, `1d` |
 | `[exchange]` | `http_timeout_secs` | Longest one REST request may take (default 10) |
@@ -198,7 +198,7 @@ are errors, so a typo fails loudly instead of falling back to a default.
 | `[exchange]` | `key_env`, `secret_env` | Names of the environment variables holding this run's keys (default `BINANCE_API_KEY` / `BINANCE_API_SECRET`, eToro `ETORO_PUBLIC_KEY` / `ETORO_PRIVATE_KEY`). Name others to run several accounts, such as Binance sub-accounts (each has its own key), side by side: give each run its own `name` too, so each keeps its own books |
 | `[exchange]` | `rate_budget` | Share of the venue's request limits this run uses, as a string (default `"0.8"`). Binance limits per IP and eToro per key, whatever the process: runs sharing one should split it (`"0.4"` each for two) |
 | `[exchange]` | `user_stream` | Binance spot: learn of fills over the user-data WebSocket, REST still authoritative (default `true`) |
-| `[paper]` | `initial_cash`, `slippage_bps`, optional `fee` (omitted: the venue's own, read at start where published), optional `slippage_extended_bps` / `slippage_overnight_bps` (US pre/after-market and night, New York time) | Local paper broker for MAX, Binance.US, `binance-usdm` with `fills = "local"` and eToro CFD paper |
+| `[paper]` | `initial_cash`, `slippage_bps`, optional `fee` (omitted: the venue's own, read at start where published), optional `slippage_extended_bps` / `slippage_overnight_bps` (US pre/after-market and night, New York time) | Local paper broker for MAX, Binance.US, OKX, `binance-usdm` with `fills = "local"` and eToro CFD paper |
 | `[perp]` | `fills`, `leverage`, `margin`, `brackets_from`, `clearance`, `[perp.symbols.<SYMBOL>]` (`leverage`, `margin`) | Perpetuals (`binance-usdm`): local paper fills or venue orders, leverage, isolated or cross margin, per symbol if needed |
 | `[etoro]` | `w8ben_signed` | Set `true` once your W-8BEN is on file; a real account refuses US stocks without it |
 | `[etoro]` | `dividend_tax` | Share of a dividend withheld from a long in a CFD paper run (string, default `"0.3"`); shorts pay it gross |
@@ -464,6 +464,23 @@ far thinner than Binance's (BTCUSDT traded about 300 BTC a day in December
 cargo run -p cli -- fetch-data --venue binance-us --symbol BTCUSD --interval 1d --from 2025-02-20
 cargo run -p cli -- backtest --venue binance-us --strategy sma_trend --params p.toml \
     --symbol BTCUSD --interval 1d --from 2025-03-01 --to 2026-12-01 --slippage-bps 10
+```
+
+`--venue okx` reads OKX spot (`okx:BTCUSDT` = its pair `BTC-USDT`),
+keyless: filters from `/api/v5/public/instruments`, candles 300 to a
+request (`/market/candles` for the newest 1,400 bars, `/market/history-candles`
+before), quote volume exact. Day bars are OKX's UTC days (`1Dutc`; its
+plain `1D` opens at midnight Hong Kong time). 1s bars go back three months
+only. OKX publishes no minimum order value for spot, only a minimum size,
+so none is checked locally. Without `--fee` a backtest charges the
+Regular-user spot rate, 0.08% maker and 0.1% taker, read from okx.com's
+fee page on 2026-12-23 (unverified: the account's own rate needs a key;
+OKX US charges more), in the received asset as OKX does.
+
+```sh
+cargo run -p cli -- fetch-data --venue okx --symbol BTCUSDT --interval 1d --from 2025-01-01
+cargo run -p cli -- backtest --venue okx --strategy sma_trend --params p.toml \
+    --symbol BTCUSDT --interval 1d --from 2025-03-01 --to 2026-12-01 --slippage-bps 5
 ```
 
 `--venue revolut-x` reads Revolut X, Revolut's crypto exchange
@@ -1264,6 +1281,29 @@ dummy key, which Binance.US refused with `-2014` before anything else
 ran. Start with the smallest order your strategy allows, and read
 `trade-bot audit` after the first fills.
 
+### OKX
+
+A run on `exchange.venue = "okx"` is local paper on OKX's live candles:
+its public WebSocket (closed bars only; the bot pings after 20 s of
+silence, as OKX asks), warm-up and gap backfill over REST, the local
+paper broker over OKX's filters. No key is read and no order is sent:
+the bot has no signed OKX client yet, so `mode = "live"` and `--live` are
+refused. `[paper]` is required; 1s bars work (OKX streams them). Pair
+suspensions are not followed during the run yet (a pair not live is
+refused at start). Checked on 2026-12-23: a 1m buy_and_hold bought on the
+first live bar and filled at the next open.
+
+```toml
+whitelist = ["BTCUSDT"]
+[exchange]
+venue = "okx"
+interval = "1m"
+[paper]
+initial_cash = "1000"    # USDT, the first instrument's quote
+fee = "0.001"            # Regular-user taker (maker 0.0008); yours if lower
+slippage_bps = "5"
+```
+
 ### Auditing the books
 
 `trade-bot audit` checks a run's books after the fact (or while it runs),
@@ -1465,7 +1505,7 @@ deploy/       Prometheus, Alertmanager, Loki + Alloy, Grafana (compose) and aler
   single-asset margin, market and limit orders; not yet run with real money). eToro: the real
   asset, long only, USD-priced instruments, market orders plus
   market-if-touched buys and take-profit sells (demo-tested; not yet run
-  with real money). MAX is paper only; Revolut X backtests only (and not
+  with real money). MAX and OKX are paper only; Revolut X backtests only (and not
   yet run with a real key); options are planned but not implemented.
 - A market-data outage longer than `exchange.max_outage_secs` (default 10
   min) stops the run. Bars missed during a shorter one are backfilled as

@@ -18,6 +18,7 @@ that pins it is named.
 - [Perpetual futures](#perpetual-futures)
 - [eToro](#etoro)
 - [MAX (MaiCoin)](#max-maicoin)
+- [OKX](#okx)
 - [Books: journal, ledger, holdings](#books-journal-ledger-holdings)
 - [Restarts](#restarts)
 - [Reconcile](#reconcile)
@@ -71,7 +72,7 @@ MarketData ──MarketEvent──> Engine loop ──> Strategy.on_event() ─�
 | `core` (package `bot-core`) | Money newtypes, ids, `Instrument`, `Candle`, `Order`, `Fill`, `Position`, `MarketEvent`, `Signal`. No I/O. | — |
 | `strategy` | `Strategy` trait, `Context`, registry, indicators (ATR, return volatility, EMA), built-in strategies | core |
 | `storage` | Repository traits and their SeaORM implementation | core, migration |
-| `exchange` | `Provider` / `MarketData` / `Broker` traits, the paper brokers (spot, perpetual), Binance spot and USDⓈ-M, eToro, MAX | core, storage |
+| `exchange` | `Provider` / `MarketData` / `Broker` traits, the paper brokers (spot, perpetual), Binance spot and USDⓈ-M, eToro, MAX, OKX | core, storage |
 | `engine` | The event loop and risk checks | core, strategy, exchange |
 | `backtest` | Kline cache, `BacktestProvider`, report | core, engine, exchange, strategy |
 | `api` | Read-only HTTP API over live state and the books | core, engine, storage |
@@ -618,6 +619,22 @@ MAX has no testnet, so the bot never sends it an order: a MAX run is
 MAX's live bars plus the local `PaperBroker`, the backtest model on live
 prices. Precision is per market, read from MAX's market list as exact
 text; MAX's REST bars carry no quote volume, so it is estimated there.
+
+## OKX
+
+`exchange::okx` (venue `okx`, `okx:BTCUSDT` = OKX's `BTC-USDT`) reads
+OKX's keyless REST: the instrument list once per client (instId is always
+`<base>-<quote>`, so the pair whose currencies spell the symbol is the
+one), candles newest first, paged back with `after`, the forming bar
+(`confirm` "0") dropped. Every number is a JSON string, parsed exactly.
+OKX limits each public endpoint per IP over 2 s (candles 40, history and
+instruments 20); one weighted window of 40, the 20-a-window endpoints
+weighing 2, keeps any mix under each limit. A run is the backtest model
+on OKX's live bars, like MAX: the business WebSocket's closed candles
+(`confirm` "1", pushed once per bar, empty bars included) behind
+`ReconnectingFeed`, a text `ping` after 20 s of silence (OKX closes a
+connection silent for 30 s), and the local `PaperBroker`. No signed
+client: no order reaches OKX.
 
 
 ## Books: journal, ledger, holdings
