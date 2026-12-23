@@ -8,8 +8,10 @@
 //! 1. **Facts** ([`Fact`]) are computed here, never by the model: returns,
 //!    drawdown, volatility and dividends from the cached venue bars (split
 //!    adjusted with the committed splits list), the benchmark's returns over
-//!    the same windows, annual figures from SEC EDGAR filings, and the newest
-//!    cached macro readings. Each has an id (`F1`, `F2`, …), a source and a
+//!    the same windows, annual figures from SEC EDGAR filings, two
+//!    backtests (buy_and_hold, sma_trend) run through the `backtest`
+//!    command's code (model output, labelled so), and the newest cached
+//!    macro readings. Each has an id (`F1`, `F2`, …), a source and a
 //!    date.
 //! 2. **Prose** comes from Claude, given only that table, told to cite the
 //!    fact id after every figure.
@@ -87,6 +89,10 @@ pub struct ResearchArgs {
     /// Print the fact table and stop: no API call, no cost.
     #[arg(long)]
     pub facts_only: bool,
+    /// Leave out the two backtests (buy_and_hold, sma_trend) from the
+    /// facts.
+    #[arg(long)]
+    pub no_backtests: bool,
 }
 
 /// One figure the note may use, computed by this program.
@@ -614,6 +620,210 @@ fn add_macro(facts: &mut Facts, data_dir: &Path) {
     }
 }
 
+// ---- backtests ----
+
+/// Starting cash of the research backtests, in the quote (USD).
+const BT_CASH: &str = "10000";
+/// What each entry spends: 10% of the cash left for fees and slippage.
+const BT_ENTRY: &str = "9000";
+/// Taker slippage assumed, basis points.
+const BT_SLIPPAGE_BPS: &str = "5";
+/// Longest window backtested, ending at the last cached bar.
+const BT_YEARS: i64 = 5;
+/// sma_trend's average; history kept a little longer than it.
+const BT_SMA: usize = 50;
+const BT_HISTORY: usize = 60;
+
+/// The window the research backtests run over, `YYYY-MM-DD` each: from
+/// the later of the first cached bar's day and [`BT_YEARS`] × 365 days
+/// before the last bar, to the day after the last bar (`--to` is
+/// exclusive). `bars` are the kept bars, `dropped` the bars
+/// [`drop_spikes`] left out: the backtest reads the raw cache and would
+/// trade such a bar as real (NVDA 2024-05-30 at a tenth of its price), so
+/// the window starts [`BT_HISTORY`] kept bars after the last of them,
+/// warm-up included. Also returns whether that moved the start; `None`
+/// when no bars are left after it.
+pub fn backtest_window(bars: &[Candle], dropped: &[Timestamp]) -> Option<(String, String, bool)> {
+    let first = bars.first()?.open_time;
+    let last = bars.last()?.open_time;
+    let back = Timestamp::from_millis(last.as_millis() - BT_YEARS * 365 * DAY_MS);
+    let mut from = if back > first { back } else { first };
+    let mut moved = false;
+    if let Some(spike) = dropped.iter().max() {
+        let after = bars.iter().position(|c| c.open_time > *spike)?;
+        let clean = bars.get(after + BT_HISTORY)?.open_time;
+        if clean > from {
+            from = clean;
+            moved = true;
+        }
+    }
+    Some((
+        day(from),
+        day(Timestamp::from_millis(last.as_millis() + DAY_MS)),
+        moved,
+    ))
+}
+
+/// The `backtest` command's arguments for one research backtest, parsed
+/// by the command's own parser: the run is exactly what typing it would
+/// give (venue's cached fee, splits and dividends replayed, gap cuts).
+fn backtest_args(
+    a: &ResearchArgs,
+    strategy: &str,
+    from: &str,
+    to: &str,
+) -> anyhow::Result<crate::BacktestArgs> {
+    use clap::Parser;
+    let history = BT_HISTORY.to_string();
+    let argv: Vec<std::ffi::OsString> = [
+        "trade-bot",
+        "backtest",
+        "--strategy",
+        strategy,
+        "--venue",
+        &a.venue,
+        "--symbol",
+        a.symbol.as_str(),
+        "--interval",
+        "1d",
+        "--from",
+        from,
+        "--to",
+        to,
+        "--initial-cash",
+        BT_CASH,
+        "--slippage-bps",
+        BT_SLIPPAGE_BPS,
+        "--history-len",
+        &history,
+    ]
+    .iter()
+    .map(Into::into)
+    .chain(["--data-dir".into(), a.data_dir.clone().into_os_string()])
+    .collect();
+    match crate::Cli::try_parse_from(argv)
+        .context("building the backtest")?
+        .command
+    {
+        crate::Command::Backtest(b) => Ok(*b),
+        _ => bail!("not a backtest command"),
+    }
+}
+
+/// buy_and_hold and sma_trend (SMA 50, band 0) on `a.symbol` over
+/// [`backtest_window`], through `backtest_report` (the `backtest`
+/// command's path; cached data only), as facts: total return, max
+/// drawdown, Sharpe and time in market each, and how many orders the
+/// paper broker refused (a fixed entry after losses). Labelled model output: the
+/// fill model's numbers, not a measurement. A failure (no cached fee,
+/// say) is a note, not an error: the rest of the note stands.
+async fn add_backtests(
+    facts: &mut Facts,
+    a: &ResearchArgs,
+    bars: &[Candle],
+    dropped: &[Timestamp],
+) {
+    let Some(last) = bars.last().map(|c| c.open_time) else {
+        return;
+    };
+    let Some((from, to, moved)) = backtest_window(bars, dropped) else {
+        facts.notes.push(format!(
+            "backtests skipped: fewer than {BT_HISTORY} clean bars after the last left-out bar"
+        ));
+        return;
+    };
+    if moved {
+        facts.notes.push(format!(
+            "backtests start {from}: {BT_HISTORY} bars after the last left-out bar, which they \
+             would trade as real"
+        ));
+    }
+    let coin = toml::Value::String(format!("{}:{}", a.venue, a.symbol));
+    let costs = format!(
+        "quote_amount = \"{BT_ENTRY}\"\nfee = \"0\"\nslippage_bps = \"{BT_SLIPPAGE_BPS}\"\n"
+    );
+    let runs = [
+        (
+            "buy_and_hold",
+            "buy_and_hold".to_owned(),
+            format!("coin = {coin}\n{costs}"),
+        ),
+        (
+            "sma_trend",
+            format!("sma_trend (SMA {BT_SMA}, band 0)"),
+            format!("coin = {coin}\nsma_period = {BT_SMA}\nband_pct = \"0\"\n{costs}"),
+        ),
+    ];
+    let src = format!(
+        "trade-bot backtest, model output: {} cached fee, {BT_SLIPPAGE_BPS} bps slippage, \
+         dividends replayed, {BT_CASH} USD cash, {BT_ENTRY} USD per entry",
+        a.venue
+    );
+    let last_day = day(last);
+    for (strategy, name, params) in runs {
+        let run = async {
+            let b = backtest_args(a, strategy, &from, &to)?;
+            let p = strategy::Params::from_toml(&params).context("backtest params")?;
+            crate::backtest_report(&b, p).await
+        };
+        let (r, notes) = match run.await {
+            Ok(x) => x,
+            Err(e) => {
+                facts
+                    .notes
+                    .push(format!("backtest {strategy} skipped: {e:#}"));
+                continue;
+            }
+        };
+        // The backtest's own 30% check reads the raw bars, so it flags every
+        // listed split too; the facts' notes carry the check on adjusted bars.
+        let raw_moves =
+            |n: &str| n.contains("a split, or a bad bar") || n.contains("moved over 30%");
+        for n in notes
+            .iter()
+            .filter(|n| n.starts_with("warning") && !raw_moves(n))
+        {
+            facts.notes.push(format!("backtest {strategy}: {n}"));
+        }
+        let sym = a.symbol.as_str();
+        let as_of = format!("{from} to {last_day}");
+        let mut add = |metric: &str, value: String| {
+            facts.add(
+                format!("{sym} backtest (model output), {name}: {metric}"),
+                value,
+                as_of.clone(),
+                &src,
+            );
+        };
+        if let Some(ret) = r.final_equity.get().checked_div(r.initial_cash.get()) {
+            add("total return", pct(ret - Decimal::ONE));
+        }
+        add("largest fall of equity from a peak", pct(-r.max_drawdown));
+        if let Some(s) = r.sharpe {
+            add(
+                "Sharpe ratio (daily equity returns, annualized, risk-free rate zero)",
+                fixed(s, 2),
+            );
+        }
+        if let Some(x) = r.exposure {
+            add(
+                "time in market (share of daily closes holding the stock)",
+                format!("{}%", fixed(x * Decimal::ONE_HUNDRED, 1)),
+            );
+        }
+        // Entries are a fixed amount: once losses take cash below it, every
+        // later buy is refused and the strategy sits out the rest.
+        if r.rejected_signals > 0 {
+            add(
+                &format!(
+                    "orders refused (each entry is a fixed {BT_ENTRY} USD; after losses cash may not cover one)"
+                ),
+                r.rejected_signals.to_string(),
+            );
+        }
+    }
+}
+
 /// Every fact for `a.symbol`, from the cache (+ SEC when its env var is set).
 pub async fn gather(a: &ResearchArgs) -> anyhow::Result<Facts> {
     let venue = VenueId::new(&a.venue).context("venue")?;
@@ -734,6 +944,13 @@ pub async fn gather(a: &ResearchArgs) -> anyhow::Result<Facts> {
         None => facts.notes.push(format!(
             "no dividend list for {sym} (`fetch-data --venue etoro` writes one for stocks)"
         )),
+    }
+    if a.no_backtests {
+        facts
+            .notes
+            .push("backtests skipped (--no-backtests)".to_owned());
+    } else {
+        add_backtests(&mut facts, a, &bars, &dropped).await;
     }
     let ticker = sym.trim_end_matches(".RTH").to_owned();
     add_sec(&mut facts, &a.data_dir, &ticker).await;
@@ -1153,6 +1370,221 @@ mod tests {
         let (n, total) =
             trailing_dividends(&divs, &nvda(), &[s], Timestamp::from_millis(370 * DAY_MS));
         assert_eq!((n, total), (2, dec!(0.26)));
+    }
+
+    /// Days from the epoch to 2020-01-01.
+    const Y2020: i64 = 18_262;
+
+    /// A cache holding `etoro:ACME` daily bars from 2020-01-01 (every
+    /// price of a bar its close) and eToro's $1-per-order fee.
+    fn acme_cache(name: &str, closes: &[Decimal]) -> PathBuf {
+        use bot_core::{Asset, AssetClass, Instrument, InstrumentSpec};
+        let dir = std::env::temp_dir().join(format!("research-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let data = backtest::DataDir::new(dir.clone());
+        let id: InstrumentId = "etoro:ACME".parse().unwrap();
+        data.write_instrument(
+            &Instrument::new(InstrumentSpec {
+                id: id.clone(),
+                class: AssetClass::Spot,
+                base: Asset::new("ACME").unwrap(),
+                quote: Asset::new("USD").unwrap(),
+                tick_size: Price::new(dec!(0.00000001)),
+                lot_size: Qty::new(dec!(0.000001)),
+                min_qty: Qty::new(dec!(0.000001)),
+                min_notional: Notional::new(dec!(10)),
+                max_open_orders: None,
+                max_open_stops: None,
+                price_band: None,
+            })
+            .unwrap(),
+        )
+        .unwrap();
+        let bars: Vec<Candle> = closes
+            .iter()
+            .enumerate()
+            .map(|(i, c)| {
+                let b = bar(Y2020 + i as i64, *c);
+                Candle::new(CandleSpec {
+                    instrument: id.clone(),
+                    interval: Interval::D1,
+                    open_time: b.open_time,
+                    close_time: b.close_time,
+                    open: b.open,
+                    high: b.high,
+                    low: b.low,
+                    close: b.close,
+                    volume: b.volume,
+                    quote_volume: b.quote_volume,
+                })
+                .unwrap()
+            })
+            .collect();
+        data.write_klines(&id, Interval::D1, &bars).unwrap();
+        data.write_fee(
+            &id,
+            &backtest::VenueFee {
+                kind: backtest::FeeKind::PerOrder { amount: dec!(1) },
+                source: "test".into(),
+            },
+        )
+        .unwrap();
+        dir
+    }
+
+    fn acme_args(dir: &Path) -> ResearchArgs {
+        ResearchArgs {
+            symbol: Symbol::new("ACME").unwrap(),
+            venue: "etoro".into(),
+            benchmark: Symbol::new("SPY").unwrap(),
+            data_dir: dir.to_owned(),
+            model: DEFAULT_MODEL.into(),
+            out: None,
+            facts_only: true,
+            no_backtests: false,
+        }
+    }
+
+    #[test]
+    fn the_backtest_window_is_five_years_or_the_cache_after_bad_bars() {
+        let t = |d: i64| Timestamp::from_millis(d * DAY_MS);
+        let days =
+            |from: i64, to: i64| -> Vec<Candle> { (from..=to).map(|d| bar(d, dec!(1))).collect() };
+        // 6 years cached: 5 × 365 days back from 2025-12-30 (day 20452).
+        let six = days(Y2020 - 365, 20_452);
+        assert_eq!(
+            backtest_window(&six, &[]),
+            Some(("2020-12-31".into(), "2025-12-31".into(), false))
+        );
+        // 1 year cached: from its first bar.
+        let one = days(Y2020, Y2020 + 365);
+        assert_eq!(
+            backtest_window(&one, &[]),
+            Some(("2020-01-01".into(), "2021-01-01".into(), false))
+        );
+        // A bar left out on day 10 of it: 60 kept bars after it (days
+        // 11..70) are warm-up, day 71 (2020-03-12) starts.
+        let gap: Vec<Candle> = one
+            .iter()
+            .filter(|c| c.open_time != t(Y2020 + 10))
+            .cloned()
+            .collect();
+        assert_eq!(
+            backtest_window(&gap, &[t(Y2020 + 10)]),
+            Some(("2020-03-12".into(), "2021-01-01".into(), true))
+        );
+        // One long before the 5 years moves nothing; one with fewer than
+        // 60 bars after it leaves no window.
+        assert_eq!(
+            backtest_window(&six, &[t(Y2020 - 300)]),
+            Some(("2020-12-31".into(), "2025-12-31".into(), false))
+        );
+        assert_eq!(backtest_window(&one, &[t(Y2020 + 320)]), None);
+    }
+
+    #[tokio::test]
+    async fn backtests_become_facts_labelled_model_output() {
+        // 60 days at 100, 10 at 110, 10 at 90 (days 0..79 from 2020-01-01).
+        let closes: Vec<Decimal> = (0..80)
+            .map(|i| match i {
+                0..60 => dec!(100),
+                60..70 => dec!(110),
+                _ => dec!(90),
+            })
+            .collect();
+        let dir = acme_cache("bt", &closes);
+        let mut f = Facts::default();
+        let bars: Vec<Candle> = closes
+            .iter()
+            .enumerate()
+            .map(|(i, c)| bar(Y2020 + i as i64, *c))
+            .collect();
+        add_backtests(&mut f, &acme_args(&dir), &bars, &[]).await;
+        let value = |label: &str| {
+            f.list
+                .iter()
+                .find(|x| x.label == format!("ACME backtest (model output), {label}"))
+                .unwrap_or_else(|| panic!("{label}: {:#?} {:?}", f.list, f.notes))
+                .value
+                .clone()
+        };
+        // buy_and_hold buys on day 0's close at day 1's open: 100 + 5 bps =
+        // 100.05, units ⌊(9000 − 1 fee) / 100.05⌋ = 89.945027, cash left
+        // 10000 − 8998.99995135 − 1 = 1000.00004865. Last close 90: equity
+        // 9095.05247865, −9.05%; peak at 110: 10893.95301865, fall 16.51%.
+        // Held at the closes of days 1..79: 79 / 80 = 98.75%.
+        assert_eq!(value("buy_and_hold: total return"), "-9.0%");
+        assert_eq!(
+            value("buy_and_hold: largest fall of equity from a peak"),
+            "-16.5%"
+        );
+        assert_eq!(
+            value("buy_and_hold: time in market (share of daily closes holding the stock)"),
+            "98.8%"
+        );
+        // sma_trend: day 60's close 110 > SMA(50) 100.2 → buy at day 61's
+        // open 110.055: 81.768206 units. Day 70: 90 < (39·100 + 10·110 +
+        // 90) / 50 = 101.8 → sell at day 71's open 90 − 5 bps = 89.955.
+        // Equity 10000 − 81.768206 · (110.055 − 89.955) − 2 = 8354.4590594:
+        // −16.46%, the low too (peak = the starting 10000). Held days
+        // 61..70: 10 / 80.
+        let sma = "sma_trend (SMA 50, band 0)";
+        assert_eq!(value(&format!("{sma}: total return")), "-16.5%");
+        assert_eq!(
+            value(&format!("{sma}: largest fall of equity from a peak")),
+            "-16.5%"
+        );
+        assert_eq!(
+            value(&format!(
+                "{sma}: time in market (share of daily closes holding the stock)"
+            )),
+            "12.5%"
+        );
+        // Both lost: a negative Sharpe each, two decimals.
+        let sharpe = value(
+            "buy_and_hold: Sharpe ratio (daily equity returns, annualized, risk-free rate zero)",
+        );
+        assert!(sharpe.starts_with('-') && sharpe.split('.').nth(1).unwrap().len() == 2);
+        assert!(f.list.iter().all(|x| x.as_of == "2020-01-01 to 2020-03-20"));
+        assert_eq!(f.list.len(), 8);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn buys_refused_after_losses_are_a_fact() {
+        // As above, then 3 days at 130: sma_trend wants back in at each of
+        // their closes, but its cash (8354.46) no longer covers a 9000 entry.
+        let closes: Vec<Decimal> = (0..83)
+            .map(|i| match i {
+                0..60 => dec!(100),
+                60..70 => dec!(110),
+                70..80 => dec!(90),
+                _ => dec!(130),
+            })
+            .collect();
+        let dir = acme_cache("refused", &closes);
+        let bars: Vec<Candle> = closes
+            .iter()
+            .enumerate()
+            .map(|(i, c)| bar(Y2020 + i as i64, *c))
+            .collect();
+        let mut f = Facts::default();
+        add_backtests(&mut f, &acme_args(&dir), &bars, &[]).await;
+        let refused: Vec<(&str, &str)> = f
+            .list
+            .iter()
+            .filter(|x| x.label.contains("orders refused"))
+            .map(|x| (x.label.as_str(), x.value.as_str()))
+            .collect();
+        assert_eq!(
+            refused,
+            [(
+                "ACME backtest (model output), sma_trend (SMA 50, band 0): orders refused \
+                 (each entry is a fixed 9000 USD; after losses cash may not cover one)",
+                "3"
+            )]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     const COMPANY_FACTS: &str = r#"{"cik":1,"entityName":"ACME CORP","facts":{"us-gaap":{

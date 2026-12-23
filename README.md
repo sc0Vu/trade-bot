@@ -1040,6 +1040,17 @@ trade-bot research --symbol NVDA                # writes data/research/NVDA-<dat
    EDGAR 10-K filings, plus revenue growth and net margin. Set it to a
    name and contact email, as SEC asks of automated clients. It is cached
    for a day under `data/research/sec/`.
+   Two backtests run on the cached bars through the `backtest` command's
+   own code: `buy_and_hold` and `sma_trend` (SMA 50, band 0), over the
+   last 5 years (or the whole cache if shorter), with 10,000 USD of cash,
+   9,000 USD per entry, the venue's cached fee, 5 bps slippage, and
+   dividends replayed. Each gives four facts, labelled model output: total
+   return, the largest fall of equity from a peak, Sharpe, and time in
+   market. A fifth fact counts refused orders: an entry is a fixed amount,
+   so once losses take cash below it, the strategy sits out the rest of
+   the window. When bars were left out as data errors, the window starts
+   60 bars after the last of them, because the backtest would trade such a
+   bar as real. `--no-backtests` skips both.
 2. **Prose, by Claude** (`--model`, default `claude-opus-5-6`). The model
    gets only the fact table and must cite a fact id after every figure,
    like `[F3]`. It gives no price targets and no trade advice, and it
