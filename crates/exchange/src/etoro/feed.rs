@@ -589,17 +589,8 @@ impl Provider for EtoroProvider {
     async fn broker(&self) -> Result<Box<dyn Broker>, ExchangeError> {
         let instruments = self.resolved().await?;
         let api: &dyn EtoroApi = &self.client;
-        // Splits since the books' first trade, booked before the account
-        // is compared (none for a split older than the books).
-        let now = bot_core::Timestamp::from_millis(now_ms());
-        for s in &self.config.splits {
-            if s.at <= now
-                && instruments.iter().any(|(i, _)| i.id == s.instrument)
-                && self.books.record_split(s).await?.is_some()
-            {
-                tracing::info!(instrument = %s.instrument, ratio = %s.ratio, "split booked");
-            }
-        }
+        // Reconcile books the splits at or before now, after the fills
+        // of orders that executed before them.
         let recovered = reconcile(
             api,
             &instruments,

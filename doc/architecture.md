@@ -602,10 +602,14 @@ etoro.toml`, built into the binary, plus `[etoro] splits_file`) reach a
 run through `exchange::split_watch::SplitWatch` (each just before the
 first event at or after it, as the backtest merges them; one older than
 the first bar isn't delivered). The broker books each with
-`Ledger::record_split` (also at start, before reconcile, for splits since
-the books' first trade), and the account check accepts books that differ
-from the account by exactly a split's ratio within 7 days of it, since
-eToro adjusts at a moment of its own. Cash dividends reach a run the
+`Ledger::record_split`; at start (and exit) reconcile books the listed
+splits up to now itself, interleaved by time with the fills it recovers,
+so an order that executed before a split while the bot was down is
+stored on the old scale before the split rescales the holding (a
+recovered fill older than a split the books already hold is refused by
+name). The account check accepts books that differ from the account by
+exactly a split's ratio within 7 days of it, since eToro adjusts at a
+moment of its own. Cash dividends reach a run the
 same way through `exchange::dividend_watch::DividendWatch`, wrapped
 around the split watch: the committed `config/dividends/etoro.toml`
 (ETFs, which eToro lists none of) plus eToro's own list for each stock in

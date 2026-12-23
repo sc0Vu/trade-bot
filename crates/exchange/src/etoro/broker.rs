@@ -63,7 +63,10 @@
 //!   before the split was delivered ÷ ratio, else the latest close) is
 //!   booked rescaled, units × ratio and price ÷ ratio (fee unchanged:
 //!   money). A fill stamped before a split the run already booked stops
-//!   the run: those books need a person.
+//!   the run: those books need a person. At start (and exit) [`reconcile`]
+//!   books the listed splits itself, interleaved by time with the fills
+//!   it recovers, so an order that executed before a split while the bot
+//!   was down lands on the old scale before the split rescales it.
 
 use super::client::{Account, EtoroClient, Pool, Reply, ok};
 use super::market::parse_iso;
@@ -1717,8 +1720,15 @@ impl Broker for EtoroBroker {
 /// offers no cancel for a close order; until it runs the account still
 /// holds its units, as the books do); a take-profit (`.t<k>`, id =
 /// position) is cleared if its position is open, else its close recorded
-/// from trade history (fee unknown). Then refuses to start if the books
-/// hold more of an instrument than the account's real positions do.
+/// from trade history (fee unknown). The fills found are recorded in time
+/// order, each of `splits` (the run's list; those at or before now on
+/// `instruments`) booked just before the first fill stamped at or after
+/// its `at`, the rest after the last fill: an order that executed before
+/// a split while the bot was down is stored on the old scale before the
+/// split rescales the holding, one after it on the new scale (module
+/// docs, Splits). Then positions closed outside the bot are booked and
+/// the start is refused if the books and the account's real positions
+/// differ.
 pub async fn reconcile(
     api: &dyn EtoroApi,
     instruments: &[(Instrument, i64)],
@@ -1730,7 +1740,10 @@ pub async fn reconcile(
     let cfd = cfd_run(instruments);
     let by_id: HashMap<&InstrumentId, &Instrument> =
         instruments.iter().map(|(i, _)| (&i.id, i)).collect();
-    let mut recovered = Vec::new();
+    // Fills found and rows they end, recorded once every row is read:
+    // in time order, each split booked between the fills it separates.
+    let mut found = Vec::new();
+    let mut ended = Vec::new();
     for row in books.unfinished_orders().await? {
         let Some(inst) = by_id.get(&row.instrument) else {
             continue;
@@ -1780,21 +1793,15 @@ pub async fn reconcile(
                         ts,
                     })
                     .map_err(|e| decode(e.to_string()))?;
-                    if books
-                        .record_venue_fill(
-                            &fill,
-                            inst,
-                            &format!("close-0-{order_id}"),
-                            client_order_id,
-                        )
-                        .await?
-                        .is_some()
-                    {
-                        recovered.push(fill);
-                    }
+                    found.push(Recovered {
+                        inst: (*inst).clone(),
+                        venue_id: format!("close-0-{order_id}"),
+                        client: client_order_id.clone(),
+                        fill,
+                    });
                 }
             }
-            books.mark_closed(client_order_id).await?;
+            ended.push(client_order_id.clone());
             continue;
         }
         let close = client_order_id.contains(".c");
@@ -1822,20 +1829,19 @@ pub async fn reconcile(
                     {
                         Some(exec) => {
                             for (venue_id, fill) in parse_open(&exec, &oid, &inst.id)?.2 {
-                                if books
-                                    .record_venue_fill(&fill, inst, &venue_id, client_order_id)
-                                    .await?
-                                    .is_some()
-                                {
-                                    recovered.push(fill);
-                                }
+                                found.push(Recovered {
+                                    inst: (*inst).clone(),
+                                    venue_id,
+                                    client: client_order_id.clone(),
+                                    fill,
+                                });
                             }
                         }
                         None => {
                             tracing::warn!(order = %client_order_id, "eToro mit gone from the waiting list without a position found; closed")
                         }
                     }
-                    books.mark_closed(client_order_id).await?;
+                    ended.push(client_order_id.clone());
                     continue;
                 }
             }
@@ -1851,15 +1857,14 @@ pub async fn reconcile(
             };
             if terminal(status) {
                 for (venue_id, fill) in fills {
-                    if books
-                        .record_venue_fill(&fill, inst, &venue_id, client_order_id)
-                        .await?
-                        .is_some()
-                    {
-                        recovered.push(fill);
-                    }
+                    found.push(Recovered {
+                        inst: (*inst).clone(),
+                        venue_id,
+                        client: client_order_id.clone(),
+                        fill,
+                    });
                 }
-                books.mark_closed(client_order_id).await?;
+                ended.push(client_order_id.clone());
                 done = true;
                 break;
             }
@@ -1884,6 +1889,23 @@ pub async fn reconcile(
             )));
         }
     }
+    let mut recovered = record_recovered(books, splits, found).await?;
+    for row in &ended {
+        books.mark_closed(row).await?;
+    }
+    // Splits since then (each booked once; none for one older than the
+    // books), before the account is compared.
+    let now = Timestamp::from_millis(now_millis());
+    let mut due: Vec<&Split> = splits
+        .iter()
+        .filter(|s| s.at <= now && by_id.contains_key(&s.instrument))
+        .collect();
+    due.sort_by_key(|s| s.at);
+    for s in due {
+        if books.record_split(s).await?.is_some() {
+            tracing::info!(instrument = %s.instrument, ratio = %s.ratio, "split booked");
+        }
+    }
     let body = api.get(Pool::Info, &paths.pnl()).await?;
     let positions = parse_positions(&body, cfd)?;
     recovered
@@ -1903,6 +1925,68 @@ pub async fn reconcile(
         )?;
     }
     Ok(recovered)
+}
+
+/// A fill [`reconcile`] found for an unfinished journal row.
+struct Recovered {
+    inst: Instrument,
+    venue_id: String,
+    client: String,
+    fill: Fill,
+}
+
+/// Records `found` once each, in time order (a stable sort: one order's
+/// fills keep eToro's order), each split of `splits` stamped at or before
+/// a fill booked first (`Ledger::record_split`: idempotent, nothing for a
+/// split older than the books). A fill stamped before a split the books
+/// already hold is refused: its units are on the old scale, the holding
+/// on the new one, and folding it in would mix them (startup reconciles
+/// every row before booking, so only books sorted by hand or written by
+/// another version get here). Returns the fills newly recorded.
+async fn record_recovered(
+    books: &dyn Books,
+    splits: &[Split],
+    mut found: Vec<Recovered>,
+) -> Result<Vec<Fill>, ExchangeError> {
+    if found.is_empty() {
+        return Ok(Vec::new());
+    }
+    found.sort_by_key(|r| r.fill.ts);
+    let stored = books.all_splits().await?;
+    let mut ordered: Vec<&Split> = splits.iter().collect();
+    ordered.sort_by_key(|s| s.at);
+    let mut out = Vec::new();
+    for r in found {
+        let id = &r.inst.id;
+        if let Some(s) = stored
+            .iter()
+            .find(|s| s.instrument == *id && r.fill.ts < s.at)
+        {
+            return Err(decode(format!(
+                "{id}: eToro order {} filled at {} (old scale), before the split at {} \
+                 the books already hold; sort the books by hand",
+                r.client,
+                r.fill.ts.as_millis(),
+                s.at.as_millis()
+            )));
+        }
+        for s in ordered
+            .iter()
+            .filter(|s| s.instrument == *id && s.at <= r.fill.ts)
+        {
+            if books.record_split(s).await?.is_some() {
+                tracing::info!(instrument = %s.instrument, ratio = %s.ratio, "split booked");
+            }
+        }
+        if books
+            .record_venue_fill(&r.fill, &r.inst, &r.venue_id, &r.client)
+            .await?
+            .is_some()
+        {
+            out.push(r.fill);
+        }
+    }
+    Ok(out)
 }
 
 /// Positions the books hold that the account no longer has were closed
@@ -2526,6 +2610,135 @@ mod tests {
         let h = db.store.get_holding(&btc().id).await.unwrap().unwrap();
         assert!(h.qty().get().is_zero());
         assert_eq!(h.realized_pnl().get(), dec!(-0.13358272));
+    }
+
+    /// Books, journal and split for the restart-across-a-split cases: the
+    /// books hold 0.000314 bought @ 63,000 (fee 0.2, position 3644945500),
+    /// and buy `tbrun-o-2` (eToro order 394898072) was sent but its fill
+    /// not recorded before the bot went down; eToro filled it 2026-11-17
+    /// 18:18:57 (0.000314 @ 63,638.48, fee 0.2), before a 2-for-1 split at
+    /// 2026-11-18 21:00 UTC. The account now holds both positions on the
+    /// new scale, 0.000628 each.
+    async fn down_across_a_split() -> (TempDb, Split, &'static str) {
+        use storage::{Ledger, OrderJournal};
+        let db = TempDb::new().await;
+        let buy = Fill::new(FillSpec {
+            order_id: OrderId::new("o-1").unwrap(),
+            instrument: btc().id.clone(),
+            side: Side::Buy,
+            qty: Qty::new(dec!(0.000314)),
+            price: Price::new(dec!(63000)),
+            fee: Fee::Quote(Notional::new(dec!(0.2))),
+            liquidity: Liquidity::Taker,
+            ts: Timestamp::from_millis(1_000),
+        })
+        .unwrap();
+        db.store
+            .record_venue_fill(&buy, &btc(), "open-394898000-3644945500", "tbrun-o-1")
+            .await
+            .unwrap();
+        db.store
+            .insert_pending(
+                "tbrun-o-2",
+                &btc().id,
+                Side::Buy,
+                Timestamp::from_millis(2_000),
+            )
+            .await
+            .unwrap();
+        db.store.mark_open("tbrun-o-2", 394898072).await.unwrap();
+        let split = Split::new(bot_core::SplitSpec {
+            instrument: btc().id.clone(),
+            ratio: dec!(2),
+            at: Timestamp::from_millis(1_795_035_600_000),
+        })
+        .unwrap();
+        let pnl = r#"{"clientPortfolio":{"positions":[{"positionID":3644945500,"openDateTime":"2026-11-10T00:00:00Z","openRate":31500,"instrumentID":100000,"isBuy":true,"amount":19.78,"leverage":1,"units":0.000628,"settlementTypeID":1},{"positionID":3644945509,"openDateTime":"2026-11-17T18:18:57.373Z","openRate":31819.24,"instrumentID":100000,"isBuy":true,"amount":19.98,"leverage":1,"units":0.000628,"settlementTypeID":1}],"credit":1}}"#;
+        (db, split, pnl)
+    }
+
+    /// The fill of an order that executed before a split, found by the
+    /// first start after it, is stored on the old scale BEFORE the split
+    /// is booked: (0.000314 + 0.000314) × 2 = 0.001256 = the account,
+    /// basis 19.782 + 0.2 + 19.98248272 + 0.2 = 40.16448272 (a split keeps
+    /// it). Booking the split first (the provider did, before reconcile)
+    /// gave 0.000314 × 2 + 0.000314 = 0.000942 and refused the start. A
+    /// second start books nothing more.
+    #[tokio::test]
+    async fn a_fill_from_before_a_split_is_booked_before_it_at_restart() {
+        use storage::{AuditLog, HoldingRepository, OrderJournal};
+        let (db, split, pnl) = down_across_a_split().await;
+        let fake = Fake::default();
+        fake.reply(200, LOOKUP_FILLED); // still waiting for a trigger?
+        fake.reply(200, LOOKUP_FILLED); // polled to its end
+        fake.reply(200, pnl);
+        let got = reconcile(
+            &fake,
+            &[(btc(), 100000)],
+            db.store.as_ref(),
+            std::time::Duration::ZERO,
+            std::slice::from_ref(&split),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            got.iter()
+                .map(|f| (f.side, f.qty.get(), f.price.get()))
+                .collect::<Vec<_>>(),
+            vec![(Side::Buy, dec!(0.000314), dec!(63638.48))]
+        );
+        let h = db.store.get_holding(&btc().id).await.unwrap().unwrap();
+        assert_eq!(h.qty().get(), dec!(0.001256));
+        assert_eq!(h.cost_basis().get(), dec!(40.16448272));
+        assert_eq!(db.store.all_splits().await.unwrap(), vec![split.clone()]);
+        assert!(db.store.unfinished_orders().await.unwrap().is_empty());
+
+        let again = Fake::default();
+        again.reply(200, pnl);
+        assert!(
+            reconcile(
+                &again,
+                &[(btc(), 100000)],
+                db.store.as_ref(),
+                std::time::Duration::ZERO,
+                std::slice::from_ref(&split),
+            )
+            .await
+            .unwrap()
+            .is_empty()
+        );
+        let h = db.store.get_holding(&btc().id).await.unwrap().unwrap();
+        assert_eq!(h.qty().get(), dec!(0.001256));
+    }
+
+    /// Same, but the split is already in the books (sorted by hand, or
+    /// booked by an older version before reconcile): the old-scale fill
+    /// can't be folded into the new-scale holding, so it is refused by
+    /// name and nothing is written; the row stays for a person.
+    #[tokio::test]
+    async fn a_fill_from_before_a_booked_split_is_refused() {
+        use storage::{HoldingRepository, Ledger, OrderJournal};
+        let (db, split, _) = down_across_a_split().await;
+        db.store.record_split(&split).await.unwrap().unwrap();
+        let fake = Fake::default();
+        fake.reply(200, LOOKUP_FILLED);
+        fake.reply(200, LOOKUP_FILLED);
+        let e = reconcile(
+            &fake,
+            &[(btc(), 100000)],
+            db.store.as_ref(),
+            std::time::Duration::ZERO,
+            std::slice::from_ref(&split),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            e.to_string().contains("tbrun-o-2") && e.to_string().contains("before the split"),
+            "{e}"
+        );
+        let h = db.store.get_holding(&btc().id).await.unwrap().unwrap();
+        assert_eq!(h.qty().get(), dec!(0.000628));
+        assert_eq!(db.store.unfinished_orders().await.unwrap().len(), 1);
     }
 
     /// Demo 2026-12-14: 0.000638 bought (position 3656727263), half sold
