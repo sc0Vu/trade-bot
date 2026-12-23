@@ -788,7 +788,7 @@ by signed `GET /api/v3/account` + `canTrade`, bad key = error before first candl
    match venue). MAX: `[paper]` {initial_cash, fee, slippage_bps — strings,
    slippage required; fee optional: omitted = venue's own (`main::paper_fee`: MAX
    VIP 0 read at start, else 2026-12-21 rates; binance-us 0/0.02%; eToro CFD 0.15%;
-   USDⓈ-M `usdm::commission` signed per symbol → `FeeTable`; OKX Regular tier), logged at start} required, no 1s, no rest/ws_url, `mode = "live"` /
+   USDⓈ-M `usdm::commission` signed per symbol → `FeeTable`; OKX Regular tier; Alpaca 0), logged at start} required, no 1s, no rest/ws_url, `mode = "live"` /
    `--live` refused (`gate::decide_max`); `exchange.network` ignored.
    `cli::run_max_paper`: no creds, no db, API over in-memory books (as perp paper), no state resume
    (would contradict a flat broker), no close-out (nothing on MAX).
@@ -878,6 +878,34 @@ by signed `GET /api/v3/account` + `canTrade`, bad key = error before first candl
    vs fills-history (90 d), journaled orders' unstored fills = error. NOT run: the env keys
    answered 50119 "API key doesn't exist" under the demo header (2026-12-24: not demo keys)
    → no order ever sent.
+1g. **Alpaca (US stocks)** — `exchange::alpaca` (venue `alpaca`, `alpaca:AAPL`, class
+   `UsEquity`; docs docs.alpaca.markets read 2026-12-24). Key even for data (free IEX):
+   `AlpacaKeys` env `ALPACA_API_KEY_ID` / `ALPACA_API_SECRET_KEY` (Debug hidden;
+   `exchange.key_env`/`secret_env` ok), headers `APCA-API-KEY-ID` / `APCA-API-SECRET-KEY`.
+   `AlpacaClient`: assets `GET /v2/assets/{sym}` on the key's account host (`Account::Paper`
+   paper-api / `Live` api; 404 → UnknownInstrument, class ≠ us_equity refused): tick 0.01
+   always (Alpaca allows 4 dp < $1: cent stricter), fractionable → lot 1e-9, min notional $1,
+   else whole shares; no band. Bars `data.alpaca.markets/v2/stocks/bars` always `feed=iex`
+   (free plan's only real-time feed: paper = backtest source; SIP not offered) +
+   `adjustment=raw` (adjusted = later corporate actions = lookahead in scale; live raw), paged
+   by `next_page_token`, numbers raw text, close = t + iv − 1 ms (day bar = NY midnight),
+   quote volume = vw·v, unclosed bar dropped, no-trade bars omitted by Alpaca. Timeframes 1Min
+   5Min 15Min 1Hour 4Hour (alignment unverified) 1Day; 1s refused. Limits 200/min (trading
+   limit unpublished, same window), 401 → Credentials, 429 → hold Retry-After else 60 s.
+   `fetch-data`/`backtest --venue alpaca` (`--alpaca-account paper|live`); fee default 0 (no
+   commission; FINRA TAF / CAT on sells unmodelled); gap cut 120 h; `BacktestProvider` serves
+   [Spot, UsEquity] (T+1 unmodelled: margin-account proceeds). Splits
+   `config/splits/alpaca.toml` (eToro's 10 US splits, `at` = 20:00 NY: raw bars hold that
+   evening's old scale), dividends `config/dividends/alpaca.toml` (SPY, QQQ only; others
+   warned); both built in. Paper: `Route::AlpacaPaper` → `alpaca::paper::AlpacaPaperProvider` =
+   `alpaca::feed::AlpacaFeed` (REST poll, not ws: ws minute bars only, silent while closed →
+   stall, 1 connection on free plan; warm-up Backfill; poll 35 s after each boundary, grid
+   min(interval, 1 h); newest new bar per symbol Candle, rest Backfill; failures as eToro
+   feed) in `SplitWatch` + `DividendWatch` + PaperBroker; inactive/untradable asset refused at
+   start, no MarketSession/halts; `[paper]` required, `[alpaca] { account, splits_file,
+   dividend_tax (0.3) }`, no 1s, `mode = "live"` / `--live` refused. NEVER run against Alpaca
+   (no key): canned HTTP only; `cargo test -p exchange live_alpaca -- --ignored`. Not built:
+   orders, SIP, corporate-actions API, wizard entry.
 1c. **eToro** — `exchange::etoro` (docs api-portal.etoro.com, read
    2026-11-18; OpenAPI v1.417.0). A broker: positions, not an order book.
    Keys `ETORO_PUBLIC_KEY` (x-api-key) + `ETORO_PRIVATE_KEY` (x-user-key),
