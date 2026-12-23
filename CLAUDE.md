@@ -209,6 +209,9 @@ fee; cross: ΔIM − realized) > available (submit at last close; fill at real p
 After each candle: low (long) / high (short) ≤/≥ liquidation price →
 closed at LP (tick against trader) + clearance fee capped at margin left
 there (isolated: its margin, cross: wallet), id `liq-N`; never loses past it.
+A bar that breaches LP liquidates BEFORE any of its fills except one at an open
+short of LP (path unknown → worse case; a stop past LP never fills first), and the
+liquidation cancels the symbol's pending orders (Binance; CFD close-out keeps them).
 Backtest: `BacktestProvider::with_perp(PerpSetup { terms, clearance })`
 → PerpPaperBroker (wallet = initial cash; asset classes = Perpetual only),
 `with_events` merges `Funding` (engine: Funding → ctx position refreshed,

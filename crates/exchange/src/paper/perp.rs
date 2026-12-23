@@ -517,30 +517,68 @@ impl PerpPaperBroker {
         self.need(inst, side, qty, price, fee)
     }
 
-    /// Liquidates a position breached at `c`; the liquidation fill.
-    fn liquidate(&mut self, c: &Candle) -> Option<Fill> {
-        let id = &c.instrument;
-        let p = self.pos(id);
-        if p.is_flat() {
-            return None;
-        }
-        let lp = self.liquidation_price(id)?;
-        let long = p.qty().is_positive();
-        // The venue liquidates on the mark price: its bar when there is
-        // one for this bar, else the trade bar (cautious stand-in).
-        let range = self
-            .mark_bars
-            .get(id)
+    /// The bar the venue liquidates on: the mark bar of `c`'s open time
+    /// when delivered, else `c` itself (cautious stand-in).
+    fn liquidation_range<'a>(&'a self, c: &'a Candle) -> &'a Candle {
+        self.mark_bars
+            .get(&c.instrument)
             .filter(|m| m.open_time == c.open_time)
-            .unwrap_or(c);
-        let breached = if long {
+            .unwrap_or(c)
+    }
+
+    /// Whether `c`'s position reaches its liquidation price during `c`.
+    fn breached(&self, c: &Candle) -> bool {
+        let p = self.pos(&c.instrument);
+        if p.is_flat() {
+            return false;
+        }
+        let Some(lp) = self.liquidation_price(&c.instrument) else {
+            return false;
+        };
+        let range = self.liquidation_range(c);
+        if p.qty().is_positive() {
             range.low <= lp
         } else {
             range.high >= lp
+        }
+    }
+
+    /// Whether a fill on `c`'s instrument must wait for the liquidation:
+    /// the bar breaches the liquidation price and the fill isn't at an
+    /// open short of it. Order inside a bar is unknowable, so the worse
+    /// case: liquidation first (a stop below a long's liquidation price
+    /// would otherwise sell past the margin; a fill at the bar's open
+    /// before the breach is real).
+    fn liquidation_first(&self, c: &Candle, at_open: bool, price: Price) -> bool {
+        if !self.breached(c) {
+            return false;
+        }
+        if !at_open {
+            return true;
+        }
+        let Some(lp) = self.liquidation_price(&c.instrument) else {
+            return false;
         };
-        if !breached {
+        if self.pos(&c.instrument).qty().is_positive() {
+            price <= lp
+        } else {
+            price >= lp
+        }
+    }
+
+    /// Liquidates a position breached at `c`; the liquidation fill. A
+    /// Binance liquidation cancels the symbol's open orders (Binance's
+    /// liquidation rules: open orders are cancelled first); an eToro CFD
+    /// close-out leaves them (orders there aren't tied to positions).
+    fn liquidate(&mut self, c: &Candle) -> Option<Fill> {
+        let id = &c.instrument;
+        if !self.breached(c) {
             return None;
         }
+        let p = self.pos(id);
+        let lp = self.liquidation_price(id)?;
+        let long = p.qty().is_positive();
+        let range = self.liquidation_range(c).clone();
         let inst = self.instruments.get(id)?.clone();
         let close_out = self.terms.get(id).is_some_and(|t| t.close_out.is_some());
         // A CFD's close-out is a stop executed at market: a bar that opens
@@ -560,6 +598,7 @@ impl PerpPaperBroker {
         if close_out {
             return self.close_out(c, &inst, side, qty, price);
         }
+        self.pending.retain(|o| o.order.instrument != *id);
         // The clearance fee comes out of the margin left at that price
         // (Binance), never more: isolated = its margin, cross = the wallet.
         let entry = p.cost_basis().get() / p.qty().get();
@@ -827,6 +866,13 @@ impl Broker for PerpPaperBroker {
                             if !qty.is_positive() {
                                 continue;
                             }
+                            // Liquidation came first: this order is gone
+                            // with it (cancelled by Binance; a CFD order
+                            // past flat would be refused).
+                            if self.liquidation_first(c, exec.at_open, price) {
+                                fills.extend(self.liquidate(c));
+                                continue;
+                            }
                             let fee =
                                 self.quote_fee(&inst, p.order.side, qty, price, exec.liquidity);
                             // Margin at the real fill price, against what is
@@ -1087,6 +1133,61 @@ mod tests {
         assert_eq!(f[0].ts, candle(2, ["1", "1", "1", "1"]).close_time);
         assert!(b.position(&perp().id).is_flat());
         assert_eq!(b.wallet(), Notional::new(dec!(6985)));
+    }
+
+    /// Same long, LP 27,108.43. A stop sell at 26,000 (below LP) and a
+    /// bar reaching 25,000: the venue liquidates at LP before the stop
+    /// can trigger (and cancels it), so the loss stops at the margin:
+    /// wallet 6,985 as above, not 6,985 + 3,000 − 4,000 − 13 = 5,972 from
+    /// a stop fill past it. A market sell on a bar that opens gapped below
+    /// LP: liquidated too. A market sell at an open above LP, the bar
+    /// breaching later: fills at that open (28,000, fee 14) → 6,985 +
+    /// 3,000 − 2,000 − 14 = 7,971, no liquidation.
+    #[tokio::test]
+    async fn no_fill_past_the_liquidation_price_beats_the_liquidation() {
+        let stop = |n: u32, at: &str, after: i64| {
+            Order::new(OrderSpec {
+                id: OrderId::new(format!("o-{n}")).unwrap(),
+                instrument: perp().id.clone(),
+                side: Side::Sell,
+                size: Size::Base(Qty::new(dec!(1))),
+                kind: OrderKind::StopMarket {
+                    stop: Price::new(at.parse().unwrap()),
+                },
+                created_at: candle(after, ["1", "1", "1", "1"]).close_time,
+            })
+            .unwrap()
+        };
+        let long = || async {
+            let mut b = broker(dec!(10000), 10, MarginMode::Isolated);
+            bar(&mut b, 0, ["30000", "30000", "30000", "30000"]).await;
+            b.submit(market(1, Side::Buy, dec!(1), 0)).await.unwrap();
+            bar(&mut b, 1, ["30000", "30000", "29000", "29000"]).await;
+            b
+        };
+        let mut b = long().await;
+        b.submit(stop(2, "26000", 1)).await.unwrap();
+        let f = bar(&mut b, 2, ["29000", "29000", "25000", "25500"]).await;
+        assert_eq!(f.len(), 1);
+        assert_eq!(f[0].order_id.as_str(), "liq-1");
+        assert_eq!(f[0].price, Price::new(dec!(27108.4)));
+        assert!(b.position(&perp().id).is_flat());
+        assert!(b.open_orders().is_empty(), "the stop went with it");
+        assert_eq!(b.wallet(), Notional::new(dec!(6985)));
+
+        let mut b = long().await;
+        b.submit(market(2, Side::Sell, dec!(1), 1)).await.unwrap();
+        let f = bar(&mut b, 2, ["26000", "26000", "25000", "25500"]).await;
+        assert_eq!(f.len(), 1);
+        assert_eq!(f[0].order_id.as_str(), "liq-1");
+        assert_eq!(b.wallet(), Notional::new(dec!(6985)));
+
+        let mut b = long().await;
+        b.submit(market(2, Side::Sell, dec!(1), 1)).await.unwrap();
+        let f = bar(&mut b, 2, ["28000", "28000", "25000", "25500"]).await;
+        assert_eq!(f.len(), 1);
+        assert_eq!(f[0].order_id.as_str(), "o-2");
+        assert_eq!(b.wallet(), Notional::new(dec!(7971)));
     }
 
     /// Same long, LP 27,108.43. Bar 2's trade low 27,000 would breach,
