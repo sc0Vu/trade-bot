@@ -407,7 +407,15 @@ impl RatioHop {
                     Vec::new()
                 }
             },
-            Phase::Holding(a) => self.consider_rotation(ctx, &a),
+            Phase::Holding(a) => {
+                let out = self.consider_rotation(ctx, &a);
+                if self.phase == Phase::Start {
+                    // Dust: decide now as a fresh start (`held_coin` only
+                    // returns a sellable coin, so this can't come back).
+                    return self.evaluate(ctx);
+                }
+                out
+            }
             Phase::Stopped => Vec::new(),
         }
     }
@@ -423,7 +431,14 @@ impl RatioHop {
         if ctx.halted(a) {
             return Vec::new(); // can't sell it now; wait for trading
         }
-        let Some(units) = Self::sellable(ctx, a).filter(|u| u.is_positive()) else {
+        let Some(units) = Self::rest(ctx, a) else {
+            // Only dust of the coin is left (under the venue's minimums at
+            // the last close): a sell of it would be refused and the leg
+            // stop the strategy, while waiting on it idles forever. It is
+            // no holding, so start afresh as a run without state would.
+            tracing::warn!(strategy = NAME, coin = %a, "held coin is dust; starting afresh");
+            self.phase = Phase::Start;
+            self.baseline.clear();
             return Vec::new();
         };
         if self.baseline.is_empty() {
@@ -594,7 +609,8 @@ impl Strategy for RatioHop {
     }
 
     /// Checked against the books. A restart's reconcile has cancelled any
-    /// order left working, so: `Holding(a)` needs `a` held; `Selling` with
+    /// order left working, so: `Holding(a)` needs `a` held (sellable, not
+    /// dust); `Selling` with
     /// the coin still held means the sell was cancelled, so it becomes
     /// `Holding`, and with the coin gone it waits for the recovered fill;
     /// `Buying` with the target not held places the buy again; `Stopped`
@@ -613,7 +629,15 @@ impl Strategy for RatioHop {
         super::check_version(NAME, &state)?;
         let saved: Saved =
             serde_json::from_value(state).map_err(|e| super::state_error(NAME, e))?;
-        let held = |id: &InstrumentId| Self::sellable(ctx, id).is_some_and(|q| q.is_positive());
+        // Held = sellable under the venue's filters at the last close, as
+        // `held_coin` judges a fresh start: dust is no holding. Before the
+        // warm-up there is no close to judge at (a restart restores before
+        // the first event), so any lot is taken and the first decision
+        // re-checks it (`consider_rotation`).
+        let held = |id: &InstrumentId| match ctx.last_candle(id) {
+            Some(_) => Self::rest(ctx, id).is_some(),
+            None => Self::sellable(ctx, id).is_some_and(|q| q.is_positive()),
+        };
         let known = |id: &InstrumentId| self.p.coins.contains(id);
         let phase = match saved.phase {
             Phase::Holding(a) if known(&a) && held(&a) => Phase::Holding(a),
@@ -1093,6 +1117,47 @@ mod tests {
             );
             // Placed once, not on every evaluation.
             assert!(close(s.as_mut(), &mut ctx, 1, dec!(60000), dec!(3000)).is_empty());
+        }
+
+        /// 0.00001 BTC = 0.6 USDT at 60000, under the 5 USDT minimum.
+        fn dust_btc() -> Position {
+            held(&btc(), dec!(0.00001), dec!(0.6))
+        }
+
+        /// Saved as holding BTC; the books hold only BTC dust and a BTC
+        /// close is known: the venue would refuse a sell of it, so it is no
+        /// holding and the state is refused (fresh start).
+        #[test]
+        fn holding_dust_is_refused_on_restore() {
+            let (mut s, mut ctx) = start(vec![dust_btc()]);
+            close(s.as_mut(), &mut ctx, 0, dec!(60000), dec!(3000));
+            let (mut fresh, _) = start(vec![]);
+            let state = saved(serde_json::json!({ "holding": "binance:BTCUSDT" }));
+            assert!(fresh.restore_state(state, &ctx).is_err());
+        }
+
+        /// Restored before any bar (as a restart is: no close to judge
+        /// dust at), holding BTC dust with baselines that would rotate out
+        /// of it (0.00001 BTC buys more than 0.0000001 ETH). The first
+        /// decision sees dust: no sell of it (refused, then Stopped) but a
+        /// fresh start, flat, so it buys the first coin with quote_amount.
+        #[test]
+        fn dust_found_after_restore_starts_afresh() {
+            let (mut s, mut ctx) = start(vec![dust_btc()]);
+            let state = serde_json::json!({ "v": 1,
+                "phase": { "holding": "binance:BTCUSDT" },
+                "baseline": [["binance:BTCUSDT", "0.00001"], ["binance:ETHUSDT", "0.0000001"]],
+                "last_eval": null });
+            s.restore_state(state, &ctx).unwrap();
+            assert_eq!(
+                close(s.as_mut(), &mut ctx, 0, dec!(60000), dec!(3000)),
+                vec![Signal::Submit {
+                    instrument: btc().id.clone(),
+                    side: Side::Buy,
+                    size: Size::Quote(Notional::new(dec!(1000))),
+                    kind: OrderKind::Market,
+                }]
+            );
         }
 
         fn start_with(p: Params, positions: Vec<Position>) -> (Box<dyn Strategy>, Context) {
