@@ -978,15 +978,18 @@ by signed `GET /api/v3/account` + `canTrade`, bad key = error before first candl
    the copy built in via `include_str!`, + `[etoro] splits_file`; in
    `EtoroConfig.splits`): `exchange::split_watch::SplitWatch` (outermost
    on `market_feed`, so CFD paper too) delivers each just before the first
-   event with ts ≥ at, drops those older than the first event; provider
-   `broker()` books splits at ≤ now before reconcile; `EtoroBroker::settle`
+   event with ts ≥ at, drops those older than the first event; reconcile (start + exit) books the listed splits at ≤ now itself, interleaved by
+   time with the fills it recovers (each split just before the first fill stamped ≥ at,
+   rest after; rows closed after their fills are recorded): an order that executed
+   before a split while the bot was down is stored old-scale before it; a recovered
+   fill stamped before a split the books already hold → refused by name; `EtoroBroker::settle`
    on a Split: last close ÷ ratio (once), booked when no order of ours on it is
    working or just before a fill stamped ≥ at (position shows it meanwhile); a fill
    within 7 d after at whose price reads old (`Split::is_old_scale` vs pre-split close
    ÷ ratio, else latest close) booked rescaled (units × ratio, price ÷ ratio, fee
    kept); fill stamped before an already-booked split → run stops; `account_matches` accepts books = account·ratio or ·1/ratio
    within `SPLIT_GRACE_MS` (7 d) of a split (eToro's own adjust time
-   unmeasured). Unlisted split → account check stops the run. Examples avoid split windows (AMZN.RTH, not NVDA.RTH).
+   unmeasured). Rule shared as `broker::split_in_flight` with the audit. Unlisted split → account check stops the run. Examples avoid split windows (AMZN.RTH, not NVDA.RTH).
    `limitIOC` not used: on demo a buy limited 3% below the ask filled at the
    ask (2026-11-18). Stock orders cost $1 each on demo. Demo 2026-11-18: hand
    round trip + sma_trend 1m run (buy, sell, stop) → books = account to the
@@ -1070,7 +1073,8 @@ by signed `GET /api/v3/account` + `canTrade`, bad key = error before first candl
    (horizon now − 90 d → older stored = note): amounts equal, venue
    payments all stored (bot owns symbol); `etoro::audit::positions`: units
    per position id (Σ open − Σ close of `open|close-<order>-<pos>`) =
-   account's real 1x positions; positions closed whole in the books → in
+   account's real 1x positions; a position off by exactly a split's ratio either way
+   (books' splits + the run's list) within 7 d of it = note (`split_in_flight`), else error; positions closed whole in the books → in
    `trade[/demo]/history?minDate=` (day before oldest close; every page,
    `pageSize` 500: eToro's default page is 20; window ≤ 364 days,
    `broker::trade_history`, older closes = note) with same
