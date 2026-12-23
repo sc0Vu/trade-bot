@@ -53,6 +53,8 @@ whitelist = ["BTCUSDT", "ETHUSDT"]
 # instruments (binance-us:BTCUSD).
 # "revolut-x" (Revolut X): fetch-data and backtest only, no run yet; its
 # candles need REVOLUT_X_API_KEY + REVOLUT_X_PRIVATE_KEY (README).
+# "okx" (OKX spot, okx:BTCUSDT = OKX's BTC-USDT): fetch-data and backtest
+# only so far, keyless; no orders on OKX.
 # "binance-usdm" (USDⓈ-M perpetuals): whitelist binance-usdm: instruments,
 # [perp] required. [perp] fills = "local" (default): paper on live futures
 # prices with local fills ([paper] required); "venue": orders on

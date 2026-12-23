@@ -346,6 +346,10 @@ pub enum Venue {
     #[serde(rename = "revolut-x")]
     #[value(name = "revolut-x")]
     RevolutX,
+    /// OKX spot (`okx:BTCUSDT` = OKX's `BTC-USDT`): keyless candles and
+    /// filters, so `fetch-data` and backtests need no account. Runs are
+    /// refused until the paper route lands; no order is ever sent to OKX.
+    Okx,
 }
 
 impl Venue {
@@ -358,6 +362,7 @@ impl Venue {
             Self::Etoro => exchange::etoro::VENUE,
             Self::BinanceUs => exchange::binance::US_VENUE,
             Self::RevolutX => exchange::revolut_x::VENUE,
+            Self::Okx => exchange::okx::VENUE,
         };
         VenueId::new(name).unwrap_or_else(|_| unreachable!("valid venue id"))
     }
@@ -734,7 +739,7 @@ impl ExchangeSection {
                 exchange::revolut_x::PRIVATE_KEY_VAR,
             ),
             Venue::Etoro => (ETORO_KEY, ETORO_USER),
-            Venue::Max => return None,
+            Venue::Max | Venue::Okx => return None,
         };
         Some((
             self.key_env.clone().unwrap_or_else(|| key.to_owned()),
@@ -762,6 +767,9 @@ impl ExchangeSection {
             let Some(name) = name else { continue };
             if self.venue == Venue::Max {
                 bail!("exchange.{field}: MAX takes no key");
+            }
+            if self.venue == Venue::Okx {
+                bail!("exchange.{field}: an OKX run reads no key (no orders on OKX yet)");
             }
             let ok = !name.is_empty()
                 && name

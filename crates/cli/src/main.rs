@@ -1030,6 +1030,7 @@ fn data_url(venue: Venue) -> &'static str {
         Venue::Etoro => exchange::etoro::REST_URL,
         Venue::BinanceUs => exchange::binance::US_REST_URL,
         Venue::RevolutX => exchange::revolut_x::REST_URL,
+        Venue::Okx => exchange::okx::REST_URL,
     }
 }
 
@@ -1699,6 +1700,7 @@ async fn fetch_data(a: FetchArgs) -> anyhow::Result<()> {
         Venue::Max => Box::new(MaxPublicClient::new(base.clone())),
         Venue::BinanceUsdm => Box::new(PublicClient::usdm(base.clone())),
         Venue::BinanceUs => Box::new(PublicClient::binance_us(base.clone())),
+        Venue::Okx => Box::new(exchange::okx::OkxPublicClient::new(base.clone())),
         // Revolut X serves candles only to a signed request.
         Venue::RevolutX => Box::new(exchange::revolut_x::RevxClient::new(
             base.clone(),
@@ -1817,10 +1819,22 @@ where
     RateFee::new(maker, taker, asset).context("paper.fee must be in [0, 1)")
 }
 
+/// OKX spot maker rate of a Regular user (the lowest tier, no OKB
+/// discount): 0.08%. Read 2026-12-23 from the fee schedule okx.com/fees
+/// embeds (`levelName` "Regular user", `makerFee` 0.0008, `takerFee` 0.001;
+/// the en-eu page the global one redirects to; OKX US, en-us, charges more).
+/// Unverified against an account: the venue's own rate endpoint
+/// (`/api/v5/account/trade-fee`) needs a key.
+const OKX_MAKER_FEE: Decimal = Decimal::from_parts(8, 0, 0, false, 4);
+/// OKX spot taker rate of a Regular user: 0.1% (see [`OKX_MAKER_FEE`]).
+const OKX_TAKER_FEE: Decimal = Decimal::from_parts(1, 0, 0, false, 3);
+
 /// The fee of each of `ids` when `--fee` is omitted, with one note per
 /// symbol saying what is charged and where it came from: the venue's cached
-/// fee (`fetch-data`), eToro `--cfd` [`ETORO_CFD_FEE`], else Binance spot's
-/// [`BINANCE_SPOT_FEE`]. Refused where nothing states it: `binance-usdm`
+/// fee (`fetch-data`), eToro `--cfd` [`ETORO_CFD_FEE`], else the published
+/// base rate where the fee endpoint needs a key (Binance spot
+/// [`BINANCE_SPOT_FEE`], Binance.US [`BINANCE_US_TAKER_FEE`], OKX
+/// [`OKX_TAKER_FEE`]). Refused where nothing states it: `binance-usdm`
 /// (no keyless source), or a MAX / eToro symbol never fetched.
 fn venue_fees(
     dir: &DataDir,
@@ -1859,6 +1873,15 @@ fn venue_fees(
                     ),
                     "0% maker / 0.02% taker (Binance.US, announced 2026-04-22; unverified: \
                      its fee endpoint needs a key)"
+                        .to_owned(),
+                ),
+                None if venue == Venue::Okx => (
+                    FeeRule::Rate(
+                        RateFee::new(OKX_MAKER_FEE, OKX_TAKER_FEE, asset)
+                            .unwrap_or_else(RateFee::zero),
+                    ),
+                    "0.08% maker / 0.1% taker (OKX Regular user, okx.com/fees 2026-12-23; \
+                     unverified: its fee endpoint needs a key)"
                         .to_owned(),
                 ),
                 None => anyhow::bail!(
@@ -2387,6 +2410,29 @@ mod tests {
         }
     }
 
+    /// OKX: its own ids and keyless host; `fetch-data --venue okx` parses
+    /// with no key in the environment.
+    #[test]
+    fn okx_fetch_is_keyless() {
+        assert_eq!(Venue::Okx.id().as_str(), "okx");
+        assert_eq!(data_url(Venue::Okx), "https://www.okx.com");
+        let cli = Cli::try_parse_from([
+            "cli",
+            "fetch-data",
+            "--venue",
+            "okx",
+            "--symbol",
+            "BTCUSDT",
+            "--from",
+            "2024-01-01",
+        ])
+        .unwrap();
+        let Command::FetchData(a) = cli.command else {
+            panic!("not fetch-data");
+        };
+        assert_eq!((a.venue, a.base_url), (Venue::Okx, None));
+    }
+
     #[test]
     fn perpetual_venue_parses_with_margin_flags() {
         assert_eq!(Venue::BinanceUsdm.id().as_str(), "binance-usdm");
@@ -2814,6 +2860,39 @@ mod tests {
         };
         assert_eq!(sell(Liquidity::Taker), Fee::Quote(Notional::new(dec!(0.4))));
         assert_eq!(sell(Liquidity::Maker), Fee::Quote(Notional::ZERO));
+        // OKX, nothing cached: Regular user. Selling 10 at 200 (2,000):
+        // taker 0.1% = 2, maker 0.08% = 1.6, in the received quote; buying
+        // 10: taker 0.1% of the units = 0.01 in base.
+        let t = venue_fees(
+            &dir,
+            &args("okx", &[]),
+            &[id("okx:BTCUSDT")],
+            FeeAsset::Received,
+            &mut notes,
+        )
+        .unwrap();
+        let okx = |side, l| {
+            t.fee(
+                &inst("okx:BTCUSDT"),
+                side,
+                Qty::new(dec!(10)),
+                Price::new(dec!(200)),
+                l,
+            )
+        };
+        assert_eq!(
+            okx(Side::Sell, Liquidity::Taker),
+            Fee::Quote(Notional::new(dec!(2)))
+        );
+        assert_eq!(
+            okx(Side::Sell, Liquidity::Maker),
+            Fee::Quote(Notional::new(dec!(1.6)))
+        );
+        assert_eq!(
+            okx(Side::Buy, Liquidity::Taker),
+            Fee::Base(Qty::new(dec!(0.01)))
+        );
+        assert!(notes.last().unwrap().contains("OKX Regular user"));
         let e = venue_fees(
             &dir,
             &args("max", &[]),
