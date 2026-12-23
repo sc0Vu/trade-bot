@@ -800,7 +800,11 @@ stamped. Only GETs are sent. Keys come from the environment or, with
   Σ `close-…-<pos>`) are compared one by one with the account's real 1x
   positions. Positions opened or closed outside the bot are errors (a
   start books an outside close it finds in the trade history first, so
-  the audit then matches). Each
+  the audit then matches). A position whose books and account units
+  differ by exactly a split's ratio (either way: the books' stored splits
+  plus the run's list), within 7 days of the split, is a note instead,
+  the same window the running bot's account check waits through until
+  eToro adjusts. Each
   position the books closed whole must be in eToro's trade history with
   the same units (a partial close's rows by `parentPositionId`); a
   differing close price is a note. Close fees can't be checked: eToro's

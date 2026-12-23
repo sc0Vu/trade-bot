@@ -30,6 +30,14 @@
 //! (`split_scaled`), as the books' holding does. Close units compared
 //! with the trade history stay as eToro reported them.
 //!
+//! Around a split eToro changes the units at a moment of its own, the
+//! books at the split's time: a position whose books and account units
+//! differ by exactly a split's ratio (either way), within 7 days of the
+//! split's time, is a note, not an error, the window the running bot's
+//! account check waits through (`broker::split_in_flight`). The splits
+//! considered are the books' and the run's list (`listed`: one the books
+//! haven't booked yet may already show in the account).
+//!
 //! Close fees can't be checked: only the private feed reports one. The
 //! trade history's `fees` is 0 and its `netProfit` is the price gain
 //! alone, rounded to the cent (20 demo closes, 2026-12-03). A close the
@@ -46,18 +54,20 @@ use std::collections::BTreeMap;
 use storage::LoggedTrade;
 
 /// Checks each of `instruments` (with its eToro id) against the account
-/// (module docs); `splits` = the books' (`AuditLog::all_splits`).
+/// (module docs); `splits` = the books' (`AuditLog::all_splits`), `listed`
+/// = the splits a run knows (for the grace around one; may overlap).
 pub async fn positions(
     api: &dyn EtoroApi,
     instruments: &[(Instrument, i64)],
     trades: &[LoggedTrade],
     holdings: &[Position],
     splits: &[Split],
+    listed: &[Split],
 ) -> Result<Vec<Finding>, ExchangeError> {
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX));
-    positions_at(api, instruments, trades, holdings, splits, now).await
+    positions_at(api, instruments, trades, holdings, splits, listed, now).await
 }
 
 /// `qty` of a stored trade of `instrument` stamped `ts`, on the books'
@@ -83,8 +93,14 @@ async fn positions_at(
     trades: &[LoggedTrade],
     holdings: &[Position],
     splits: &[Split],
+    listed: &[Split],
     now_ms: i64,
 ) -> Result<Vec<Finding>, ExchangeError> {
+    let known: Vec<Split> = splits
+        .iter()
+        .chain(listed.iter().filter(|s| !splits.contains(s)))
+        .cloned()
+        .collect();
     let body = api
         .get(
             Pool::Info,
@@ -174,15 +190,35 @@ async fn positions_at(
                     ),
                 )),
                 (false, Some(v)) if v == units => matched += 1,
-                (false, Some(v)) => out.push(Finding::error(
-                    id,
-                    format!(
-                        "position {pid}: the books hold {}, the account {}: a split or a \
-                         partial close outside the bot",
-                        units.normalize(),
-                        v.normalize()
-                    ),
-                )),
+                (false, Some(v)) => match super::broker::split_in_flight(
+                    &inst.id,
+                    *units,
+                    *v,
+                    &known,
+                    Timestamp::from_millis(now_ms),
+                ) {
+                    Some(s) => out.push(Finding::note(
+                        id,
+                        format!(
+                            "position {pid}: the books hold {}, the account {}: off by the \
+                             {} split at {} ms, which eToro (or the books) hasn't applied \
+                             yet; within 7 days of it",
+                            units.normalize(),
+                            v.normalize(),
+                            s.ratio.normalize(),
+                            s.at.as_millis()
+                        ),
+                    )),
+                    None => out.push(Finding::error(
+                        id,
+                        format!(
+                            "position {pid}: the books hold {}, the account {}: a split or \
+                             a partial close outside the bot",
+                            units.normalize(),
+                            v.normalize()
+                        ),
+                    )),
+                },
             }
         }
         let outside: Vec<String> = venue
@@ -533,6 +569,7 @@ mod tests {
             &s.all_trades().await.unwrap(),
             &s.list_holdings().await.unwrap(),
             &[],
+            &[],
             NOW,
         )
         .await
@@ -613,6 +650,7 @@ mod tests {
             &s.all_trades().await.unwrap(),
             &s.list_holdings().await.unwrap(),
             &[],
+            &[],
             NOW,
         )
         .await
@@ -656,6 +694,7 @@ mod tests {
             &[(inst, 100000)],
             &s.all_trades().await.unwrap(),
             &s.list_holdings().await.unwrap(),
+            &[],
             &[],
             NOW,
         )
@@ -716,6 +755,7 @@ mod tests {
             &s.all_trades().await.unwrap(),
             &s.list_holdings().await.unwrap(),
             &[],
+            &[],
             NOW,
         )
         .await
@@ -753,6 +793,7 @@ mod tests {
             &[(btc(), 100000)],
             &s.all_trades().await.unwrap(),
             &s.list_holdings().await.unwrap(),
+            &[],
             &[],
             NOW + 400 * 86_400_000,
         )
@@ -812,6 +853,7 @@ mod tests {
             &s.all_trades().await.unwrap(),
             &s.list_holdings().await.unwrap(),
             &s.all_splits().await.unwrap(),
+            &[],
             NOW,
         )
         .await
@@ -824,6 +866,117 @@ mod tests {
                 .contains("1 open position(s) match the account (books 0.0006")),
             "{lines:#?}"
         );
+    }
+
+    /// Position 8 bought 0.0004 (ts 1), a 2-for-1 split at ts 10. The
+    /// books booked it (0.0008), the account still shows 0.0004: within 7
+    /// days of the split (now = 1,000,000 ms) the gap of exactly × 2 is a
+    /// note, as the running bot's account check waits; 8 days on, an
+    /// error. The other way (the split listed but not booked, the account
+    /// already at 0.0008, books 0.0004) is the same note. Off by anything
+    /// else (0.0005) stays an error inside the window.
+    #[tokio::test]
+    async fn a_split_etoro_has_not_applied_yet_is_a_note_for_7_days() {
+        let db = TempDb::new().await;
+        let s = &db.store;
+        let inst = btc();
+        s.record_venue_fill(
+            &fill(Side::Buy, dec!(0.0004)),
+            &inst,
+            "open-10-8",
+            "tb1-o-1",
+        )
+        .await
+        .unwrap();
+        let split = Split::new(bot_core::SplitSpec {
+            instrument: inst.id.clone(),
+            ratio: dec!(2),
+            at: Timestamp::from_millis(10),
+        })
+        .unwrap();
+        let account = |units: &str| {
+            Pnl(
+                format!(
+                    r#"{{"clientPortfolio":{{"positions":[{}],"credit":1}}}}"#,
+                    pos(8, units)
+                ),
+                None,
+            )
+        };
+        let trades = s.all_trades().await.unwrap();
+        let instruments = [(inst.clone(), 100000)];
+        let audit =
+            |api: Pnl, holdings: Vec<Position>, stored: Vec<Split>, listed: Vec<Split>, now| {
+                let trades = trades.clone();
+                let instruments = instruments.clone();
+                async move {
+                    positions_at(
+                        &api,
+                        &instruments,
+                        &trades,
+                        &holdings,
+                        &stored,
+                        &listed,
+                        now,
+                    )
+                    .await
+                    .unwrap()
+                }
+            };
+        let errors = |f: &[Finding]| f.iter().filter(|f| f.level == Level::Error).count();
+        let waiting = |f: &[Finding]| {
+            f.iter().any(|f| {
+                f.level == Level::Note
+                    && (f
+                        .text
+                        .contains("position 8: the books hold 0.0004, the account 0.0008")
+                        || f.text
+                            .contains("position 8: the books hold 0.0008, the account 0.0004"))
+                    && f.text.contains("off by the 2 split at 10 ms")
+            })
+        };
+
+        // Not booked, listed; eToro already adjusted.
+        let unbooked = s.list_holdings().await.unwrap();
+        let f = audit(
+            account("0.0008"),
+            unbooked.clone(),
+            vec![],
+            vec![split.clone()],
+            NOW,
+        )
+        .await;
+        assert!(errors(&f) == 0 && waiting(&f), "{f:#?}");
+        // Without the list it is a plain mismatch.
+        let f = audit(account("0.0008"), unbooked, vec![], vec![], NOW).await;
+        assert_eq!(errors(&f), 1, "{f:#?}");
+
+        // Booked; eToro not yet.
+        s.record_split(&split).await.unwrap().unwrap();
+        let booked = s.list_holdings().await.unwrap();
+        let stored = s.all_splits().await.unwrap();
+        let f = audit(
+            account("0.0004"),
+            booked.clone(),
+            stored.clone(),
+            vec![split.clone()],
+            NOW,
+        )
+        .await;
+        assert!(errors(&f) == 0 && waiting(&f), "{f:#?}");
+        let later = 10 + 8 * 86_400_000;
+        let f = audit(
+            account("0.0004"),
+            booked.clone(),
+            stored.clone(),
+            vec![],
+            later,
+        )
+        .await;
+        assert_eq!(errors(&f), 1, "{f:#?}");
+        assert!(!waiting(&f), "{f:#?}");
+        let f = audit(account("0.0005"), booked, stored, vec![], NOW).await;
+        assert_eq!(errors(&f), 1, "{f:#?}");
     }
 
     /// Demo 2026-12-14: position 3656727263 opened by order 400198687
@@ -857,6 +1010,7 @@ mod tests {
                     &[(btc(), 100000)],
                     &s.all_trades().await.unwrap(),
                     &s.list_holdings().await.unwrap(),
+                    &[],
                     &[],
                     NOW,
                 )

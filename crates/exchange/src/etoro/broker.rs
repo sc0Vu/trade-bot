@@ -2120,17 +2120,7 @@ pub(crate) fn account_matches(
         .filter(|p| p.etoro_id == etoro_id)
         .map(EtoroPosition::signed_units)
         .sum();
-    // eToro adjusts the units at a moment of its own (overnight after the
-    // last old-scale session, we expect; unmeasured), the books at the
-    // split's time: within the grace, either side may be on the old scale.
-    let near = splits.iter().find(|s| {
-        s.instrument == *id
-            && (now.as_millis() - s.at.as_millis()).abs() <= SPLIT_GRACE_MS
-            && (held == venue * s.ratio || held * s.ratio == venue)
-    });
-    if held != venue
-        && let Some(s) = near
-    {
+    if let Some(s) = split_in_flight(id, held, venue, splits, now) {
         tracing::debug!(
             instrument = %id,
             books = %held,
@@ -2165,8 +2155,34 @@ pub(crate) fn account_matches(
 }
 
 /// How long around a split's time the books and the account may differ
-/// by exactly its ratio ([`account_matches`]): 7 days.
-const SPLIT_GRACE_MS: i64 = 7 * 24 * 3_600_000;
+/// by exactly its ratio ([`account_matches`], the audit): 7 days.
+pub(crate) const SPLIT_GRACE_MS: i64 = 7 * 24 * 3_600_000;
+
+/// The split of `splits` on `id`, within [`SPLIT_GRACE_MS`] of `now`,
+/// whose ratio is exactly what separates the books' `held` from the
+/// account's `venue` units (`held` = `venue` × ratio or `venue` = `held`
+/// × ratio; signed); `None` when they are equal or differ otherwise.
+/// eToro adjusts the units at a moment of its own (overnight after the
+/// last old-scale session, we expect; unmeasured), the books at the
+/// split's time: within the grace either side may still be on the old
+/// scale, which is a wait, not a mismatch. Shared by [`account_matches`]
+/// and the audit (`super::audit`) so both accept the same window.
+pub(crate) fn split_in_flight<'a>(
+    id: &InstrumentId,
+    held: Decimal,
+    venue: Decimal,
+    splits: &'a [Split],
+    now: Timestamp,
+) -> Option<&'a Split> {
+    if held == venue {
+        return None;
+    }
+    splits.iter().find(|s| {
+        s.instrument == *id
+            && (now.as_millis() - s.at.as_millis()).abs() <= SPLIT_GRACE_MS
+            && (held == venue * s.ratio || held * s.ratio == venue)
+    })
+}
 
 #[cfg(test)]
 mod tests {
