@@ -360,6 +360,22 @@ impl Split {
         Ok(Self(spec))
     }
 
+    /// Whether `p` reads as an old-scale price, judged against `reference`,
+    /// a price on the new scale: further than the geometric midpoint
+    /// between `reference` and `reference × ratio` from it (exact, no
+    /// square root: p² against reference² × ratio). Used where a price's
+    /// scale isn't known from its time: a bar straddling the split, a fill
+    /// a venue made at the old scale after `at`.
+    pub fn is_old_scale(&self, p: Price, reference: Price) -> bool {
+        let sq = p.get() * p.get();
+        let threshold = reference.get() * reference.get() * self.ratio;
+        if self.ratio > rust_decimal::Decimal::ONE {
+            sq > threshold
+        } else {
+            sq < threshold
+        }
+    }
+
     /// `c` on the post-split scale.
     ///
     /// Another instrument's candle, or one opening at or after `at`: as is.
@@ -387,18 +403,14 @@ impl Split {
             spec.close = scale(c.close);
             spec.volume = Qty::new(c.volume.get() * r);
         } else {
-            let reference = reference.unwrap_or(c.close).get();
-            let threshold = reference * reference * r;
-            // Old scale: beyond the midpoint toward reference × ratio.
-            let old = |p: Price| {
-                let sq = p.get() * p.get();
-                if r > rust_decimal::Decimal::ONE {
-                    sq > threshold
+            let reference = reference.unwrap_or(c.close);
+            let fix = |p: Price| {
+                if self.is_old_scale(p, reference) {
+                    scale(p)
                 } else {
-                    sq < threshold
+                    p
                 }
             };
-            let fix = |p: Price| if old(p) { scale(p) } else { p };
             spec.open = fix(c.open);
             spec.close = fix(c.close);
             spec.high = fix(c.high).max(spec.open).max(spec.close);
@@ -700,6 +712,22 @@ mod tests {
             at: Timestamp::from_millis(at),
         })
         .unwrap()
+    }
+
+    /// 4-for-1 at a new-scale reference of 50: the midpoint is
+    /// √(50² × 4) = 100, so 200 (old) and 51 (new) split there, and 100
+    /// itself is not past it. 1-for-10 at 500: midpoint √(500² × 0.1) ≈
+    /// 158.1, so 50 is old, 490 new.
+    #[test]
+    fn a_price_reads_old_beyond_the_geometric_midpoint() {
+        let p = |v: &str| Price::new(v.parse().unwrap());
+        let forward = split(rust_decimal::Decimal::new(4, 0), 0);
+        assert!(forward.is_old_scale(p("200"), p("50")));
+        assert!(!forward.is_old_scale(p("51"), p("50")));
+        assert!(!forward.is_old_scale(p("100"), p("50")));
+        let reverse = split(rust_decimal::Decimal::new(1, 1), 0);
+        assert!(reverse.is_old_scale(p("50"), p("500")));
+        assert!(!reverse.is_old_scale(p("490"), p("500")));
     }
 
     fn prices(c: &Candle) -> [Price; 4] {

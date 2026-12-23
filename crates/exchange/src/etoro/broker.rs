@@ -50,6 +50,20 @@
 //!   it is sent (`<tag>-o-N`, a close `<tag>-o-N.c<k>`), `open` with its
 //!   eToro order id, fills recorded once by `open-<order>-<position>` /
 //!   `close-<order>-<position>`.
+//! - **Splits**: a stored trade's units are on the scale of its time (old
+//!   before the split's `at`, new from it), as `Ledger::record_split` and
+//!   the audit assume. A delivered split is booked once no order of ours
+//!   on the instrument is working (a working one may still report a fill
+//!   stamped before `at`, which must be stored before the split), or just
+//!   before a fill stamped at or after `at` is recorded; meanwhile the
+//!   broker's position shows it applied. eToro may keep trading the old
+//!   scale after `at` until it adjusts (AAPL's 24/5 session after the
+//!   16:00 New York close): a fill stamped within 7 days after `at` whose
+//!   price reads old ([`Split::is_old_scale`], against the last close
+//!   before the split was delivered ÷ ratio, else the latest close) is
+//!   booked rescaled, units × ratio and price ÷ ratio (fee unchanged:
+//!   money). A fill stamped before a split the run already booked stops
+//!   the run: those books need a person.
 
 use super::client::{Account, EtoroClient, Pool, Reply, ok};
 use super::market::parse_iso;
@@ -508,6 +522,12 @@ pub struct EtoroBroker {
     /// Known stock splits (`with_splits`): booked when delivered, and the
     /// account check's grace around each.
     splits: Vec<Split>,
+    /// Splits delivered, each with the reference its fills' scale is judged
+    /// against (last close before it ÷ ratio, when there was one).
+    delivered: Vec<(Split, Option<Price>)>,
+    /// Delivered splits not yet booked: an order on the instrument was
+    /// working (module docs, Splits).
+    pending_splits: Vec<Split>,
 }
 
 /// Settles a triggered `mit` may go unmatched before it counts as ended
@@ -549,6 +569,8 @@ impl EtoroBroker {
             account_check: false,
             checked_at: None,
             splits: Vec::new(),
+            delivered: Vec::new(),
+            pending_splits: Vec::new(),
         })
     }
 
@@ -950,22 +972,116 @@ impl EtoroBroker {
         k: usize,
         fills: Vec<(String, Fill)>,
     ) -> Result<Option<Vec<Fill>>, ExchangeError> {
-        let order = &self.open[idx].order;
-        let leg = &self.open[idx].legs[k];
-        let (inst, _) = &self.instruments[&order.instrument];
+        let client_id = self.open[idx].legs[k].client_id.clone();
+        let (inst, _) = self.instruments[&self.open[idx].order.instrument].clone();
         let mut out = Vec::new();
         for (venue_id, fill) in fills {
+            let fill = self.on_split_scale(&inst, fill).await?;
             if self
                 .books
-                .record_venue_fill(&fill, inst, &venue_id, &leg.client_id)
+                .record_venue_fill(&fill, &inst, &venue_id, &client_id)
                 .await?
                 .is_some()
             {
                 out.push(fill);
             }
         }
-        self.books.mark_closed(&leg.client_id).await?;
+        self.books.mark_closed(&client_id).await?;
         Ok(Some(out))
+    }
+
+    /// Books `s` (idempotent) and takes the broker's position from the
+    /// books.
+    async fn book_split(&mut self, s: &Split) -> Result<(), ExchangeError> {
+        if self.books.record_split(s).await?.is_some() {
+            tracing::info!(instrument = %s.instrument, ratio = %s.ratio, "split booked");
+        }
+        self.pending_splits.retain(|p| p != s);
+        self.refresh_position(&s.instrument).await
+    }
+
+    /// The broker's position on `id`: the books' holding, with any split
+    /// delivered but not yet booked applied (what the account will hold).
+    async fn refresh_position(&mut self, id: &InstrumentId) -> Result<(), ExchangeError> {
+        let mut p = self
+            .books
+            .get_holding(id)
+            .await?
+            .unwrap_or_else(|| Position::flat(id.clone()));
+        for s in self.pending_splits.iter().filter(|s| s.instrument == *id) {
+            p.apply_split(s.ratio);
+        }
+        self.positions.insert(id.clone(), p);
+        Ok(())
+    }
+
+    /// `fill` on the scale the books expect at its time (module docs,
+    /// Splits): books the delivered splits it comes after first; refuses a
+    /// fill from before a split already booked; rescales one eToro made
+    /// at the old scale after a split.
+    async fn on_split_scale(
+        &mut self,
+        inst: &Instrument,
+        mut fill: Fill,
+    ) -> Result<Fill, ExchangeError> {
+        let due: Vec<Split> = self
+            .pending_splits
+            .iter()
+            .filter(|s| s.instrument == inst.id && s.at <= fill.ts)
+            .cloned()
+            .collect();
+        for s in &due {
+            self.book_split(s).await?;
+        }
+        let booked_after = self.delivered.iter().any(|(s, _)| {
+            s.instrument == inst.id && fill.ts < s.at && !self.pending_splits.contains(s)
+        });
+        if booked_after {
+            return Err(decode(format!(
+                "{}: a fill stamped {} came in after the split at a later time was                  booked (its units are on the old scale); sort the books by hand",
+                inst.id,
+                fill.ts.as_millis()
+            )));
+        }
+        let mut recent: Vec<&Split> = self
+            .splits
+            .iter()
+            .filter(|s| {
+                s.instrument == inst.id
+                    && s.at <= fill.ts
+                    && fill.ts.as_millis() - s.at.as_millis() <= SPLIT_GRACE_MS
+            })
+            .collect();
+        recent.sort_by_key(|s| s.at);
+        for s in recent {
+            let reference = self
+                .delivered
+                .iter()
+                .find(|(d, _)| d == s)
+                .and_then(|(_, r)| *r)
+                .or_else(|| self.last_close.get(&inst.id).copied());
+            let Some(reference) = reference else {
+                return Err(decode(format!(
+                    "{}: a fill after the split at {} with no price to judge its                      scale by; sort the books by hand",
+                    inst.id,
+                    s.at.as_millis()
+                )));
+            };
+            if s.is_old_scale(fill.price, reference) {
+                tracing::warn!(
+                    instrument = %inst.id,
+                    ratio = %s.ratio,
+                    "eToro filled at the old scale after the split: booked rescaled"
+                );
+                fill = Fill::new(FillSpec {
+                    qty: Qty::new(fill.qty.get() * s.ratio),
+                    price: Price::new(fill.price.get() / s.ratio),
+                    ..fill.clone().into()
+                })
+                .map_err(|e| decode(e.to_string()))?;
+            }
+        }
+        Ok(fill)
     }
 }
 
@@ -1405,17 +1521,20 @@ impl Broker for EtoroBroker {
         }
         if let MarketEvent::CorporateAction(bot_core::CorpAction::Split(s)) = event
             && self.instruments.contains_key(&s.instrument)
+            && !self.delivered.iter().any(|(d, _)| d == s)
         {
-            // Idempotent: a split booked at start comes back as `None`.
-            if self.books.record_split(s).await?.is_some() {
-                tracing::info!(instrument = %s.instrument, ratio = %s.ratio, "split booked");
-            }
-            if let Some(p) = self.books.get_holding(&s.instrument).await? {
-                self.positions.insert(s.instrument.clone(), p);
-            }
-            if let Some(px) = self.last_close.get_mut(&s.instrument) {
+            // Booked below once nothing on it is working, or before a fill
+            // stamped after it (module docs, Splits).
+            let reference = self.last_close.get_mut(&s.instrument).map(|px| {
                 *px = Price::new(px.get() / s.ratio);
+                *px
+            });
+            self.delivered.push((s.clone(), reference));
+            if !self.splits.contains(s) {
+                self.splits.push(s.clone());
             }
+            self.pending_splits.push(s.clone());
+            self.refresh_position(&s.instrument).await?;
         }
         // One portfolio read serves every resting leg (take-profits, and
         // `mit`s that may have triggered).
@@ -1447,10 +1566,18 @@ impl Broker for EtoroBroker {
                 i += 1;
             }
         }
+        // Idempotent: a split booked at start comes back as `None`.
+        let idle: Vec<Split> = self
+            .pending_splits
+            .iter()
+            .filter(|s| !self.open.iter().any(|o| o.order.instrument == s.instrument))
+            .cloned()
+            .collect();
+        for s in &idle {
+            self.book_split(s).await?;
+        }
         for f in &fills {
-            if let Some(p) = self.books.get_holding(&f.instrument).await? {
-                self.positions.insert(f.instrument.clone(), p);
-            }
+            self.refresh_position(&f.instrument).await?;
         }
         if let MarketEvent::Candle(c) = event
             && self.account_check
@@ -3212,6 +3339,107 @@ mod tests {
         let h = at.as_millis() / 3_600_000 + 1;
         b.settle(&bar_at(h)).await.unwrap();
         b.settle(&bar_at(h + 1)).await.unwrap();
+    }
+
+    /// The demo buy (0.000314 BTC @ 63,638.48, fee 0.2) in the books after
+    /// a 63,000 close; a second buy is working when a 4-for-1 split at
+    /// 21:00:00 is delivered: not booked yet (books 0.000314), the broker
+    /// already shows 0.001256. The second buy then fills 0.000314 @
+    /// 63,638.48 (old scale: past √(15,750² × 4) = 31,500, the reference
+    /// being 63,000 ÷ 4), either stamped 21:00:05 (after the split: booked
+    /// rescaled, 0.001256 @ 15,909.62) or 20:59:00 (before it: booked as
+    /// is, then the split). Both end at 4 × 0.000314 × 2 = 0.002512 units,
+    /// cost 2 × (19.98248272 + 0.2) = 40.36496544, which the account
+    /// (0.000628 until eToro adjusts) matches within the grace.
+    #[tokio::test]
+    async fn a_fill_around_a_split_is_booked_on_the_split_scale() {
+        for (exec, rescaled) in [
+            ("2026-11-17T21:00:05Z", true),
+            ("2026-11-17T20:59:00Z", false),
+        ] {
+            let db = TempDb::new().await;
+            let fake = Fake::default();
+            let second = |body: &str| {
+                body.replace("394898072", "394898073")
+                    .replace("3644945509", "3644945510")
+            };
+            fake.reply(200, OPEN_ACK);
+            fake.reply(200, LOOKUP_FILLED);
+            fake.reply(200, &second(OPEN_ACK));
+            fake.reply(
+                200,
+                &second(LOOKUP_FILLED)
+                    .replace(r#""id":3,"name":"Filled""#, r#""id":1,"name":"Pending""#),
+            );
+            fake.reply(
+                200,
+                &second(LOOKUP_FILLED).replace("2026-11-17T18:18:57.373Z", exec),
+            );
+            let split = Split::new(bot_core::SplitSpec {
+                instrument: btc().id.clone(),
+                ratio: dec!(4),
+                at: Timestamp::from_millis(1_794_949_200_000),
+            })
+            .unwrap();
+            let mut b = EtoroBroker::open(
+                Box::new(fake),
+                vec![(btc(), 100000)],
+                "tbrun".into(),
+                db.store.clone(),
+            )
+            .await
+            .unwrap()
+            .with_splits(vec![split.clone()]);
+            b.settle(&close_bar("63000")).await.unwrap();
+            b.submit(order(
+                "o-1",
+                Side::Buy,
+                Size::Quote(Notional::new(dec!(20))),
+            ))
+            .await
+            .unwrap();
+            b.settle(&tick()).await.unwrap();
+            b.submit(order(
+                "o-2",
+                Side::Buy,
+                Size::Quote(Notional::new(dec!(20))),
+            ))
+            .await
+            .unwrap();
+            let event = MarketEvent::CorporateAction(bot_core::CorpAction::Split(split));
+            assert!(b.settle(&event).await.unwrap().is_empty());
+            let stored = |db: &TempDb| {
+                let store = db.store.clone();
+                async move {
+                    storage::HoldingRepository::get_holding(store.as_ref(), &btc().id)
+                        .await
+                        .unwrap()
+                        .unwrap()
+                }
+            };
+            assert_eq!(stored(&db).await.qty().get(), dec!(0.000314), "deferred");
+            assert_eq!(b.position(&btc().id).qty().get(), dec!(0.001256));
+            let f = b.settle(&tick()).await.unwrap();
+            let (qty, px) = if rescaled {
+                (dec!(0.001256), dec!(15909.62))
+            } else {
+                (dec!(0.000314), dec!(63638.48))
+            };
+            assert_eq!((f[0].qty.get(), f[0].price.get()), (qty, px), "{exec}");
+            let p = stored(&db).await;
+            assert_eq!(p.qty().get(), dec!(0.002512), "{exec}");
+            assert_eq!(p.cost_basis().get(), dec!(40.36496544), "{exec}");
+            assert_eq!(b.position(&btc().id), p);
+            let account = parse_positions(
+                &PNL.replace(r#""units":0.000314"#, r#""units":0.000628"#),
+                false,
+            )
+            .unwrap();
+            let now = Timestamp::from_millis(1_794_949_260_000);
+            assert!(
+                account_matches(&btc().id, p.qty().get(), 100000, &account, &b.splits, now).is_ok()
+            );
+        }
     }
 
     #[test]
