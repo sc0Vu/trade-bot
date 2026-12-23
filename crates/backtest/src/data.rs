@@ -319,6 +319,25 @@ impl HistorySource for exchange::okx::OkxPublicClient {
     }
 }
 
+/// Alpaca publishes no fee endpoint (US stocks trade commission-free):
+/// `fetch-data` caches none, and backtests take `cli`'s stated default.
+#[async_trait]
+impl HistorySource for exchange::alpaca::AlpacaClient {
+    async fn instrument(&self, symbol: &Symbol) -> Result<Instrument, ExchangeError> {
+        exchange::alpaca::AlpacaClient::instrument(self, symbol).await
+    }
+    async fn klines(
+        &self,
+        symbol: &Symbol,
+        interval: Interval,
+        start: Timestamp,
+        end: Timestamp,
+    ) -> Result<Vec<Candle>, ExchangeError> {
+        self.bars(std::slice::from_ref(symbol), interval, start, end)
+            .await
+    }
+}
+
 #[async_trait]
 impl HistorySource for exchange::revolut_x::RevxClient {
     async fn instrument(&self, symbol: &Symbol) -> Result<Instrument, ExchangeError> {
