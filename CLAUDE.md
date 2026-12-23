@@ -290,7 +290,8 @@ held, else run start) → `Ledger::record_funding` (table `funding`, migration
 `Position::credit`); each Candle `align`:
 `/fapi/v3/positionRisk` vs books, differ → `userTrades` since run start (7-day
 windows up to now, venue max; ≤ 3 months back; full answer continued), trades
-not from a working order of ours adopted (`venue-<orderId>`, warn:
+not from a working order of ours (an untriggered stop's `actualOrderId`, algo re-read,
+stays ours) adopted (`venue-<orderId>`, warn:
 liquidation/ADL/manual — bot needs its symbols to itself), still differ with
 nothing working → run stops. BNB fee → error (turn off fee burn). Futures
 rejections `-2019 -2027 -2028 -4164` = order rejections. Books: same schema
@@ -620,7 +621,10 @@ ABI — compiler mismatch UB).
    then backfill gap over REST (all but newest per coin = `Backfill`, newest =
    `Candle`), dedup by last close time; backfill cut at oldest coin's newest
    bar (coins fetched in turn; later extra bar would run time backwards),
-   rest left to stream (warm-up fetches 60 extra); first connect warms up `history_len`
+   rest left to stream (warm-up fetches 60 extra); REST bars judged closed by Binance
+   server time (`/time`), MAX by local clock ±2 s; bars inside the settle margin
+   re-read, never dropped; gap backfill keeps max(1000, history_len) newest per coin,
+   more → oldest skipped, one warning with the count; first connect warms up `history_len`
    bars as `Backfill`; no closed candle within
    `ws::stale_after` = 2×interval + 60s → `Feed` "stalled" error, so half-open
    socket can't leave bot running blind; plus `ws::SILENT_AFTER` = 90 s with no
@@ -664,7 +668,7 @@ by signed `GET /api/v3/account` + `canTrade`, bad key = error before first candl
    order routes only, local paper none): `data/locks/instrument-<sha256(key values,
    network, id)>.lock` held all run, so two bots with own books (`name`) on one
    symbol of one account are refused; sub-accounts (other keys) allowed.
-   Refusals identical to PaperBroker. Fee in third asset (BNB) → valued
+   Refusals identical to PaperBroker. Fee in third asset (BNB; a whitelisted base asset → error: turn off fee burn) → valued
    (`binance::fees`) at `close` of 1m `{asset}{quote}` kline containing trade
    (REST includes minute in progress: valued during it = latest price then,
    after = final close), via that pair's `Instrument::notional`; approximation (myTrades omits
@@ -683,7 +687,8 @@ by signed `GET /api/v3/account` + `canTrade`, bad key = error before first candl
    second signal abandons close-out (process never held hostage), next start
    reconciles. kill -9/crash: only next start; run under supervisor
    (`Restart=always`) so orders aren't unwatched long. Each unfinished journal order: find (venue id, else client
-   id; `-2013` on pending = never placed), cancel if working (strategy state
+   id; `-2013` on pending at startup = never placed; at exit left pending (a timed-out
+   submit may still land); USDⓈ-M: `-2013` on a journaled id → tried as algoId before closing), cancel if working (strategy state
    not persisted → leftover order has no owner), wait until terminal + trades
    = `executedQty`, record trades idempotently, close. Startup-recovered fills
    (`Reconciled.fills`) → `BinanceBroker::with_recovered` →
@@ -692,7 +697,8 @@ by signed `GET /api/v3/account` + `canTrade`, bad key = error before first candl
    `Orphans::Refuse` default, `run --cancel-orphans` = `Orphans::Cancel`:
    cancel them + start, never adopted (partial history), their fills stay
    outside books; venue can't tell lost db from second live instance) and
-   books holding > account free+locked; same rule during the run
+   books summed per base asset > account free+locked; whitelist where one asset is
+   both a traded base and another pair's quote (BTCUSDT + ETHBTC) refused at startup; same rule during the run
    (`BinanceBroker::with_account_check`, on in the provider): candle, nothing
    working, no fill this settle, ≤ every `ACCOUNT_CHECK_EVERY` 60 s →
    `/api/v3/account` (weight 20), more in books → run stops. Others' open orders (manual, other
@@ -733,7 +739,9 @@ by signed `GET /api/v3/account` + `canTrade`, bad key = error before first candl
    log, not bucket (Binance windows fixed; full bucket = ~2× limit across a
    reset). Budget 80% of weight 6000/min, orders 100/10s, 200k/day; one
    limiter per provider shared by all its clients (weight per IP). Weights
-   measured 2026-10-23 via `X-MBX-USED-WEIGHT-1M`; unknown endpoint = 20.
+   measured 2026-10-23 via `X-MBX-USED-WEIGHT-1M`; unknown endpoint = 20; futures new
+   order / algoOrder count against ORDERS; fapi exchangeInfo, leverageBracket,
+   positionMargin weight 1, income 30.
    Limits replaced by `exchangeInfo` `rateLimits` on every instrument lookup
    (`limits::apply_published`, no extra weight); defaults = fallback.
    Venue's higher usage header wins; 429/418 → hold all requests for
@@ -770,7 +778,7 @@ by signed `GET /api/v3/account` + `canTrade`, bad key = error before first candl
    in-memory books (every run starts flat). Gated by `max::status::
    MarketStatus` (REST statuses, then public `market_status` channel;
    cancel-only → no submit, suspended → no submit/cancel, undocumented → no
-   submit; channel down → last known kept, reconnect 1s→60s; status and
+   submit; channel down or silent 90 s (`SILENT_AFTER`) → last known kept, reconnect 1s→60s; status and
    filter changes logged, filters apply on restart; REST and ws filters
    agree, checked live 2026-10-28).
    Config `exchange.venue = binance|max` (default binance; whitelist must
@@ -1052,11 +1060,11 @@ by signed `GET /api/v3/account` + `canTrade`, bad key = error before first candl
    `exchange::audit::check_books` replays trades + funding from flat → must
    equal each holding exactly; open journal rows, trades without journal
    row, adopted `venue-…` = notes. Unless `--books-only`, account read
-   (GETs only): `binance::audit::spot` (holding ≤ free+locked) / `usdm`
+   (GETs only): `binance::audit::spot` (holdings per asset ≤ free+locked) / `usdm`
    (= positionRisk), both trade history from oldest stored id (`fromId`,
    ≤ `MAX_PAGES` 50×1000): stored ↔ venue same (third-asset fee by
    asset+amount), trades of journaled/adopted orders must be stored, others
-   counted; journaled orders without stored trades created ≤ oldest stored
+   counted; usdm journaled ids without trades read as algo orders → actualOrderId; journaled orders without stored trades created ≤ oldest stored
    trade (all if none) looked up by `orderId` (≤ `MAX_ORDER_LOOKUPS` 200);
    usdm funding vs `/fapi/v1/income` FUNDING_FEE + SPECIAL_FUNDING_FEE from first trade/funding
    (horizon now − 90 d → older stored = note): amounts equal, venue
