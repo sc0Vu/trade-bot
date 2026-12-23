@@ -73,6 +73,8 @@ pub struct Config {
     pub perp: Option<PerpSection>,
     /// eToro account declarations (`exchange.venue = "etoro"` only).
     pub etoro: Option<EtoroSection>,
+    /// Alpaca run settings (`exchange.venue = "alpaca"` only; optional).
+    pub alpaca: Option<AlpacaSection>,
     /// Market-wide series (VIX, the S&P 500, ...) the strategy receives
     /// (`ctx.indicator`). Default none: the run fetches nothing.
     #[serde(default)]
@@ -185,6 +187,58 @@ impl EtoroSection {
             .unwrap_or(rust_decimal::Decimal::new(3, 1));
         bot_core::DividendTerms::new(rust_decimal::Decimal::ONE - tax, rust_decimal::Decimal::ONE)
             .map_err(|_| anyhow::anyhow!("etoro.dividend_tax must be in [0, 1]"))
+    }
+}
+
+/// `[alpaca]`: an Alpaca paper run's settings (all optional).
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AlpacaSection {
+    /// The account the key (`ALPACA_API_KEY_ID` / `ALPACA_API_SECRET_KEY`,
+    /// or `exchange.key_env` / `secret_env`) belongs to: `"paper"`
+    /// (default) or `"live"`. Its trading host serves the assets
+    /// (filters); paper and live accounts have separate keys. Nothing is
+    /// ordered either way.
+    #[serde(default)]
+    pub account: AlpacaAccount,
+    /// More stock splits than the list built in (`config/splits/
+    /// alpaca.toml` format): one announced since this binary was built.
+    #[serde(default)]
+    pub splits_file: Option<std::path::PathBuf>,
+    /// Share of a dividend withheld from a long (US tax: 30% without a
+    /// treaty, the default); shorts pay it gross. In [0, 1], a string. Same
+    /// meaning as `backtest --dividend-tax`.
+    #[serde(default, deserialize_with = "opt_exact_decimal")]
+    pub dividend_tax: Option<rust_decimal::Decimal>,
+}
+
+impl AlpacaSection {
+    /// What a long receives and a short pays of a dividend.
+    pub fn dividend_terms(&self) -> anyhow::Result<bot_core::DividendTerms> {
+        let tax = self
+            .dividend_tax
+            .unwrap_or(rust_decimal::Decimal::new(3, 1));
+        bot_core::DividendTerms::new(rust_decimal::Decimal::ONE - tax, rust_decimal::Decimal::ONE)
+            .map_err(|_| anyhow::anyhow!("alpaca.dividend_tax must be in [0, 1]"))
+    }
+}
+
+/// Which Alpaca account a run's key belongs to (`[alpaca] account`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AlpacaAccount {
+    #[default]
+    Paper,
+    Live,
+}
+
+impl AlpacaAccount {
+    /// The exchange crate's account (its trading host).
+    pub fn account(self) -> exchange::alpaca::Account {
+        match self {
+            Self::Paper => exchange::alpaca::Account::Paper,
+            Self::Live => exchange::alpaca::Account::Live,
+        }
     }
 }
 
@@ -355,8 +409,9 @@ pub enum Venue {
     Okx,
     /// Alpaca, US stocks (`alpaca:AAPL`): bars and assets need a key even
     /// on the free plan (`ALPACA_API_KEY_ID` / `ALPACA_API_SECRET_KEY`).
-    /// `fetch-data` and backtests; runs are refused until the paper route
-    /// lands. Never run against Alpaca (no key at hand).
+    /// `fetch-data`, backtests and paper runs (Alpaca's bars, local
+    /// fills, `[paper]` required); live mode is refused: no order is sent
+    /// to Alpaca. Never run against Alpaca (no key at hand).
     Alpaca,
 }
 
@@ -1134,6 +1189,31 @@ impl Config {
                 bail!("exchange.rest_url and ws_url are Binance overrides; remove them for OKX");
             }
         }
+        if self.alpaca.is_some() && self.exchange.venue != Venue::Alpaca {
+            bail!("[alpaca] is for exchange.venue = \"alpaca\"");
+        }
+        if self.exchange.venue == Venue::Alpaca {
+            if self.mode == Mode::Live {
+                bail!(
+                    "live orders on Alpaca are not supported yet; use mode = \"paper\" (Alpaca \
+                     bars, local fills)"
+                );
+            }
+            if self.paper.is_none() {
+                bail!(
+                    "exchange.venue = \"alpaca\" needs a [paper] section (initial_cash, slippage_bps; fee optional)"
+                );
+            }
+            if self.exchange.interval == Interval::S1 {
+                bail!("Alpaca serves no 1s bars; set exchange.interval to 1m or longer");
+            }
+            if self.exchange.rest_url.is_some() || self.exchange.ws_url.is_some() {
+                bail!("exchange.rest_url and ws_url are Binance overrides; remove them for Alpaca");
+            }
+            if let Some(a) = &self.alpaca {
+                a.dividend_terms()?;
+            }
+        }
         if self.exchange.venue == Venue::Max {
             if self.mode == Mode::Live {
                 bail!("live orders on MAX are not supported yet; use mode = \"paper\"");
@@ -1624,6 +1704,71 @@ mod tests {
             let off_okx = MIN.replace("[exchange]", "[exchange]\npassphrase_env = \"P\"");
             assert!(parse(&off_okx).is_err());
             assert_eq!(parse(MIN).unwrap().exchange.passphrase_var(), None);
+            Ok(())
+        });
+    }
+
+    #[test]
+    fn alpaca_is_paper_only_with_its_keys() {
+        const ALPACA: &str = r#"
+            whitelist = ["AAPL"]
+            [exchange]
+            venue = "alpaca"
+            interval = "1d"
+            [paper]
+            initial_cash = "1000"
+            slippage_bps = "1"
+            [strategy]
+            name = "buy_and_hold"
+            params = { coin = "AAPL", quote_amount = "100", fee = "0", slippage_bps = "1" }
+        "#;
+        Jail::expect_with(|_| {
+            let c = parse(ALPACA).unwrap();
+            assert_eq!(c.whitelist[0].to_string(), "alpaca:AAPL");
+            assert_eq!(
+                c.exchange.key_vars(),
+                Some((
+                    "ALPACA_API_KEY_ID".to_owned(),
+                    "ALPACA_API_SECRET_KEY".to_owned()
+                ))
+            );
+            // Defaults: the paper account's key, 30% withheld from longs.
+            let a = c.alpaca.clone().unwrap_or_default();
+            assert_eq!(a.account, AlpacaAccount::Paper);
+            assert_eq!(
+                a.dividend_terms().unwrap(),
+                bot_core::DividendTerms::new(
+                    rust_decimal::Decimal::new(7, 1),
+                    rust_decimal::Decimal::ONE
+                )
+                .unwrap()
+            );
+            let with = format!("{ALPACA}\n[alpaca]\naccount = \"live\"\ndividend_tax = \"0\"\n");
+            let c = parse(&with).unwrap();
+            let a = c.alpaca.unwrap();
+            assert_eq!(a.account.account(), exchange::alpaca::Account::Live);
+            assert_eq!(a.dividend_terms().unwrap(), bot_core::DividendTerms::GROSS);
+            let bad_tax = format!("{ALPACA}\n[alpaca]\ndividend_tax = \"1.5\"\n");
+            assert!(parse(&bad_tax).is_err());
+            let start = ALPACA.find("[paper]").unwrap();
+            let end = ALPACA.find("[strategy]").unwrap();
+            let without = format!("{}{}", &ALPACA[..start], &ALPACA[end..]);
+            let err = parse(&without).unwrap_err().to_string();
+            assert!(err.contains("[paper]"), "{err}");
+            let live = format!("mode = \"live\"\n{ALPACA}");
+            let err = parse(&live).unwrap_err().to_string();
+            assert!(err.contains("not supported yet"), "{err}");
+            for bad in [
+                ALPACA.replace("\"1d\"", "\"1s\""),
+                ALPACA.replace("interval = \"1d\"", "rest_url = \"https://x\""),
+            ] {
+                assert!(parse(&bad).is_err(), "{bad}");
+            }
+            // [alpaca] on another venue is a mistake.
+            let okx = ALPACA
+                .replace("venue = \"alpaca\"", "venue = \"okx\"")
+                .replace("\"AAPL\"", "\"BTCUSDT\"");
+            assert!(parse(&format!("{okx}\n[alpaca]\n")).is_err());
             Ok(())
         });
     }

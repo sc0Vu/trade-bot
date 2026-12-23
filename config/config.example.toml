@@ -61,9 +61,11 @@ whitelist = ["BTCUSDT", "ETHUSDT"]
 # Keys OKX_API_KEY / OKX_API_SECRET / OKX_API_PASSPHRASE (a demo trading
 # key for --paper, a production key for live: not interchangeable); books
 # data/<network>-okx.db. Stop orders are refused (not built).
-# "alpaca" (Alpaca, US stocks, alpaca:AAPL): fetch-data and backtest only, no
-# run yet; even its free IEX bars need ALPACA_API_KEY_ID +
-# ALPACA_API_SECRET_KEY (a paper account's key will do; README).
+# "alpaca" (Alpaca, US stocks, alpaca:AAPL): even its free IEX bars need
+# ALPACA_API_KEY_ID + ALPACA_API_SECRET_KEY (a paper account's key will do;
+# README). mode = "paper" = Alpaca's bars (polled, no 1s), local fills,
+# [paper] required, optional [alpaca] below; mode = "live" is refused (no
+# orders on Alpaca yet). Never run against Alpaca by this project.
 # "binance-usdm" (USDⓈ-M perpetuals): whitelist binance-usdm: instruments,
 # [perp] required. [perp] fills = "local" (default): paper on live futures
 # prices with local fills ([paper] required); "venue": orders on
@@ -172,8 +174,19 @@ limit_timeout = 3
 #                           # Dividends: config/dividends/etoro.toml (ETFs)
 #                           # + eToro's own list for stocks, read hourly
 
-# The local paper broker, for venue = "max", "binance-us", "okx" and local
-# perp fills (Binance paper runs use its testnet or demo network instead). Same model as `backtest`: an order
+# Alpaca paper run settings (exchange.venue = "alpaca" only; all optional).
+# [alpaca]
+# account = "paper"         # whose key it is: "paper" (default) or "live";
+#                           # its trading host serves the assets (filters).
+#                           # Nothing is ordered either way.
+# splits_file = "config/splits/new.toml"  # more stock splits than the list
+#                           # built in (config/splits/alpaca.toml format)
+# dividend_tax = "0.3"      # share of a dividend withheld from a long (US 30%
+#                           # without a treaty); shorts pay gross. Dividends:
+#                           # config/dividends/alpaca.toml (SPY, QQQ) only
+
+# The local paper broker, for venue = "max", "binance-us", "okx", "alpaca"
+# and local perp fills (Binance paper runs use its testnet or demo network instead). Same model as `backtest`: an order
 # fills at the next bar's open, taker fills slipped. Positions live in
 # memory, so every run starts flat from initial_cash; saved strategy state
 # is not resumed. Money values are strings.
@@ -182,7 +195,8 @@ limit_timeout = 3
 # fee = "0.0016"           # optional, one rate both sides; omitted = the venue's
 #                          # own: MAX VIP 0 read at start (/api/v2/vip_levels/0),
 #                          # USDⓈ-M your account's commission per symbol (signed),
-#                          # Binance.US 0 / 0.02% (announced), eToro CFD 0.15%
+#                          # Binance.US 0 / 0.02% (announced), eToro CFD 0.15%,
+#                          # Alpaca 0 (no commission; TAF / CAT unmodelled)
 # slippage_bps = "20"      # required; MAX books are thinner than Binance's
 # slippage_extended_bps = "6"    # optional: US pre/after-market (4:00-9:30,
 #                                # 16:00-20:00 New York); default slippage_bps

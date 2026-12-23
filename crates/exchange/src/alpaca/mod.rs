@@ -3,8 +3,10 @@
 //! fractional trading, authentication; read 2026-12-24).
 //!
 //! Built so far: [`client`] reads assets (filters) and historical bars
-//! with a key (`fetch-data`, backtests). Never run against Alpaca: no key
-//! was at hand, every test plays Alpaca from canned replies.
+//! with a key (`fetch-data`, backtests); [`feed`] polls those bars as a
+//! live feed; [`paper`] pairs it with the local paper broker. No order
+//! reaches Alpaca. Never run against Alpaca: no key was at hand, every
+//! test plays Alpaca from canned replies.
 //!
 //! Alpaca serves even its free IEX bars only to a key
 //! (`APCA-API-KEY-ID` / `APCA-API-SECRET-KEY` headers; docs: "all market
@@ -26,6 +28,8 @@
 //! (`data/klines/alpaca/<SYM>-<iv>.jsonl`); SIP isn't offered.
 
 pub mod client;
+pub mod feed;
+pub mod paper;
 
 pub use client::{AlpacaAsset, AlpacaClient, AlpacaKeys};
 

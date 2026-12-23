@@ -218,6 +218,14 @@ async fn run_bot(a: RunArgs, cfg: config::Config) -> anyhow::Result<()> {
             run_okx_paper(cfg).await
         }
         Route::OkxOrders(network) => run_okx(cfg, network, a.cancel_orphans).await,
+        Route::AlpacaPaper => {
+            if a.cancel_orphans {
+                tracing::warn!(
+                    "--cancel-orphans ignored: an Alpaca paper run places no orders on Alpaca"
+                );
+            }
+            run_alpaca_paper(cfg).await
+        }
         Route::Spot(_) | Route::BinanceUsOrders => run_spot(cfg, route, a.cancel_orphans).await,
     }
 }
@@ -243,6 +251,7 @@ fn instrument_locks(
         | Route::MaxPaper
         | Route::BinanceUsPaper
         | Route::OkxPaper
+        | Route::AlpacaPaper
         | Route::EtoroCfdPaper(_) => {
             return Ok(Vec::new());
         }
@@ -562,6 +571,56 @@ async fn run_okx_paper(cfg: config::Config) -> anyhow::Result<()> {
         &cfg,
         &provider,
         "starting: OKX prices, local paper fills, nothing sent to OKX",
+    )
+    .await
+}
+
+/// An Alpaca paper run: as [`run_okx_paper`] on Alpaca's IEX bars (polled;
+/// no orders on Alpaca yet), keyed (Alpaca serves bars only to a key),
+/// with the known splits and dividends replayed; fees in USD, none by
+/// default (no commission).
+async fn run_alpaca_paper(cfg: config::Config) -> anyhow::Result<()> {
+    use exchange::alpaca::paper::{AlpacaPaperConfig, AlpacaPaperProvider};
+    let paper = cfg
+        .paper
+        .as_ref()
+        .context("exchange.venue = \"alpaca\" needs a [paper] section")?;
+    let alpaca = cfg.alpaca.clone().unwrap_or_default();
+    let (key_var, secret_var) = cfg.exchange.key_vars().context("Alpaca reads a key")?;
+    let keys = exchange::alpaca::AlpacaKeys::from_env_named(&key_var, &secret_var)?;
+    let venue = cfg.exchange.venue.id();
+    let provider = AlpacaPaperProvider::new(
+        AlpacaPaperConfig {
+            interval: cfg.exchange.interval,
+            warmup: cfg.engine.history_len,
+            max_outage: std::time::Duration::from_secs(cfg.exchange.max_outage_secs),
+            http_timeout: std::time::Duration::from_secs(cfg.exchange.http_timeout_secs),
+            account: alpaca.account.account(),
+            fees: paper_fee(
+                paper,
+                FeeAsset::Quote,
+                "Alpaca",
+                None::<std::future::Ready<Result<(Decimal, Decimal), exchange::ExchangeError>>>,
+                (
+                    Decimal::ZERO,
+                    Decimal::ZERO,
+                    "Alpaca: no commission on US stocks (FINRA TAF / CAT on sells unmodelled)",
+                ),
+            )
+            .await?,
+            slippage: paper.slippage()?,
+            initial_cash: paper.initial_cash,
+            splits: splits::load(&venue, alpaca.splits_file.as_deref())?,
+            dividends: dividends::for_run(&venue)?,
+            dividend_terms: alpaca.dividend_terms()?,
+        },
+        cfg.whitelist.clone(),
+        keys,
+    );
+    run_local_paper(
+        &cfg,
+        &provider,
+        "starting: Alpaca bars, local paper fills, nothing sent to Alpaca",
     )
     .await
 }

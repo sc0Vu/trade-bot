@@ -147,7 +147,7 @@ fn retry_after(failures: u32) -> Duration {
 /// or the next boundary, whichever is first (a failure must not cost a
 /// whole bar: on daily bars that lost the day, and `max_outage` meant a
 /// day); else the next boundary.
-fn poll_target(now: i64, bar: i64, lag: Duration, failures: u32) -> i64 {
+pub(crate) fn poll_target(now: i64, bar: i64, lag: Duration, failures: u32) -> i64 {
     let boundary = next_poll_at(now, bar, lag);
     if failures == 0 {
         return boundary;
@@ -157,12 +157,12 @@ fn poll_target(now: i64, bar: i64, lag: Duration, failures: u32) -> i64 {
 }
 
 /// How long to sleep next while waiting for `target` (ms); `None` once due.
-fn wait_step(now: i64, target: i64) -> Option<Duration> {
+pub(crate) fn wait_step(now: i64, target: i64) -> Option<Duration> {
     let left = u64::try_from(target - now).ok().filter(|l| *l > 0)?;
     Some(Duration::from_millis(left).min(WAIT_STEP))
 }
 
-fn now_ms() -> i64 {
+pub(crate) fn now_ms() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))

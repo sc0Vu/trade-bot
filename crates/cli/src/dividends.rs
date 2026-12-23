@@ -32,10 +32,13 @@ pub fn base_symbol(s: &Symbol) -> anyhow::Result<Symbol> {
 /// `config/dividends/etoro.toml` as committed when this binary was built
 /// (ETFs: eToro lists none of theirs).
 const ETORO: &str = include_str!("../../../config/dividends/etoro.toml");
+/// `config/dividends/alpaca.toml` as committed when this binary was built.
+const ALPACA: &str = include_str!("../../../config/dividends/alpaca.toml");
 
 /// The dividends a live `venue` run knows beforehand: the committed list
-/// (the source tree's file when present, else the copy built in; eToro
-/// only). Stocks' come from eToro during the run (`DividendWatch`).
+/// (the source tree's file when present, else the copy built in: eToro's,
+/// Alpaca's). On eToro, stocks' come from eToro during the run
+/// (`DividendWatch`); on Alpaca the list is all a run knows.
 pub fn for_run(venue: &VenueId) -> anyhow::Result<Vec<bot_core::Dividend>> {
     let tree = PathBuf::from(format!("config/dividends/{}.toml", venue.as_str()));
     let lists = if tree.exists() {
@@ -45,6 +48,12 @@ pub fn for_run(venue: &VenueId) -> anyhow::Result<Vec<bot_core::Dividend>> {
             ETORO,
             venue,
             Path::new("built-in config/dividends/etoro.toml"),
+        )?
+    } else if venue.as_str() == exchange::alpaca::VENUE {
+        backtest::parse_dividends(
+            ALPACA,
+            venue,
+            Path::new("built-in config/dividends/alpaca.toml"),
         )?
     } else {
         Vec::new()
@@ -289,6 +298,10 @@ mod tests {
         let spy = &lists[0];
         assert_eq!(spy.symbols.len(), 1);
         assert_eq!(spy.dividends.len(), 31, "31 quarters of SPY");
+        // A run outside the source tree (tests run in crates/cli) knows
+        // the built-in copy: the same dividends.
+        let all: usize = lists.iter().map(|l| l.dividends.len()).sum();
+        assert_eq!(for_run(&venue).unwrap().len(), all);
         assert!(
             spy.dividends
                 .iter()

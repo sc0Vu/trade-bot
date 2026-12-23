@@ -34,6 +34,8 @@ pub enum Route {
     /// Orders on OKX spot: demo trading on a fake-money network, real
     /// money on live (`[paper]` unset).
     OkxOrders(Network),
+    /// Alpaca's IEX bars, local paper fills (no orders on Alpaca yet).
+    AlpacaPaper,
     /// Orders on Binance.US: real money only (no testnet), through all
     /// three locks; never run by this project (no account).
     BinanceUsOrders,
@@ -64,6 +66,7 @@ impl Route {
             | Self::MaxPaper
             | Self::BinanceUsPaper
             | Self::OkxPaper
+            | Self::AlpacaPaper
             | Self::EtoroCfdPaper(_) => {
                 return None;
             }
@@ -119,6 +122,7 @@ impl Route {
             Self::OkxPaper => "OKX prices, local paper fills; nothing sent to OKX".into(),
             Self::OkxOrders(Network::Live) => "orders on OKX spot (real money)".into(),
             Self::OkxOrders(_) => "orders on OKX demo trading".into(),
+            Self::AlpacaPaper => "Alpaca bars, local paper fills; nothing sent to Alpaca".into(),
             Self::BinanceUsOrders => "orders on Binance.US (real money; never tested there)".into(),
             Self::EtoroCfdPaper(_) => {
                 "eToro prices, local CFD paper fills (shorts, 1x); nothing sent to eToro".into()
@@ -206,9 +210,15 @@ pub fn route(cfg: &Config, live: bool, i_understand: bool) -> anyhow::Result<Rou
         Venue::RevolutX => anyhow::bail!(
             "Revolut X runs are not built yet: fetch-data and backtest --venue revolut-x only"
         ),
-        Venue::Alpaca => anyhow::bail!(
-            "Alpaca runs are not built yet: fetch-data and backtest --venue alpaca only"
-        ),
+        // No orders yet: paper on Alpaca's bars only.
+        Venue::Alpaca => {
+            anyhow::ensure!(
+                !live && cfg.mode == config::Mode::Paper,
+                "live orders on Alpaca are not supported yet; run it with --paper and mode = \
+                 \"paper\" (Alpaca bars, local paper fills)"
+            );
+            Route::AlpacaPaper
+        }
         // [paper]: local fills on OKX's live prices. Without it, orders,
         // through the same three locks: --paper = demo trading only.
         Venue::Okx if cfg.paper.is_some() => {
@@ -267,7 +277,9 @@ pub fn books_route(cfg: &Config) -> anyhow::Result<Route> {
             anyhow::bail!("a local paper run keeps its books in memory: nothing on disk to audit")
         }
         Venue::RevolutX => anyhow::bail!("Revolut X runs keep no books yet"),
-        Venue::Alpaca => anyhow::bail!("Alpaca runs keep no books yet"),
+        Venue::Alpaca => {
+            anyhow::bail!("a local paper run keeps its books in memory: nothing on disk to audit")
+        }
         Venue::Okx if cfg.paper.is_some() => {
             anyhow::bail!("a local paper run keeps its books in memory: nothing on disk to audit")
         }
@@ -377,10 +389,18 @@ mod tests {
         assert!(e.contains("not built yet"), "{e}");
         assert!(route(&revx, true, true).is_err());
         assert!(books_route(&revx).is_err());
-        // Alpaca: data and backtests only so far.
-        let alpaca = cfg("", "alpaca:AAPL", "[exchange]\nvenue = \"alpaca\"");
-        let e = route(&alpaca, false, false).unwrap_err().to_string();
-        assert!(e.contains("not built yet"), "{e}");
+        // Alpaca: local paper on its bars; no orders, so no live run of
+        // any kind, and no books on disk.
+        let alpaca = cfg(
+            "",
+            "alpaca:AAPL",
+            &format!("[exchange]\nvenue = \"alpaca\"\n{PAPER}"),
+        );
+        assert_eq!(route(&alpaca, false, false).unwrap(), Route::AlpacaPaper);
+        let e = route(&alpaca, true, true).unwrap_err().to_string();
+        assert!(e.contains("not supported yet"), "{e}");
+        assert!(!Route::AlpacaPaper.is_live());
+        assert_eq!(Route::AlpacaPaper.books_url(&alpaca.db, None), None);
         assert!(books_route(&alpaca).is_err());
         // OKX with [paper]: local paper on its prices, no live run, no
         // books on disk, no keys read.
