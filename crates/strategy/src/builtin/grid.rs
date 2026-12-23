@@ -152,26 +152,32 @@ pub struct Grid {
     routing: VecDeque<Option<usize>>,
 }
 
-/// The raw levels, `lower` to `upper` inclusive.
-fn raw_levels(p: &GridParams) -> Vec<Decimal> {
+/// The raw levels, `lower` to `upper` inclusive. `None` when a step
+/// overflows `Decimal` (a range like 1e-10 .. 1e21 divides past its
+/// ~7.9e28 maximum): params that absurd are refused at build.
+fn raw_levels(p: &GridParams) -> Option<Vec<Decimal>> {
     let (lo, hi, n) = (p.lower.get(), p.upper.get(), p.grids);
     let mut v = Vec::with_capacity(n + 1);
     match p.spacing {
         Spacing::Arithmetic => {
-            let step = (hi - lo) / Decimal::from(n);
-            v.extend((0..n).map(|i| lo + step * Decimal::from(i)));
+            let step = hi.checked_sub(lo)? / Decimal::from(n);
+            for i in 0..n {
+                v.push(lo.checked_add(step.checked_mul(Decimal::from(i))?)?);
+            }
         }
         Spacing::Geometric => {
-            let r = (hi / lo).powd(Decimal::ONE / Decimal::from(n));
+            let r = hi
+                .checked_div(lo)?
+                .checked_powd(Decimal::ONE / Decimal::from(n))?;
             let mut l = lo;
             for _ in 0..n {
                 v.push(l);
-                l *= r;
+                l = l.checked_mul(r)?;
             }
         }
     }
     v.push(hi);
-    v
+    Some(v)
 }
 
 /// Every round trip (buy at one level, sell at the next, a fee on each)
@@ -210,7 +216,10 @@ impl Grid {
         {
             return bad("stop_price must be in (0, lower)");
         }
-        if !steps_clear_fees(&raw_levels(&p), p.fee) {
+        let Some(raw) = raw_levels(&p) else {
+            return bad("lower..upper overflows: the range is too wide");
+        };
+        if !steps_clear_fees(&raw, p.fee) {
             return bad("a grid step doesn't cover two fees: every round trip would lose");
         }
         let gaps = vec![Gap::Empty; p.grids];
@@ -578,7 +587,11 @@ impl Strategy for Grid {
         }
         // 12 dp first: `powd` is approximate, and a level a hair under a
         // tick (199.999…) must not floor a whole tick down.
-        let levels: Vec<Price> = raw_levels(&self.p)
+        let Some(raw) = raw_levels(&self.p) else {
+            // Build refuses these params; kept total rather than unwrapped.
+            return self.stop("lower..upper overflows: the range is too wide");
+        };
+        let levels: Vec<Price> = raw
             .into_iter()
             .map(|l| inst.round_price(Price::new(l.round_dp(12)), Side::Buy))
             .collect();
@@ -853,6 +866,15 @@ mod tests {
         assert!(build(NAME, &with("90", "110", 1, "arithmetic")).is_err());
         assert!(build(NAME, &with("90", "110", 4, "linear")).is_err());
         assert!(build(NAME, &with("90", "110", 4, "geometric")).is_ok());
+        // upper / lower = 1e21 / 1e-10 = 1e31, past Decimal's ~7.9e28: a
+        // refusal, not a "Division overflowed" panic.
+        assert!(
+            build(
+                NAME,
+                &with("0.0000000001", "1000000000000000000000", 2, "geometric")
+            )
+            .is_err()
+        );
     }
 
     /// First close 100: every gap gets its buy, those at 100 and 105
