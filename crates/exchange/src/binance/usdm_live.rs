@@ -659,7 +659,7 @@ fn text(d: Decimal) -> String {
 
 /// A triggered algo order's matching-engine order (`actualOrderId`, a
 /// string, empty until triggered).
-fn actual_order_id(algo: &Value) -> Result<Option<i64>, ExchangeError> {
+pub(crate) fn actual_order_id(algo: &Value) -> Result<Option<i64>, ExchangeError> {
     match &algo["actualOrderId"] {
         Value::String(s) if s.is_empty() => Ok(None),
         Value::String(s) => s
@@ -1079,14 +1079,40 @@ pub async fn reconcile(
                 }
             }
         }
-        let mut status = match client
+        let mut first = client
             .signed(
                 Method::Get,
                 "/fapi/v1/order",
                 &[("symbol", symbol.clone()), lookup.clone()],
             )
-            .await
+            .await;
+        // Not an order: the journaled id may be a stop's algoId its
+        // client-id lookup didn't find. Read it by algoId; a triggered
+        // one is settled as the order it became.
+        if let (Err(ExchangeError::Venue { code, .. }), Some(id)) = (&first, order.venue_order_id)
+            && *code == NO_SUCH_ORDER
+            && lookup == ("orderId", id.to_string())
+            && let Some(algo) = algo_by_id(client, id, &order.client_order_id).await?
         {
+            match settle_algo(client, &algo, retry_delay).await? {
+                Some(actual) => {
+                    lookup = ("orderId", actual.to_string());
+                    first = client
+                        .signed(
+                            Method::Get,
+                            "/fapi/v1/order",
+                            &[("symbol", symbol.clone()), lookup.clone()],
+                        )
+                        .await;
+                }
+                None => {
+                    books.mark_closed(&order.client_order_id).await?;
+                    done.orders_closed += 1;
+                    continue;
+                }
+            }
+        }
+        let mut status = match first {
             Ok(s) => s,
             Err(ExchangeError::Venue { code, .. })
                 if code == NO_SUCH_ORDER
@@ -1271,6 +1297,36 @@ async fn find_algo(client: &SignedClient, cid: &str) -> Result<Option<Value>, Ex
         Ok(v) if v["algoId"].is_i64() => Ok(Some(v)),
         Ok(_) => Err(ExchangeError::Decode(
             "algoOrder reply without algoId".into(),
+        )),
+        Err(ExchangeError::Venue { code, .. }) if code == NO_SUCH_ORDER => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+/// The algo order `algo_id` journaled under client id `cid`, if it is one:
+/// a stop's journal row holds its `algoId`, while its trades carry the
+/// `actualOrderId` it triggered into. `None` when Binance knows no such
+/// algo order (`-2013`) or its `clientAlgoId` is another order's (the id
+/// is then a regular order's `orderId`).
+pub(crate) async fn algo_by_id(
+    client: &SignedClient,
+    algo_id: i64,
+    cid: &str,
+) -> Result<Option<Value>, ExchangeError> {
+    match client
+        .signed(
+            Method::Get,
+            "/fapi/v1/algoOrder",
+            &[("algoId", algo_id.to_string())],
+        )
+        .await
+    {
+        Ok(v) if v["algoId"].as_i64() == Some(algo_id) => match v["clientAlgoId"].as_str() {
+            Some(other) if other != cid => Ok(None),
+            _ => Ok(Some(v)),
+        },
+        Ok(_) => Err(ExchangeError::Decode(
+            "algoOrder reply without its algoId".into(),
         )),
         Err(ExchangeError::Venue { code, .. }) if code == NO_SUCH_ORDER => Ok(None),
         Err(e) => Err(e),
@@ -2223,6 +2279,65 @@ mod tests {
         let left = db.store.unfinished_orders().await.unwrap();
         assert_eq!(left.len(), 1);
         assert_eq!(left[0].client_order_id, "tbold-o-5");
+    }
+
+    /// A stop's row (venue id = algoId 7) its client-id lookup misses
+    /// (`-2013`), and `orderId` 7 is no order either: read by algoId, it
+    /// triggered into order 555, which filled (sell 1 @ 29,000, fee 11.6)
+    /// → recorded under the row, row closed, short 1 in the books.
+    #[tokio::test]
+    async fn reconcile_resolves_a_stop_row_by_its_algo_id() {
+        use storage::OrderJournal;
+        let db = TempDb::new().await;
+        db.store
+            .insert_pending(
+                "tbold-o-6",
+                &btc().id,
+                Side::Sell,
+                Timestamp::from_millis(0),
+            )
+            .await
+            .unwrap();
+        db.store.mark_open("tbold-o-6", 7).await.unwrap();
+        let t = FakeTransport::default();
+        t.reply(400, r#"{"code":-2013,"msg":"Order does not exist."}"#);
+        t.reply(400, r#"{"code":-2013,"msg":"Order does not exist."}"#);
+        t.reply(
+            200,
+            r#"{"algoId":7,"clientAlgoId":"tbold-o-6","algoStatus":"FINISHED","actualOrderId":"555"}"#,
+        );
+        t.reply(
+            200,
+            r#"{"orderId":555,"status":"FILLED","executedQty":"1"}"#,
+        );
+        t.reply(
+            200,
+            &format!("[{}]", trade(9, 555, "SELL", "29000", "1", "11.6")),
+        );
+        let r = reconcile(
+            &client(&t),
+            &[btc()],
+            &*db.store,
+            Phase::Exit,
+            Duration::ZERO,
+        )
+        .await
+        .unwrap();
+        assert_eq!((r.orders_closed, r.fills_recovered), (1, 1));
+        let sent = t.sent();
+        assert_eq!(param(&sent[0].query, "clientAlgoId"), Some("tbold-o-6"));
+        assert_eq!(
+            (sent[1].path.as_str(), param(&sent[1].query, "orderId")),
+            ("/fapi/v1/order", Some("7"))
+        );
+        assert_eq!(
+            (sent[2].path.as_str(), param(&sent[2].query, "algoId")),
+            ("/fapi/v1/algoOrder", Some("7"))
+        );
+        assert_eq!(param(&sent[3].query, "orderId"), Some("555"));
+        assert!(db.store.unfinished_orders().await.unwrap().is_empty());
+        let b = broker(&t, &db).await;
+        assert_eq!(b.position(&btc().id).qty().get(), dec!(-1));
     }
 
     /// A margin change is `POST /fapi/v1/positionMargin`: +12.5 → amount

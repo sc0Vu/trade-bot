@@ -8,6 +8,10 @@
 //! of an order in this database's journal (or one the books adopted,
 //! `venue-<orderId>`) must be stored. Other trades on the symbol belong to
 //! someone else (manual, another bot on the account) and are only counted.
+//! A USDⓈ-M stop is journaled under its `algoId` while its trades carry
+//! the `actualOrderId` it triggered into: journaled ids no trade carries
+//! are read as algo orders (`/fapi/v1/algoOrder`), and a triggered one's
+//! order counts as the bot's.
 //! A third-asset fee (BNB) is compared by asset and amount: its quote value
 //! is the books' own estimate.
 //!
@@ -148,10 +152,11 @@ pub async fn spot(
                     };
                     super::broker::trade_to_fill(inst, oid, side, t)
                 },
+                false,
             )
             .await?,
         );
-        out.extend(older_orders(client, inst, trades, orders, "/api/v3/myTrades").await?);
+        out.extend(older_orders(client, inst, trades, orders, "/api/v3/myTrades", false).await?);
     }
     Ok(out)
 }
@@ -194,23 +199,29 @@ pub async fn usdm(
                 orders,
                 "/fapi/v1/userTrades",
                 |t, oid| super::usdm_live::trade_to_fill(inst, oid, t),
+                true,
             )
             .await?,
         );
-        out.extend(older_orders(client, inst, trades, orders, "/fapi/v1/userTrades").await?);
+        out.extend(older_orders(client, inst, trades, orders, "/fapi/v1/userTrades", true).await?);
         out.extend(income(client, inst, trades, funding, now).await?);
     }
     Ok(out)
 }
 
 /// Journaled orders the trade scan can't reach (module docs), looked up by
-/// `orderId` at `path`: any trade found is missing from the books.
+/// `orderId` at `path`: any trade found is missing from the books. With
+/// `algo` (USDⓈ-M), a row's id may be a stop's `algoId`: it is read as an
+/// algo order first ([`super::usdm_live::algo_by_id`]); a triggered one's
+/// trades are looked up under its `actualOrderId`, an untriggered one has
+/// none.
 async fn older_orders(
     client: &SignedClient,
     inst: &Instrument,
     trades: &[LoggedTrade],
     orders: &[JournalOrder],
     path: &str,
+    algo: bool,
 ) -> Result<Vec<Finding>, ExchangeError> {
     let id = Some(&inst.id);
     let mine: Vec<&LoggedTrade> = trades
@@ -235,6 +246,16 @@ async fn older_orders(
     }
     let mut missing = Vec::new();
     for (o, venue_id) in candidates.iter().take(MAX_ORDER_LOOKUPS) {
+        let mut venue_id = *venue_id;
+        if algo
+            && let Some(a) =
+                super::usdm_live::algo_by_id(client, venue_id, &o.client_order_id).await?
+        {
+            match super::usdm_live::actual_order_id(&a)? {
+                Some(actual) => venue_id = actual,
+                None => continue, // never triggered: no trades
+            }
+        }
         let rows = client
             .signed(
                 Method::Get,
@@ -423,6 +444,11 @@ fn dec(v: &Value, what: &str) -> Result<Decimal, ExchangeError> {
 
 /// Stored trades of `inst` against Binance's history at `path` (module
 /// docs). `to_fill` reads one venue trade as a fill of the given order.
+/// With `algo` (USDⓈ-M), a journaled id no scanned trade carries may be a
+/// stop's `algoId`, while its trades carry the `actualOrderId`: each such
+/// row created since the oldest stored trade (at most
+/// [`MAX_ORDER_LOOKUPS`]) is read as an algo order, and a triggered one's
+/// order counts as ours.
 async fn history(
     client: &SignedClient,
     inst: &Instrument,
@@ -430,6 +456,7 @@ async fn history(
     orders: &[JournalOrder],
     path: &str,
     to_fill: impl Fn(&Value, &OrderId) -> Result<Fill, ExchangeError>,
+    algo: bool,
 ) -> Result<Vec<Finding>, ExchangeError> {
     let id = Some(&inst.id);
     let mut out = Vec::new();
@@ -499,6 +526,37 @@ async fn history(
                 ),
             ));
             break;
+        }
+    }
+
+    if algo {
+        let traded: HashSet<i64> = venue
+            .values()
+            .filter_map(|t| t["orderId"].as_i64())
+            .collect();
+        let first = stored.iter().map(|(_, t)| t.fill.ts).min();
+        let unseen: Vec<(&JournalOrder, i64)> = orders
+            .iter()
+            .filter(|o| o.instrument == inst.id)
+            .filter(|o| first.is_none_or(|f| o.created_at >= f))
+            .filter_map(|o| o.venue_order_id.map(|v| (o, v)))
+            .filter(|(_, v)| !traded.contains(v))
+            .collect();
+        for (o, v) in unseen.iter().take(MAX_ORDER_LOOKUPS) {
+            if let Some(a) = super::usdm_live::algo_by_id(client, *v, &o.client_order_id).await?
+                && let Some(actual) = super::usdm_live::actual_order_id(&a)?
+            {
+                ours.insert(actual);
+            }
+        }
+        if unseen.len() > MAX_ORDER_LOOKUPS {
+            out.push(Finding::note(
+                id,
+                format!(
+                    "{} journaled order(s) without trades not read as stops",
+                    unseen.len() - MAX_ORDER_LOOKUPS
+                ),
+            ));
         }
     }
 
@@ -944,6 +1002,102 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(found[0].level, Level::Error, "{found:?}");
+    }
+
+    fn perp() -> Instrument {
+        Instrument::new(bot_core::InstrumentSpec {
+            id: "binance-usdm:BTCUSDT".parse().unwrap(),
+            class: bot_core::AssetClass::Perpetual,
+            ..(*spot_inst("BTCUSDT", "BTC")).clone()
+        })
+        .unwrap()
+    }
+
+    /// A futures trade row: `id`, of order `order`, sell 1 @ 100, at ts 1.
+    fn ftrade(id: i64, order: i64) -> String {
+        format!(
+            r#"{{"id":{id},"orderId":{order},"side":"SELL","price":"100","qty":"1","commission":"0.04","commissionAsset":"USDT","time":1,"maker":false,"buyer":false}}"#
+        )
+    }
+
+    /// USDⓈ-M stops: the journal holds a stop's algoId (7), its trades
+    /// carry the order it triggered into (555). Stored: trade 5 (an
+    /// adopted order 3, ts 1). Stop row created at 2 (inside the scan):
+    /// Binance's trade 6 of order 555 is the bot's own, missing from the
+    /// books → error, not "someone else's". Stop row created at 0 (older
+    /// than the scan) without stored trades: read by algoId, its trades
+    /// looked up under 555 → found → error.
+    #[tokio::test]
+    async fn usdm_stop_trades_are_matched_through_their_algo_order() {
+        let perp = perp();
+        for (created, scan_sees_it) in [(2, true), (0, false)] {
+            let db = TempDb::new().await;
+            let s = &db.store;
+            s.record_venue_fill(
+                &fill(&perp, Side::Sell, dec!(1), dec!(100), dec!(0.04)),
+                &perp,
+                "5",
+                "venue-3",
+            )
+            .await
+            .unwrap();
+            s.insert_pending(
+                "tb1-o-2",
+                &perp.id,
+                Side::Sell,
+                Timestamp::from_millis(created),
+            )
+            .await
+            .unwrap();
+            s.mark_open("tb1-o-2", 7).await.unwrap();
+            s.mark_closed("tb1-o-2").await.unwrap();
+            let algo = r#"{"algoId":7,"clientAlgoId":"tb1-o-2","algoStatus":"FINISHED","actualOrderId":"555"}"#;
+            let t = FakeTransport::default();
+            t.reply(200, r#"[{"symbol":"BTCUSDT","positionAmt":"-1"}]"#);
+            if scan_sees_it {
+                t.reply(200, &format!("[{},{}]", ftrade(5, 3), ftrade(6, 555)));
+                t.reply(200, algo);
+            } else {
+                t.reply(200, &format!("[{}]", ftrade(5, 3)));
+                t.reply(200, algo);
+                t.reply(200, &format!("[{}]", ftrade(4, 555)));
+            }
+            t.reply(200, "[]"); // income
+            t.reply(200, "[]"); // special funding
+            let found = usdm(
+                &client(&t),
+                std::slice::from_ref(&perp),
+                &s.all_trades().await.unwrap(),
+                &s.list_holdings().await.unwrap(),
+                &s.all_orders().await.unwrap(),
+                &[],
+                Timestamp::from_millis(1000),
+            )
+            .await
+            .unwrap();
+            let lines: Vec<String> = found.iter().map(|f| f.to_string()).collect();
+            let sent = t.sent();
+            assert_eq!(
+                (sent[2].path.as_str(), param(&sent[2].query, "algoId")),
+                ("/fapi/v1/algoOrder", Some("7")),
+                "{created}"
+            );
+            if scan_sees_it {
+                assert!(
+                    found.iter().any(|f| f.level == Level::Error
+                        && f.text.contains("1 trade(s) of the bot's own orders")
+                        && f.text.contains("(ids 6)")),
+                    "{lines:#?}"
+                );
+            } else {
+                assert_eq!(param(&sent[3].query, "orderId"), Some("555"));
+                assert!(
+                    found.iter().any(|f| f.level == Level::Error
+                        && f.text.contains("the books lack: tb1-o-2 (1)")),
+                    "{lines:#?}"
+                );
+            }
+        }
     }
 
     /// Journal: o-1 (Binance 11, created 0) and o-3 (13, created 5) have no
