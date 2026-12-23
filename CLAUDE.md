@@ -1208,7 +1208,7 @@ by signed `GET /api/v3/account` + `canTrade`, bad key = error before first candl
    perp/cfd/hedge refused): positive ledger cash outside earn × rate% at step start
    × share × step/365 d → `Report.cash_interest` (in equity, never cash; line
    labelled assumed); no rate yet → 0 + warning. Measured SPY 2019–Dec 2026 full
-   rate: sma_trend 16515 → 18111, hold 29031 → 29421: no edge (results
+   rate: sma_trend 16748 → 18375, hold 29037 → 29427 (no order fee, 2026-12-23): no edge (results
    `cash-interest-spy`).
    `--fee` optional (`cli::venue_fees`): omitted → per symbol the venue's own
    fee cached by `fetch-data` (`backtest::VenueFee`, `fees/<venue>/<SYM>.json`,
@@ -1586,7 +1586,7 @@ have closed, counted only if history reaches the previous month (a
 history starting mid-month reads as outside: no buy on a short warm-up);
 else cash. `calendar::day_of_month`. Stateless. Fixture
 `turn_of_month` (760 1h bars over Jan 31 → Feb 1 1970) for restart.
-Measured: eToro SPY 2020–2026 +27.4% vs hold +125.8% (dividends, 2026-12-17), dd 9.0% vs 30.3% (in
+Measured: eToro SPY 2020–2026 +30.4% vs hold +125.9% (dividends, no order fee, 2026-12-23), dd 8.7% vs 30.3% (in
 market ~1/4 of the time; no excess return).
 
 `tsmom` — Moskowitz/Ooi/Pedersen time-series momentum, long-only,
