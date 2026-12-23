@@ -42,6 +42,11 @@ pub struct OkxPublicClient {
     venue: VenueId,
     limiter: Arc<RateLimiter>,
     markets: tokio::sync::OnceCell<Vec<OkxMarket>>,
+    /// Ask for demo trading's data (`x-simulated-trading: 1`): its own
+    /// pair list, filters and candles (its book trades apart from
+    /// production's: other volumes, prices close but not equal; checked
+    /// 2026-12-24, BTC-USDT 1m volume 199 demo vs 2.2 production).
+    demo: bool,
 }
 
 /// One OKX spot pair.
@@ -75,7 +80,15 @@ impl OkxPublicClient {
             venue: VenueId::new(super::VENUE).unwrap_or_else(|_| unreachable!("valid venue id")),
             limiter: Arc::new(RateLimiter::new(super::default_limits())),
             markets: tokio::sync::OnceCell::new(),
+            demo: false,
         }
+    }
+
+    /// Reads demo trading's data instead of production's (see the field):
+    /// a demo run decides on the book its orders fill in.
+    pub fn demo(mut self) -> Self {
+        self.demo = true;
+        self
     }
 
     /// Paces requests through `limiter` instead of a private one (share it
@@ -97,10 +110,11 @@ impl OkxPublicClient {
             .acquire(weight, 0)
             .await
             .map_err(|e| ExchangeError::RateLimited(e.to_string()))?;
-        let res = self
-            .http
-            .get(format!("{}{path}", self.base))
-            .query(query)
+        let mut req = self.http.get(format!("{}{path}", self.base)).query(query);
+        if self.demo {
+            req = req.header("x-simulated-trading", "1");
+        }
+        let res = req
             .send()
             .await
             .map_err(|e| ExchangeError::Http(e.without_url().to_string()))?;
@@ -154,6 +168,40 @@ impl OkxPublicClient {
                     symbol.clone(),
                 ))
             })
+    }
+
+    /// `inst_id`'s state now (`live`, `suspend`, `preopen`, `test`, …),
+    /// read afresh (the list [`markets`](Self::markets) keeps is the
+    /// start's); `None` when OKX no longer lists the pair (51001 or an
+    /// empty answer).
+    pub async fn state(&self, inst_id: &str) -> Result<Option<String>, ExchangeError> {
+        let data = match self
+            .get(
+                "/api/v5/public/instruments",
+                &[
+                    ("instType", "SPOT".to_owned()),
+                    ("instId", inst_id.to_owned()),
+                ],
+                weight::INSTRUMENTS,
+            )
+            .await
+        {
+            Ok(d) => d,
+            Err(ExchangeError::Venue { code: 51001, .. }) => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct State {
+            inst_id: String,
+            state: String,
+        }
+        let rows: Vec<State> =
+            serde_json::from_str(&data).map_err(|e| decode(format!("instrument state: {e}")))?;
+        Ok(rows
+            .into_iter()
+            .find(|r| r.inst_id == inst_id)
+            .map(|r| r.state))
     }
 
     /// `symbol`'s filters.

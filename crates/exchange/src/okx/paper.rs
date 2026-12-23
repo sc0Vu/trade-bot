@@ -6,11 +6,15 @@
 //! against the paper broker with the backtest's [`NextOpenFillModel`]:
 //! paper and backtest are the same model on different data (invariant 3).
 //! No key is read. Every run starts from `initial_cash` and flat (books
-//! in memory). Pair state (`suspend`) isn't followed during the run yet.
+//! in memory). Pair state is followed during the run ([`super::status`]):
+//! a pair OKX suspends is halted for the engine (risk and the paper broker
+//! refuse its orders), as OKX would refuse them.
 
 use super::OkxPublicClient;
+use super::status::{OkxStatus, STATUS_POLL};
 use super::ws::{OkxRestKlines, OkxWsConnector};
 use crate::binance::feed::ReconnectingFeed;
+use crate::binance::status::StatusWatch;
 use crate::paper::{BpsSlippage, NextOpenFillModel, PaperBroker, RateFee};
 use crate::rate_limit::RateLimiter;
 use crate::{Broker, ExchangeError, InstrumentQuery, MarketData, Provider};
@@ -72,7 +76,7 @@ impl Provider for OkxPaperProvider {
     }
 
     async fn market_data(&self) -> Result<Box<dyn MarketData>, ExchangeError> {
-        Ok(Box::new(ReconnectingFeed::new(
+        let feed = Box::new(ReconnectingFeed::new(
             Box::new(OkxWsConnector {
                 url: super::WS_URL.to_owned(),
                 ids: self.universe.clone(),
@@ -86,6 +90,12 @@ impl Provider for OkxPaperProvider {
             self.universe.clone(),
             self.config.warmup,
             self.config.max_outage,
+        ));
+        Ok(Box::new(StatusWatch::new(
+            feed,
+            Box::new(OkxStatus(self.client.clone())),
+            self.universe.clone(),
+            STATUS_POLL,
         )))
     }
 

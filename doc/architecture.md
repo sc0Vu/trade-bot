@@ -675,7 +675,12 @@ on OKX's live bars, like MAX: the business WebSocket's closed candles
 (`confirm` "1", pushed once per bar, empty bars included) behind
 `ReconnectingFeed`, a text `ping` after 20 s of silence (OKX closes a
 connection silent for 30 s), and the local `PaperBroker`. No signed
-client: no order reaches OKX.
+client: no order reaches OKX. Pair state (`okx::status`): each minute
+every whitelisted pair's `state` is read afresh
+(`/public/instruments?instId=`, weight 2) through the shared
+`StatusWatch`; anything but `live` (`suspend`, `preopen`, `test`,
+`rebase`, `post_only`: market orders refused there too) is
+`TradingStatus { trading: false }`, back to `live` is `true`.
 
 
 ## Books: journal, ledger, holdings

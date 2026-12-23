@@ -1385,9 +1385,11 @@ its public WebSocket (closed bars only; the bot pings after 20 s of
 silence, as OKX asks), warm-up and gap backfill over REST, the local
 paper broker over OKX's filters. No key is read and no order is sent:
 the bot has no signed OKX client yet, so `mode = "live"` and `--live` are
-refused. `[paper]` is required; 1s bars work (OKX streams them). Pair
-suspensions are not followed during the run yet (a pair not live is
-refused at start). Checked on 2026-12-23: a 1m buy_and_hold bought on the
+refused. `[paper]` is required; 1s bars work (OKX streams them). A pair
+not `live` is refused at start, and each pair's state is read every
+minute during the run: a pair OKX suspends (any state but `live`:
+`suspend`, `preopen`, `test`, `rebase`, `post_only`) is halted for the
+strategy and the paper broker until it is live again. Checked on 2026-12-23: a 1m buy_and_hold bought on the
 first live bar and filled at the next open.
 
 ```toml

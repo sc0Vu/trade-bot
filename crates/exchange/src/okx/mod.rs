@@ -4,7 +4,9 @@
 //! Built so far: [`public`] reads instruments and candles without a key
 //! (`fetch-data`, backtests, paper warm-up); [`ws`] streams closed candles
 //! from the public business WebSocket; [`paper`] pairs them with the local
-//! paper broker. No order reaches OKX: there is no signed client yet.
+//! paper broker; [`status`] follows each pair's `state` (a suspension
+//! halts the pair for the engine). No order reaches OKX: there is no
+//! signed client yet.
 //!
 //! OKX sends every number as a JSON string (`"tickSz":"0.1"`,
 //! `["1798020000000","47167.6",…]`); they are parsed exactly into
@@ -12,6 +14,7 @@
 
 pub mod paper;
 pub mod public;
+pub mod status;
 pub mod ws;
 
 pub use public::OkxPublicClient;
@@ -25,6 +28,10 @@ pub const REST_URL: &str = "https://www.okx.com";
 /// OKX's public business WebSocket, where candle channels live (the docs'
 /// URL, without the `:8443` port older pages gave; checked 2026-12-23).
 pub const WS_URL: &str = "wss://ws.okx.com/ws/v5/business";
+/// Demo trading's business WebSocket (docs: `wss://wspap.okx.com/ws/v5/
+/// business`; the handshake answered 101 on 2026-12-24): demo candles,
+/// which follow demo trading's own book.
+pub const DEMO_WS_URL: &str = "wss://wspap.okx.com/ws/v5/business";
 /// Venue id of OKX instruments (`okx:BTCUSDT`).
 pub const VENUE: &str = "okx";
 
