@@ -92,9 +92,12 @@ impl Instrument {
     fn qty_for(&self, n: Notional, price: Price) -> Result<Qty, FilterError>;
     fn settlement(&self) -> Settlement;                        // Instant for spot; T+1 for US equity
     fn round_qty(&self, q: Qty) -> Qty;                        // toward zero, to lot
-    fn round_price(&self, p: Price, side: Side) -> Price;      // toward passive side, to tick
+    fn round_price(&self, p: Price, side: Side) -> Result<Price, FilterError>; // toward passive side, to tick
+    // round by remainder (x − x % step: never overflows, step's scale); past Decimal's range →
+    // FilterError::Overflow (also qty_for / price_for / checked_notional / check_order /
+    // market_price); notional stays infallible (panics past ~7.9e28; orders pass check_order first)
     fn check_order(&self, q: Qty, p: Price) -> Result<(), FilterError>; // venue filters
-    fn market_price(&self, reference: Price, side: Side) -> Price;   // to tick against trader
+    fn market_price(&self, reference: Price, side: Side) -> Result<Price, FilterError>; // to tick against trader
     fn check_market(&self, q: Qty, reference: Price, side: Side) -> Result<(), FilterError>;
     // market order sends no price: check at market_price, never raw close (history
     // under today's filters is off tick → raw check called every holding unsellable)
@@ -1198,6 +1201,12 @@ by signed `GET /api/v3/account` + `canTrade`, bad key = error before first candl
    earliest, unscored never; none → cash 0%); report per window pick vs
    median combo's test return, chained Π(1+r)−1 (each window flat from
    initial cash, holdings marked not sold: approximation), train → test gap.
+   Per window the pick's deflated Sharpe (`cli::dsr`, Bailey & López de Prado 2014:
+   Φ((SR − SR₀)√(T−1) / √(1 − γ₃SR + (γ₄−1)/4·SR²)), SR₀ = √V((1−γ)Φ⁻¹(1−1/N) + γΦ⁻¹(1−1/(Ne)));
+   per-bar SR, N = combos run on train, V = sample var of their SRs, γ₃/γ₄ (Pearson) of the pick's
+   returns; Φ Hart/West, Φ⁻¹ Acklam + Halley; paper's example 0.9004 pinned) + "DSR > 0.95 in k
+   of n"; f64 (statistic, not money, never a decision); combos correlated → N overstated → DSR
+   errs low.
    `BacktestProvider` takes `initial_cash` = PaperBroker balance (first
    instrument's quote; other-quoted orders refused) = report start. Closed trade = sell; win = realized
    delta > 0. Sharpe = mean/sample-sd of per-bar equity returns × √(steps/yr
@@ -1206,7 +1215,13 @@ by signed `GET /api/v3/account` + `canTrade`, bad key = error before first candl
    start × step/365 d; CLI `--risk-free <rate key>`, `macro_data::risk_free`, cache
    fetched once if missing); `sortino` (downside dev √(Σ min(r,0)²/n)); `exposure`
    (steps ending with a position ≥ min_notional); `fees` (all fees in quote;
-   slippage is inside prices). `CashInterest { rate: RiskFree, share }`
+   slippage is inside prices).
+   `cagr` (first → last curve point, 365.25-day years; None under `MIN_CAGR_DAYS` 90; end
+   equity ≤ 0 → −1), `calmar` (cagr / max dd, None at dd 0; both via exp(ln x / years): display
+   only), `longest_drawdown_days` (peak from initial cash until equity ≥ it again, or to the end),
+   `profit_factor` (Σ gains / Σ losses of closing fills' realized, None without a loss),
+   `expectancy` (mean realized per closed trade), `turnover` (Σ fill notional / mean equity per
+   365.25-day year of the span); printed + console rows (not results page: hand-entered). `CashInterest { rate: RiskFree, share }`
    (`BacktestProvider::with_cash_interest` → `Report::compute_with_cash`; CLI
    `--cash-interest <rate key> [--cash-share r ∈ (0, 1], default 1]`, spot only:
    perp/cfd/hedge refused): positive ledger cash outside earn × rate% at step start
