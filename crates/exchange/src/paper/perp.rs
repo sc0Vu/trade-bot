@@ -881,7 +881,17 @@ impl Broker for PerpPaperBroker {
                             };
                             let qty = match p.order.size {
                                 Size::Base(q) => q,
-                                Size::Quote(n) => inst.round_qty(Qty::new(n.get() / price.get())),
+                                Size::Quote(n) => {
+                                    let q = inst.round_qty(Qty::new(n.get() / price.get()));
+                                    // Too small for the venue's filters at
+                                    // the real price: dropped, as the spot
+                                    // paper broker and the venue do.
+                                    if inst.check_order(q, price).is_err() {
+                                        tracing::warn!(order = %p.order.id, "paper perpetual fill dropped: quote budget too small");
+                                        continue;
+                                    }
+                                    q
+                                }
                             };
                             // Reduce-only never opens or flips: clipped to
                             // what is left against it (the venue's rule).
@@ -1169,6 +1179,33 @@ mod tests {
         assert_eq!(f[0].ts, candle(2, ["1", "1", "1", "1"]).close_time);
         assert!(b.position(&perp().id).is_flat());
         assert_eq!(b.wallet(), Notional::new(dec!(6985)));
+    }
+
+    /// At 1,000: a 4-quote market buy = 0.004 (a whole number of lots,
+    /// ≥ min qty) but notional 4 < min notional 5: dropped, no fill. 40
+    /// quote → 0.04 (notional 40) fills.
+    #[tokio::test]
+    async fn a_quote_budget_below_the_filters_is_dropped() {
+        let quote = |n: u32, amount: Decimal| {
+            Order::new(OrderSpec {
+                id: OrderId::new(format!("o-{n}")).unwrap(),
+                instrument: perp().id.clone(),
+                side: Side::Buy,
+                size: Size::Quote(Notional::new(amount)),
+                kind: OrderKind::Market,
+                created_at: candle(0, ["1", "1", "1", "1"]).close_time,
+            })
+            .unwrap()
+        };
+        let mut b = broker(dec!(10000), 10, MarginMode::Isolated);
+        bar(&mut b, 0, ["1000", "1000", "1000", "1000"]).await;
+        b.submit(quote(1, dec!(4))).await.unwrap();
+        b.submit(quote(2, dec!(40))).await.unwrap();
+        let f = bar(&mut b, 1, ["1000", "1000", "1000", "1000"]).await;
+        assert_eq!(f.len(), 1);
+        assert_eq!(f[0].order_id.as_str(), "o-2");
+        assert_eq!(f[0].qty, Qty::new(dec!(0.04)));
+        assert!(b.open_orders().is_empty());
     }
 
     /// Same long, LP 27,108.43. A stop sell at 26,000 (below LP) and a
