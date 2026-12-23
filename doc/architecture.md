@@ -430,6 +430,20 @@ and the report sets that pick against the median combination there. Only
 test windows count, so a fit to the past shows up as a train → test gap
 instead of a headline number.
 
+Each window also carries the pick's deflated Sharpe ratio
+(`crates/cli/src/dsr.rs`; Bailey & López de Prado, "The Deflated Sharpe
+Ratio", Journal of Portfolio Management 40(5), 2014): Φ((SR − SR₀)·√(T − 1)
+/ √(1 − γ₃·SR + (γ₄ − 1)/4·SR²)), with SR₀ = √V·((1 − γ)·Φ⁻¹(1 − 1/N) +
+γ·Φ⁻¹(1 − 1/(N·e))) the Sharpe the best of N luck-only trials is expected
+to show. N = combinations that ran on the train window, V = sample
+variance of their per-bar Sharpes; T, skew γ₃ and Pearson kurtosis γ₄
+come from the pick's per-bar returns. Φ is Hart's algorithm (West 2005),
+Φ⁻¹ Acklam's with one Halley step; the paper's own example (DSR 0.9004)
+is a test. It is computed in `f64`: a statistic printed for a person, not
+money and never an input to a decision (invariant 1 is about money). The
+grid's combinations are correlated, so N overstates the independent
+trials and the DSR errs low.
+
 ## Binance
 
 **Networks.** `exchange.network` selects the hosts:

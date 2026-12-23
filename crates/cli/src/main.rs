@@ -10,6 +10,7 @@ mod configure;
 mod console;
 mod date;
 mod dividends;
+mod dsr;
 mod gate;
 mod logging;
 mod macro_data;

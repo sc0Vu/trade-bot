@@ -13,7 +13,15 @@
 //!   doesn't beat it, choosing parameters added nothing over choosing at
 //!   random;
 //! - the pick's train score beside its test result: a large drop is the
-//!   overfitting showing.
+//!   overfitting showing;
+//! - the pick's deflated Sharpe ratio on its train window ([`crate::dsr`],
+//!   Bailey & López de Prado 2014): the probability its train Sharpe
+//!   beats what the best of that many skill-less combinations would show
+//!   by luck. N = combinations that ran on the window, V = variance of
+//!   their per-bar Sharpes, T / skew / kurtosis = the pick's per-bar
+//!   returns. A statistic for the reader (f64), never a decision. The
+//!   combinations of one grid are correlated, not independent, so N
+//!   overstates the independent trials and the DSR errs low.
 //!
 //! Each window is its own backtest from `--initial-cash`, flat, warmed up on
 //! the bars before it (as `backtest`): a holding at a window's end is
@@ -26,15 +34,18 @@
 //! is tried over the rest of the file. A combination the strategy refuses
 //! (`fast_period >= slow_period`) is skipped and counted.
 
-use crate::{BacktestArgs, backtest_report, date};
+use crate::{BacktestArgs, backtest_report, date, dsr};
 use anyhow::Context;
 use bot_core::{Decimal, Timestamp};
 use clap::Args;
+use rust_decimal::prelude::ToPrimitive;
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
 use strategy::Params;
 
 const DAY_MS: i64 = 86_400_000;
+/// DSR above which a pick counts as distinguishable from luck (95%).
+const DSR_CONFIDENCE: f64 = 0.95;
 /// Most combinations one sweep may run: each one costs a backtest per
 /// window, twice, and more of them make a lucky fit likelier.
 pub const DEFAULT_MAX_COMBOS: usize = 200;
@@ -177,6 +188,9 @@ pub struct Outcome {
     pub ret: Decimal,
     pub max_drawdown: Decimal,
     pub sharpe: Option<Decimal>,
+    /// Per-bar Sharpe, skew, kurtosis and count of the equity curve's
+    /// returns, for the deflated Sharpe ratio (f64: display only).
+    pub moments: Option<dsr::Moments>,
 }
 
 impl Outcome {
@@ -190,6 +204,7 @@ impl Outcome {
             },
             max_drawdown: r.max_drawdown,
             sharpe: r.sharpe,
+            moments: dsr::Moments::of(&returns(&r.equity_curve)),
         }
     }
 
@@ -201,6 +216,17 @@ impl Outcome {
             Objective::Calmar => Some(self.ret / self.max_drawdown.max(Decimal::new(1, 2))),
         }
     }
+}
+
+/// Per-step simple returns of an equity curve as f64 (a step from equity
+/// at or below zero is skipped, as the report's Sharpe skips it). For the
+/// DSR only: a statistic shown to a person, never money or a decision.
+fn returns(curve: &[(Timestamp, bot_core::Notional)]) -> Vec<f64> {
+    curve
+        .windows(2)
+        .filter(|w| w[0].1.is_positive())
+        .filter_map(|w| (w[1].1.get() / w[0].1.get() - Decimal::ONE).to_f64())
+        .collect()
 }
 
 /// Index of the best score: highest, the earliest on a tie (grid order,
@@ -253,6 +279,22 @@ impl WindowResult {
     /// staying in cash, 0%) or its test run failed.
     pub fn picked_test(&self) -> Option<Outcome> {
         self.picked.and_then(|i| self.test[i])
+    }
+
+    /// The pick's deflated Sharpe ratio on its train window: N = the
+    /// combinations that ran there, V = sample variance of their per-bar
+    /// Sharpes. `None` without a pick, its moments, or two Sharpes to take
+    /// a variance of.
+    pub fn deflated_sharpe(&self) -> Option<f64> {
+        let m = self.train[self.picked?]?.moments?;
+        let trials = self.train.iter().flatten().count();
+        let sharpes: Vec<f64> = self
+            .train
+            .iter()
+            .flatten()
+            .filter_map(|o| o.moments.map(|m| m.sharpe))
+            .collect();
+        dsr::deflated_sharpe(&m, dsr::sample_variance(&sharpes)?, trials)
     }
 
     /// Median test return over the combinations that ran.
@@ -360,8 +402,8 @@ impl std::fmt::Display for Sweep {
         let mut s = String::new();
         let _ = writeln!(
             s,
-            "{:<3} {:<22} {:<22} {:>11} {:>10} {:>9} {:>10}  pick",
-            "#", "train", "test", "train score", "test ret", "test dd", "median ret"
+            "{:<3} {:<22} {:<22} {:>11} {:>6} {:>10} {:>9} {:>10}  pick",
+            "#", "train", "test", "train score", "DSR", "test ret", "test dd", "median ret"
         );
         let span = |(a, b): (Timestamp, Timestamp)| format!("{}..{}", day(a), day(b));
         let mut picked_rets = Vec::new();
@@ -370,7 +412,15 @@ impl std::fmt::Display for Sweep {
         let mut compared = 0;
         let mut train_rets = Vec::new();
         let mut chosen = std::collections::BTreeMap::<&str, usize>::new();
+        let (mut deflated, mut significant) = (0, 0);
         for (n, w) in self.windows.iter().enumerate() {
+            let dsr = w.deflated_sharpe();
+            if let Some(d) = dsr {
+                deflated += 1;
+                if d > DSR_CONFIDENCE {
+                    significant += 1;
+                }
+            }
             let score = w
                 .picked
                 .and_then(|i| w.train[i])
@@ -396,11 +446,12 @@ impl std::fmt::Display for Sweep {
             *chosen.entry(label).or_default() += 1;
             let _ = writeln!(
                 s,
-                "{:<3} {:<22} {:<22} {:>11} {:>10} {:>9} {:>10}  {}",
+                "{:<3} {:<22} {:<22} {:>11} {:>6} {:>10} {:>9} {:>10}  {}",
                 n + 1,
                 span(w.window.train),
                 span(w.window.test),
                 score.map_or("–".into(), |x| format!("{x:.3}")),
+                dsr.map_or("–".into(), |d| format!("{d:.3}")),
                 test.map_or("–".into(), |o| pct(o.ret)),
                 test.map_or("–".into(), |o| pct(-o.max_drawdown)),
                 med.map_or("–".into(), pct),
@@ -426,6 +477,16 @@ impl std::fmt::Display for Sweep {
                 pct(te)
             );
         }
+        let _ = writeln!(
+            s,
+            "pick's deflated Sharpe > {DSR_CONFIDENCE} in {significant} of {deflated} train windows"
+        );
+        let _ = writeln!(
+            s,
+            "  (DSR: chance the pick's train Sharpe is skill, not the best of that many lucky \
+             tries; Bailey & López de Prado 2014. Under {DSR_CONFIDENCE} the pick can't be told \
+             from luck at 95%.)"
+        );
         let _ = writeln!(s, "picks:");
         let mut chosen: Vec<_> = chosen.into_iter().collect();
         chosen.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(b.0)));
@@ -547,6 +608,7 @@ mod tests {
             ret: dec!(0.10),
             max_drawdown: dec!(0.05),
             sharpe: None,
+            moments: None,
         };
         assert_eq!(o.score(Objective::Return), Some(dec!(0.10)));
         assert_eq!(o.score(Objective::Sharpe), None);
@@ -566,6 +628,42 @@ mod tests {
         // +10% then −10%: 1.1 × 0.9 = 0.99.
         assert_eq!(chain([dec!(0.1), dec!(-0.1)]), dec!(-0.01));
         assert_eq!(chain([]), dec!(0));
+    }
+
+    /// dsr's hand-worked example as a window: the pick's returns 0.01,
+    /// −0.01, 0.02, 0 (per-bar Sharpe √0.15 = 0.3872983), two more
+    /// combinations 0.1 and 0.2 below it (sample variance of the three
+    /// Sharpes 0.01), one refused (not a trial): N = 3, V = 0.01 → DSR
+    /// 0.69740 (derivation in `dsr::tests::a_worked_example_by_hand`).
+    #[test]
+    fn a_windows_deflated_sharpe_counts_the_combinations_that_ran() {
+        let pick = dsr::Moments::of(&[0.01, -0.01, 0.02, 0.0]).unwrap();
+        let with = |sharpe: f64| {
+            Some(Outcome {
+                ret: dec!(0),
+                max_drawdown: dec!(0),
+                sharpe: None,
+                moments: Some(dsr::Moments { sharpe, ..pick }),
+            })
+        };
+        let w = WindowResult {
+            window: Window {
+                train: (Timestamp::from_millis(0), Timestamp::from_millis(1)),
+                test: (Timestamp::from_millis(1), Timestamp::from_millis(2)),
+            },
+            train: vec![
+                with(pick.sharpe - 0.2),
+                None,
+                with(pick.sharpe),
+                with(pick.sharpe - 0.1),
+            ],
+            test: vec![None; 4],
+            picked: Some(2),
+        };
+        let d = w.deflated_sharpe().unwrap();
+        assert!((d - 0.697_40).abs() < 5e-6, "{d}");
+        let none = WindowResult { picked: None, ..w };
+        assert_eq!(none.deflated_sharpe(), None);
     }
 
     /// End to end on a cached fixture: three windows, and each window's
@@ -721,6 +819,7 @@ mod tests {
         );
         let text = s.to_string();
         assert!(text.contains("pick beat the median in"), "{text}");
+        assert!(text.contains("pick's deflated Sharpe > 0.95 in"), "{text}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

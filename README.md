@@ -421,6 +421,19 @@ approximates one continuous run. At most `--max-combos` (200)
 combinations: each costs two backtests per window, and more of them make
 a lucky fit likelier.
 
+Each window also shows the pick's *deflated Sharpe ratio* (DSR, Bailey &
+López de Prado, "The Deflated Sharpe Ratio", Journal of Portfolio
+Management, 2014). The best of many combinations has a good Sharpe even
+when none of them has an edge. The DSR is the probability that the
+pick's train Sharpe beats what the best of that many luck-only trials
+would show, given how far the combinations' Sharpes spread, how many bars
+the window has, and how skewed and fat-tailed the pick's returns are. The
+summary counts the windows whose pick clears 0.95; below that, the pick
+can't be told from luck at 95% confidence. The grid's combinations are
+similar to each other, not independent, so the count of trials is
+overstated and the DSR errs low. It is a statistic for you to read,
+computed in binary floating point, and never used in a decision.
+
 Everything measured so far, kept whether or not it worked (none has
 shown an edge after costs yet), is on the project page's
 [Results](https://sc0vu.github.io/trade-bot/results.html) tab, each with
