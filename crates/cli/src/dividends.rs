@@ -273,4 +273,26 @@ mod tests {
                 .any(|d| d.at == day_ms("2024-12-20").unwrap() && d.per_unit == dec!(1.965548))
         );
     }
+    /// Alpaca's list: the same two ETFs, one symbol each.
+    #[test]
+    fn alpacas_list_loads() {
+        let venue: VenueId = "alpaca".parse().unwrap();
+        let lists = backtest::read_dividends(
+            Path::new(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../../config/dividends/alpaca.toml"
+            )),
+            &venue,
+        )
+        .unwrap();
+        assert_eq!(lists.len(), 2);
+        let spy = &lists[0];
+        assert_eq!(spy.symbols.len(), 1);
+        assert_eq!(spy.dividends.len(), 31, "31 quarters of SPY");
+        assert!(
+            spy.dividends
+                .iter()
+                .any(|d| d.at == day_ms("2024-12-20").unwrap() && d.per_unit == dec!(1.965548))
+        );
+    }
 }

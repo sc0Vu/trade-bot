@@ -1,0 +1,78 @@
+# Stock splits on Alpaca, replayed by backtests and paper runs: at `at` each
+# position's units are multiplied by `ratio` (cost and P&L unchanged), orders
+# on the stock are cancelled, and the strategy's price history before it is
+# put on the new scale. Alpaca's bars are fetched raw (`adjustment=raw`, see
+# exchange::alpaca), so without an entry here a backtest sees a 75% or 90%
+# crash that never happened.
+#
+# `at` is when Alpaca's raw prices switch to the new scale: the end of the
+# last old-scale session's after-hours trading, 20:00 New York (00:00 UTC
+# the next day in summer, 01:00 in winter). Raw bars include pre- and
+# after-hours trades, so eToro's cut (the 16:00 close) would leave that
+# evening's old-scale bars after it. A day bar (Alpaca's run midnight to
+# midnight New York) containing `at` is judged price by price. `ratio` is
+# units after per unit before, as text: "4" for 4-for-1, "0.1" for 1-for-10.
+#
+# The same US splits as config/splits/etoro.toml (dates from the companies'
+# announcements). Not checked against Alpaca's bars: no key was at hand.
+# Add a split when it is announced.
+
+[[split]]
+symbols = ["AAPL"]
+ratio = "4"
+at = 2020-08-29T00:00:00Z
+source = "Apple, 30 July 2020: four-for-one split, split-adjusted trading from 31 August 2020"
+
+[[split]]
+symbols = ["TSLA"]
+ratio = "5"
+at = 2020-08-29T00:00:00Z
+source = "Tesla, 11 August 2020: five-for-one split, split-adjusted trading from 31 August 2020"
+
+[[split]]
+symbols = ["NVDA"]
+ratio = "4"
+at = 2021-07-20T00:00:00Z
+source = "NVIDIA, 21 May 2021: four-for-one split, split-adjusted trading from 20 July 2021"
+
+[[split]]
+symbols = ["AMZN"]
+ratio = "20"
+at = 2022-06-04T00:00:00Z
+source = "Amazon, 9 March 2022: 20-for-1 split, split-adjusted trading from 6 June 2022"
+
+[[split]]
+symbols = ["GOOGL", "GOOG"]
+ratio = "20"
+at = 2022-07-16T00:00:00Z
+source = "Alphabet, 1 February 2022: 20-for-1 split, split-adjusted trading from 18 July 2022"
+
+[[split]]
+symbols = ["TSLA"]
+ratio = "3"
+at = 2022-08-25T00:00:00Z
+source = "Tesla, 5 August 2022: three-for-one split, split-adjusted trading from 25 August 2022"
+
+[[split]]
+symbols = ["WMT"]
+ratio = "3"
+at = 2024-02-24T01:00:00Z
+source = "Walmart, 30 January 2024: three-for-one split, split-adjusted trading from 26 February 2024"
+
+[[split]]
+symbols = ["NVDA"]
+ratio = "10"
+at = 2024-06-08T00:00:00Z
+source = "NVIDIA, 22 May 2024: ten-for-one split, split-adjusted trading from 10 June 2024"
+
+[[split]]
+symbols = ["CMG"]
+ratio = "50"
+at = 2024-06-26T00:00:00Z
+source = "Chipotle, 19 March 2024: 50-for-1 split, split-adjusted trading from 26 June 2024"
+
+[[split]]
+symbols = ["AVGO"]
+ratio = "10"
+at = 2024-07-13T00:00:00Z
+source = "Broadcom, 12 June 2024: ten-for-one split, split-adjusted trading from 15 July 2024"

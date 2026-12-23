@@ -1,0 +1,96 @@
+# Cash dividends on Alpaca. Alpaca's bars are fetched raw (not dividend-
+# adjusted, see exchange::alpaca), so a backtest credits a dividend only from
+# a list. Backtests replay this file and any cached list together; a stock in
+# both is an error. Format (backtest::read_dividends):
+#
+#   [[stock]]
+#   symbols = the Alpaca symbols of it
+#   from = first day the list is complete (a backtest starting earlier warns)
+#   source = where the amounts come from
+#   dividends = [["ex-date", "gross amount per share, as paid"], ...]
+#
+# A dividend counts for whoever holds through the day before its ex-date
+# (cut at the ex-date's 00:00 UTC). Amounts are text, never floats. The
+# ETFs of config/dividends/etoro.toml (the amounts are the funds', not the
+# venue's). A stock without an entry gets none: a backtest warns.
+# Complete through 2026-12-17: add each new distribution as declared.
+
+# SPDR S&P 500 ETF Trust
+[[stock]]
+symbols = ["SPY"]
+from = 2019-01-01
+source = "State Street spdr-etf-historical-distributions.xlsx (ssga.com, read 2026-12-17), DIVIDEND ($) column; capital gains 0 every year; = stockanalysis.com to 5 dp for 2021-12..2026-09"
+dividends = [
+  ["2019-03-15", "1.233119"],
+  ["2019-06-21", "1.431640"],
+  ["2019-09-20", "1.383619"],
+  ["2019-12-20", "1.569992"],
+  ["2020-03-20", "1.405559"],
+  ["2020-06-19", "1.366242"],
+  ["2020-09-18", "1.339224"],
+  ["2020-12-18", "1.580000"],
+  ["2021-03-19", "1.277788"],
+  ["2021-06-18", "1.375875"],
+  ["2021-09-17", "1.428117"],
+  ["2021-12-17", "1.636431"],
+  ["2022-03-18", "1.366009"],
+  ["2022-06-17", "1.576871"],
+  ["2022-09-16", "1.596398"],
+  ["2022-12-16", "1.781400"],
+  ["2023-03-17", "1.506204"],
+  ["2023-06-16", "1.638367"],
+  ["2023-09-15", "1.583169"],
+  ["2023-12-15", "1.906073"],
+  ["2024-03-15", "1.594937"],
+  ["2024-06-21", "1.759024"],
+  ["2024-09-20", "1.745531"],
+  ["2024-12-20", "1.965548"],
+  ["2025-03-21", "1.695528"],
+  ["2025-06-20", "1.761117"],
+  ["2025-09-19", "1.831114"],
+  ["2025-12-19", "1.993368"],
+  ["2026-03-20", "1.796999"],
+  ["2026-06-18", "1.903516"],
+  ["2026-09-18", "1.888834"],
+]
+
+# Invesco QQQ Trust
+[[stock]]
+symbols = ["QQQ"]
+from = 2019-01-01
+source = "Nasdaq api.nasdaq.com/api/quote/QQQ/dividends (read 2026-12-17); = stockanalysis.com for 2021-09..2026-09"
+dividends = [
+  ["2019-03-18", "0.32421"],
+  ["2019-06-24", "0.41558"],
+  ["2019-09-23", "0.38415"],
+  ["2019-12-23", "0.45765"],
+  ["2020-03-23", "0.36269"],
+  ["2020-06-22", "0.42426"],
+  ["2020-09-21", "0.38824"],
+  ["2020-12-21", "0.56133"],
+  ["2021-03-22", "0.39468"],
+  ["2021-06-21", "0.39679"],
+  ["2021-09-20", "0.41391"],
+  ["2021-12-20", "0.49141"],
+  ["2022-03-21", "0.43369"],
+  ["2022-06-21", "0.5274"],
+  ["2022-09-19", "0.51856"],
+  ["2022-12-19", "0.65541"],
+  ["2023-03-20", "0.47223"],
+  ["2023-06-20", "0.50395"],
+  ["2023-09-18", "0.53555"],
+  ["2023-12-18", "0.80826"],
+  ["2023-12-27", "0.21584"],
+  ["2024-03-18", "0.57345"],
+  ["2024-06-24", "0.7615"],
+  ["2024-09-23", "0.67686"],
+  ["2024-12-23", "0.83466"],
+  ["2025-03-24", "0.71571"],
+  ["2025-06-23", "0.59111"],
+  ["2025-09-22", "0.69395"],
+  ["2025-12-22", "0.79408"],
+  ["2026-03-23", "0.73282"],
+  ["2026-06-22", "0.81349"],
+  ["2026-09-21", "0.75143"],
+]
+
