@@ -175,6 +175,9 @@ impl Instrument {
     ///
     /// Spot and equity: `qty * price`. Options will multiply by contract
     /// size; that is why this lives here and `Qty * Price` does not exist.
+    /// Panics past `Decimal`'s range (~7.9e28), like `Decimal`'s own `*`:
+    /// orders reach it only after [`check_order`](Self::check_order),
+    /// which refuses such a product ([`checked_notional`](Self::checked_notional)).
     pub fn notional(&self, qty: Qty, price: Price) -> Notional {
         match self.class {
             // A linear perpetual's quantity is in base units: the same.
@@ -184,30 +187,54 @@ impl Instrument {
         }
     }
 
+    /// [`notional`](Self::notional) that refuses a product past
+    /// `Decimal`'s range with [`FilterError::Overflow`] instead of
+    /// panicking. Same value whenever `notional` doesn't panic.
+    pub fn checked_notional(&self, qty: Qty, price: Price) -> Result<Notional, FilterError> {
+        match self.class {
+            AssetClass::Spot | AssetClass::UsEquity | AssetClass::Perpetual | AssetClass::Cfd => {
+                qty.get()
+                    .checked_mul(price.get())
+                    .map(Notional::new)
+                    .ok_or(FilterError::Overflow)
+            }
+        }
+    }
+
     /// Units that `notional` buys at `price`, inverse of [`notional`](Self::notional).
     /// Not rounded: pass the result through [`round_qty`](Self::round_qty)
-    /// before ordering.
+    /// before ordering. A quotient past `Decimal`'s range (a huge notional
+    /// at a tiny price) is [`FilterError::Overflow`].
     pub fn qty_for(&self, notional: Notional, price: Price) -> Result<Qty, FilterError> {
         if !price.is_positive() {
             return Err(FilterError::NonPositivePrice);
         }
         match self.class {
             AssetClass::Spot | AssetClass::UsEquity | AssetClass::Perpetual | AssetClass::Cfd => {
-                Ok(Qty::new(notional.get() / price.get()))
+                notional
+                    .get()
+                    .checked_div(price.get())
+                    .map(Qty::new)
+                    .ok_or(FilterError::Overflow)
             }
         }
     }
 
     /// Price per unit when `qty` units are worth `notional`, inverse of
     /// [`notional`](Self::notional). Used for average cost; not rounded to
-    /// tick, since an average is not an order price.
+    /// tick, since an average is not an order price. Past `Decimal`'s
+    /// range: [`FilterError::Overflow`].
     pub fn price_for(&self, notional: Notional, qty: Qty) -> Result<Price, FilterError> {
         if !qty.is_positive() {
             return Err(FilterError::NonPositiveQty);
         }
         match self.class {
             AssetClass::Spot | AssetClass::UsEquity | AssetClass::Perpetual | AssetClass::Cfd => {
-                Ok(Price::new(notional.get() / qty.get()))
+                notional
+                    .get()
+                    .checked_div(qty.get())
+                    .map(Price::new)
+                    .ok_or(FilterError::Overflow)
             }
         }
     }
@@ -245,22 +272,26 @@ impl Instrument {
 
     /// Rounds `qty` toward zero to a multiple of `lot_size`. Never away from
     /// zero: rounding up could sell or spend more than the balance holds.
+    /// Never panics: `qty − qty % lot` is no larger than `qty` (dividing by
+    /// the lot first would overflow on a huge `qty` with a fine lot).
     pub fn round_qty(&self, qty: Qty) -> Qty {
-        let lot = self.lot_size.get();
-        Qty::new((qty.get() / lot).trunc() * lot)
+        // Toward zero can't leave the range: always Some.
+        Qty::new(to_step(qty.get(), self.lot_size.get(), Toward::Zero).unwrap_or(qty.get()))
     }
 
     /// Rounds `price` to a multiple of `tick_size`, toward the passive side:
     /// down for a buy, up for a sell. Rounding then never makes a limit order
-    /// more aggressive than the strategy asked.
-    pub fn round_price(&self, price: Price, side: Side) -> Price {
-        let tick = self.tick_size.get();
-        let steps = price.get() / tick;
-        let steps = match side {
-            Side::Buy => steps.floor(),
-            Side::Sell => steps.ceil(),
+    /// more aggressive than the strategy asked. [`FilterError::Overflow`]
+    /// when the rounded price would leave `Decimal`'s range (a price within
+    /// a tick of ~7.9e28): refused, never a panic.
+    pub fn round_price(&self, price: Price, side: Side) -> Result<Price, FilterError> {
+        let dir = match side {
+            Side::Buy => Toward::Down,
+            Side::Sell => Toward::Up,
         };
-        Price::new(steps * tick)
+        to_step(price.get(), self.tick_size.get(), dir)
+            .map(Price::new)
+            .ok_or(FilterError::Overflow)
     }
 
     /// The price a market order on `side` is sized and checked at, given a
@@ -269,8 +300,9 @@ impl Instrument {
     /// notional check stays conservative). A market order sends no price,
     /// so the venue's tick rule doesn't apply to it, but a reference can be
     /// off today's tick in history fetched with today's filters (SOLUSDT
-    /// closed at 1.8421 in 2021; its tick is now 0.01).
-    pub fn market_price(&self, reference: Price, side: Side) -> Price {
+    /// closed at 1.8421 in 2021; its tick is now 0.01). Errors as
+    /// [`round_price`](Self::round_price).
+    pub fn market_price(&self, reference: Price, side: Side) -> Result<Price, FilterError> {
         let against = match side {
             Side::Buy => Side::Sell,
             Side::Sell => Side::Buy,
@@ -283,7 +315,7 @@ impl Instrument {
     /// be sold?" means: checking a raw off-tick close instead would call
     /// every holding unsellable.
     pub fn check_market(&self, qty: Qty, reference: Price, side: Side) -> Result<(), FilterError> {
-        self.check_order(qty, self.market_price(reference, side))
+        self.check_order(qty, self.market_price(reference, side)?)
     }
 
     /// The venue's average price for the band, estimated from closed
@@ -366,17 +398,45 @@ impl Instrument {
         if qty < self.min_qty {
             return Err(FilterError::BelowMinQty);
         }
-        if !(qty.get() % self.lot_size.get()).is_zero() {
+        let on = |x: Decimal, step: Decimal| x.checked_rem(step).is_some_and(|r| r.is_zero());
+        if !on(qty.get(), self.lot_size.get()) {
             return Err(FilterError::QtyNotOnLot);
         }
-        if !(price.get() % self.tick_size.get()).is_zero() {
+        if !on(price.get(), self.tick_size.get()) {
             return Err(FilterError::PriceNotOnTick);
         }
-        if self.notional(qty, price) < self.min_notional {
+        if self.checked_notional(qty, price)? < self.min_notional {
             return Err(FilterError::BelowMinNotional);
         }
         Ok(())
     }
+}
+
+/// Which way [`to_step`] rounds.
+#[derive(Clone, Copy)]
+enum Toward {
+    Zero,
+    Down,
+    Up,
+}
+
+/// `x` rounded to a multiple of `step` (> 0), by remainder rather than by
+/// dividing first: `x / step` overflows for a huge `x` and a fine step,
+/// `x % step` never does. The result carries `step`'s scale, as
+/// `(x / step).floor() * step` did (`100.00` for a 0.01 tick), when that
+/// is exact. `None` only when stepping away from zero leaves the range.
+fn to_step(x: Decimal, step: Decimal, dir: Toward) -> Option<Decimal> {
+    let rem = x.checked_rem(step)?;
+    // Toward zero (the remainder has x's sign).
+    let zero = x.checked_sub(rem)?;
+    let out = match dir {
+        Toward::Down if rem.is_sign_negative() && !rem.is_zero() => zero.checked_sub(step)?,
+        Toward::Up if rem.is_sign_positive() && !rem.is_zero() => zero.checked_add(step)?,
+        _ => zero,
+    };
+    let mut scaled = out;
+    scaled.rescale(step.scale());
+    Some(if scaled == out { scaled } else { out })
 }
 
 impl Deref for Instrument {
@@ -449,6 +509,106 @@ mod tests {
         );
     }
 
+    /// Inputs past Decimal's range (max ~7.9e28) are refused, never a
+    /// panic (these all panicked before: `x / tick` overflowed). On the
+    /// 0.01 tick / 0.00001 lot of BTCUSDT:
+    /// - price 1e27 is on tick: rounds to itself both ways (1e27 / 0.01 =
+    ///   1e29 was the overflow);
+    /// - Decimal::MAX (an integer) is on tick too;
+    /// - on a 1000 tick:
+    ///   MAX = 79228162514264337593543950335 ≡ 335 (mod 1000) → a buy rounds
+    ///   down to …950000, a sell would need …951000 > MAX: Overflow;
+    /// - qty 1e27 rounds to itself; MAX qty to itself;
+    /// - 1e27 quote at price 1e-6 is 1e33 units: Overflow; notional of
+    ///   1e27 × 1e27: Overflow, and check_order says so.
+    #[test]
+    fn absurd_inputs_are_refused_not_panicked_on() {
+        let i = btcusdt();
+        let big = Price::new(dec!(1e27));
+        assert_eq!(i.round_price(big, Side::Buy), Ok(big));
+        assert_eq!(i.round_price(big, Side::Sell), Ok(big));
+        assert_eq!(i.market_price(big, Side::Buy), Ok(big));
+        let max = Price::new(Decimal::MAX);
+        assert_eq!(i.round_price(max, Side::Sell), Ok(max));
+        let coarse = Instrument::new(InstrumentSpec {
+            tick_size: Price::new(dec!(1000)),
+            ..btcusdt_spec()
+        })
+        .unwrap();
+        assert_eq!(
+            coarse.round_price(max, Side::Buy),
+            Ok(Price::new(dec!(79228162514264337593543950000)))
+        );
+        assert_eq!(
+            coarse.round_price(max, Side::Sell),
+            Err(FilterError::Overflow)
+        );
+        assert_eq!(
+            coarse.check_market(Qty::new(dec!(1)), max, Side::Buy),
+            Err(FilterError::Overflow)
+        );
+        assert_eq!(i.round_qty(Qty::new(dec!(1e27))), Qty::new(dec!(1e27)));
+        assert_eq!(i.round_qty(Qty::new(Decimal::MAX)), Qty::new(Decimal::MAX));
+        assert_eq!(
+            i.qty_for(Notional::new(dec!(1e27)), Price::new(dec!(0.000001))),
+            Err(FilterError::Overflow)
+        );
+        assert_eq!(
+            i.price_for(Notional::new(dec!(1e27)), Qty::new(dec!(0.000001))),
+            Err(FilterError::Overflow)
+        );
+        assert_eq!(
+            i.checked_notional(Qty::new(dec!(1e27)), big),
+            Err(FilterError::Overflow)
+        );
+        assert_eq!(
+            i.check_order(Qty::new(dec!(1e27)), big),
+            Err(FilterError::Overflow)
+        );
+        assert_eq!(
+            i.checked_notional(Qty::new(dec!(0.5)), Price::new(dec!(60000))),
+            Ok(Notional::new(dec!(30000)))
+        );
+    }
+
+    /// Rounding by remainder keeps the old results and their scale: the
+    /// tick's (100.00, not 100.000), negative values floor/ceil the usual
+    /// way (−100.005 → −100.01 down, −100.00 up), and an integer price on
+    /// a 1000 tick rounds to 12000 / 13000.
+    #[test]
+    fn rounding_by_remainder_matches_dividing() {
+        let i = btcusdt();
+        let down = i.round_price(Price::new(dec!(100.005)), Side::Buy).unwrap();
+        assert_eq!(down.get().to_string(), "100.00");
+        let up = i.round_price(Price::new(dec!(100)), Side::Sell).unwrap();
+        assert_eq!(up.get().to_string(), "100.00");
+        assert_eq!(
+            i.round_price(Price::new(dec!(-100.005)), Side::Buy),
+            Ok(Price::new(dec!(-100.01)))
+        );
+        assert_eq!(
+            i.round_price(Price::new(dec!(-100.005)), Side::Sell),
+            Ok(Price::new(dec!(-100.00)))
+        );
+        assert_eq!(
+            i.round_qty(Qty::new(dec!(0.123456789))).get().to_string(),
+            "0.12345"
+        );
+        let coarse = Instrument::new(InstrumentSpec {
+            tick_size: Price::new(dec!(1000)),
+            ..btcusdt_spec()
+        })
+        .unwrap();
+        assert_eq!(
+            coarse.round_price(Price::new(dec!(12345)), Side::Buy),
+            Ok(Price::new(dec!(12000)))
+        );
+        assert_eq!(
+            coarse.round_price(Price::new(dec!(12345)), Side::Sell),
+            Ok(Price::new(dec!(13000)))
+        );
+    }
+
     #[test]
     fn qty_for_rejects_zero_price() {
         assert_eq!(
@@ -489,12 +649,12 @@ mod tests {
     fn round_price_goes_passive() {
         let i = btcusdt();
         let p = Price::new(dec!(100.005));
-        assert_eq!(i.round_price(p, Side::Buy), Price::new(dec!(100.00)));
-        assert_eq!(i.round_price(p, Side::Sell), Price::new(dec!(100.01)));
+        assert_eq!(i.round_price(p, Side::Buy), Ok(Price::new(dec!(100.00))));
+        assert_eq!(i.round_price(p, Side::Sell), Ok(Price::new(dec!(100.01))));
         // Already on tick: unchanged either way.
         let on = Price::new(dec!(100.01));
-        assert_eq!(i.round_price(on, Side::Buy), on);
-        assert_eq!(i.round_price(on, Side::Sell), on);
+        assert_eq!(i.round_price(on, Side::Buy), Ok(on));
+        assert_eq!(i.round_price(on, Side::Sell), Ok(on));
     }
 
     /// 0.0001 BTC at an off-tick 49999.999: a buy is checked at 50000.00
@@ -504,8 +664,11 @@ mod tests {
     fn market_checks_round_the_reference_against_the_trader() {
         let i = btcusdt();
         let (q, p) = (Qty::new(dec!(0.0001)), Price::new(dec!(49999.999)));
-        assert_eq!(i.market_price(p, Side::Buy), Price::new(dec!(50000.00)));
-        assert_eq!(i.market_price(p, Side::Sell), Price::new(dec!(49999.99)));
+        assert_eq!(i.market_price(p, Side::Buy), Ok(Price::new(dec!(50000.00))));
+        assert_eq!(
+            i.market_price(p, Side::Sell),
+            Ok(Price::new(dec!(49999.99)))
+        );
         assert_eq!(i.check_order(q, p), Err(FilterError::PriceNotOnTick));
         assert_eq!(i.check_market(q, p, Side::Buy), Ok(()));
         assert_eq!(

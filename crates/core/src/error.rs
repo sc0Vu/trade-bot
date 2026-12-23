@@ -62,4 +62,9 @@ pub enum FilterError {
     /// Binance `MAX_NUM_ALGO_ORDERS` (`-1013`).
     #[error("too many open stop orders on the instrument")]
     TooManyOpenStops,
+    /// A price, quantity or notional past what `Decimal` holds (~7.9e28)
+    /// or a quotient too fine for it: no venue trades it, so the order is
+    /// refused instead of the arithmetic panicking.
+    #[error("value out of range for the instrument's arithmetic")]
+    Overflow,
 }

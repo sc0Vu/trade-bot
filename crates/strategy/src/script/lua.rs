@@ -798,18 +798,21 @@ impl UserData for LuaInstrument {
             Ok(Dec(i
                 .0
                 .round_price(Price::new(dec_of(&p)?), side_of(&s)?)
+                .map_err(err)?
                 .get()))
         });
         m.add_method("market_price", |_, i, (r, s): (Value, String)| {
             Ok(Dec(i
                 .0
                 .market_price(Price::new(dec_of(&r)?), side_of(&s)?)
+                .map_err(err)?
                 .get()))
         });
         m.add_method("notional", |_, i, (q, p): (Value, Value)| {
             Ok(Dec(i
                 .0
-                .notional(Qty::new(dec_of(&q)?), Price::new(dec_of(&p)?))
+                .checked_notional(Qty::new(dec_of(&q)?), Price::new(dec_of(&p)?))
+                .map_err(err)?
                 .get()))
         });
         m.add_method("qty_for", |_, i, (n, p): (Value, Value)| {

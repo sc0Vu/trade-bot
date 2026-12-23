@@ -615,19 +615,25 @@ fn register_values(e: &mut Engine) {
         .register_fn(
             "round_price",
             |i: &mut Instrument, p: Dynamic, s: &str| -> RhaiResult<Decimal> {
-                Ok(i.round_price(Price::new(dec(&p)?), side(s)?).get())
+                Ok(i.round_price(Price::new(dec(&p)?), side(s)?)
+                    .map_err(|e| e.to_string())?
+                    .get())
             },
         )
         .register_fn(
             "market_price",
             |i: &mut Instrument, r: Dynamic, s: &str| -> RhaiResult<Decimal> {
-                Ok(i.market_price(Price::new(dec(&r)?), side(s)?).get())
+                Ok(i.market_price(Price::new(dec(&r)?), side(s)?)
+                    .map_err(|e| e.to_string())?
+                    .get())
             },
         )
         .register_fn(
             "notional",
             |i: &mut Instrument, q: Dynamic, p: Dynamic| -> RhaiResult<Decimal> {
-                Ok(i.notional(Qty::new(dec(&q)?), Price::new(dec(&p)?)).get())
+                Ok(i.checked_notional(Qty::new(dec(&q)?), Price::new(dec(&p)?))
+                    .map_err(|e| e.to_string())?
+                    .get())
             },
         )
         .register_fn(

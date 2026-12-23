@@ -178,20 +178,27 @@ impl SlippageModel for BpsSlippage {
         // finer than today's tick (old bars) rounds against the trader,
         // as with slippage; left raw, the fill is off tick and a
         // quote-budget buy fails the venue filters and is dropped.
+        // A price too close to Decimal's limit to slip or round (no venue
+        // quotes there) keeps the raw execution price rather than panic:
+        // the broker's filter check then refuses what doesn't fit.
         if rate.is_zero() {
-            return instrument.market_price(exec.price, side);
+            return instrument
+                .market_price(exec.price, side)
+                .unwrap_or(exec.price);
         }
-        match side {
-            Side::Buy => {
-                let p = exec.price * (Decimal::ONE + rate);
-                // round_price(.., Sell) rounds up: against a buyer.
-                instrument.round_price(p, Side::Sell)
-            }
-            Side::Sell => {
-                let p = exec.price * (Decimal::ONE - rate);
-                instrument.round_price(p, Side::Buy)
-            }
-        }
+        let factor = match side {
+            Side::Buy => Decimal::ONE + rate,
+            Side::Sell => Decimal::ONE - rate,
+        };
+        let Some(p) = exec.price.get().checked_mul(factor).map(Price::new) else {
+            return exec.price;
+        };
+        // round_price(.., Sell) rounds up: against a buyer; (.., Buy) down.
+        let against = match side {
+            Side::Buy => Side::Sell,
+            Side::Sell => Side::Buy,
+        };
+        instrument.round_price(p, against).unwrap_or(exec.price)
     }
 }
 

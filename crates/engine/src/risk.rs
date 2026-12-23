@@ -57,38 +57,39 @@ fn order_price(
     side: Side,
     kind: OrderKind,
     reference: Option<Price>,
-) -> Option<Price> {
-    match kind {
-        OrderKind::Market => reference.map(|p| i.market_price(p, side)),
+) -> Result<Option<Price>, FilterError> {
+    Ok(match kind {
+        OrderKind::Market => reference.map(|p| i.market_price(p, side)).transpose()?,
         OrderKind::Limit { price, .. } => Some(price),
         OrderKind::StopMarket { stop } => Some(stop),
         OrderKind::StopLimit { limit, .. } => Some(limit),
-    }
+    })
 }
 
 /// Rounds an order's prices to tick so rounding never makes it act sooner
 /// or more aggressively: limits toward the passive side, stops away from
-/// the market (a buy stop up, a sell stop down).
-fn round_kind(i: &Instrument, side: Side, kind: OrderKind) -> OrderKind {
+/// the market (a buy stop up, a sell stop down). A price that can't be
+/// rounded inside `Decimal`'s range is [`FilterError::Overflow`].
+fn round_kind(i: &Instrument, side: Side, kind: OrderKind) -> Result<OrderKind, FilterError> {
     let away = match side {
         Side::Buy => Side::Sell,
         Side::Sell => Side::Buy,
     };
-    match kind {
+    Ok(match kind {
         OrderKind::Market => OrderKind::Market,
         OrderKind::Limit { price, tif } => OrderKind::Limit {
-            price: i.round_price(price, side),
+            price: i.round_price(price, side)?,
             tif,
         },
         OrderKind::StopMarket { stop } => OrderKind::StopMarket {
-            stop: i.round_price(stop, away),
+            stop: i.round_price(stop, away)?,
         },
         OrderKind::StopLimit { stop, limit, tif } => OrderKind::StopLimit {
-            stop: i.round_price(stop, away),
-            limit: i.round_price(limit, side),
+            stop: i.round_price(stop, away)?,
+            limit: i.round_price(limit, side)?,
             tif,
         },
-    }
+    })
 }
 
 /// Builds the order for one `Submit` signal.
@@ -111,9 +112,10 @@ pub fn to_order(
     now: Timestamp,
 ) -> Result<Order, RiskRejection> {
     let i = instrument.ok_or(RiskRejection::NotInUniverse)?;
-    let kind = round_kind(i, side, kind);
-    let price =
-        order_price(i, side, kind, market.last_close).ok_or(RiskRejection::NoReferencePrice)?;
+    let kind = round_kind(i, side, kind).map_err(RiskRejection::Filter)?;
+    let price = order_price(i, side, kind, market.last_close)
+        .map_err(RiskRejection::Filter)?
+        .ok_or(RiskRejection::NoReferencePrice)?;
     let raw = match size {
         Size::Base(q) => q,
         Size::Quote(n) => i.qty_for(n, price).map_err(RiskRejection::Filter)?,
@@ -163,6 +165,31 @@ mod tests {
             },
             Timestamp::from_millis(0),
         )
+    }
+
+    /// Absurd sizes are refused as filter failures, not panics: 1e27
+    /// quote at a 0.01 close is 1e29 units (past Decimal's ~7.9e28), and
+    /// 1e27 units at a 1e27 limit is a 1e54 notional. Both panicked before.
+    #[test]
+    fn absurd_sizes_are_refused_not_panicked_on() {
+        let quote = go(
+            Size::Quote(Notional::new(dec!(1e27))),
+            OrderKind::Limit {
+                price: Price::new(dec!(0.01)),
+                tif: TimeInForce::Gtc,
+            },
+            None,
+        );
+        assert_eq!(quote, Err(RiskRejection::Filter(FilterError::Overflow)));
+        let base = go(
+            Size::Base(Qty::new(dec!(1e27))),
+            OrderKind::Limit {
+                price: Price::new(dec!(1e27)),
+                tif: TimeInForce::Gtc,
+            },
+            None,
+        );
+        assert_eq!(base, Err(RiskRejection::Filter(FilterError::Overflow)));
     }
 
     #[test]

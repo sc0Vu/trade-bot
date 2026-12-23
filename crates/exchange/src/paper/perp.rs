@@ -602,10 +602,12 @@ impl PerpPaperBroker {
             _ => lp,
         };
         // Closing a long sells: price rounded down; a short buys: up.
+        // A price within a tick of Decimal's limit can't round outward:
+        // kept raw (no venue quotes there; liquidating beats skipping it).
         let (side, price) = if long {
-            (Side::Sell, inst.round_price(lp, Side::Buy))
+            (Side::Sell, inst.round_price(lp, Side::Buy).unwrap_or(lp))
         } else {
-            (Side::Buy, inst.round_price(lp, Side::Sell))
+            (Side::Buy, inst.round_price(lp, Side::Sell).unwrap_or(lp))
         };
         let qty = Qty::new(p.qty().get().abs());
         if close_out {

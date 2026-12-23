@@ -350,8 +350,10 @@ impl Grid {
             return Some(level);
         };
         match side {
-            Side::Buy if level > hi => Some(inst.round_price(hi, Side::Buy)),
-            Side::Sell if level < lo => Some(inst.round_price(lo, Side::Sell)),
+            // A band edge too large to round (past Decimal's range) can't
+            // be priced: the gap waits, as past the passive edge.
+            Side::Buy if level > hi => inst.round_price(hi, Side::Buy).ok(),
+            Side::Sell if level < lo => inst.round_price(lo, Side::Sell).ok(),
             Side::Buy if level < lo => None,
             Side::Sell if level > hi => None,
             _ => Some(level),
@@ -597,10 +599,13 @@ impl Strategy for Grid {
             // Build refuses these params; kept total rather than unwrapped.
             return self.stop("lower..upper overflows: the range is too wide");
         };
-        let levels: Vec<Price> = raw
+        let Ok(levels) = raw
             .into_iter()
             .map(|l| inst.round_price(Price::new(l.round_dp(12)), Side::Buy))
-            .collect();
+            .collect::<Result<Vec<Price>, _>>()
+        else {
+            return self.stop("a level is too large to round to the tick");
+        };
         if levels.windows(2).any(|w| w[1] <= w[0]) {
             return self.stop("levels collapse on the tick: fewer grids or a wider range");
         }

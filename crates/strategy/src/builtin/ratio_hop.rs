@@ -287,10 +287,14 @@ impl RatioHop {
             OrderType::Limit => Decimal::ZERO,
         };
         // round_price(.., Buy) rounds down, (.., Sell) up: against the trader.
-        let pf = fi.round_price(ctx.last_candle(from)?.close * (Decimal::ONE - s), Side::Buy);
-        let pt = ti.round_price(ctx.last_candle(to)?.close * (Decimal::ONE + s), Side::Sell);
+        let pf = fi
+            .round_price(ctx.last_candle(from)?.close * (Decimal::ONE - s), Side::Buy)
+            .ok()?;
+        let pt = ti
+            .round_price(ctx.last_candle(to)?.close * (Decimal::ONE + s), Side::Sell)
+            .ok()?;
         let keep = Decimal::ONE - self.p.fee;
-        let proceeds = fi.notional(units, pf) * keep;
+        let proceeds = fi.checked_notional(units, pf).ok()? * keep;
         let bought = ti.round_qty(ti.qty_for(proceeds, pt).ok()?);
         Some(bought * keep)
     }

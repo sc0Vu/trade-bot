@@ -111,6 +111,9 @@ times are ms integers.
   - `market_price(reference, side)`: a reference price rounded against you
   - `notional(q, p)`, `qty_for(notional, p)` (`()` if it fails the filters)
   - `order_ok(q, p)`, `market_ok(q, reference, side)`: would the venue take it
+  - `round_price`, `market_price` and `notional` throw (the hook faults, the
+    run stops) on a value past the decimal range (~7.9e28) rather than
+    crash the bot; `qty_for` gives `()`
 - **Position**: `instrument qty cost_basis realized_pnl is_flat` (`qty` is
   negative for a short on a perpetual)
 - **Order**: `id instrument side kind` (`market` `limit` `stop_market`
