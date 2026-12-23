@@ -5,7 +5,11 @@
 //! statuses in `/api/v3/markets` and follows MAX's public `market_status`
 //! channel, and as an [`OrderGate`] makes the paper broker refuse what MAX
 //! would. If the channel drops, the last known statuses stand while it
-//! reconnects (1 s doubling to 60 s); a status change and any change to a
+//! reconnects (1 s doubling to 60 s); a connection that sends no frame
+//! at all (not even a pong to our 30 s pings) for
+//! [`crate::binance::ws::SILENT_AFTER`] is presumed dead and reconnected,
+//! as the kline stream does, so a half-open socket can't freeze the
+//! statuses unnoticed; a status change and any change to a
 //! market's precision or minimums are logged (filters changed mid-run take
 //! effect on restart).
 
@@ -109,6 +113,7 @@ impl MarketStatus {
             url,
             self.book.clone(),
             super::ws::PING_EVERY,
+            crate::binance::ws::SILENT_AFTER,
         )));
         self
     }
@@ -232,10 +237,10 @@ fn apply(book: &Book, entries: Vec<(String, Entry)>) {
     }
 }
 
-async fn run(url: String, book: Book, ping_every: Duration) {
+async fn run(url: String, book: Book, ping_every: Duration, silent_after: Duration) {
     let mut delay = FIRST_BACKOFF;
     loop {
-        let (subscribed, reason) = session(&url, &book, ping_every).await;
+        let (subscribed, reason) = session(&url, &book, ping_every, silent_after).await;
         if subscribed {
             delay = FIRST_BACKOFF;
         }
@@ -250,7 +255,13 @@ async fn run(url: String, book: Book, ping_every: Duration) {
 }
 
 /// One connection. Returns whether its snapshot arrived, and why it ended.
-async fn session(url: &str, book: &Book, ping_every: Duration) -> (bool, String) {
+/// No frame of any kind for `silent_after` ends it ("silent").
+async fn session(
+    url: &str,
+    book: &Book,
+    ping_every: Duration,
+    silent_after: Duration,
+) -> (bool, String) {
     let (mut socket, _) = match tokio_tungstenite::connect_async(url).await {
         Ok(s) => s,
         Err(e) => return (false, format!("connect: {e}")),
@@ -265,6 +276,7 @@ async fn session(url: &str, book: &Book, ping_every: Duration) -> (bool, String)
     }
     let mut subscribed = false;
     let mut ping = tokio::time::interval_at(tokio::time::Instant::now() + ping_every, ping_every);
+    let mut heard = tokio::time::Instant::now();
     loop {
         let msg = tokio::select! {
             _ = ping.tick() => {
@@ -273,8 +285,18 @@ async fn session(url: &str, book: &Book, ping_every: Duration) -> (bool, String)
                 }
                 continue;
             }
+            () = tokio::time::sleep_until(heard + silent_after) => {
+                return (
+                    subscribed,
+                    format!(
+                        "silent for {}s (no pong either); connection presumed dead",
+                        silent_after.as_secs()
+                    ),
+                );
+            }
             m = socket.next() => m,
         };
+        heard = tokio::time::Instant::now();
         match msg {
             None => return (subscribed, "closed".to_owned()),
             Some(Err(e)) => return (subscribed, e.to_string()),
@@ -416,6 +438,37 @@ mod tests {
         }
         assert!(s.check_cancel(&btctwd()).is_ok());
         drop(s);
+        server.abort();
+    }
+
+    /// A server that takes the subscription and then goes quiet (never
+    /// reads again, so never answers a ping): the session ends as silent
+    /// once `silent_after` passes, rather than waiting forever.
+    #[tokio::test]
+    async fn a_silent_channel_is_dropped() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
+            let _sub = ws.next().await;
+            tokio::time::sleep(Duration::from_secs(30)).await;
+            drop(ws);
+        });
+        let book: Book = Arc::new(Mutex::new(HashMap::new()));
+        let ended = tokio::time::timeout(
+            Duration::from_secs(5),
+            session(
+                &format!("ws://{addr}"),
+                &book,
+                Duration::from_millis(50),
+                Duration::from_millis(200),
+            ),
+        )
+        .await
+        .expect("a silent channel must end the session");
+        assert!(!ended.0, "no snapshot arrived");
+        assert!(ended.1.contains("silent"), "{}", ended.1);
         server.abort();
     }
 
