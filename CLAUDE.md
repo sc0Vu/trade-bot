@@ -777,7 +777,7 @@ by signed `GET /api/v3/account` + `canTrade`, bad key = error before first candl
    match venue). MAX: `[paper]` {initial_cash, fee, slippage_bps — strings,
    slippage required; fee optional: omitted = venue's own (`main::paper_fee`: MAX
    VIP 0 read at start, else 2026-12-21 rates; binance-us 0/0.02%; eToro CFD 0.15%;
-   USDⓈ-M `usdm::commission` signed per symbol → `FeeTable`), logged at start} required, no 1s, no rest/ws_url, `mode = "live"` /
+   USDⓈ-M `usdm::commission` signed per symbol → `FeeTable`; OKX Regular tier), logged at start} required, no 1s, no rest/ws_url, `mode = "live"` /
    `--live` refused (`gate::decide_max`); `exchange.network` ignored.
    `cli::run_max_paper`: no creds, no db, API over in-memory books (as perp paper), no state resume
    (would contradict a flat broker), no close-out (nothing on MAX).
@@ -823,6 +823,28 @@ by signed `GET /api/v3/account` + `canTrade`, bad key = error before first candl
    Received (unknown). Runs refused (`preflight`). Dummy key 2026-12-21 → 401
    "Unable to resolve API key" (form accepted). NOT run with a real key:
    `cargo test -p exchange live_revolut_x -- --ignored --nocapture`.
+1f. **OKX spot** — `exchange::okx` (venue `okx`, `okx:BTCUSDT` = instId
+   `BTC-USDT`; docs www.okx.com/docs-v5/en read 2026-12-23). Keyless REST
+   `www.okx.com`: `OkxPublicClient` reads `/api/v5/public/instruments?instType=SPOT`
+   once per client (OnceCell; symbol = base+quote, two spelling one → refused): tick
+   `tickSz`, lot `lotSz`, min qty `minSz`, min notional 0 (none published), no band.
+   Candles: strings, `[ts open, o, h, l, c, vol, volCcy, volCcyQuote, confirm]` newest
+   first, `confirm` "0" dropped, quote volume `volCcyQuote`, 300 per request (docs;
+   1000 asked → 300), paged back by `after`; within 1,400 bars → `/market/candles`,
+   else `/market/history-candles` (1s: 3 months only). Bars `1s 1m 5m 15m 1H 4H 1Dutc`
+   (plain `1D` = UTC+8 day). Limits per IP / 2 s: candles 40, history + instruments 20
+   → one weighted window 40 (weight 2), 80%; 429 → hold 5 s. `code` ≠ "0" → `Venue`.
+   `fetch-data`/`backtest --venue okx`; fee (endpoint signed) default 0.08% maker /
+   0.1% taker Regular user (okx.com/fees, en-eu, 2026-12-23; OKX US 0.2/0.35;
+   unverified), received asset; same for `[paper] fee` omitted. Paper:
+   `Route::OkxPaper` → `okx::paper::OkxPaperProvider` (`OkxWsConnector`
+   `wss://ws.okx.com/ws/v5/business` `candle<bar>`, only `confirm` "1" (once per bar,
+   empty bars too), text `ping` after 20 s silence, SILENT_AFTER/stale as Binance, +
+   `OkxRestKlines` in `ReconnectingFeed`; PaperBroker over OKX filters, pair not `live`
+   refused at start, state not followed during the run); `[paper]` required, 1s ok, no
+   URL overrides / key vars, `mode = "live"` / `--live` refused. Smoke 2026-12-23: 1m
+   buy_and_hold, buy on first live bar, fill at next open. Not built: orders (signed
+   HMAC + passphrase; demo = header `x-simulated-trading: 1`), pair state watch.
 1c. **eToro** — `exchange::etoro` (docs api-portal.etoro.com, read
    2026-11-18; OpenAPI v1.417.0). A broker: positions, not an order book.
    Keys `ETORO_PUBLIC_KEY` (x-api-key) + `ETORO_PRIVATE_KEY` (x-user-key),

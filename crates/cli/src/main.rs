@@ -202,6 +202,14 @@ async fn run_bot(a: RunArgs, cfg: config::Config) -> anyhow::Result<()> {
             }
             run_binance_us_paper(cfg).await
         }
+        Route::OkxPaper => {
+            if a.cancel_orphans {
+                tracing::warn!(
+                    "--cancel-orphans ignored: an OKX paper run places no orders on OKX"
+                );
+            }
+            run_okx_paper(cfg).await
+        }
         Route::Spot(_) | Route::BinanceUsOrders => run_spot(cfg, route, a.cancel_orphans).await,
     }
 }
@@ -219,7 +227,11 @@ fn instrument_locks(
     let network = match route {
         Route::Spot(n) | Route::UsdmOrders(n) | Route::Etoro(n) | Route::EtoroCfd(n) => n,
         Route::BinanceUsOrders => Network::Live,
-        Route::UsdmPaper | Route::MaxPaper | Route::BinanceUsPaper | Route::EtoroCfdPaper(_) => {
+        Route::UsdmPaper
+        | Route::MaxPaper
+        | Route::BinanceUsPaper
+        | Route::OkxPaper
+        | Route::EtoroCfdPaper(_) => {
             return Ok(Vec::new());
         }
     };
@@ -412,6 +424,45 @@ async fn run_binance_us_paper(cfg: config::Config) -> anyhow::Result<()> {
         &cfg,
         &provider,
         "starting: Binance.US prices, local paper fills, nothing sent to Binance.US",
+    )
+    .await
+}
+
+/// An OKX paper run: as [`run_max_paper`] on OKX's live candles (no orders
+/// on OKX yet); fees in the received asset, as OKX charges spot fees.
+async fn run_okx_paper(cfg: config::Config) -> anyhow::Result<()> {
+    use exchange::okx::paper::{OkxPaperConfig, OkxPaperProvider};
+    let paper = cfg
+        .paper
+        .as_ref()
+        .context("exchange.venue = \"okx\" needs a [paper] section")?;
+    let provider = OkxPaperProvider::new(
+        OkxPaperConfig {
+            interval: cfg.exchange.interval,
+            warmup: cfg.engine.history_len,
+            max_outage: std::time::Duration::from_secs(cfg.exchange.max_outage_secs),
+            http_timeout: std::time::Duration::from_secs(cfg.exchange.http_timeout_secs),
+            fees: paper_fee(
+                paper,
+                FeeAsset::Received,
+                "OKX",
+                None::<std::future::Ready<Result<(Decimal, Decimal), exchange::ExchangeError>>>,
+                (
+                    OKX_MAKER_FEE,
+                    OKX_TAKER_FEE,
+                    "OKX Regular user 0.08% maker / 0.1% taker, fee page 2026-12-23 (unverified)",
+                ),
+            )
+            .await?,
+            slippage: paper.slippage()?,
+            initial_cash: paper.initial_cash,
+        },
+        cfg.whitelist.clone(),
+    );
+    run_local_paper(
+        &cfg,
+        &provider,
+        "starting: OKX prices, local paper fills, nothing sent to OKX",
     )
     .await
 }

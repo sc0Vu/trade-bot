@@ -2,14 +2,17 @@
 //! docs, www.okx.com/docs-v5/en (read 2026-12-23).
 //!
 //! Built so far: [`public`] reads instruments and candles without a key
-//! (`fetch-data`, backtests). No order reaches OKX: there is no signed
-//! client yet.
+//! (`fetch-data`, backtests, paper warm-up); [`ws`] streams closed candles
+//! from the public business WebSocket; [`paper`] pairs them with the local
+//! paper broker. No order reaches OKX: there is no signed client yet.
 //!
 //! OKX sends every number as a JSON string (`"tickSz":"0.1"`,
 //! `["1798020000000","47167.6",…]`); they are parsed exactly into
 //! `Decimal` (invariant 1).
 
+pub mod paper;
 pub mod public;
+pub mod ws;
 
 pub use public::OkxPublicClient;
 

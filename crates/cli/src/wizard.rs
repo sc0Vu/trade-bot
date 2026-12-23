@@ -465,7 +465,14 @@ fn pick_strategy(p: &mut Prompt) -> anyhow::Result<String> {
     })
 }
 
-const VENUES: [&str; 5] = ["binance", "binance-usdm", "max", "etoro", "binance-us"];
+const VENUES: [&str; 6] = [
+    "binance",
+    "binance-usdm",
+    "max",
+    "etoro",
+    "binance-us",
+    "okx",
+];
 
 /// Default tickers for an eToro stock config: broad ETFs, then large caps
 /// (the set `make etoro-stocks-data` caches), none near a split.
@@ -578,13 +585,14 @@ fn ask_all(p: &mut Prompt, doc: &mut DocumentMut) -> anyhow::Result<()> {
     let interval = str_at(doc, &["exchange", "interval"])
         .unwrap_or("1h")
         .to_owned();
-    let no_1s = venue != "binance";
+    // Binance spot and OKX serve 1s bars (OKX: REST and WebSocket).
+    let no_1s = venue != "binance" && venue != "okx";
     let interval = p.ask_valid("Candle interval (1m, 5m, 1h, 4h, 1d, ...)", &interval, |a| {
         let i: Interval = toml::Value::String(a.to_owned())
             .try_into()
             .map_err(|_| anyhow::anyhow!("not an interval Binance names (1s 1m 3m 5m 15m 30m 1h 2h 4h 6h 8h 12h 1d 3d 1w 1M)"))?;
         if no_1s && i == Interval::S1 {
-            bail!("only Binance spot serves 1s bars");
+            bail!("only Binance spot and OKX serve 1s bars");
         }
         Ok(a.to_owned())
     })?;
@@ -612,18 +620,22 @@ fn ask_all(p: &mut Prompt, doc: &mut DocumentMut) -> anyhow::Result<()> {
             p.say("  eToro paper = the demo account (keys from it)")?;
         }
         _ => {
-            // MAX, Binance.US and local perp fills ignore it: nothing is sent.
+            // MAX, Binance.US, OKX and local perp fills ignore it: nothing
+            // is sent.
             table(doc, "exchange").remove("network");
         }
     }
 
-    let paper = venue == "max" || venue == "binance-us" || (usdm && fills == "local");
+    let paper =
+        venue == "max" || venue == "binance-us" || venue == "okx" || (usdm && fills == "local");
     let fee_default = match venue.as_str() {
         "binance-usdm" => "0.0005",
         // VIP 0 taker (a paper fee is one rate for both sides).
         "max" => "0.0016",
         // Announced taker; maker is 0.
         "binance-us" => "0.0002",
+        // Regular-user taker (okx.com/fees, 2026-12-23); maker 0.0008.
+        "okx" => "0.001",
         _ => "0.001",
     };
     let mut paper_costs = None;
@@ -1191,6 +1203,21 @@ mod tests {
         assert_eq!(route(&c), Route::BinanceUsPaper);
         assert_eq!(c.whitelist[0].to_string(), "binance-us:BTCUSD");
         assert_eq!(c.paper.as_ref().unwrap().fee.unwrap().to_string(), "0.0002");
+        assert!(!r.text().contains("network"), "{}", r.text());
+    }
+
+    /// OKX: a local paper run (no orders on OKX), fee default its
+    /// Regular-user taker, no network question, 1s bars allowed.
+    #[test]
+    fn okx_asks_for_a_paper_broker() {
+        let mut a = vec!["buy_and_hold", "okx", "BTCUSDT", "1s", "1000", "", "5", ""];
+        a.extend([""; 5]); // coin, quote_amount, fee, slippage_bps, name
+        let r = drive("okx", None, &a, false);
+        let c = r.cfg();
+        assert_eq!(route(&c), Route::OkxPaper);
+        assert_eq!(c.whitelist[0].to_string(), "okx:BTCUSDT");
+        assert_eq!(c.exchange.interval, bot_core::Interval::S1);
+        assert_eq!(c.paper.as_ref().unwrap().fee.unwrap().to_string(), "0.001");
         assert!(!r.text().contains("network"), "{}", r.text());
     }
 

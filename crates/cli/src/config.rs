@@ -347,8 +347,9 @@ pub enum Venue {
     #[value(name = "revolut-x")]
     RevolutX,
     /// OKX spot (`okx:BTCUSDT` = OKX's `BTC-USDT`): keyless candles and
-    /// filters, so `fetch-data` and backtests need no account. Runs are
-    /// refused until the paper route lands; no order is ever sent to OKX.
+    /// filters, so `fetch-data` and backtests need no account; paper runs
+    /// on OKX's live candles with local fills (`[paper]` required, no
+    /// key). No order is sent to OKX: live mode is refused.
     Okx,
 }
 
@@ -1063,6 +1064,22 @@ impl Config {
                 );
             }
         }
+        if self.exchange.venue == Venue::Okx {
+            if self.mode == Mode::Live {
+                bail!(
+                    "live orders on OKX are not supported yet; use mode = \"paper\" (OKX prices, \
+                     local fills)"
+                );
+            }
+            if self.paper.is_none() {
+                bail!(
+                    "exchange.venue = \"okx\" needs a [paper] section (initial_cash, fee, slippage_bps)"
+                );
+            }
+            if self.exchange.rest_url.is_some() || self.exchange.ws_url.is_some() {
+                bail!("exchange.rest_url and ws_url are Binance overrides; remove them for OKX");
+            }
+        }
         if self.exchange.venue == Venue::Max {
             if self.mode == Mode::Live {
                 bail!("live orders on MAX are not supported yet; use mode = \"paper\"");
@@ -1486,6 +1503,47 @@ mod tests {
             let venue = "venue = \"binance-us\"";
             for extra in ["interval = \"1s\"", "rest_url = \"https://api.binance.us\""] {
                 let bad = US.replace(venue, &format!("{venue}\n{extra}"));
+                assert!(parse(&bad).is_err(), "{extra}");
+            }
+            Ok(())
+        });
+    }
+
+    #[test]
+    fn okx_is_paper_only() {
+        const OKX: &str = r#"
+            whitelist = ["BTCUSDT"]
+            [exchange]
+            venue = "okx"
+            [paper]
+            initial_cash = "1000"
+            fee = "0.001"
+            slippage_bps = "5"
+            [strategy]
+            name = "buy_and_hold"
+            params = { coin = "BTCUSDT", quote_amount = "100", fee = "0.001", slippage_bps = "5" }
+        "#;
+        Jail::expect_with(|_| {
+            let c = parse(OKX).unwrap();
+            assert_eq!(c.whitelist[0].to_string(), "okx:BTCUSDT");
+            assert_eq!(c.exchange.key_vars(), None);
+            // OKX serves 1s bars.
+            let venue = "venue = \"okx\"";
+            let s1 = OKX.replace(venue, &format!("{venue}\ninterval = \"1s\""));
+            assert_eq!(parse(&s1).unwrap().exchange.interval, Interval::S1);
+            let start = OKX.find("[paper]").unwrap();
+            let end = OKX.find("[strategy]").unwrap();
+            let without = format!("{}{}", &OKX[..start], &OKX[end..]);
+            let err = parse(&without).unwrap_err().to_string();
+            assert!(err.contains("[paper]"), "{err}");
+            let live = format!("mode = \"live\"\n{OKX}");
+            let err = parse(&live).unwrap_err().to_string();
+            assert!(err.contains("not supported yet"), "{err}");
+            for extra in [
+                "rest_url = \"https://www.okx.com\"",
+                "key_env = \"OKX_KEY\"",
+            ] {
+                let bad = OKX.replace(venue, &format!("{venue}\n{extra}"));
                 assert!(parse(&bad).is_err(), "{extra}");
             }
             Ok(())

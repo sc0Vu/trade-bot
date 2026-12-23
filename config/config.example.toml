@@ -53,8 +53,9 @@ whitelist = ["BTCUSDT", "ETHUSDT"]
 # instruments (binance-us:BTCUSD).
 # "revolut-x" (Revolut X): fetch-data and backtest only, no run yet; its
 # candles need REVOLUT_X_API_KEY + REVOLUT_X_PRIVATE_KEY (README).
-# "okx" (OKX spot, okx:BTCUSDT = OKX's BTC-USDT): fetch-data and backtest
-# only so far, keyless; no orders on OKX.
+# "okx" (OKX spot, okx:BTCUSDT = OKX's BTC-USDT): keyless. mode = "paper" =
+# as MAX: OKX's live candles (1s allowed), local fills, [paper] required;
+# mode = "live" is refused (no orders on OKX yet).
 # "binance-usdm" (USDⓈ-M perpetuals): whitelist binance-usdm: instruments,
 # [perp] required. [perp] fills = "local" (default): paper on live futures
 # prices with local fills ([paper] required); "venue": orders on
@@ -160,8 +161,8 @@ limit_timeout = 3
 #                           # Dividends: config/dividends/etoro.toml (ETFs)
 #                           # + eToro's own list for stocks, read hourly
 
-# The local paper broker, for venue = "max" (Binance paper runs use its
-# testnet or demo network instead). Same model as `backtest`: an order
+# The local paper broker, for venue = "max", "binance-us", "okx" and local
+# perp fills (Binance paper runs use its testnet or demo network instead). Same model as `backtest`: an order
 # fills at the next bar's open, taker fills slipped. Positions live in
 # memory, so every run starts flat from initial_cash; saved strategy state
 # is not resumed. Money values are strings.

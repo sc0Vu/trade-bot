@@ -29,6 +29,8 @@ pub enum Route {
     MaxPaper,
     /// Binance.US prices, local paper fills (Binance.US has no testnet).
     BinanceUsPaper,
+    /// OKX prices, local paper fills (no orders on OKX yet).
+    OkxPaper,
     /// Orders on Binance.US: real money only (no testnet), through all
     /// three locks; never run by this project (no account).
     BinanceUsOrders,
@@ -54,7 +56,11 @@ impl Route {
             Self::UsdmOrders(n) => (n, "-usdm"),
             Self::Etoro(n) => (n, "-etoro"),
             Self::EtoroCfd(n) => (n, "-etoro-cfd"),
-            Self::UsdmPaper | Self::MaxPaper | Self::BinanceUsPaper | Self::EtoroCfdPaper(_) => {
+            Self::UsdmPaper
+            | Self::MaxPaper
+            | Self::BinanceUsPaper
+            | Self::OkxPaper
+            | Self::EtoroCfdPaper(_) => {
                 return None;
             }
         };
@@ -98,6 +104,7 @@ impl Route {
             Self::BinanceUsPaper => {
                 "Binance.US prices, local paper fills; nothing sent to Binance.US".into()
             }
+            Self::OkxPaper => "OKX prices, local paper fills; nothing sent to OKX".into(),
             Self::BinanceUsOrders => "orders on Binance.US (real money; never tested there)".into(),
             Self::EtoroCfdPaper(_) => {
                 "eToro prices, local CFD paper fills (shorts, 1x); nothing sent to eToro".into()
@@ -185,8 +192,14 @@ pub fn route(cfg: &Config, live: bool, i_understand: bool) -> anyhow::Result<Rou
         Venue::RevolutX => anyhow::bail!(
             "Revolut X runs are not built yet: fetch-data and backtest --venue revolut-x only"
         ),
+        // No signed client yet: paper on OKX's live prices only.
         Venue::Okx => {
-            anyhow::bail!("OKX runs are not built yet: fetch-data and backtest --venue okx only")
+            anyhow::ensure!(
+                !live && cfg.mode == config::Mode::Paper,
+                "live orders on OKX are not supported yet; run it with --paper and mode = \"paper\" \
+                 (OKX prices, local paper fills)"
+            );
+            Route::OkxPaper
         }
         // No testnet: a fake-money run is local paper on its live prices;
         // orders are real money, through the same three locks.
@@ -231,7 +244,9 @@ pub fn books_route(cfg: &Config) -> anyhow::Result<Route> {
             anyhow::bail!("a local paper run keeps its books in memory: nothing on disk to audit")
         }
         Venue::RevolutX => anyhow::bail!("Revolut X runs keep no books yet"),
-        Venue::Okx => anyhow::bail!("OKX runs keep no books yet"),
+        Venue::Okx => {
+            anyhow::bail!("a local paper run keeps its books in memory: nothing on disk to audit")
+        }
     })
 }
 
@@ -337,11 +352,18 @@ mod tests {
         assert!(e.contains("not built yet"), "{e}");
         assert!(route(&revx, true, true).is_err());
         assert!(books_route(&revx).is_err());
-        // OKX: data and backtests only so far, no run of any kind.
-        let okx = cfg("", "okx:BTCUSDT", "[exchange]\nvenue = \"okx\"");
-        let e = route(&okx, false, false).unwrap_err().to_string();
-        assert!(e.contains("not built yet"), "{e}");
-        assert!(route(&okx, true, true).is_err());
+        // OKX: local paper on its prices; no orders, so no live run of any
+        // kind, and no books on disk.
+        let okx = cfg(
+            "",
+            "okx:BTCUSDT",
+            &format!("[exchange]\nvenue = \"okx\"\n{PAPER}"),
+        );
+        assert_eq!(route(&okx, false, false).unwrap(), Route::OkxPaper);
+        let e = route(&okx, true, true).unwrap_err().to_string();
+        assert!(e.contains("not supported yet"), "{e}");
+        assert!(!Route::OkxPaper.is_live());
+        assert_eq!(Route::OkxPaper.books_url(&okx.db, None), None);
         assert!(books_route(&okx).is_err());
         assert!(Route::BinanceUsOrders.is_live());
         assert_eq!(
