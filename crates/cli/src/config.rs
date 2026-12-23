@@ -353,6 +353,11 @@ pub enum Venue {
     /// `OKX_API_PASSPHRASE`): `run --paper` = demo trading (network testnet
     /// or demo), real money through the live gate's three locks.
     Okx,
+    /// Alpaca, US stocks (`alpaca:AAPL`): bars and assets need a key even
+    /// on the free plan (`ALPACA_API_KEY_ID` / `ALPACA_API_SECRET_KEY`).
+    /// `fetch-data` and backtests; runs are refused until the paper route
+    /// lands. Never run against Alpaca (no key at hand).
+    Alpaca,
 }
 
 impl Venue {
@@ -366,6 +371,7 @@ impl Venue {
             Self::BinanceUs => exchange::binance::US_VENUE,
             Self::RevolutX => exchange::revolut_x::VENUE,
             Self::Okx => exchange::okx::VENUE,
+            Self::Alpaca => exchange::alpaca::VENUE,
         };
         VenueId::new(name).unwrap_or_else(|_| unreachable!("valid venue id"))
     }
@@ -749,6 +755,10 @@ impl ExchangeSection {
             Venue::Okx => (
                 exchange::okx::signed::API_KEY_VAR,
                 exchange::okx::signed::API_SECRET_VAR,
+            ),
+            Venue::Alpaca => (
+                exchange::alpaca::KEY_ID_VAR,
+                exchange::alpaca::SECRET_KEY_VAR,
             ),
             Venue::Max => return None,
         };

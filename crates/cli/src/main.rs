@@ -1181,6 +1181,7 @@ fn data_url(venue: Venue) -> &'static str {
         Venue::BinanceUs => exchange::binance::US_REST_URL,
         Venue::RevolutX => exchange::revolut_x::REST_URL,
         Venue::Okx => exchange::okx::REST_URL,
+        Venue::Alpaca => exchange::alpaca::DATA_URL,
     }
 }
 
@@ -1260,7 +1261,7 @@ struct BacktestArgs {
     /// A series that stops for longer than this many hours, or ends this
     /// long before `--to`, is cut there and delisted with no notice (a halt
     /// nobody announced; also keeps a reused symbol's later bars out).
-    /// Default 48; 120 on eToro (stock markets close over weekends and
+    /// Default 48; 120 on eToro and Alpaca (stock markets close over weekends and
     /// holidays).
     #[arg(long)]
     max_gap_hours: Option<u64>,
@@ -1420,8 +1421,8 @@ async fn backtest_report(
         Params::new(table)
     };
     // Futures charge every fee in the quote (margin) asset.
-    // Futures and eToro charge in the quote (USD).
-    let fee_asset = if perp || a.venue == Venue::Etoro {
+    // Futures, eToro and Alpaca charge in the quote (USD).
+    let fee_asset = if perp || matches!(a.venue, Venue::Etoro | Venue::Alpaca) {
         FeeAsset::Quote
     } else {
         FeeAsset::Received
@@ -1483,7 +1484,11 @@ async fn backtest_report(
     let mut provider = provider.with_delistings(&announced).cut_at_gaps(
         Duration::from_secs(
             a.max_gap_hours
-                .unwrap_or(if a.venue == Venue::Etoro { 120 } else { 48 })
+                .unwrap_or(if matches!(a.venue, Venue::Etoro | Venue::Alpaca) {
+                    120
+                } else {
+                    48
+                })
                 .saturating_mul(3600),
         ),
         a.to,
@@ -1511,14 +1516,18 @@ async fn backtest_report(
             ));
         }
     }
-    if !read.is_empty() || a.venue == Venue::Etoro {
+    if !read.is_empty() || matches!(a.venue, Venue::Etoro | Venue::Alpaca) {
+        let where_ = if a.venue == Venue::Etoro {
+            "fetch-data caches eToro's for a stock; an ETF's go in config/dividends/etoro.toml"
+                .to_owned()
+        } else {
+            format!("list them in config/dividends/{}.toml", venue.as_str())
+        };
         for id in &ids {
             if !lists.iter().any(|l| l.symbols.contains(id.symbol())) {
                 notes.push(format!(
-                    "warning: {id}: no dividends listed (fetch-data caches eToro's for a stock; \
-                     an ETF's go in config/dividends/{}.toml): none replayed; unadjusted bars \
-                     credit a short each ex-date drop, a long misses the payment",
-                    venue.as_str()
+                    "warning: {id}: no dividends listed ({where_}): none replayed; unadjusted \
+                     bars credit a short each ex-date drop, a long misses the payment"
                 ));
             }
         }
@@ -1820,6 +1829,27 @@ struct FetchArgs {
     /// belong to one network).
     #[arg(long, value_enum, default_value = "demo")]
     brackets_from: BracketsHost,
+    /// `alpaca`: which account the key (`ALPACA_API_KEY_ID` /
+    /// `ALPACA_API_SECRET_KEY`) belongs to; its trading host serves the
+    /// assets (filters). Paper and live accounts have separate keys.
+    #[arg(long, value_enum, default_value = "paper")]
+    alpaca_account: AlpacaAccount,
+}
+
+/// Whose Alpaca key `fetch-data` holds (see [`exchange::alpaca::Account`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+enum AlpacaAccount {
+    Paper,
+    Live,
+}
+
+impl AlpacaAccount {
+    fn account(self) -> exchange::alpaca::Account {
+        match self {
+            Self::Paper => exchange::alpaca::Account::Paper,
+            Self::Live => exchange::alpaca::Account::Live,
+        }
+    }
 }
 
 /// Which Binance futures host `fetch-data` reads margin brackets from.
@@ -1855,6 +1885,12 @@ async fn fetch_data(a: FetchArgs) -> anyhow::Result<()> {
         Venue::RevolutX => Box::new(exchange::revolut_x::RevxClient::new(
             base.clone(),
             exchange::revolut_x::RevxKeys::from_env()?,
+        )),
+        // Alpaca serves even its free IEX bars only to a key.
+        Venue::Alpaca => Box::new(exchange::alpaca::AlpacaClient::new(
+            base.clone(),
+            a.alpaca_account.account(),
+            exchange::alpaca::AlpacaKeys::from_env()?,
         )),
         // eToro serves data only to a keyed account; a demo key will do.
         Venue::Etoro => Box::new(exchange::etoro::EtoroClient::new(
@@ -1984,7 +2020,8 @@ const OKX_TAKER_FEE: Decimal = Decimal::from_parts(1, 0, 0, false, 3);
 /// fee (`fetch-data`), eToro `--cfd` [`ETORO_CFD_FEE`], else the published
 /// base rate where the fee endpoint needs a key (Binance spot
 /// [`BINANCE_SPOT_FEE`], Binance.US [`BINANCE_US_TAKER_FEE`], OKX
-/// [`OKX_TAKER_FEE`]). Refused where nothing states it: `binance-usdm`
+/// [`OKX_TAKER_FEE`]), or 0 on Alpaca (no commission; regulatory fees on
+/// sells unmodelled). Refused where nothing states it: `binance-usdm`
 /// (no keyless source), or a MAX / eToro symbol never fetched.
 fn venue_fees(
     dir: &DataDir,
@@ -2023,6 +2060,12 @@ fn venue_fees(
                     ),
                     "0% maker / 0.02% taker (Binance.US, announced 2026-04-22; unverified: \
                      its fee endpoint needs a key)"
+                        .to_owned(),
+                ),
+                None if venue == Venue::Alpaca => (
+                    rate(Decimal::ZERO),
+                    "0 (Alpaca: no commission on US stocks; the FINRA TAF and CAT fees on \
+                     sells are not modelled)"
                         .to_owned(),
                 ),
                 None if venue == Venue::Okx => (
@@ -2587,6 +2630,42 @@ mod tests {
         assert_eq!((a.venue, a.base_url), (Venue::Okx, None));
     }
 
+    /// Alpaca: its own ids and data host; the key's account picks the
+    /// trading host (paper unless told).
+    #[test]
+    fn alpaca_fetch_names_the_keys_account() {
+        assert_eq!(Venue::Alpaca.id().as_str(), "alpaca");
+        assert_eq!(data_url(Venue::Alpaca), "https://data.alpaca.markets");
+        let parse = |extra: &[&str]| {
+            let mut v = vec![
+                "cli",
+                "fetch-data",
+                "--venue",
+                "alpaca",
+                "--symbol",
+                "AAPL",
+                "--from",
+                "2024-01-01",
+            ];
+            v.extend(extra);
+            let Command::FetchData(a) = Cli::try_parse_from(v).unwrap().command else {
+                panic!("not fetch-data");
+            };
+            a
+        };
+        assert_eq!(parse(&[]).venue, Venue::Alpaca);
+        assert_eq!(
+            parse(&[]).alpaca_account.account(),
+            exchange::alpaca::Account::Paper
+        );
+        assert_eq!(
+            parse(&["--alpaca-account", "live"])
+                .alpaca_account
+                .account(),
+            exchange::alpaca::Account::Live
+        );
+    }
+
     #[test]
     fn perpetual_venue_parses_with_margin_flags() {
         assert_eq!(Venue::BinanceUsdm.id().as_str(), "binance-usdm");
@@ -3047,6 +3126,32 @@ mod tests {
             Fee::Base(Qty::new(dec!(0.01)))
         );
         assert!(notes.last().unwrap().contains("OKX Regular user"));
+        // Alpaca, nothing cached: no commission either side, in USD; the
+        // note says the regulatory fees on sells aren't charged.
+        let t = venue_fees(
+            &dir,
+            &args("alpaca", &[]),
+            &[id("alpaca:AAPL")],
+            FeeAsset::Quote,
+            &mut notes,
+        )
+        .unwrap();
+        for (side, l) in [
+            (Side::Buy, Liquidity::Taker),
+            (Side::Sell, Liquidity::Maker),
+        ] {
+            assert_eq!(
+                t.fee(
+                    &inst("alpaca:AAPL"),
+                    side,
+                    Qty::new(dec!(10)),
+                    Price::new(dec!(200)),
+                    l
+                ),
+                Fee::Quote(Notional::ZERO)
+            );
+        }
+        assert!(notes.last().unwrap().contains("not modelled"));
         let e = venue_fees(
             &dir,
             &args("max", &[]),

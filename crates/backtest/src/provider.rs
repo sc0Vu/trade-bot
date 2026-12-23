@@ -428,7 +428,10 @@ impl Provider for BacktestProvider {
         } else if self.perp.is_some() {
             &[AssetClass::Perpetual]
         } else {
-            &[AssetClass::Spot]
+            // Owned inventory: crypto spot, or US stocks (Alpaca). T+1
+            // settlement of a stock sale isn't modelled: proceeds are
+            // spendable at once, as in a margin account.
+            &[AssetClass::Spot, AssetClass::UsEquity]
         }
     }
 

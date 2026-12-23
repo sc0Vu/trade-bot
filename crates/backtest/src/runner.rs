@@ -82,6 +82,60 @@ mod tests {
         assert_eq!(r.min_cash, Notional::new(dec!(0.00001)));
     }
 
+    /// A US stock (Alpaca's rules: cent tick, 9-decimal lot, $1 minimum,
+    /// no commission) runs through the same provider and engine: 1,000
+    /// budget at c1's open 172.02 buys lot(1000 / 172.02) = 5.813277525
+    /// shares for 999.9999998505; equity at c2's close 174.5 = 0.0000001495
+    /// + 5.813277525 × 174.5 (= 1014.4169281125) = 1014.416928262.
+    #[tokio::test]
+    async fn a_us_stock_buys_fractional_shares_through_the_engine() {
+        use bot_core::{Asset, AssetClass, Instrument, InstrumentSpec, Price, Qty};
+        let aapl = Instrument::new(InstrumentSpec {
+            id: "alpaca:AAPL".parse().unwrap(),
+            class: AssetClass::UsEquity,
+            base: Asset::new("AAPL").unwrap(),
+            quote: Asset::new("USD").unwrap(),
+            tick_size: Price::new(dec!(0.01)),
+            lot_size: Qty::new(dec!(0.000000001)),
+            min_qty: Qty::new(dec!(0.000000001)),
+            min_notional: Notional::new(dec!(1)),
+            price_band: None,
+            max_open_orders: None,
+            max_open_stops: None,
+        })
+        .unwrap();
+        let id = aapl.id.clone();
+        let provider = BacktestProvider::new(
+            vec![aapl],
+            vec![
+                candle(&id, 0, ["171", "172", "170", "171.5"]),
+                candle(&id, 1, ["172.02", "173", "171", "172.5"]),
+                candle(&id, 2, ["172.5", "175", "172", "174.5"]),
+            ],
+            PaperConfig {
+                fees: RateFee::zero(),
+                slippage: BpsSlippage::zero(),
+                initial_cash: Notional::new(dec!(1000)),
+            },
+        );
+        let params = Params::from_toml(
+            "coin = \"alpaca:AAPL\"\nquote_amount = \"1000\"\nfee = \"0\"\nslippage_bps = \"0\"",
+        )
+        .unwrap();
+        let mut s = strategy::build("buy_and_hold", &params).unwrap();
+        let config = EngineConfig {
+            whitelist: vec![id],
+            history_len: 10,
+            ..Default::default()
+        };
+        let r = run_backtest(&provider, s.as_mut(), params, &config)
+            .await
+            .unwrap();
+        assert_eq!(r.fills, 1);
+        assert_eq!(r.final_equity, Notional::new(dec!(1014.416928262)));
+        assert_eq!(r.min_cash, Notional::new(dec!(0.0000001495)));
+    }
+
     /// buy_and_hold, 1,000 of 2,000, no fee or slippage, across a 4-for-1
     /// split at 02:30 (inside c2). Bought 10 at c1's open 100. c2 opened
     /// and closed at the old scale (a live bar delivered before eToro

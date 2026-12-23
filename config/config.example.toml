@@ -61,6 +61,9 @@ whitelist = ["BTCUSDT", "ETHUSDT"]
 # Keys OKX_API_KEY / OKX_API_SECRET / OKX_API_PASSPHRASE (a demo trading
 # key for --paper, a production key for live: not interchangeable); books
 # data/<network>-okx.db. Stop orders are refused (not built).
+# "alpaca" (Alpaca, US stocks, alpaca:AAPL): fetch-data and backtest only, no
+# run yet; even its free IEX bars need ALPACA_API_KEY_ID +
+# ALPACA_API_SECRET_KEY (a paper account's key will do; README).
 # "binance-usdm" (USDⓈ-M perpetuals): whitelist binance-usdm: instruments,
 # [perp] required. [perp] fills = "local" (default): paper on live futures
 # prices with local fills ([paper] required); "venue": orders on
