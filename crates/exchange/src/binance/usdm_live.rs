@@ -20,8 +20,9 @@
 //!   an algo order until its `actualOrderId` appears, then as that order.
 //!   Reconcile looks every journal row up as an algo order first (by
 //!   client id; `-2013` = not one). A trade of a stop that triggered
-//!   between its poll and the bar's alignment is adopted as `venue-…`
-//!   (books stay right; the strategy sees that order id). A quote budget (`Size::Quote`) has no futures
+//!   between its poll and the bar's alignment is matched to it (its algo
+//!   order re-read for `actualOrderId`) and polled as ours, not adopted:
+//!   the strategy gets `on_fill` for its stop. A quote budget (`Size::Quote`) has no futures
 //!   equivalent: it is converted to base at the last close, lot-rounded
 //!   (the paper broker converts at the fill price, a small difference).
 //! - **Fills**: each settle polls every working order's status and
@@ -307,20 +308,30 @@ async fn trades_since(
 
 /// Brings the books' position on `inst` in line with the venue's (module
 /// docs): adopts trades since `since` that aren't from an order in
-/// `working` and aren't recorded yet. Returns the adopted fills and the
-/// position. Errors when the two still differ and nothing of ours is
-/// working that could explain it.
+/// `working` and aren't recorded yet. Returns the adopted fills, the
+/// position, and the stops resolved on the way (see below). Errors when
+/// the two still differ and nothing of ours is working that could
+/// explain it.
+///
+/// `stops` = algo ids of our stops on `inst` not yet known to have
+/// triggered (no matching-engine order id, so not in `working`). A stop
+/// can trigger and fill between its algo poll and this read: before a
+/// trade of an unknown order is adopted as foreign, each of those algo
+/// orders is read again, and a trade of one's `actualOrderId` is left to
+/// that order (returned as `(algo id, actual order id)` so the caller
+/// polls it as its own: the strategy gets `on_fill` for its stop).
 pub async fn align(
     client: &SignedClient,
     books: &dyn Books,
     inst: &Instrument,
     held: Position,
     working: &HashSet<i64>,
+    stops: &[i64],
     since: Timestamp,
-) -> Result<(Vec<Fill>, Position), ExchangeError> {
+) -> Result<(Vec<Fill>, Position, Vec<(i64, i64)>), ExchangeError> {
     let venue = venue_qty(client, inst).await?;
     if venue == held.qty().get() {
-        return Ok((Vec::new(), held));
+        return Ok((Vec::new(), held, Vec::new()));
     }
     let trades = trades_since(
         client,
@@ -331,10 +342,37 @@ pub async fn align(
     .await?;
     let mut position = held;
     let mut adopted = Vec::new();
+    // actual order id → algo id, read once, on the first unknown order.
+    let mut triggered: Option<HashMap<i64, i64>> = None;
+    let mut resolved: Vec<(i64, i64)> = Vec::new();
     for t in &trades {
         let order = order_id_of(t)?;
         if working.contains(&order) {
             continue; // ours: its poll reports it
+        }
+        if !stops.is_empty() {
+            if triggered.is_none() {
+                let mut map = HashMap::new();
+                for &algo_id in stops {
+                    let algo = client
+                        .signed(
+                            Method::Get,
+                            "/fapi/v1/algoOrder",
+                            &[("algoId", algo_id.to_string())],
+                        )
+                        .await?;
+                    if let Some(actual) = actual_order_id(&algo)? {
+                        map.insert(actual, algo_id);
+                    }
+                }
+                triggered = Some(map);
+            }
+            if let Some(&algo_id) = triggered.as_ref().and_then(|m| m.get(&order)) {
+                if !resolved.contains(&(algo_id, order)) {
+                    resolved.push((algo_id, order));
+                }
+                continue; // our stop, triggered since its poll
+            }
         }
         let oid = OrderId::new(format!("venue-{order}"))
             .map_err(|e| ExchangeError::Decode(e.to_string()))?;
@@ -348,14 +386,14 @@ pub async fn align(
             adopted.push(fill);
         }
     }
-    if venue != position.qty().get() && working.is_empty() {
+    if venue != position.qty().get() && working.is_empty() && resolved.is_empty() {
         return Err(ExchangeError::Decode(format!(
             "{}: Binance holds a different position than the books, and no trade explains it; \
              does other software trade this symbol?",
             inst.id
         )));
     }
-    Ok((adopted, position))
+    Ok((adopted, position, resolved))
 }
 
 struct LiveOrder {
@@ -927,18 +965,39 @@ impl Broker for UsdmBroker {
                     .filter(|o| o.order.instrument == c.instrument)
                     .filter_map(|o| o.venue_id)
                     .collect();
-                let (adopted, position) = align(
+                let stops: Vec<i64> = self
+                    .open
+                    .iter()
+                    .filter(|o| o.order.instrument == c.instrument && o.venue_id.is_none())
+                    .filter_map(|o| o.algo_id)
+                    .collect();
+                let (adopted, position, resolved) = align(
                     &self.client,
                     &*self.books,
                     &inst,
                     self.position(&c.instrument),
                     &working,
+                    &stops,
                     self.since,
                 )
                 .await?;
                 if !adopted.is_empty() {
                     self.positions.insert(c.instrument.clone(), position);
                     fills.extend(adopted);
+                }
+                // Stops that triggered and filled since their poll: polled
+                // now as the orders they became, so their fills are ours.
+                for (algo_id, actual) in resolved {
+                    let Some(idx) = self.open.iter().position(|o| o.algo_id == Some(algo_id))
+                    else {
+                        continue;
+                    };
+                    self.open[idx].venue_id = Some(actual);
+                    let (new, done) = self.poll(idx).await?;
+                    fills.extend(new);
+                    if done {
+                        self.open.remove(idx);
+                    }
                 }
             }
             _ => {}
@@ -1189,7 +1248,8 @@ pub async fn reconcile(
                 .await?
                 .unwrap_or_else(|| Position::flat(inst.id.clone()));
             let since = Timestamp::from_millis(now_millis() - STARTUP_LOOKBACK_MS);
-            let (adopted, _) = align(client, books, inst, held, &HashSet::new(), since).await?;
+            let (adopted, _, _) =
+                align(client, books, inst, held, &HashSet::new(), &[], since).await?;
             done.fills_recovered += adopted.len();
             done.fills.extend(adopted);
         }
@@ -1858,6 +1918,74 @@ mod tests {
             (Method::Delete, "/fapi/v1/algoOrder")
         );
         assert_eq!(param(&del.query, "algoId"), Some("7"));
+    }
+
+    /// Long 1 with a stop to sell 1 (algo 7). The stop's poll says NEW;
+    /// it then triggers and fills (order 555) before the position read,
+    /// which answers 0. The unknown order 555 is resolved against algo 7
+    /// (re-read: `actualOrderId` 555) and polled as our order: one fill
+    /// under `o-2`, not an adopted `venue-555`, the stop gone, flat.
+    #[tokio::test]
+    async fn a_stop_filling_before_the_position_read_stays_ours() {
+        let (t, db) = (FakeTransport::default(), TempDb::new().await);
+        let mut b = broker(&t, &db).await;
+        t.reply(200, r#"{"orderId":77}"#);
+        b.submit(order(
+            "o-1",
+            Side::Buy,
+            Size::Base(Qty::new(dec!(1))),
+            OrderKind::Market,
+        ))
+        .await
+        .unwrap();
+        t.reply(200, r#"{"orderId":77,"status":"FILLED","executedQty":"1"}"#);
+        t.reply(
+            200,
+            &format!("[{}]", trade(9, 77, "BUY", "30000", "1", "12")),
+        );
+        t.reply(200, r#"[{"symbol":"BTCUSDT","positionAmt":"1"}]"#);
+        b.settle(&candle("30000")).await.unwrap();
+        t.reply(200, r#"{"algoId":7,"algoStatus":"NEW"}"#);
+        b.submit(order(
+            "o-2",
+            Side::Sell,
+            Size::Base(Qty::new(dec!(1))),
+            OrderKind::StopMarket {
+                stop: Price::new(dec!(29000)),
+            },
+        ))
+        .await
+        .unwrap();
+        // Poll: untriggered.
+        t.reply(200, r#"{"algoId":7,"algoStatus":"NEW","actualOrderId":""}"#);
+        // Align: flat on Binance, a trade of an unknown order 555.
+        t.reply(200, r#"[{"symbol":"BTCUSDT","positionAmt":"0"}]"#);
+        t.reply(
+            200,
+            &format!("[{}]", trade(10, 555, "SELL", "28990", "1", "11.596")),
+        );
+        // Algo 7 re-read: it became 555.
+        t.reply(
+            200,
+            r#"{"algoId":7,"algoStatus":"TRIGGERED","actualOrderId":"555"}"#,
+        );
+        // Polled as our order.
+        t.reply(
+            200,
+            r#"{"orderId":555,"status":"FILLED","executedQty":"1"}"#,
+        );
+        t.reply(
+            200,
+            &format!("[{}]", trade(10, 555, "SELL", "28990", "1", "11.596")),
+        );
+        let fills = b.settle(&candle("28900")).await.unwrap();
+        assert_eq!(fills.len(), 1);
+        assert_eq!(fills[0].order_id.as_str(), "o-2");
+        assert_eq!(fills[0].qty, Qty::new(dec!(1)));
+        assert!(b.position(&btc().id).is_flat());
+        assert!(b.open_orders().is_empty());
+        // (28,990 − 30,000)·1 − 12 − 11.596 = −1,033.596.
+        assert_eq!(b.position(&btc().id).realized_pnl().get(), dec!(-1033.596));
     }
 
     /// The same leverage and margin mode for every symbol.
