@@ -1265,7 +1265,9 @@ Candle = four prices, can't tell whether high or low first. So:
   at its own candle, ts = that open; else / instant over → dropped
   unfilled (live `-2010`). Fills in live order, cash never negative.
 - eToro (`TouchFillModel`, `BacktestProvider::with_touch_fills`, CLI
-  `--venue etoro`): its resting limit is market-if-touched — first candle
+  `--venue etoro`): a limit at/through the last close at submit (buy ≥, sell ≤) is
+  sent as market live → `OrderState::marketable` (`FillModel::marketable_is_market`)
+  → next open, taker, as live; else its resting limit is market-if-touched — first candle
   open at/through the limit → open; else a touch (`low <= limit` buy,
   `high >= limit` sell) → at the limit, taker, slippage NOT capped at the
   limit (`FillModel::caps_at_limit` false: it executes at market). IOC/FOK

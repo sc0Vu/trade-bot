@@ -34,6 +34,31 @@ pub struct OrderState {
     /// form (since submission, or since its stop triggered). Immediate-only
     /// orders (IOC/FOK) can only fill now.
     pub first_look: bool,
+    /// A limit the venue ran as a market order: sent at or through the
+    /// last close to a venue that converts such limits (eToro: a buy
+    /// limit ≥ last close, a sell ≤ it, go out as market orders;
+    /// [`FillModel::marketable_is_market`]). Fills at the next open.
+    pub marketable: bool,
+}
+
+impl OrderState {
+    /// A new order's state: first look, not triggered; `marketable` as
+    /// [`FillModel::marketable_is_market`] and the last close decide.
+    pub fn new(model: &dyn FillModel, order: &Order, last_close: Option<Price>) -> Self {
+        let marketable = model.marketable_is_market()
+            && match (order.kind, last_close) {
+                (OrderKind::Limit { price, .. }, Some(close)) => match order.side {
+                    Side::Buy => price >= close,
+                    Side::Sell => price <= close,
+                },
+                _ => false,
+            };
+        Self {
+            triggered: false,
+            first_look: true,
+            marketable,
+        }
+    }
 }
 
 /// What happens to a pending order on one candle.
@@ -69,6 +94,13 @@ pub trait FillModel: Send + Sync {
     fn caps_at_limit(&self) -> bool {
         true
     }
+
+    /// Whether the venue sends a limit at or through the last close as a
+    /// market order (eToro, `EtoroBroker`): brokers then mark it
+    /// [`OrderState::marketable`] at submit. Default false.
+    fn marketable_is_market(&self) -> bool {
+        false
+    }
 }
 
 /// eToro's order model ([`crate::etoro`]): its resting "limit" is
@@ -90,6 +122,12 @@ impl FillModel for TouchFillModel {
     fn evaluate(&self, order: &Order, state: OrderState, c: &Candle) -> Decision {
         match order.kind {
             OrderKind::Market => Decision::Fill(Execution {
+                price: c.open,
+                liquidity: Liquidity::Taker,
+                at_open: true,
+            }),
+            // Live sent it as a market order: the next open, whatever it is.
+            OrderKind::Limit { .. } if state.marketable => Decision::Fill(Execution {
                 price: c.open,
                 liquidity: Liquidity::Taker,
                 at_open: true,
@@ -118,6 +156,10 @@ impl FillModel for TouchFillModel {
             // Refused at submit; never pending.
             OrderKind::StopMarket { .. } | OrderKind::StopLimit { .. } => Decision::Expire,
         }
+    }
+
+    fn marketable_is_market(&self) -> bool {
+        true
     }
 
     fn accepts(&self, order: &Order) -> Result<(), &'static str> {
@@ -355,10 +397,12 @@ mod tests {
     const FIRST: OrderState = OrderState {
         triggered: false,
         first_look: true,
+        marketable: false,
     };
     const LATER: OrderState = OrderState {
         triggered: false,
         first_look: false,
+        marketable: false,
     };
 
     fn fill(price: &str, liquidity: Liquidity, at_open: bool) -> Decision {
@@ -509,6 +553,7 @@ mod tests {
         let triggered = OrderState {
             triggered: true,
             first_look: true,
+            marketable: false,
         };
         assert_eq!(
             eval(
@@ -542,6 +587,7 @@ mod tests {
             OrderState {
                 triggered: false,
                 first_look: true,
+                marketable: false,
             }
         }
 
@@ -549,6 +595,7 @@ mod tests {
             OrderState {
                 triggered: false,
                 first_look: false,
+                marketable: false,
             }
         }
 
@@ -689,6 +736,7 @@ mod tests {
         let triggered = OrderState {
             triggered: true,
             first_look: true,
+            marketable: false,
         };
         let above = ["97", "99", "96", "98"];
         assert_eq!(

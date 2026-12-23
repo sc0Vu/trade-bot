@@ -808,12 +808,14 @@ impl Broker for PerpPaperBroker {
             Notional::ZERO
         };
         let id = order.id.clone();
+        let state = OrderState::new(
+            self.fill_model.as_ref(),
+            &order,
+            self.marks.get(&order.instrument).copied(),
+        );
         self.pending.push(Pending {
             order,
-            state: OrderState {
-                triggered: false,
-                first_look: true,
-            },
+            state,
             reserved,
             frees,
         });
@@ -1007,6 +1009,7 @@ impl Broker for PerpPaperBroker {
                             self.pending[i].state = OrderState {
                                 triggered: true,
                                 first_look: true,
+                                marketable: false,
                             };
                             i += 1;
                         }
@@ -2024,12 +2027,14 @@ mod tests {
         .unwrap()
     }
 
-    /// As the spot broker on eToro: a buy limit at 100 touched (low 99.5)
-    /// executes at market, 100 + 10 bps = 100.10, not capped back to 100.
+    /// As the spot broker on eToro: a buy limit at 100, below the last
+    /// close 101, touched (low 99.5) executes at market, 100 + 10 bps =
+    /// 100.10, not capped back to 100. (At or above the last close it
+    /// would have gone out as a market order.)
     #[tokio::test]
     async fn a_touched_cfd_limit_pays_slippage_past_its_limit() {
         let mut b = etoro_cfd_broker();
-        bar(&mut b, 0, ["100", "100", "100", "100"]).await;
+        bar(&mut b, 0, ["101", "101", "101", "101"]).await;
         let limit = OrderKind::Limit {
             price: Price::new(dec!(100)),
             tif: bot_core::TimeInForce::Gtc,

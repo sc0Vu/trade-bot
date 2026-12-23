@@ -614,12 +614,14 @@ impl Broker for PaperBroker {
             return Err(ExchangeError::Rejected("insufficient balance"));
         }
         let id = order.id.clone();
+        let state = OrderState::new(
+            self.fill_model.as_ref(),
+            &order,
+            self.last_close.get(&order.instrument).copied(),
+        );
         self.pending.push(Pending {
             order,
-            state: OrderState {
-                triggered: false,
-                first_look: true,
-            },
+            state,
             reserved,
         });
         Ok(id)
@@ -713,6 +715,7 @@ impl Broker for PaperBroker {
                     self.pending[i].state = OrderState {
                         triggered: true,
                         first_look: true,
+                        marketable: false,
                     };
                     i += 1;
                 }

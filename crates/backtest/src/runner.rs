@@ -866,6 +866,38 @@ mod tests {
         );
     }
 
+    /// The same limit 100 decided on a close of 99: at or above the last
+    /// close, live eToro sends it as a market order, so it fills at t1's
+    /// open 105 + 10 bps = 105.105 → 105.11 (tick, against the buyer),
+    /// not at 100.10 on the touch of 99.
+    #[tokio::test]
+    async fn an_etoro_limit_through_the_last_close_fills_as_market() {
+        let id = btcusdt().id.clone();
+        let provider = BacktestProvider::new(
+            vec![btcusdt()],
+            vec![
+                candle(&id, 0, ["99", "99", "99", "99"]),
+                candle(&id, 1, ["105", "106", "99", "100"]),
+            ],
+            PaperConfig {
+                fees: RateFee::new(dec!(0), dec!(0), FeeAsset::Quote).unwrap(),
+                slippage: BpsSlippage::new(dec!(10)).unwrap(),
+                initial_cash: Notional::new(dec!(1000)),
+            },
+        )
+        .with_touch_fills();
+        let config = EngineConfig {
+            whitelist: vec![id],
+            history_len: 10,
+            ..Default::default()
+        };
+        let run = engine::run(&provider, &mut LimitBuyer, Params::default(), &config)
+            .await
+            .unwrap();
+        assert_eq!(run.fills.len(), 1);
+        assert_eq!(run.fills[0].price.get(), dec!(105.11));
+    }
+
     /// Spot and perp together, two wallets of 1,000, no fees, 1x
     /// isolated. Bar 0 (closes 100) buys 1 spot and shorts 1 perp → both
     /// fill at bar 1's open 100 (spot cash 900; margin 100). Funding 1% at
