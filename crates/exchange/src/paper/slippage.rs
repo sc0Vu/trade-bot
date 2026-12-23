@@ -171,8 +171,15 @@ impl BpsSlippage {
 impl SlippageModel for BpsSlippage {
     fn apply(&self, instrument: &Instrument, side: Side, exec: Execution, at: Timestamp) -> Price {
         let rate = self.rate_at(at);
-        if exec.liquidity == Liquidity::Maker || rate.is_zero() {
+        if exec.liquidity == Liquidity::Maker {
             return exec.price;
+        }
+        // No slippage still trades on the venue's tick: history priced
+        // finer than today's tick (old bars) rounds against the trader,
+        // as with slippage; left raw, the fill is off tick and a
+        // quote-budget buy fails the venue filters and is dropped.
+        if rate.is_zero() {
+            return instrument.market_price(exec.price, side);
         }
         match side {
             Side::Buy => {
@@ -195,6 +202,27 @@ mod tests {
     use rust_decimal_macros::dec;
 
     const T0: Timestamp = Timestamp::from_millis(0);
+
+    /// 0 bps on an open finer than the tick (1.8432, tick 0.01): a taker
+    /// buy at 1.85, a sell at 1.84 (against the trader); a maker fill
+    /// keeps its own price.
+    #[test]
+    fn zero_slippage_still_rounds_a_taker_fill_to_the_tick() {
+        let i = Instrument::new(bot_core::InstrumentSpec {
+            tick_size: Price::new(dec!(0.01)),
+            ..(*btcusdt()).clone()
+        })
+        .unwrap();
+        let zero = BpsSlippage::new(dec!(0)).unwrap();
+        let open = exec(dec!(1.8432), Liquidity::Taker);
+        assert_eq!(zero.apply(&i, Side::Buy, open, T0), Price::new(dec!(1.85)));
+        assert_eq!(zero.apply(&i, Side::Sell, open, T0), Price::new(dec!(1.84)));
+        let maker = exec(dec!(1.8432), Liquidity::Maker);
+        assert_eq!(
+            zero.apply(&i, Side::Buy, maker, T0),
+            Price::new(dec!(1.8432))
+        );
+    }
 
     fn exec(price: Decimal, liquidity: Liquidity) -> Execution {
         Execution {

@@ -1222,7 +1222,8 @@ Candle = four prices, can't tell whether high or low first. So:
   broker sizes at slipped fill price — largest lot multiple with notional +
   quote fee ≤ budget. Spend never exceeds budget; too small → dropped.
 - fee (taker/maker rate, received asset like Binance or quote) every fill;
-  slippage (bps) taker fills only, rounded to tick against trader.
+  slippage (bps) taker fills only, rounded to tick against trader (0 bps too: an
+  off-tick historical open is rounded, else budget buys fail filters and drop).
   `SlippageModel::apply(.., at)` = fill time (`Execution::time`: open or
   close of the bar; estimates: `next_open(order)` = created_at + 1 ms);
   `BpsSlippage::with_sessions(extended, overnight)` charges by
