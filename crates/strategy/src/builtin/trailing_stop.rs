@@ -36,6 +36,8 @@ use serde::Deserialize;
 use serde_json::json;
 
 const NAME: &str = "trailing_stop";
+/// Largest `reentry_pct` accepted: a 10,000% rise from the trough.
+const MAX_REENTRY: Decimal = Decimal::ONE_HUNDRED;
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -48,7 +50,9 @@ struct TrailingStopParams {
     /// Fall from the peak close that sells (`"0.2"` = 20%). In (0, 1).
     #[serde(deserialize_with = "exact_decimal")]
     trail_pct: Decimal,
-    /// Rise from the trough close that buys back (`"0.1"` = 10%). Positive.
+    /// Rise from the trough close that buys back (`"0.1"` = 10%). In
+    /// (0, 100]: past a 10,000% rise the level is never reached in
+    /// practice, and an unbounded factor overflows `Decimal`.
     #[serde(deserialize_with = "exact_decimal")]
     reentry_pct: Decimal,
     /// Fee per trade assumed (`"0.001"`). Required so the config states the
@@ -93,8 +97,8 @@ impl TrailingStop {
         if p.trail_pct <= Decimal::ZERO || p.trail_pct >= Decimal::ONE {
             return bad("trail_pct must be in (0, 1)");
         }
-        if p.reentry_pct <= Decimal::ZERO {
-            return bad("reentry_pct must be positive");
+        if p.reentry_pct <= Decimal::ZERO || p.reentry_pct > MAX_REENTRY {
+            return bad("reentry_pct must be in (0, 100]");
         }
         if p.fee < Decimal::ZERO || p.fee >= Decimal::ONE {
             return bad("fee must be in [0, 1)");
@@ -259,7 +263,13 @@ impl Strategy for TrailingStop {
                     kind: OrderKind::Market,
                 }]
             }
-            None if close >= track.extreme * (Decimal::ONE + self.p.reentry_pct) => {
+            // Checked: a trough near `Decimal::MAX` / 101 has no level to
+            // reach (overflow = never), rather than a panic.
+            None if track
+                .extreme
+                .checked_mul(Decimal::ONE + self.p.reentry_pct)
+                .is_some_and(|level| close >= level) =>
+            {
                 vec![self.buy()]
             }
             _ => Vec::new(),
@@ -338,6 +348,13 @@ mod tests {
         assert!(bad("trail_pct = \"0\"\nreentry_pct = \"0.05\""));
         assert!(bad("trail_pct = \"1\"\nreentry_pct = \"0.05\""));
         assert!(bad("trail_pct = \"0.1\"\nreentry_pct = \"0\""));
+        // Past 100 (10,000%) refused at build: an unbounded factor
+        // overflows `extreme · (1 + reentry_pct)` mid-run.
+        assert!(bad("trail_pct = \"0.1\"\nreentry_pct = \"100.01\""));
+        assert!(bad(
+            "trail_pct = \"0.1\"\nreentry_pct = \"10000000000000000000000000000\""
+        ));
+        assert!(!bad("trail_pct = \"0.1\"\nreentry_pct = \"100\""));
         assert!(bad("trail_pct = 0.1\nreentry_pct = \"0.05\""), "float");
         assert!(bad("trail_pct = \"0.1\""), "reentry_pct required");
     }
@@ -360,6 +377,20 @@ mod tests {
             assert!(feed(s.as_mut(), &mut ctx, i, p).is_empty(), "bar {i}");
         }
         assert_eq!(feed(s.as_mut(), &mut ctx, 9, "105"), vec![buy()]);
+    }
+
+    /// Out from a trough of 7.9e26 with reentry_pct 100: the level
+    /// 7.9e26 · 101 = 7.979e28 is past Decimal's max (~7.9228e28), so it
+    /// can never be reached: no buy, and no overflow panic. (7.9e26 / the
+    /// 0.01 tick = 7.9e28 still fits, so the venue checks don't overflow.)
+    #[test]
+    fn a_reentry_level_past_decimal_max_never_buys() {
+        let p = params_with("trail_pct = \"0.1\"\nreentry_pct = \"100\"");
+        let mut s = build(NAME, &p).unwrap();
+        let mut ctx = driver::new(vec![btcusdt()], p, 20);
+        let huge = "790000000000000000000000000";
+        assert_eq!(feed(s.as_mut(), &mut ctx, 0, huge), vec![buy()]);
+        assert!(feed(s.as_mut(), &mut ctx, 1, huge).is_empty());
     }
 
     /// Dust from a base fee is out: it re-enters off the trough rather
