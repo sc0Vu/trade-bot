@@ -1920,7 +1920,8 @@ pub async fn reconcile(
 /// split off (`close-<order>-<child>`), so units are counted against the
 /// parent ([`super::audit::parents`], from the same history): else a
 /// parent later closed whole would look partly open, and its last close
-/// would be booked a second time.
+/// would be booked a second time. A trade stamped before a stored split
+/// counts × its ratio ([`super::audit::split_scaled`]), as the holding.
 async fn record_outside_closes(
     api: &dyn EtoroApi,
     instruments: &[(Instrument, i64)],
@@ -1929,6 +1930,7 @@ async fn record_outside_closes(
     now_ms: i64,
 ) -> Result<Vec<Fill>, ExchangeError> {
     let trades = books.all_trades().await?;
+    let splits = books.all_splits().await?;
     // Books' units per position no longer in the account; `rows` = the
     // trade history, to count partial closes against their parent.
     let gone_with = |rows: &[super::audit::HistoryRow]| {
@@ -1956,10 +1958,12 @@ async fn record_outside_closes(
                     .or_default();
                 // Opened +, closed −, whichever side (a short opens with
                 // a sell).
+                let qty =
+                    super::audit::split_scaled(t.fill.qty.get(), &inst.id, t.fill.ts, &splits);
                 if super::audit::is_open_trade(t.venue_trade_id.as_deref()) {
-                    *u += t.fill.qty.get();
+                    *u += qty;
                 } else {
-                    *u -= t.fill.qty.get();
+                    *u -= qty;
                 }
             }
             for (pid, u) in units {
@@ -2445,6 +2449,83 @@ mod tests {
         assert_eq!(h.realized_pnl().get(), dec!(-0.39248272));
         assert!(b.open_orders().is_empty());
         assert!(db.store.unfinished_orders().await.unwrap().is_empty());
+    }
+
+    /// Position 3644945509 bought 0.000314 (cost 19.98248272 + fee 0.2),
+    /// a 2-for-1 split (0.000628), the bot sells 0.000314 @ 32,000 under
+    /// the same position (realized 10.048 − 10.09124136 = −0.04324136),
+    /// then the rest is closed in the app @ 31,850. Per position:
+    /// 0.000314 × 2 − 0.000314 = 0.000314 still ours, booked from the
+    /// history: 10.0009 − 10.09124136 = −0.09034136, flat, realized
+    /// −0.13358272. Unscaled the position read 0 and the start was
+    /// refused ("closed outside the bot").
+    #[tokio::test]
+    async fn an_outside_close_after_a_split_books_the_split_units() {
+        use storage::{HoldingRepository, Ledger};
+        let db = TempDb::new().await;
+        let fill = |side, qty, px, fee, ts| {
+            Fill::new(FillSpec {
+                order_id: OrderId::new("o-1").unwrap(),
+                instrument: btc().id.clone(),
+                side,
+                qty: Qty::new(qty),
+                price: Price::new(px),
+                fee: Fee::Quote(Notional::new(fee)),
+                liquidity: Liquidity::Taker,
+                ts: Timestamp::from_millis(ts),
+            })
+            .unwrap()
+        };
+        db.store
+            .record_venue_fill(
+                &fill(Side::Buy, dec!(0.000314), dec!(63638.48), dec!(0.2), 1_000),
+                &btc(),
+                "open-394898072-3644945509",
+                "tbrun-o-1",
+            )
+            .await
+            .unwrap();
+        let split = Split::new(bot_core::SplitSpec {
+            instrument: btc().id.clone(),
+            ratio: dec!(2),
+            at: Timestamp::from_millis(2_000),
+        })
+        .unwrap();
+        db.store.record_split(&split).await.unwrap().unwrap();
+        db.store
+            .record_venue_fill(
+                &fill(Side::Sell, dec!(0.000314), dec!(32000), dec!(0), 3_000),
+                &btc(),
+                "close-394881160-3644945509",
+                "tbrun-o-2.c0",
+            )
+            .await
+            .unwrap();
+        let flat = r#"{"clientPortfolio":{"positions":[],"credit":1}}"#;
+        let fake = Fake::default();
+        fake.reply(200, flat);
+        fake.reply(
+            200,
+            r#"[{"positionId":3644945509,"instrumentId":100000,"closeRate":31850,"units":0.000314,"closeTimestamp":"2026-12-07T09:00:00Z"}]"#,
+        );
+        let got = reconcile(
+            &fake,
+            &[(btc(), 100000)],
+            db.store.as_ref(),
+            std::time::Duration::ZERO,
+            &[split],
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            got.iter()
+                .map(|f| (f.side, f.qty.get(), f.price.get()))
+                .collect::<Vec<_>>(),
+            vec![(Side::Sell, dec!(0.000314), dec!(31850))]
+        );
+        let h = db.store.get_holding(&btc().id).await.unwrap().unwrap();
+        assert!(h.qty().get().is_zero());
+        assert_eq!(h.realized_pnl().get(), dec!(-0.13358272));
     }
 
     /// Demo 2026-12-14: 0.000638 bought (position 3656727263), half sold

@@ -25,6 +25,11 @@
 //! 2026-12-14, `parentPositionId` 0) shares the opening order (`orderId`)
 //! the books recorded the parent's open under (`open-<order>-<parent>`).
 //!
+//! A split multiplies the holding, not the stored trades: a trade stamped
+//! before a stored split counts × its ratio in the units per position
+//! (`split_scaled`), as the books' holding does. Close units compared
+//! with the trade history stay as eToro reported them.
+//!
 //! Close fees can't be checked: only the private feed reports one. The
 //! trade history's `fees` is 0 and its `netProfit` is the price gain
 //! alone, rounded to the cent (20 demo closes, 2026-12-03). A close the
@@ -35,23 +40,40 @@ use super::broker::{EtoroApi, parse_positions, trade_history};
 use super::client::Pool;
 use crate::ExchangeError;
 use crate::audit::Finding;
-use bot_core::{Fee, Instrument, Position, Side};
+use bot_core::{Fee, Instrument, InstrumentId, Position, Side, Split, Timestamp};
 use rust_decimal::Decimal;
 use std::collections::BTreeMap;
 use storage::LoggedTrade;
 
 /// Checks each of `instruments` (with its eToro id) against the account
-/// (module docs).
+/// (module docs); `splits` = the books' (`AuditLog::all_splits`).
 pub async fn positions(
     api: &dyn EtoroApi,
     instruments: &[(Instrument, i64)],
     trades: &[LoggedTrade],
     holdings: &[Position],
+    splits: &[Split],
 ) -> Result<Vec<Finding>, ExchangeError> {
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX));
-    positions_at(api, instruments, trades, holdings, now).await
+    positions_at(api, instruments, trades, holdings, splits, now).await
+}
+
+/// `qty` of a stored trade of `instrument` stamped `ts`, on the books'
+/// current scale: × the ratio of each of `splits` on it at a later time
+/// (a stored trade's units are on the scale of its time; the split
+/// multiplied the holding, not the trade).
+pub(crate) fn split_scaled(
+    qty: Decimal,
+    instrument: &InstrumentId,
+    ts: Timestamp,
+    splits: &[Split],
+) -> Decimal {
+    splits
+        .iter()
+        .filter(|s| s.instrument == *instrument && ts < s.at)
+        .fold(qty, |q, s| q * s.ratio)
 }
 
 /// [`positions`] as of `now_ms` (eToro's history window ends there).
@@ -60,6 +82,7 @@ async fn positions_at(
     instruments: &[(Instrument, i64)],
     trades: &[LoggedTrade],
     holdings: &[Position],
+    splits: &[Split],
     now_ms: i64,
 ) -> Result<Vec<Finding>, ExchangeError> {
     let body = api
@@ -116,9 +139,10 @@ async fn positions_at(
             // Signed, as the holding: a long opens with a buy, a CFD short
             // with a sell; its close is the other side.
             let units = books.entry(position).or_default();
+            let qty = split_scaled(t.fill.qty.get(), &inst.id, t.fill.ts, splits);
             match t.fill.side {
-                Side::Buy => *units += t.fill.qty.get(),
-                Side::Sell => *units -= t.fill.qty.get(),
+                Side::Buy => *units += qty,
+                Side::Sell => *units -= qty,
             }
             if !is_open_trade(Some(v)) {
                 closes.entry(position).or_default().push(t);
@@ -508,6 +532,7 @@ mod tests {
             &[(inst, 100000)],
             &s.all_trades().await.unwrap(),
             &s.list_holdings().await.unwrap(),
+            &[],
             NOW,
         )
         .await
@@ -587,6 +612,7 @@ mod tests {
             &[(inst, 100000)],
             &s.all_trades().await.unwrap(),
             &s.list_holdings().await.unwrap(),
+            &[],
             NOW,
         )
         .await
@@ -630,6 +656,7 @@ mod tests {
             &[(inst, 100000)],
             &s.all_trades().await.unwrap(),
             &s.list_holdings().await.unwrap(),
+            &[],
             NOW,
         )
         .await
@@ -688,6 +715,7 @@ mod tests {
             &[(inst, 100000)],
             &s.all_trades().await.unwrap(),
             &s.list_holdings().await.unwrap(),
+            &[],
             NOW,
         )
         .await
@@ -725,6 +753,7 @@ mod tests {
             &[(btc(), 100000)],
             &s.all_trades().await.unwrap(),
             &s.list_holdings().await.unwrap(),
+            &[],
             NOW + 400 * 86_400_000,
         )
         .await
@@ -737,6 +766,64 @@ mod tests {
             "{lines:#?}"
         );
         assert!(later.iter().all(|f| f.level != Level::Error), "{lines:#?}");
+    }
+
+    /// Position 8 opened 0.0004 (ts 1), then a 2-for-1 split at ts 10
+    /// (holding 0.0008), then 0.0002 closed by the bot (ts 20, new
+    /// scale). Per position: 0.0004 × 2 − 0.0002 = 0.0006 = the account's
+    /// position and the holding; unscaled it would read 0.0002.
+    #[tokio::test]
+    async fn units_before_a_split_count_on_the_new_scale() {
+        let db = TempDb::new().await;
+        let s = &db.store;
+        let inst = btc();
+        s.record_venue_fill(
+            &fill(Side::Buy, dec!(0.0004)),
+            &inst,
+            "open-10-8",
+            "tb1-o-1",
+        )
+        .await
+        .unwrap();
+        let split = Split::new(bot_core::SplitSpec {
+            instrument: inst.id.clone(),
+            ratio: dec!(2),
+            at: Timestamp::from_millis(10),
+        })
+        .unwrap();
+        s.record_split(&split).await.unwrap().unwrap();
+        let close = Fill::new(FillSpec {
+            ts: Timestamp::from_millis(20),
+            ..fill(Side::Sell, dec!(0.0002)).into()
+        })
+        .unwrap();
+        s.record_venue_fill(&close, &inst, "close-20-8", "tb1-o-2")
+            .await
+            .unwrap();
+        let found = positions_at(
+            &Pnl(
+                format!(
+                    r#"{{"clientPortfolio":{{"positions":[{}],"credit":1}}}}"#,
+                    pos(8, "0.0006")
+                ),
+                Some("[]".into()),
+            ),
+            &[(inst, 100000)],
+            &s.all_trades().await.unwrap(),
+            &s.list_holdings().await.unwrap(),
+            &s.all_splits().await.unwrap(),
+            NOW,
+        )
+        .await
+        .unwrap();
+        let lines: Vec<String> = found.iter().map(|f| f.to_string()).collect();
+        assert!(found.iter().all(|f| f.level != Level::Error), "{lines:#?}");
+        assert!(
+            found.iter().any(|f| f
+                .text
+                .contains("1 open position(s) match the account (books 0.0006")),
+            "{lines:#?}"
+        );
     }
 
     /// Demo 2026-12-14: position 3656727263 opened by order 400198687
@@ -770,6 +857,7 @@ mod tests {
                     &[(btc(), 100000)],
                     &s.all_trades().await.unwrap(),
                     &s.list_holdings().await.unwrap(),
+                    &[],
                     NOW,
                 )
                 .await

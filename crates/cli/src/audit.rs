@@ -275,8 +275,10 @@ pub async fn run(a: AuditArgs) -> anyhow::Result<()> {
             ));
             if !a.books_only {
                 findings.extend(
-                    exchange::etoro::audit::positions(&client, &resolved, &trades, &holdings)
-                        .await?,
+                    exchange::etoro::audit::positions(
+                        &client, &resolved, &trades, &holdings, &splits,
+                    )
+                    .await?,
                 );
             }
         }
