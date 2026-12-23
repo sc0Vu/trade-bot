@@ -537,7 +537,12 @@ const MIT_PATIENCE: u8 = 5;
 
 impl EtoroBroker {
     /// Starts from the books' holdings; `instruments` pairs each with its
-    /// eToro id.
+    /// eToro id. A close [`reconcile`] left queued for the market's open
+    /// (a `.c<k>` journal row still unfinished) is taken over as a working
+    /// market order under its run-tagged id (legs of one order together),
+    /// sized at the books' holding (for display: the close takes what
+    /// eToro queued), so settle records its fills once it runs and the
+    /// strategy sees an order working meanwhile.
     pub async fn open(
         api: Box<dyn EtoroApi>,
         instruments: Vec<(Instrument, i64)>,
@@ -552,6 +557,51 @@ impl EtoroBroker {
                 positions.insert(i.id.clone(), p);
             }
         }
+        let mut open: Vec<Live> = Vec::new();
+        for row in books.unfinished_orders().await? {
+            let (Some(order_id), Some((base, _))) =
+                (row.venue_order_id, row.client_order_id.rsplit_once(".c"))
+            else {
+                continue;
+            };
+            let Some((inst, _)) = instruments.iter().find(|(i, _)| i.id == row.instrument) else {
+                continue;
+            };
+            let leg = VenueOrder {
+                client_id: row.client_order_id.clone(),
+                order_id,
+                kind: LegKind::Close,
+                confirmed: false,
+                misses: 0,
+            };
+            if let Some(live) = open.iter_mut().find(|o| o.order.id.as_str() == base) {
+                live.legs.push(leg);
+                continue;
+            }
+            let held = positions
+                .get(&inst.id)
+                .map_or(Decimal::ZERO, |p: &Position| p.qty().get().abs());
+            let size = if held.is_zero() {
+                inst.min_qty
+            } else {
+                Qty::new(held)
+            };
+            let order = Order::new(bot_core::OrderSpec {
+                id: OrderId::new(base).map_err(|e| decode(e.to_string()))?,
+                instrument: inst.id.clone(),
+                side: row.side,
+                size: Size::Base(size),
+                kind: OrderKind::Market,
+                created_at: row.created_at,
+            })
+            .map_err(|e| decode(e.to_string()))?;
+            tracing::info!(order = %row.client_order_id, "eToro close queued for the market's open: tracked");
+            open.push(Live {
+                order,
+                legs: vec![leg],
+                cancelling: false,
+            });
+        }
         Ok(Self {
             api,
             stream: None,
@@ -560,7 +610,7 @@ impl EtoroBroker {
                 .map(|(i, id)| (i.id.clone(), (i, id)))
                 .collect(),
             positions,
-            open: Vec::new(),
+            open,
             run_tag,
             books,
             recovered: Vec::new(),
@@ -1661,7 +1711,11 @@ impl Broker for EtoroBroker {
 /// no eToro id can't be looked up (lookup by request id answers 404) and
 /// is closed with a warning; an opening order still waiting for its
 /// trigger or the market is cancelled, then polled to its end and its fills
-/// recorded; a close is polled to its end; a take-profit (`.t<k>`, id =
+/// recorded; a close is polled to its end, except one eToro queued for the
+/// market's open (status 11, WaitingForMarket: a weekend), which is left
+/// working, its row open, for [`EtoroBroker::open`] to take over (eToro
+/// offers no cancel for a close order; until it runs the account still
+/// holds its units, as the books do); a take-profit (`.t<k>`, id =
 /// position) is cleared if its position is open, else its close recorded
 /// from trade history (fee unknown). Then refuses to start if the books
 /// hold more of an instrument than the account's real positions do.
@@ -1806,6 +1860,11 @@ pub async fn reconcile(
                     }
                 }
                 books.mark_closed(client_order_id).await?;
+                done = true;
+                break;
+            }
+            if close && status == 11 {
+                tracing::info!(order = %client_order_id, "eToro close waits for the market to open; left working");
                 done = true;
                 break;
             }
@@ -2304,6 +2363,88 @@ mod tests {
         .await
         .unwrap_err();
         assert!(e.to_string().contains("closed outside the bot"), "{e}");
+    }
+
+    /// A weekend restart: the demo buy (0.000314 @ 63,638.48, fee 0.2) is
+    /// in the books, and its close (order 394881160, row `tbrun-o-2.c0`)
+    /// waits for the market (status 11). Reconcile leaves the row open
+    /// instead of refusing the start (books and account both still hold
+    /// 0.000314); the broker takes it over as working order `tbrun-o-2`,
+    /// and once eToro runs it settle books the sell: proceeds 19.79 −
+    /// cost 20.18248272 = realized −0.39248272, flat, nothing left open.
+    #[tokio::test]
+    async fn a_close_queued_for_the_open_survives_a_restart() {
+        use storage::{HoldingRepository, Ledger, OrderJournal};
+        let db = TempDb::new().await;
+        let buy = Fill::new(FillSpec {
+            order_id: OrderId::new("o-1").unwrap(),
+            instrument: btc().id.clone(),
+            side: Side::Buy,
+            qty: Qty::new(dec!(0.000314)),
+            price: Price::new(dec!(63638.48)),
+            fee: Fee::Quote(Notional::new(dec!(0.2))),
+            liquidity: Liquidity::Taker,
+            ts: Timestamp::from_millis(1_000),
+        })
+        .unwrap();
+        db.store
+            .record_venue_fill(&buy, &btc(), "open-394898072-3644945509", "tbrun-o-1")
+            .await
+            .unwrap();
+        db.store
+            .insert_pending(
+                "tbrun-o-2.c0",
+                &btc().id,
+                Side::Sell,
+                Timestamp::from_millis(2_000),
+            )
+            .await
+            .unwrap();
+        db.store.mark_open("tbrun-o-2.c0", 394881160).await.unwrap();
+        let queued = r#"{"token":"b9c8","orderID":394881160,"statusID":11,"errorCode":0,"instrumentID":100000,"proceeds":0.0,"positions":[]}"#;
+        let fake = Fake::default();
+        fake.reply(200, queued);
+        fake.reply(200, PNL);
+        let got = reconcile(
+            &fake,
+            &[(btc(), 100000)],
+            db.store.as_ref(),
+            std::time::Duration::ZERO,
+            &[],
+        )
+        .await
+        .unwrap();
+        assert!(got.is_empty());
+        assert_eq!(db.store.unfinished_orders().await.unwrap().len(), 1);
+
+        let fake = Fake::default();
+        fake.reply(200, queued);
+        fake.reply(200, CLOSE_FILLED);
+        let mut b = EtoroBroker::open(
+            Box::new(fake),
+            vec![(btc(), 100000)],
+            "tbrun".into(),
+            db.store.clone(),
+        )
+        .await
+        .unwrap();
+        let working = b.open_orders();
+        assert_eq!(working.len(), 1);
+        assert_eq!(
+            (working[0].id.as_str(), working[0].side),
+            ("tbrun-o-2", Side::Sell)
+        );
+        assert!(b.settle(&tick()).await.unwrap().is_empty(), "still queued");
+        let f = b.settle(&tick()).await.unwrap();
+        assert_eq!(
+            (f[0].qty.get(), f[0].price.get()),
+            (dec!(0.000314), dec!(63658.09))
+        );
+        let h = db.store.get_holding(&btc().id).await.unwrap().unwrap();
+        assert!(h.qty().get().is_zero());
+        assert_eq!(h.realized_pnl().get(), dec!(-0.39248272));
+        assert!(b.open_orders().is_empty());
+        assert!(db.store.unfinished_orders().await.unwrap().is_empty());
     }
 
     /// Demo 2026-12-14: 0.000638 bought (position 3656727263), half sold
