@@ -59,7 +59,8 @@ use super::portfolio::{self, Backoff};
 use super::rebalance::completes;
 use crate::{Context, Params, Strategy, StrategyError, StrategyRegistration, exact_decimal};
 use bot_core::{
-    Candle, Decimal, InstrumentId, MarketEvent, Notional, OrderKind, Qty, Side, Signal, Size,
+    Candle, Decimal, Instrument, InstrumentId, MarketEvent, Notional, OrderKind, Price, Qty, Side,
+    Signal, Size,
 };
 use serde::Deserialize;
 use std::collections::VecDeque;
@@ -247,6 +248,27 @@ impl FundingCarry {
         Some(Signal::Transfer { from, to, amount })
     }
 
+    /// Units for both legs of an entry at these closes (`spot_px`,
+    /// `perp_px`), sized by `affordable`; `None` when nothing is
+    /// affordable or either leg would fail the venue's filters.
+    fn entry_qty(
+        &self,
+        si: &Instrument,
+        pi: &Instrument,
+        spot_px: Price,
+        perp_px: Price,
+        ctx: &Context,
+    ) -> Option<Qty> {
+        let budget = self.affordable(ctx);
+        if budget <= Decimal::ZERO {
+            return None;
+        }
+        let q = pi.round_qty(pi.qty_for(Notional::new(budget), perp_px).ok()?);
+        (si.check_market(q, spot_px, Side::Buy).is_ok()
+            && pi.check_market(q, perp_px, Side::Sell).is_ok())
+        .then_some(q)
+    }
+
     fn decide(&mut self, ctx: &Context, c: &Candle) -> Vec<Signal> {
         let (spot, perp) = (&self.p.spot.clone(), &self.p.perp.clone());
         if c.instrument != *perp
@@ -298,20 +320,16 @@ impl FundingCarry {
                 if !apr.is_some_and(|a| a >= self.p.enter_apr) || self.backoff.hold() {
                     return Vec::new();
                 }
+                // `rebalance` books its transfer as moved at once, so the
+                // sizing below sees the wallets after it. Without an entry
+                // to go with it the transfer isn't emitted: take it back
+                // out of the books (and the saved state).
+                let before = self.moved;
                 let moved = self.rebalance(ctx);
-                let budget = self.affordable(ctx);
-                if budget <= Decimal::ZERO {
-                    return Vec::new();
-                }
-                let Ok(q) = pi.qty_for(Notional::new(budget), c.close) else {
+                let Some(q) = self.entry_qty(si, pi, sc.close, c.close, ctx) else {
+                    self.moved = before;
                     return Vec::new();
                 };
-                let q = pi.round_qty(q);
-                if si.check_market(q, sc.close, Side::Buy).is_err()
-                    || pi.check_market(q, c.close, Side::Sell).is_err()
-                {
-                    return Vec::new();
-                }
                 moved
                     .into_iter()
                     .chain([
@@ -687,6 +705,37 @@ slippage_bps = "5""#
             }
         );
         assert_eq!(back[1..], legs(dec!(10.21275))[..]);
+    }
+
+    /// Spot 1500, futures 100, 2x, transfer on: the split alone would
+    /// move 467.37552034 to futures (as above), but `notional` 1 buys
+    /// 1 / 100 = 0.01 BTC, worth 1 < the 5 minimum: no entry, so no
+    /// transfer is sent and nothing may be booked as moved.
+    #[test]
+    fn a_transfer_without_an_entry_is_not_booked() {
+        let p = Params::from_toml(
+            r#"spot = "binance:BTCUSDT"
+               perp = "binance-usdm:BTCUSDT"
+               notional = "1"
+               spot_capital = "1500"
+               perp_capital = "100"
+               leverage = 2
+               window = 3
+               enter_apr = "0.1"
+               exit_apr = "0.02"
+               max_rise = "0.3"
+               fee = "0.001"
+               slippage_bps = "5"
+               transfer = true"#,
+        )
+        .unwrap();
+        let mut s = build(NAME, &p).unwrap();
+        let mut ctx = ctx();
+        for h in [0, 8, 16] {
+            funding(s.as_mut(), &mut ctx, h, dec!(0.0001));
+        }
+        assert!(bar(s.as_mut(), &mut ctx, 17, "100").is_empty());
+        assert_eq!(s.save_state().unwrap()["moved"].as_str(), Some("0"));
     }
 
     /// A state saved before transfers existed restores with nothing moved;
