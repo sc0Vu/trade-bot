@@ -103,6 +103,32 @@ pub struct Report {
     /// negative balance protection), added back to cash: the fills say
     /// the account lost them, the broker's wallet says it didn't.
     pub forgiven: Notional,
+    /// Compound annual growth of the equity curve, first to last point,
+    /// in 365.25-day years: (last / first)^(1 / years) − 1. `None` under
+    /// [`MIN_CAGR_DAYS`] (a month's luck raised to the 12th power reads as
+    /// a strategy) or without a positive first point; equity at or below
+    /// zero at the end = −1. Display only: the root is approximated
+    /// (`exp(ln(x) / years)`, `MathematicalOps`), exact to ~1e-20.
+    pub cagr: Option<Decimal>,
+    /// CAGR / max drawdown: growth per unit of the worst fall. `None`
+    /// without CAGR or at drawdown 0. Display only, like CAGR.
+    pub calmar: Option<Decimal>,
+    /// Longest time under water, in days: from a running peak until
+    /// equity regains it (≥ the peak), or to the last point if it never
+    /// does. The peak starts at `initial_cash` at the first point, as for
+    /// [`max_drawdown`](Self::max_drawdown). 0 with no fall.
+    pub longest_drawdown_days: Decimal,
+    /// Gross realized gains / gross realized losses over closed trades
+    /// (each closing fill's realized P&L, fees in it). `None` without a
+    /// losing trade.
+    pub profit_factor: Option<Decimal>,
+    /// Mean realized P&L per closed trade; `None` if none closed.
+    pub expectancy: Option<Notional>,
+    /// Σ fill notional (both sides, `Instrument::notional` at the fill
+    /// price) / mean equity over the curve's points, per 365.25-day year
+    /// of the curve's span: 2 = the account's average value bought and
+    /// sold back once a year. `None` with no span or mean equity ≤ 0.
+    pub turnover: Option<Decimal>,
     /// Equity after each close time, oldest first: the series drawdown
     /// and Sharpe are computed from (for charts).
     pub equity_curve: Vec<(bot_core::Timestamp, Notional)>,
@@ -137,6 +163,15 @@ pub struct CashInterest {
 
 /// Milliseconds in a 365-day year: the APR's year.
 const YEAR_MS: i64 = 365 * 86_400_000;
+/// Milliseconds in a day.
+const DAY_MS: i64 = 86_400_000;
+/// Milliseconds in a 365.25-day year: CAGR's and turnover's year (calendar
+/// years with leap days, so a run from one Jan 1 to the next counts 1).
+const JULIAN_YEAR_MS: i64 = 36_525 * 864_000;
+/// Shortest equity curve span, in days, [`Report::cagr`] is given for: a
+/// quarter. Shorter, the compounding exponent (> 4) turns noise into a
+/// headline figure.
+pub const MIN_CAGR_DAYS: i64 = 90;
 
 impl Report {
     /// Builds the report from a finished run and the candles it replayed.
@@ -245,6 +280,10 @@ impl Report {
             dividends: Notional::ZERO,
             forgiven: Notional::ZERO,
             fees: Notional::ZERO,
+            traded: Notional::ZERO,
+            gains: Notional::ZERO,
+            losses: Notional::ZERO,
+            closed_pnl: Notional::ZERO,
             applied: Vec::new(),
         };
         let mut dividends: Vec<&bot_core::Dividend> = events
@@ -371,12 +410,22 @@ impl Report {
         let final_equity = ledger.equity(&by_id) + interest + cash_interest;
         let win_rate =
             (ledger.closed > 0).then(|| Decimal::from(ledger.wins) / Decimal::from(ledger.closed));
+        let max_dd = max_drawdown(initial_cash, &equity);
+        let cagr = cagr(&curve, &equity);
         Self {
             initial_cash,
             final_equity,
             realized_pnl,
             min_cash: ledger.min_cash,
-            max_drawdown: max_drawdown(initial_cash, &equity),
+            max_drawdown: max_dd,
+            cagr,
+            calmar: cagr.filter(|_| !max_dd.is_zero()).map(|c| c / max_dd),
+            longest_drawdown_days: longest_drawdown_days(initial_cash, &curve, &equity),
+            profit_factor: (!ledger.losses.is_zero())
+                .then(|| ledger.gains.get() / ledger.losses.get().abs()),
+            expectancy: (ledger.closed > 0)
+                .then(|| Notional::new(ledger.closed_pnl.get() / Decimal::from(ledger.closed))),
+            turnover: turnover(ledger.traded, &curve, &equity),
             fills: run.fills.len(),
             closed_trades: ledger.closed,
             win_rate,
@@ -412,6 +461,13 @@ struct Ledger {
     dividends: Notional,
     forgiven: Notional,
     fees: Notional,
+    /// Σ notional of every fill.
+    traded: Notional,
+    /// Realized P&L of closing fills: positive ones summed, negative ones
+    /// summed, all summed.
+    gains: Notional,
+    losses: Notional,
+    closed_pnl: Notional,
     /// Splits applied so far.
     applied: Vec<bot_core::Split>,
 }
@@ -464,6 +520,7 @@ impl Ledger {
             Fee::Base(q) => inst.notional(*q, f.price),
             Fee::Other { value, .. } => value.unwrap_or(Notional::ZERO),
         };
+        self.traded += inst.notional(f.qty, f.price);
         if inst.is_margined() {
             let pos = self
                 .positions
@@ -478,10 +535,7 @@ impl Ledger {
             // Against an open position: closes (part of) it.
             let closes = !held.is_zero() && held.is_sign_positive() == (f.side == Side::Sell);
             if closes {
-                self.closed += 1;
-                if realized.is_positive() {
-                    self.wins += 1;
-                }
+                self.close(realized);
             }
             return;
         }
@@ -506,11 +560,21 @@ impl Ledger {
             Side::Buy => self.cash -= notional + quote_fee,
             Side::Sell => {
                 self.cash += notional - quote_fee;
-                self.closed += 1;
-                if pos.realized_pnl() > before {
-                    self.wins += 1;
-                }
+                let realized = pos.realized_pnl() - before;
+                self.close(realized);
             }
+        }
+    }
+
+    /// A closed trade that realized `realized`.
+    fn close(&mut self, realized: Notional) {
+        self.closed += 1;
+        self.closed_pnl += realized;
+        if realized.is_positive() {
+            self.wins += 1;
+            self.gains += realized;
+        } else if realized.is_negative() {
+            self.losses += realized;
         }
     }
 
@@ -550,6 +614,60 @@ fn max_drawdown(initial: Notional, equity: &[Notional]) -> Decimal {
         }
     }
     worst
+}
+
+/// [`Report::cagr`]: first to last point of the curve.
+fn cagr(curve: &[bot_core::Timestamp], equity: &[Notional]) -> Option<Decimal> {
+    let (t0, t1) = (curve.first()?, curve.last()?);
+    let (e0, e1) = (equity.first()?.get(), equity.last()?.get());
+    let span = t1.as_millis() - t0.as_millis();
+    if span < MIN_CAGR_DAYS * DAY_MS || !e0.is_sign_positive() || e0.is_zero() {
+        return None;
+    }
+    if !e1.is_sign_positive() || e1.is_zero() {
+        return Some(-Decimal::ONE);
+    }
+    let years = Decimal::from(span) / Decimal::from(JULIAN_YEAR_MS);
+    Some((e1 / e0).checked_ln()?.checked_div(years)?.checked_exp()? - Decimal::ONE)
+}
+
+/// [`Report::longest_drawdown_days`].
+fn longest_drawdown_days(
+    initial: Notional,
+    curve: &[bot_core::Timestamp],
+    equity: &[Notional],
+) -> Decimal {
+    let Some(&start) = curve.first() else {
+        return Decimal::ZERO;
+    };
+    let (mut peak, mut since) = (initial, start);
+    let (mut longest, mut under) = (0i64, false);
+    for (&t, &e) in curve.iter().zip(equity) {
+        // Under water up to this point, or out of it right here: either
+        // way the stretch since the peak counts this far.
+        if under || e < peak {
+            longest = longest.max(t.as_millis() - since.as_millis());
+        }
+        under = e < peak;
+        if !under {
+            peak = e;
+            since = t;
+        }
+    }
+    Decimal::from(longest) / Decimal::from(DAY_MS)
+}
+
+/// [`Report::turnover`].
+fn turnover(
+    traded: Notional,
+    curve: &[bot_core::Timestamp],
+    equity: &[Notional],
+) -> Option<Decimal> {
+    let (t0, t1) = (curve.first()?, curve.last()?);
+    let span = t1.as_millis() - t0.as_millis();
+    let mean = equity.iter().map(|e| e.get()).sum::<Decimal>() / Decimal::from(equity.len());
+    (span > 0 && mean.is_sign_positive() && !mean.is_zero())
+        .then(|| traded.get() / mean * Decimal::from(JULIAN_YEAR_MS) / Decimal::from(span))
 }
 
 /// Equity samples per 365-day year: steps of `curve` over its span. A
@@ -761,6 +879,30 @@ impl fmt::Display for Report {
         writeln!(f, "sortino (ann.)   {}", ratio(self.sortino))?;
         writeln!(
             f,
+            "CAGR             {}",
+            self.cagr.map_or("n/a".into(), pct)
+        )?;
+        writeln!(f, "calmar           {}", ratio(self.calmar))?;
+        writeln!(
+            f,
+            "longest drawdown {} days",
+            self.longest_drawdown_days.round_dp(1)
+        )?;
+        writeln!(f, "profit factor    {}", ratio(self.profit_factor))?;
+        writeln!(
+            f,
+            "expectancy       {}",
+            self.expectancy
+                .map_or("n/a".into(), |e| e.get().round_dp(8).to_string())
+        )?;
+        writeln!(
+            f,
+            "turnover (ann.)  {}",
+            self.turnover
+                .map_or("n/a".into(), |t| format!("{}x", t.round_dp(2)))
+        )?;
+        writeln!(
+            f,
             "time in market   {}",
             self.exposure.map_or("n/a".into(), pct)
         )?;
@@ -878,6 +1020,16 @@ mod tests {
         // × √8760 = 63.269167 (Python decimal, 40 digits).
         assert_eq!(r.sortino.unwrap().round_dp(6), dec!(63.269167));
         assert_eq!((r.excess_sharpe, r.risk_free.as_deref()), (None, None));
+        // Three hours: too short for CAGR, so no Calmar either. Peak
+        // 1049.5 at c1, under at c2, regained at c3: 2 hours = 2/24 days.
+        // No losing trade: no profit factor; one trade realizing 98.9.
+        // Turnover: fills 500 + 600 over mean equity 4097.9 / 4, × 8766/3
+        // (years of 365.25 days in 3 hours) = 3137.411845 (Python decimal).
+        assert_eq!((r.cagr, r.calmar), (None, None));
+        assert_eq!(r.longest_drawdown_days, dec!(2) / dec!(24));
+        assert_eq!(r.profit_factor, None);
+        assert_eq!(r.expectancy, Some(Notional::new(dec!(98.9))));
+        assert_eq!(r.turnover.unwrap().round_dp(6), dec!(3137.411845));
         // A bill at 8.76% costs 0.00001 an hour: mean 0.0371775010819…
         // over the same sd × √8760 = 27.449623.
         let rf = RiskFree {
@@ -1098,6 +1250,91 @@ mod tests {
         assert_eq!(r.closed_trades, 2);
         assert_eq!(r.win_rate, Some(dec!(0.5)));
         assert_eq!(r.realized_pnl, Notional::ZERO);
+        // +10 and −10: gains / losses 1, mean P&L 0.
+        assert_eq!(r.profit_factor, Some(dec!(1)));
+        assert_eq!(r.expectancy, Some(Notional::ZERO));
+    }
+
+    /// Two years of 365.25 days (17,532 h), cash 1000, no fees:
+    ///   c0 h0 close 100: 1000 (the peak, at its time)
+    ///   buy 4 @ 100 at h1 → cash 600; c1 close 95: 980
+    ///   c2 h4380 close 80: 920 (drawdown 80 / 1000 = 0.08)
+    ///   sell 2 @ 80 at h8760 (realized −40) → 760; c3 close 80: 920
+    ///   sell 2 @ 225 at h13140 (realized +250) → 1210; c4 close 225: 1210
+    ///   c5 h17532 close 225: 1210.
+    /// CAGR √1.21 − 1 = 0.1; Calmar 0.1 / 0.08 = 1.25. Under water from
+    /// c0 until c4: 13,140 h = 547.5 days. Profit factor 250 / 40 = 6.25,
+    /// expectancy 210 / 2 = 105. Turnover (400 + 160 + 450) / mean equity
+    /// (6240 / 6 = 1040) / 2 years = 101/208 = 0.485576923077 (12 dp).
+    #[test]
+    fn growth_drawdown_length_and_trade_stats() {
+        let id = btcusdt().id.clone();
+        let candles = vec![
+            candle(&id, 0, ["100", "100", "100", "100"]),
+            candle(&id, 1, ["100", "100", "95", "95"]),
+            candle(&id, 4380, ["80", "80", "80", "80"]),
+            candle(&id, 8760, ["80", "80", "80", "80"]),
+            candle(&id, 13140, ["225", "225", "225", "225"]),
+            candle(&id, 17532, ["225", "225", "225", "225"]),
+        ];
+        let run = RunReport {
+            fills: vec![
+                fill(Side::Buy, dec!(4), dec!(100), dec!(0), HOUR),
+                fill(Side::Sell, dec!(2), dec!(80), dec!(0), 8760 * HOUR),
+                fill(Side::Sell, dec!(2), dec!(225), dec!(0), 13140 * HOUR),
+            ],
+            ..RunReport::default()
+        };
+        let r = Report::compute(&run, &candles, &[btcusdt()], Notional::new(dec!(1000)));
+        assert_eq!(r.final_equity, Notional::new(dec!(1210)));
+        assert_eq!(r.max_drawdown, dec!(0.08));
+        assert_eq!(r.cagr.unwrap().round_dp(12), dec!(0.1));
+        assert_eq!(r.calmar.unwrap().round_dp(12), dec!(1.25));
+        assert_eq!(r.longest_drawdown_days, dec!(547.5));
+        assert_eq!(r.profit_factor, Some(dec!(6.25)));
+        assert_eq!(r.expectancy, Some(Notional::new(dec!(105))));
+        assert_eq!(r.turnover.unwrap().round_dp(12), dec!(0.485576923077));
+        let text = r.to_string();
+        for line in [
+            "CAGR             10.00%",
+            "calmar           1.25",
+            "longest drawdown 547.5 days",
+            "profit factor    6.25",
+            "expectancy       105",
+            "turnover (ann.)  0.49x",
+        ] {
+            assert!(text.contains(line), "{line} not in\n{text}");
+        }
+    }
+
+    /// Peak 100 at day 0, 90 at day 1, back to 100 at day 2 (2 days),
+    /// then 99 from day 5 to the end at day 9, never regained: 9 − 2 = 7
+    /// days, the longer one. Cash 0 the whole time → CAGR none; equity
+    /// gone at the end → −100%.
+    #[test]
+    fn longest_drawdown_counts_to_the_end_when_never_regained() {
+        let t = |d: i64| Timestamp::from_millis(d * DAY_MS);
+        let n = |e: Decimal| Notional::new(e);
+        let curve = [t(0), t(1), t(2), t(5), t(9)];
+        let equity = [
+            n(dec!(100)),
+            n(dec!(90)),
+            n(dec!(100)),
+            n(dec!(99)),
+            n(dec!(99)),
+        ];
+        assert_eq!(
+            longest_drawdown_days(n(dec!(100)), &curve, &equity),
+            dec!(7)
+        );
+        assert_eq!(longest_drawdown_days(n(dec!(100)), &[], &[]), dec!(0));
+        let long = [t(0), t(MIN_CAGR_DAYS)];
+        assert_eq!(cagr(&long, &[n(dec!(100)), n(dec!(0))]), Some(dec!(-1)));
+        assert_eq!(cagr(&long, &[n(dec!(0)), n(dec!(5))]), None);
+        assert_eq!(
+            cagr(&[t(0), t(MIN_CAGR_DAYS - 1)], &[n(dec!(1)), n(dec!(2))]),
+            None
+        );
     }
 
     /// Cash 1000, no trades, 10% in Earn at an assumed 8.76% APR: each

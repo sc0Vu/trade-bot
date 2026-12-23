@@ -602,6 +602,16 @@ struct Outcome {
     sortino: Option<String>,
     /// Share of the run spent holding a position, %.
     exposure_pct: Option<String>,
+    /// Compound annual growth, % (none under the report's minimum span).
+    cagr_pct: Option<String>,
+    calmar: Option<String>,
+    /// Longest time under water, days.
+    longest_drawdown_days: String,
+    profit_factor: Option<String>,
+    /// Mean realized P&L per closed trade, quote.
+    expectancy: Option<String>,
+    /// Traded notional / mean equity per year (×).
+    turnover: Option<String>,
     fees: String,
     /// Interest credited on idle cash, if a rate was asked for.
     cash_interest: Option<String>,
@@ -958,6 +968,12 @@ fn outcome(r: &backtest::Report, notes: Vec<String>) -> Outcome {
         excess_sharpe: r.excess_sharpe.map(|s| format!("{s:.2}")),
         sortino: r.sortino.map(|s| format!("{s:.2}")),
         exposure_pct: r.exposure.map(|x| format!("{:.1}", x * hundred)),
+        cagr_pct: r.cagr.map(|c| format!("{:.2}", c * hundred)),
+        calmar: r.calmar.map(|c| format!("{c:.2}")),
+        longest_drawdown_days: format!("{:.1}", r.longest_drawdown_days),
+        profit_factor: r.profit_factor.map(|p| format!("{p:.2}")),
+        expectancy: r.expectancy.map(|e| format!("{:.2}", e.get())),
+        turnover: r.turnover.map(|t| format!("{t:.2}")),
         fees: format!("{:.2}", r.fees.get()),
         cash_interest: r
             .cash_rate
@@ -1266,6 +1282,12 @@ mod tests {
             risk_free: None,
             sortino: None,
             exposure: None,
+            cagr: Some(dec!(0.1234)),
+            calmar: None,
+            longest_drawdown_days: dec!(547.5),
+            profit_factor: Some(dec!(6.25)),
+            expectancy: Some(Notional::new(dec!(105))),
+            turnover: None,
             fees: Notional::ZERO,
             rejected_signals: 0,
             earn: None,
@@ -1288,6 +1310,20 @@ mod tests {
         assert_eq!(
             (o.sortino, o.excess_sharpe, o.exposure_pct),
             (None, None, None)
+        );
+        // 0.1234 → 12.34%; 547.5 days → "547.5"; 105 → "105.00".
+        assert_eq!(
+            (
+                o.cagr_pct.as_deref(),
+                o.calmar.as_deref(),
+                o.turnover.as_deref()
+            ),
+            (Some("12.34"), None, None)
+        );
+        assert_eq!(o.longest_drawdown_days, "547.5");
+        assert_eq!(
+            (o.profit_factor.as_deref(), o.expectancy.as_deref()),
+            (Some("6.25"), Some("105.00"))
         );
         assert_eq!(o.curve.len(), 1668);
         assert_eq!(o.curve.first().unwrap().0, 0);

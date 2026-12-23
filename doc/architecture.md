@@ -397,6 +397,20 @@ All figures are exact decimals:
   added to equity, never spent. Neither broker nor strategy sees it (a
   strategy sizes from its books, live too). It is an assumption: the rate
   a broker pays isn't measured.
+- **CAGR** is (last / first equity point)^(1 / years) − 1 over the curve's
+  span in 365.25-day years; none under 90 days (`MIN_CAGR_DAYS`: a
+  shorter run's exponent turns noise into a headline), −100% if equity
+  ended at or below zero. **Calmar** is CAGR over max drawdown (none at
+  drawdown 0). Both take a root (`exp(ln x / years)`): display only.
+- **Longest drawdown** is the longest stretch, in days, from a running
+  peak (starting at the initial cash) until equity is back at or above
+  it, or to the end of the run if it never is.
+- **Profit factor** is the realized gains of closed trades over their
+  realized losses (none without a loss); **expectancy** is mean realized
+  P&L per closed trade (fees included in each). A perp's closing fill
+  counts, as for the win rate.
+- **Turnover** is the notional of every fill, both sides, over the mean
+  of the equity curve, per 365.25-day year of its span.
 - **Sortino** is the same ratio over the downside deviation √(Σ min(r, 0)² /
   n), so gains don't count as risk. **Time in market** is the share of
   equity steps that ended holding a position worth at least the minimum
@@ -1139,7 +1153,8 @@ strategies and backtesting them. It adds no second backtester: requests
 become the same arguments the `backtest` command takes and run through
 the same function, and the benchmark is the `buy_and_hold` strategy on
 the same dates and costs. So a result on the page is the CLI's result.
-Both columns also show Sortino, time in market, fees paid and Sharpe
+Both columns also show Sortino, time in market, CAGR, Calmar, longest
+drawdown, profit factor, expectancy, turnover, fees paid and Sharpe
 over a rate series (`tbill_3m` by default; empty means Sharpe over zero
 only), the same figures as `backtest --risk-free`. An optional rate for
 idle cash (and its share) is `backtest --cash-interest`, applied to both

@@ -631,7 +631,16 @@ be liquidated.
 
 The report gives final equity, realized P&L, lowest cash, maximum drawdown,
 fill and closed-trade counts, win rate, Sharpe and Sortino ratios, time in
-the market, fees paid and rejected signals, all as exact decimals. Sharpe
+the market, fees paid and rejected signals, all as exact decimals. It also
+gives CAGR (compound yearly growth over 365.25-day years; none for runs
+shorter than 90 days, where compounding would turn luck into a headline),
+Calmar (CAGR over max drawdown), the longest drawdown in days (from a peak
+until equity regains it, or to the end), profit factor (gross gains over
+gross losses of closed trades), expectancy (mean realized P&L per closed
+trade) and turnover (everything bought and sold, over mean equity, per
+year: 2× means the account's value went in and out once a year). CAGR and
+Calmar take a root, so they are approximations for display, never used
+in a decision. Sharpe
 is measured over a zero rate. `--risk-free tbill_3m` adds Sharpe over the
 3-month T-bill rate, which is what cash earned instead (about 5% in
 2023–24). That shows whether a strategy beat simply holding bills, and not
