@@ -656,8 +656,9 @@ USD. eToro serves data only to a keyed account, so `ETORO_PUBLIC_KEY`
 (your application's API key) and `ETORO_PRIVATE_KEY` (your account's user
 key; a demo key works) must be set even for `fetch-data`. Stock markets
 close over weekends and holidays, so a series is cut as delisted only
-after 120 hours without a bar. eToro publishes no tick or unit step and
-volume is often missing, so `avwap` has no data there.
+after 120 hours without a bar. eToro publishes no tick or unit step, and
+its bars carry no quote volume (base volume is often missing too), so
+`avwap` makes no decision there.
 
 Without `--fee`, each symbol pays what eToro says it charges:
 `fetch-data` prices two what-if buys of $1,000 and $10,000 through eToro's

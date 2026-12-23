@@ -140,7 +140,10 @@ impl Avwap {
     }
 
     /// Quote volume over base volume from the anchor bar through the
-    /// current one; `None` without an anchor in history or with no volume.
+    /// current one; `None` without an anchor in history, with no volume,
+    /// or with no quote volume. A venue that reports base volume but no
+    /// quote volume (eToro bars carry quote volume 0) would otherwise give
+    /// an average price of 0, under every close: always long.
     fn avwap(&self, ctx: &Context) -> Option<Price> {
         let inst = ctx.instrument(&self.p.coin)?;
         let hist: Vec<&Candle> = ctx.history(&self.p.coin).collect();
@@ -150,6 +153,9 @@ impl Avwap {
             .fold((Notional::ZERO, Qty::ZERO), |(q, b), c| {
                 (q + c.quote_volume, b + c.volume)
             });
+        if !quote.is_positive() {
+            return None;
+        }
         inst.price_for(quote, base).ok()
     }
 
@@ -422,6 +428,15 @@ mod tests {
             .is_empty()
         );
         assert!(feed(r#"anchor = "day""#, dec!(0), &[flat(0, "100", "0", "0")]).is_empty());
+    }
+
+    /// eToro-style bars: 1 BTC traded per bar but quote volume reported as
+    /// 0. A 0 / 2 = 0 average would sit under the 105 close and buy (then
+    /// never sell): there is no average, so no decision.
+    #[test]
+    fn base_volume_without_quote_volume_means_no_decision() {
+        let bars = [flat(0, "100", "1", "0"), flat(HOUR, "105", "1", "0")];
+        assert!(feed(r#"anchor = "day""#, dec!(0), &bars).is_empty());
     }
 
     #[test]
