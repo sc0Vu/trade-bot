@@ -1304,7 +1304,8 @@ the coin left (fill beat the cancel, or restart reconcile) → sell the rest
 at last close first, then buy with all proceeds (never two coins; dust
 rest = sold). Limit may never fill: real cost.
 State (phase, baselines, last eval) saved each event, restored on restart
-checked vs books: Holding needs coin held; Selling + coin held → Holding
+checked vs books: Holding needs coin sellable (`check_market` at last close when
+known; before warm-up any lot, first decision re-checks: dust → fresh start); Selling + coin held → Holding
 (reconcile cancelled sell, nothing sold); part sold → finish sell, then buy; Selling + coin gone → wait recovered fill → buy
 with proceeds; Buying → re-place buy for budget − spent (recovered fills
 counted) once nothing on coin can fill; Stopped →
@@ -1467,7 +1468,7 @@ below and %K > `overbought` → sell. Mean reversion; knife risk.
 `quote_amount` (already long → trail). Long (books: sellable, dust = out):
 peak = highest close since long; close ≤ peak·(1 − `trail_pct`) → market
 sell all. Out: trough = lowest close since out; close ≥ trough·(1 +
-`reentry_pct`) → buy `quote_amount`. Side flip in books (or refusal) →
+`reentry_pct` ∈ (0, 100]; a level past Decimal's max is never reached) → buy `quote_amount`. Side flip in books (or refusal) →
 track restarts from current close (no `-2010` loop). Each decision folds
 every history bar newer than last folded close time → Backfill (restart
 warm-up, reconnect gap) still moves the peak. Restore takes state as is
@@ -1583,7 +1584,7 @@ test (window saved/restored); the generic restart harness has no funding.
 books' total cash T so both legs fit the same notional (wallet = T·spot_use /
 (spot_use + perp_use), spot_use = (1 − fee)·0.99, perp_use = leverage·0.9; skipped
 within 1% of T; 8 dp toward zero); state `moved` (net to futures, refusal taken back in
-on_rejected; old state = 0). Measured same window: 1677.04 (notional 950), 1688.38
+on_rejected; no entry this decision → not sent, not counted; old state = 0). Measured same window: 1677.04 (notional 950), 1688.38
 (uncapped) vs 1601.37 without, T-bills 1817.73: still no edge.
 
 `dual_ma_cross` — `sma_trend` skeleton, two averages: flat and SMA(fast) >
@@ -1615,12 +1616,12 @@ be in history, else no decision; month via Hinnant civil-date math);
 `swing_low` / `swing_high` + `swing_lookback` = lowest low / highest high
 of last N bars incl. current (tie → most recent). Long above
 avwap·(1+`band_pct`), cash below avwap·(1−`band_pct`). Zero volume / no
-anchor / order open → no decision. Dust = cash.
+anchor / order open / zero Σquote_volume (eToro: quote volume 0) → no decision. Dust = cash.
 
 `grid` — one coin, spot grid. `grids + 1` levels split [`lower`, `upper`]
 (`spacing` `arithmetic` | `geometric`, required); gap i buys
 `quote_per_grid` at Lᵢ (GTC limit), its lot (net of base fee) sells at
-Lᵢ₊₁. Build refuses a grid whose narrowest step doesn't clear two `fee`s
+Lᵢ₊₁. Build refuses a grid whose levels overflow Decimal, or whose narrowest step doesn't clear two `fee`s
 (Lᵢ₊₁·(1−fee)² > Lᵢ); `on_start` re-checks on the tick (levels rounded at
 12 dp then floored, `powd` approximate), that each buy passes filters and
 `grids` ≤ `max_open_orders` (one order per gap), else Stopped
