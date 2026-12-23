@@ -43,9 +43,9 @@ pub const MAX_ORDER_LOOKUPS: usize = 200;
 /// stored payment older than this can't be checked).
 const INCOME_KEPT_MS: i64 = 90 * 86_400_000;
 
-/// Spot: each instrument the books hold against the account's base asset
-/// (free + locked; the books may hold less: coins the bot didn't buy),
-/// then trade history.
+/// Spot: what the books hold of each base asset (summed over its pairs)
+/// against the account's balance of it (free + locked; the books may hold
+/// less: coins the bot didn't buy), then trade history.
 pub async fn spot(
     client: &SignedClient,
     instruments: &[Instrument],
@@ -66,38 +66,68 @@ pub async fn spot(
             .ok_or_else(|| ExchangeError::Decode("balance asset".into()))?;
         *balances.entry(asset.to_owned()).or_default() += amount("free")? + amount("locked")?;
     }
+    // Per base asset: two pairs of one coin (BTCUSDT, BTCFDUSD) draw on
+    // one balance. A coin that also quotes another pair can't be checked
+    // (the books don't track quote cash; runs refuse such a whitelist).
+    let mut assets: Vec<(&bot_core::Asset, Vec<&Instrument>)> = Vec::new();
     for inst in instruments {
-        let held = holding(holdings, &inst.id).normalize();
+        match assets.iter_mut().find(|(a, _)| **a == inst.base) {
+            Some((_, v)) => v.push(inst),
+            None => assets.push((&inst.base, vec![inst])),
+        }
+    }
+    for (asset, pairs) in assets {
+        let held: Decimal = pairs
+            .iter()
+            .map(|i| holding(holdings, &i.id))
+            .sum::<Decimal>()
+            .normalize();
         if held.is_zero() {
             continue;
         }
+        // One pair: findings carry its id, as before; several: none.
+        let id = (pairs.len() == 1).then(|| &pairs[0].id);
+        let of = if pairs.len() == 1 {
+            String::new()
+        } else {
+            let ids: Vec<String> = pairs.iter().map(|i| i.id.to_string()).collect();
+            format!(" (summed over {})", ids.join(", "))
+        };
+        if let Some(q) = instruments.iter().find(|i| i.quote == *asset) {
+            out.push(Finding::note(
+                id,
+                format!(
+                    "{asset} is also {}'s quote: the books don't track quote cash, so \
+                     their {held} {asset}{of} can't be checked against the account",
+                    q.id
+                ),
+            ));
+            continue;
+        }
         let have = balances
-            .get(inst.base.as_str())
+            .get(asset.as_str())
             .copied()
             .unwrap_or_default()
             .normalize();
-        let id = Some(&inst.id);
         out.push(if held > have {
             Finding::error(
                 id,
                 format!(
-                    "the books hold {held} {} but the account only {have}: fills the books \
-                     counted didn't happen, or coins left the account outside the bot",
-                    inst.base
+                    "the books hold {held} {asset}{of} but the account only {have}: fills \
+                     the books counted didn't happen, or coins left the account outside the bot"
                 ),
             )
         } else if held == have {
             Finding::ok(
                 id,
-                format!("account holds {have} {}, as the books", inst.base),
+                format!("account holds {have} {asset}, as the books{of}"),
             )
         } else {
             Finding::note(
                 id,
                 format!(
-                    "account holds {have} {}, the books {held}: the rest isn't the bot's \
-                     (bought outside it, or another bot's on this account)",
-                    inst.base
+                    "account holds {have} {asset}, the books {held}{of}: the rest isn't the \
+                     bot's (bought outside it, or another bot's on this account)"
                 ),
             )
         });
@@ -715,6 +745,71 @@ mod tests {
     /// The books hold more than the account (1 > 0.5), a stored trade is
     /// missing from Binance (3), and one differs in price (books 100,
     /// Binance 101).
+    /// BTCUSDT and BTCFDUSD hold 0.5 BTC each: checked as 1 BTC against
+    /// the one balance (0.6 → error; each alone would pass). With ETHBTC
+    /// also whitelisted, BTC is a quote too: a note, no comparison.
+    #[tokio::test]
+    async fn spot_balances_are_checked_per_asset() {
+        let pos = |i: &Instrument, q| {
+            Position::from_parts(
+                i.id.clone(),
+                bot_core::Qty::new(q),
+                bot_core::Notional::new(dec!(50)),
+                bot_core::Notional::ZERO,
+            )
+            .unwrap()
+        };
+        let quoted = |symbol: &str, base: &str, quote: &str| {
+            Instrument::new(bot_core::InstrumentSpec {
+                id: format!("binance:{symbol}").parse().unwrap(),
+                base: bot_core::Asset::new(base).unwrap(),
+                quote: bot_core::Asset::new(quote).unwrap(),
+                ..spot_inst("BTCUSDT", "BTC").into()
+            })
+            .unwrap()
+        };
+        let usdt = spot_inst("BTCUSDT", "BTC");
+        let fdusd = quoted("BTCFDUSD", "BTC", "FDUSD");
+        let holdings = [pos(&usdt, dec!(0.5)), pos(&fdusd, dec!(0.5))];
+        let balance = r#"{"balances":[{"asset":"BTC","free":"0.1","locked":"0.5"}]}"#;
+        let t = FakeTransport::default();
+        t.reply(200, balance);
+        let found = spot(
+            &client(&t),
+            &[usdt.clone(), fdusd.clone()],
+            &[],
+            &holdings,
+            &[],
+        )
+        .await
+        .unwrap();
+        let lines: Vec<String> = found.iter().map(|f| f.to_string()).collect();
+        assert!(
+            found.iter().any(|f| f.level == Level::Error
+                && f.instrument.is_none()
+                && f.text.contains(
+                    "the books hold 1 BTC (summed over binance:BTCUSDT, binance:BTCFDUSD) \
+                     but the account only 0.6:"
+                )),
+            "{lines:#?}"
+        );
+        let t = FakeTransport::default();
+        t.reply(200, balance);
+        let ethbtc = quoted("ETHBTC", "ETH", "BTC");
+        let found = spot(&client(&t), &[usdt, fdusd, ethbtc], &[], &holdings, &[])
+            .await
+            .unwrap();
+        let lines: Vec<String> = found.iter().map(|f| f.to_string()).collect();
+        assert!(found.iter().all(|f| f.level != Level::Error), "{lines:#?}");
+        assert!(
+            found
+                .iter()
+                .any(|f| f.level == Level::Note
+                    && f.text.contains("BTC is also binance:ETHBTC's quote")),
+            "{lines:#?}"
+        );
+    }
+
     #[tokio::test]
     async fn spot_disagreements_are_errors() {
         let db = TempDb::new().await;

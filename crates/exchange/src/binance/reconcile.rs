@@ -90,6 +90,9 @@ pub(crate) async fn reconcile_with(
     phase: Phase,
     retry_delay: Duration,
 ) -> Result<Reconciled, ExchangeError> {
+    if let Phase::Startup(_) = phase {
+        check_assets(instruments)?;
+    }
     let by_id: HashMap<&InstrumentId, &Instrument> =
         instruments.iter().map(|i| (&i.id, i)).collect();
     let mut done = Reconciled::default();
@@ -98,8 +101,17 @@ pub(crate) async fn reconcile_with(
         let inst = by_id
             .get(&order.instrument)
             .ok_or_else(|| ExchangeError::UnknownInstrument(order.instrument.clone()))?;
-        let Some(fills) =
-            close_out(client, inst, books, &mut fees, &order, phase, retry_delay).await?
+        let Some(fills) = close_out(
+            client,
+            inst,
+            instruments,
+            books,
+            &mut fees,
+            &order,
+            phase,
+            retry_delay,
+        )
+        .await?
         else {
             continue; // left for the next startup
         };
@@ -125,9 +137,11 @@ pub(crate) async fn reconcile_with(
 /// Settles one journal order; returns the fills it recovered, or `None`
 /// when the row is left open for the next startup (see
 /// [`never_placed_closes`]).
+#[allow(clippy::too_many_arguments)]
 async fn close_out(
     client: &SignedClient,
     inst: &Instrument,
+    bases: &[Instrument],
     books: &dyn Books,
     fees: &mut FeeValuer,
     order: &JournalOrder,
@@ -208,6 +222,7 @@ async fn close_out(
             if !handled.insert(id) {
                 continue;
             }
+            check_fee_asset(bases, &fill)?;
             let fill = fees.complete(client, inst, fill).await?;
             if books
                 .record_venue_fill(&fill, inst, &id.to_string(), &order.client_order_id)
@@ -331,10 +346,54 @@ async fn cancel_orphan(
     Ok(())
 }
 
+/// Refuses a spot universe in which one asset is both a traded coin (a
+/// pair's base) and another pair's quote (BTCUSDT beside ETHBTC). The
+/// books hold base coins only and never track quote cash, so ETHBTC's
+/// trades would move the BTC balance without touching the BTC the books
+/// hold for BTCUSDT: the books-vs-account rule ([`check_balances`]) would
+/// then stop a correct run, or pass a wrong one.
+pub(crate) fn check_assets(instruments: &[Instrument]) -> Result<(), ExchangeError> {
+    for quoted in instruments {
+        if let Some(base) = instruments.iter().find(|i| i.base == quoted.quote) {
+            return Err(ExchangeError::Decode(format!(
+                "{} is both a traded coin ({}) and {}'s quote: the books track coins, not \
+                 quote cash, so they can't be checked against the account; drop one of \
+                 the two from the whitelist",
+                quoted.quote, base.id, quoted.id
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Refuses a fill whose fee was charged in a coin the books hold as a
+/// traded base (BNB fee burn with BNBUSDT whitelisted): the fee leaves
+/// the account's BNB, but the books count it as quote paid, so their BNB
+/// would overstate the account and the next balance check stop the run
+/// blaming an outside withdrawal. Turn off BNB fee burn, or drop the BNB
+/// pair.
+pub(crate) fn check_fee_asset<'a>(
+    instruments: impl IntoIterator<Item = &'a Instrument>,
+    fill: &bot_core::Fill,
+) -> Result<(), ExchangeError> {
+    if let bot_core::Fee::Other { asset, .. } = &fill.fee
+        && let Some(i) = instruments.into_iter().find(|i| i.base == *asset)
+    {
+        return Err(ExchangeError::Decode(format!(
+            "a fee was paid in {asset}, which the books hold for {}: turn off BNB fee burn \
+             (or drop {} from the whitelist), else the books overstate the account",
+            i.id, i.id
+        )));
+    }
+    Ok(())
+}
+
 /// The books may hold less than the account (coins the bot never bought),
 /// never more: more means fills the books counted didn't happen, or the
 /// balance moved outside the bot (a withdrawal, a testnet reset). At
 /// startup and, with `BinanceBroker::with_account_check`, during a run.
+/// Compared per asset: two pairs of one coin (BTCUSDT, BTCFDUSD) draw on
+/// one balance, so their holdings are summed first.
 pub(crate) async fn check_balances(
     client: &SignedClient,
     instruments: &[Instrument],
@@ -356,20 +415,24 @@ pub(crate) async fn check_balances(
             .ok_or_else(|| ExchangeError::Decode("balance asset".into()))?;
         *balances.entry(asset).or_default() += amount("free")? + amount("locked")?;
     }
+    // Per base asset, in whitelist order (deterministic message).
+    let mut held: Vec<(&str, Decimal)> = Vec::new();
     for inst in instruments {
-        let Some(held) = books.get_holding(&inst.id).await? else {
+        let Some(h) = books.get_holding(&inst.id).await? else {
             continue;
         };
-        let have = balances
-            .get(inst.base.as_str())
-            .copied()
-            .unwrap_or_default();
-        if held.qty().get() > have {
+        match held.iter_mut().find(|(a, _)| *a == inst.base.as_str()) {
+            Some((_, q)) => *q += h.qty().get(),
+            None => held.push((inst.base.as_str(), h.qty().get())),
+        }
+    }
+    for (asset, qty) in held {
+        let have = balances.get(asset).copied().unwrap_or_default();
+        if qty > have {
             return Err(ExchangeError::Decode(format!(
-                "the books hold more {} than the account does: coins left the account \
+                "the books hold more {asset} than the account does: coins left the account \
                  outside the bot (sold or withdrawn by hand, a network reset); if the \
-                 network was reset, start from a fresh db.url",
-                inst.base
+                 network was reset, start from a fresh db.url"
             )));
         }
     }
@@ -714,6 +777,115 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(err.contains("more BTC"), "{err}");
+    }
+
+    fn pair(symbol: &str, base: &str, quote: &str) -> Instrument {
+        Instrument::new(InstrumentSpec {
+            id: format!("binance:{symbol}").parse().unwrap(),
+            base: Asset::new(base).unwrap(),
+            quote: Asset::new(quote).unwrap(),
+            ..btcusdt().into()
+        })
+        .unwrap()
+    }
+
+    async fn hold(db: &TempDb, inst: &Instrument, qty: Decimal) {
+        db.store
+            .upsert_holding(
+                &Position::from_parts(
+                    inst.id.clone(),
+                    Qty::new(qty),
+                    Notional::new(dec!(100)),
+                    Notional::ZERO,
+                )
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+    }
+
+    /// BTCUSDT and BTCFDUSD each hold 0.5 BTC in the books: one balance
+    /// backs both, so the account needs 1. 0.1 free + 0.5 locked = 0.6 is
+    /// short (each pair alone would pass); 0.5 + 0.5 covers it.
+    #[tokio::test]
+    async fn two_pairs_of_one_coin_are_checked_against_one_balance() {
+        let (t, db) = (FakeTransport::default(), TempDb::new().await);
+        let pairs = [btcusdt(), pair("BTCFDUSD", "BTC", "FDUSD")];
+        hold(&db, &pairs[0], dec!(0.5)).await;
+        hold(&db, &pairs[1], dec!(0.5)).await;
+        let c = client(&t);
+        let startup = || {
+            reconcile_with(
+                &c,
+                &pairs,
+                &*db.store,
+                Phase::Startup(Orphans::Refuse),
+                Duration::ZERO,
+            )
+        };
+        t.reply(200, "[]");
+        t.reply(200, "[]");
+        t.reply(200, &account("0.1"));
+        let err = startup().await.unwrap_err().to_string();
+        assert!(err.contains("more BTC"), "{err}");
+        t.reply(200, "[]");
+        t.reply(200, "[]");
+        t.reply(200, &account("0.5"));
+        startup().await.unwrap();
+    }
+
+    /// BTC traded (BTCUSDT) and quoting ETHBTC: refused at startup before
+    /// any request; two USDT-quoted pairs are fine.
+    #[test]
+    fn a_coin_that_quotes_another_pair_is_refused() {
+        let err = check_assets(&[btcusdt(), pair("ETHBTC", "ETH", "BTC")])
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("BTC is both a traded coin (binance:BTCUSDT) and binance:ETHBTC's quote"),
+            "{err}"
+        );
+        check_assets(&[btcusdt(), pair("ETHUSDT", "ETH", "USDT")]).unwrap();
+    }
+
+    #[tokio::test]
+    async fn startup_refuses_a_coin_that_quotes_another_pair() {
+        let (t, db) = (FakeTransport::default(), TempDb::new().await);
+        let r = reconcile_with(
+            &client(&t),
+            &[pair("ETHBTC", "ETH", "BTC"), btcusdt()],
+            &*db.store,
+            Phase::Startup(Orphans::Refuse),
+            Duration::ZERO,
+        )
+        .await;
+        assert!(r.is_err());
+        assert!(t.sent().is_empty());
+    }
+
+    /// A recovered BTCUSDT trade paid its fee in BNB while BNBUSDT is
+    /// whitelisted (fee burn on): refused, nothing recorded.
+    #[tokio::test]
+    async fn a_fee_in_a_traded_coin_is_refused() {
+        let (t, db) = (FakeTransport::default(), TempDb::new().await);
+        journal(&db, Some(28)).await;
+        t.reply(200, r#"{"orderId":28,"status":"FILLED","executedQty":"1"}"#);
+        t.reply(
+            200,
+            r#"[{"id":7,"orderId":28,"price":"100","qty":"1","commission":"0.0001","commissionAsset":"BNB","time":5,"isBuyer":true,"isMaker":true}]"#,
+        );
+        let err = reconcile_with(
+            &client(&t),
+            &[btcusdt(), pair("BNBUSDT", "BNB", "USDT")],
+            &*db.store,
+            Phase::Exit,
+            Duration::ZERO,
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("fee burn"), "{err}");
+        assert_eq!(held(&db).await, None);
     }
 
     #[tokio::test]

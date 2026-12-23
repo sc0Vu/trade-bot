@@ -84,7 +84,10 @@ struct LiveOrder {
 /// `PaperBroker` (unknown instrument, reused id, sell beyond holding minus
 /// pending sells), so a strategy sees the same refusals in paper and live
 /// (invariant 3). A fee charged in a third asset (BNB) is valued in the
-/// quote asset at the trade's minute (see the `fees` module).
+/// quote asset at the trade's minute (see the `fees` module), unless the
+/// whitelist trades that coin (BNBUSDT): then it is an error, as the
+/// books' BNB would overstate the account
+/// (`reconcile::check_fee_asset`).
 pub struct BinanceBroker {
     client: SignedClient,
     instruments: HashMap<InstrumentId, Instrument>,
@@ -235,6 +238,7 @@ impl BinanceBroker {
                 .get(&order.instrument)
                 .ok_or_else(|| ExchangeError::UnknownInstrument(order.instrument.clone()))?;
             let fill = trade_to_fill(inst, &order.id, order.side, t)?;
+            super::reconcile::check_fee_asset(self.instruments.values(), &fill)?;
             let fill = self.fees.complete(&self.client, inst, fill).await?;
             // Storage folds the fill into the stored holding; that holding
             // is the position. `None`: already recorded (by a reconcile),
@@ -1197,6 +1201,45 @@ mod tests {
             db.store.get_holding(&btcusdt().id).await.unwrap(),
             Some(pos)
         );
+    }
+
+    /// BNBUSDT whitelisted beside BTCUSDT: a BTCUSDT trade whose fee
+    /// burned BNB is an error before it is valued or recorded.
+    #[tokio::test]
+    async fn bnb_fee_with_bnb_whitelisted_is_an_error() {
+        let t = FakeTransport::default();
+        let db = TempDb::new().await;
+        let client = SignedClient::new(
+            "https://testnet.binance.vision",
+            Box::new(t.clone()),
+            Credentials::new("test-key", SECRET),
+            Box::new(FixedClock(1_700_000_000_000)),
+        );
+        let bnbusdt = Instrument::new(InstrumentSpec {
+            id: "binance:BNBUSDT".parse().unwrap(),
+            base: Asset::new("BNB").unwrap(),
+            ..btcusdt().into()
+        })
+        .unwrap();
+        let mut b = BinanceBroker::open(
+            client,
+            vec![btcusdt(), bnbusdt],
+            "tbrun".into(),
+            db.store.clone(),
+        )
+        .await
+        .unwrap();
+        t.reply(200, r#"{"orderId":28}"#);
+        b.submit(market_buy("o-1")).await.unwrap();
+        t.reply(200, r#"{"orderId":28,"status":"FILLED","executedQty":"1"}"#);
+        t.reply(
+            200,
+            &format!("[{}]", trade(1, "100", "1", "0.0001", "BNB", true)),
+        );
+        let err = b.settle(&any_event()).await.unwrap_err().to_string();
+        assert!(err.contains("fee burn"), "{err}");
+        assert_eq!(t.sent().len(), 3, "no exchangeInfo / kline asked");
+        assert_eq!(db.store.get_holding(&btcusdt().id).await.unwrap(), None);
     }
 
     #[tokio::test]

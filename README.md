@@ -1321,8 +1321,8 @@ trade-bot audit --config my.toml --env-file ~/.trade-bot.env  # keys from the se
   replayed from flat; the result must equal each stored holding exactly.
   A difference means a holding was written outside the ledger or a row
   was edited.
-- **Binance spot.** Each holding is compared with the account's balance
-  (free + locked). The books may hold less, since the account can hold coins the
+- **Binance spot.** The holdings of each coin, summed over its pairs, are
+  compared with the account's balance (free + locked). The books may hold less, since the account can hold coins the
   bot didn't buy, but never more. Every stored trade must be in Binance's
   trade history with the same side, quantity, price, fee and time. Every
   Binance trade of the bot's own orders must be in the books. Orders older
@@ -1518,7 +1518,10 @@ deploy/       Prometheus, Alertmanager, Loki + Alloy, Grafana (compose) and aler
   the next open it fills after the sale, and if the sale raised less than
   the buy costs, the buy is dropped unfilled (live: `-2010`).
 - BNB fees are valued at the BNB price in the trade's minute, an
-  approximation, because Binance doesn't report its conversion rate.
+  approximation, because Binance doesn't report its conversion rate. With
+  a BNB pair whitelisted, a BNB fee stops the run (turn off fee burn).
+- A spot whitelist can't hold a coin that is also another pair's quote
+  (BTCUSDT with ETHBTC): the books track coins, not quote cash.
 - Stock splits are known only from a committed list (`config/splits/`),
   not from the venue: a split missing from it reads as a crash in a
   backtest and stops a live run (the books no longer match the account).

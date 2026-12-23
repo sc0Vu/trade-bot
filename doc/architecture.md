@@ -506,7 +506,16 @@ latest price then; one valued after (restart reconcile) gets the final
 close. `myTrades` doesn't report
 Binance's own rate, so this is an approximation of at most a minute's BNB
 price move on a fraction-of-a-percent fee. A missing pair or candle is an
-error, never a guess.
+error, never a guess. A fee in a coin the whitelist trades (BNB with
+BNBUSDT whitelisted) is an error too: the books' BNB would overstate the
+account. Turn off BNB fee burn or drop the BNB pair.
+
+**One coin, one role.** Startup refuses a spot whitelist where an asset is
+both a traded coin and another pair's quote (BTCUSDT beside ETHBTC): the
+books hold coins, not quote cash, so ETHBTC's trades would move the BTC
+balance behind the books' back. Holdings are checked against the account
+per asset, summed over every pair of that coin (BTCUSDT + BTCFDUSD draw on
+one BTC balance).
 
 ## Perpetual futures
 
@@ -770,8 +779,9 @@ stamped. Only GETs are sent. Keys come from the environment or, with
   average cost depends on order) and adds each funding credit. The result is
   compared exactly with each stored holding. It also reports journal rows not
   closed, trades whose order has no journal row, and adopted `venue-…` trades.
-- `binance::audit::spot` / `usdm`. Spot compares books with balance
-  (free + locked; less is fine). USDⓈ-M compares books with `positionRisk`
+- `binance::audit::spot` / `usdm`. Spot compares books, summed per base
+  asset, with balance (free + locked; less is fine; a coin that also quotes
+  a pair is a note, uncheckable). USDⓈ-M compares books with `positionRisk`
   (must be equal). Then trade history from the oldest stored trade id
   (`fromId`, ≤ 50 pages of 1000). Every stored trade must be there and be the
   same; a third-asset fee is compared by asset and amount, not the books'
