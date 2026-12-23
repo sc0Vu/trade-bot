@@ -7,6 +7,11 @@
 //! Binance's documented weight of 1. An endpoint not listed costs 20, the
 //! largest weight the bot otherwise pays. Binance's own count, reported on
 //! every response, corrects any drift ([`crate::rate_limit::RateLimiter::observe_used`]).
+//!
+//! USDⓈ-M futures (`/fapi`) share these tables: their own `exchangeInfo`
+//! `rateLimits` replace the defaults on every instrument lookup. Listed
+//! futures weights are Binance's documented ones (exchangeInfo,
+//! leverageBracket and positionMargin 1, income 30); the rest cost 20.
 
 use super::signed::Method;
 use crate::rate_limit::{Kind, Limit};
@@ -37,13 +42,26 @@ pub fn weight(method: Method, path: &str, query: &str) -> u64 {
         (_, "/api/v3/openOrders") => 80,
         // Binance's docs (Wallet, "Get Spot Delist Schedule"): IP weight 100.
         (_, "/sapi/v1/spot/delist-schedule") => 100,
+        // Binance's USDⓈ-M docs: exchangeInfo, leverageBracket and
+        // positionMargin weight 1, income 30.
+        (_, "/fapi/v1/exchangeInfo" | "/fapi/v1/leverageBracket") => 1,
+        (Method::Post, "/fapi/v1/positionMargin") => 1,
+        (_, "/fapi/v1/income") => 30,
         _ => 20,
     }
 }
 
-/// Orders one call places: 1 for a new order, else 0.
+/// Orders one call places: 1 for a new order (spot, futures, or a futures
+/// conditional `algoOrder`, which Binance counts against the same ORDERS
+/// windows), else 0.
 pub fn orders(method: Method, path: &str) -> u64 {
-    u64::from(method == Method::Post && path == "/api/v3/order")
+    u64::from(
+        method == Method::Post
+            && matches!(
+                path,
+                "/api/v3/order" | "/fapi/v1/order" | "/fapi/v1/algoOrder"
+            ),
+    )
 }
 
 /// Binance's published spot limits as of 2026-10-23, with the process's share ([`crate::rate_limit::headroom`]):
@@ -142,6 +160,24 @@ mod tests {
         assert_eq!(orders(Method::Post, "/api/v3/order"), 1);
         assert_eq!(orders(Method::Delete, "/api/v3/order"), 0);
         assert_eq!(orders(Method::Get, "/api/v3/order"), 0);
+        // Futures: a new order and a new conditional (stop) order count.
+        assert_eq!(orders(Method::Post, "/fapi/v1/order"), 1);
+        assert_eq!(orders(Method::Post, "/fapi/v1/algoOrder"), 1);
+        assert_eq!(orders(Method::Delete, "/fapi/v1/order"), 0);
+        assert_eq!(orders(Method::Delete, "/fapi/v1/algoOrder"), 0);
+        assert_eq!(orders(Method::Get, "/fapi/v1/algoOrder"), 0);
+    }
+
+    /// Futures weights from Binance's USDⓈ-M docs; unlisted ones stay 20.
+    #[test]
+    fn futures_weights_follow_the_docs() {
+        let g = Method::Get;
+        assert_eq!(weight(g, "/fapi/v1/exchangeInfo", ""), 1);
+        assert_eq!(weight(g, "/fapi/v1/leverageBracket", "symbol=BTCUSDT"), 1);
+        assert_eq!(weight(Method::Post, "/fapi/v1/positionMargin", ""), 1);
+        assert_eq!(weight(g, "/fapi/v1/income", "incomeType=FUNDING_FEE"), 30);
+        assert_eq!(weight(g, "/fapi/v3/positionRisk", ""), 20);
+        assert_eq!(weight(Method::Post, "/fapi/v1/order", ""), 20);
     }
 
     #[test]

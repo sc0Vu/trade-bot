@@ -809,7 +809,7 @@ impl Broker for UsdmBroker {
     }
 
     /// `POST /fapi/v1/positionMargin` (type 1 add, 2 reduce; one-way
-    /// `BOTH`; weight 1, counted at the default 20). Flat or zero → refused
+    /// `BOTH`; weight 1). Flat or zero → refused
     /// here, as paper; the rest is Binance's call: not isolated `-4049`,
     /// short of wallet `-4050` / `-4051`, no position `-4054`, … are
     /// rejections (codes and the `{"code":200,"amount":5,"type":1}` reply
