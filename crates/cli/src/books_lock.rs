@@ -56,6 +56,63 @@ pub(crate) fn acquire(url: &str, data_dir: &Path) -> anyhow::Result<Option<Books
     let Some(path) = lock_path(url, data_dir) else {
         return Ok(None);
     };
+    take(path, |holder, path| {
+        format!(
+            "another run is using these books ({holder}); stop it first: two runs on one \
+             account cancel and sell each other's orders. Lock: {}",
+            path.display()
+        )
+    })
+    .map(Some)
+}
+
+/// One lock per instrument a run sends orders on, scoped to the account
+/// (`account` = the venue's account key, hashed with the instrument into
+/// the file name, so no key reaches the disk) and the network. Two bots
+/// with their own books (config `name`) on one account and one symbol
+/// would each see the other's fills as outside trades and sell each
+/// other's holdings; the books lock can't see that (different files).
+/// Different accounts (sub-account keys) on one symbol stay allowed.
+pub(crate) fn acquire_instruments(
+    ids: &[bot_core::InstrumentId],
+    account: &str,
+    network: &str,
+    data_dir: &Path,
+) -> anyhow::Result<Vec<BooksLock>> {
+    ids.iter()
+        .map(|id| {
+            let path = instrument_lock_path(id, account, network, data_dir);
+            take(path, |holder, path| {
+                format!(
+                    "another run trades {id} on this account and network ({holder}); stop it \
+                     or drop {id} from one whitelist: two bots on one symbol of one account \
+                     sell each other's holdings. Lock: {}",
+                    path.display()
+                )
+            })
+        })
+        .collect()
+}
+
+/// `data_dir/locks/instrument-<hash>.lock`, the hash over account,
+/// network and instrument id.
+pub(crate) fn instrument_lock_path(
+    id: &bot_core::InstrumentId,
+    account: &str,
+    network: &str,
+    data_dir: &Path,
+) -> PathBuf {
+    let digest = Sha256::digest(format!("{account}\n{network}\n{id}").as_bytes());
+    let hex: String = digest.iter().take(16).map(|b| format!("{b:02x}")).collect();
+    data_dir
+        .join("locks")
+        .join(format!("instrument-{hex}.lock"))
+}
+
+/// Locks `path` (creating it and its folder) and writes this process's id
+/// and start time into it; held by another process → `refused(holder,
+/// path)` as the error.
+fn take(path: PathBuf, refused: impl Fn(&str, &Path) -> String) -> anyhow::Result<BooksLock> {
     if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
         std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
     }
@@ -72,16 +129,12 @@ pub(crate) fn acquire(url: &str, data_dir: &Path) -> anyhow::Result<Option<Books
             let mut holder = String::new();
             let _ = file.read_to_string(&mut holder);
             let holder = holder.trim();
-            anyhow::bail!(
-                "another run is using these books ({}); stop it first: two runs on one \
-                 account cancel and sell each other's orders. Lock: {}",
-                if holder.is_empty() {
-                    "holder unknown"
-                } else {
-                    holder
-                },
-                path.display()
-            );
+            let holder = if holder.is_empty() {
+                "holder unknown"
+            } else {
+                holder
+            };
+            anyhow::bail!(refused(holder, &path));
         }
         Err(TryLockError::Error(e)) => {
             return Err(e).with_context(|| format!("locking {}", path.display()));
@@ -96,7 +149,7 @@ pub(crate) fn acquire(url: &str, data_dir: &Path) -> anyhow::Result<Option<Books
     file.rewind()?;
     writeln!(file, "pid {}, started {started}", std::process::id())?;
     file.flush()?;
-    Ok(Some(BooksLock { _file: file, path }))
+    Ok(BooksLock { _file: file, path })
 }
 
 #[cfg(test)]
@@ -144,6 +197,33 @@ mod tests {
         assert!(e.contains(&format!("pid {}", std::process::id())), "{e}");
         drop(first);
         assert!(acquire(&url, &dir).unwrap().is_some());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Same account + network + symbol: the second bot is refused, named
+    /// the symbol. Another account, another network or another symbol:
+    /// allowed. Released when the first ends.
+    #[test]
+    fn two_bots_on_one_symbol_of_one_account_are_refused() {
+        let dir = std::env::temp_dir().join(format!("instr-lock-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let btc: bot_core::InstrumentId = "binance:BTCUSDT".parse().unwrap();
+        let eth: bot_core::InstrumentId = "binance:ETHUSDT".parse().unwrap();
+        let first = acquire_instruments(&[btc.clone(), eth.clone()], "keyA", "demo", &dir).unwrap();
+        let e = acquire_instruments(std::slice::from_ref(&btc), "keyA", "demo", &dir)
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("another run trades binance:BTCUSDT"), "{e}");
+        assert!(!e.contains("keyA"), "no key in the message: {e}");
+        let other_account = acquire_instruments(std::slice::from_ref(&btc), "keyB", "demo", &dir);
+        let other_network = acquire_instruments(std::slice::from_ref(&btc), "keyA", "live", &dir);
+        let sol: bot_core::InstrumentId = "binance:SOLUSDT".parse().unwrap();
+        let other_symbol = acquire_instruments(&[sol], "keyA", "demo", &dir);
+        assert!(other_account.is_ok() && other_network.is_ok() && other_symbol.is_ok());
+        let p = instrument_lock_path(&btc, "keyA", "demo", &dir);
+        assert!(!p.to_string_lossy().contains("keyA"));
+        drop(first);
+        assert!(acquire_instruments(&[btc], "keyA", "demo", &dir).is_ok());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

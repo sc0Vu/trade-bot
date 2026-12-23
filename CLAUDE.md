@@ -652,6 +652,10 @@ by signed `GET /api/v3/account` + `canTrade`, bad key = error before first candl
    no password on disk), taken before open, held all run, freed by the OS
    on any exit (no stale lock); holder's pid + start shown to a second run,
    which refuses. This machine only (MySQL across machines: not covered).
+   One bot per (account, network, instrument) too (`books_lock::acquire_instruments`,
+   order routes only, local paper none): `data/locks/instrument-<sha256(key values,
+   network, id)>.lock` held all run, so two bots with own books (`name`) on one
+   symbol of one account are refused; sub-accounts (other keys) allowed.
    Refusals identical to PaperBroker. Fee in third asset (BNB) → valued
    (`binance::fees`) at `close` of 1m `{asset}{quote}` kline containing trade
    (REST includes minute in progress: valued during it = latest price then,

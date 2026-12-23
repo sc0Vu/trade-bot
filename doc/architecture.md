@@ -660,6 +660,15 @@ selling what the other placed) is refused at start, naming the holder's
 process id. The system frees the lock when the process ends, crash
 included, so a restart never meets a stale lock. It covers one machine.
 
+Books apart don't make bots apart: two bots with their own books (config
+`name`) trading one symbol of one account would each read the other's
+fills as outside trades and sell the other's holding. So a run that sends
+orders also locks each whitelisted instrument for its account and network
+(`books_lock::acquire_instruments`; the account told apart by a hash of
+its keys, never written). A second bot on the same symbol of the same
+account is refused at start; another sub-account's keys, another network
+or a local paper run are not affected.
+
 ## Restarts
 
 A restart should carry on, not start over. Three things make that work:

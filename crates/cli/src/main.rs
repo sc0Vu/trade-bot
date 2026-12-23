@@ -166,6 +166,8 @@ async fn run_bot(a: RunArgs, cfg: config::Config) -> anyhow::Result<()> {
         exchange::rate_limit::set_headroom(share)
             .map_err(|e| anyhow::anyhow!("exchange.rate_budget: {e}"))?;
     }
+    // Held all run: no second bot on one symbol of this account.
+    let _instrument_locks = instrument_locks(&cfg, route)?;
     match route {
         Route::UsdmOrders(network) => run_usdm_orders(cfg, network, a.cancel_orphans).await,
         Route::UsdmPaper => {
@@ -202,6 +204,37 @@ async fn run_bot(a: RunArgs, cfg: config::Config) -> anyhow::Result<()> {
         }
         Route::Spot(_) | Route::BinanceUsOrders => run_spot(cfg, route, a.cancel_orphans).await,
     }
+}
+
+/// The per-instrument account locks ([`books_lock::acquire_instruments`])
+/// of a run that sends orders to an account; none for local paper runs
+/// (nothing shared: each has its own in-memory broker). The account is
+/// told apart by its keys' values (hashed, never written), so two env
+/// names holding one key still collide; keys unset → no lock here, the
+/// run's own credential check refuses it.
+fn instrument_locks(
+    cfg: &config::Config,
+    route: Route,
+) -> anyhow::Result<Vec<books_lock::BooksLock>> {
+    let network = match route {
+        Route::Spot(n) | Route::UsdmOrders(n) | Route::Etoro(n) | Route::EtoroCfd(n) => n,
+        Route::BinanceUsOrders => Network::Live,
+        Route::UsdmPaper | Route::MaxPaper | Route::BinanceUsPaper | Route::EtoroCfdPaper(_) => {
+            return Ok(Vec::new());
+        }
+    };
+    let Some((key, secret)) = cfg.exchange.key_vars() else {
+        return Ok(Vec::new());
+    };
+    let (Ok(key), Ok(secret)) = (std::env::var(key), std::env::var(secret)) else {
+        return Ok(Vec::new());
+    };
+    books_lock::acquire_instruments(
+        &cfg.whitelist,
+        &format!("{key}\n{secret}"),
+        &format!("{network:?}"),
+        Path::new("data"),
+    )
 }
 
 /// A Binance spot run on `network` (gated by [`preflight::route`]).
