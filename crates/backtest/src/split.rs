@@ -43,6 +43,10 @@ impl Broker for SplitBroker {
         }
     }
 
+    fn forgiven(&self) -> Vec<exchange::Forgiven> {
+        self.perp.forgiven()
+    }
+
     async fn adjust_margin(
         &mut self,
         instrument: &InstrumentId,

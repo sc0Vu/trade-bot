@@ -89,6 +89,9 @@ pub struct RunReport {
     /// Why the kill switch stopped the run, if it did ([`KillSwitch`]):
     /// everything was closed and the feed's remaining events weren't read.
     pub killed: Option<String>,
+    /// Losses the venue absorbed at forced closes
+    /// ([`exchange::Broker::forgiven`]): the report books them back.
+    pub forgiven: Vec<exchange::Forgiven>,
 }
 
 /// What a live run looks like after one event: enough for a status page,
@@ -403,6 +406,7 @@ async fn run_inner<P: Provider + ?Sized>(
         .iter()
         .map(|id| run.broker.position(id))
         .collect();
+    run.report.forgiven = run.broker.forgiven();
     Ok(run.report)
 }
 

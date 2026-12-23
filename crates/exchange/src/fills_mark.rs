@@ -189,6 +189,10 @@ impl Broker for Marked {
         self.inner.client_order_id(id)
     }
 
+    fn forgiven(&self) -> Vec<crate::Forgiven> {
+        self.inner.forgiven()
+    }
+
     fn fills_mark(&self) -> Option<i64> {
         self.mark
     }

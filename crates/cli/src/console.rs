@@ -1274,6 +1274,7 @@ mod tests {
             cash_interest: Notional::ZERO,
             funding: Notional::ZERO,
             dividends: Notional::ZERO,
+            forgiven: Notional::ZERO,
             equity_curve: curve,
             killed: None,
         };

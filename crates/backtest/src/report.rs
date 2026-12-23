@@ -99,6 +99,10 @@ pub struct Report {
     pub funding: Notional,
     /// Dividends received (negative: paid by shorts), in realized P&L.
     pub dividends: Notional,
+    /// Losses the venue absorbed at forced closes (insurance fund,
+    /// negative balance protection), added back to cash: the fills say
+    /// the account lost them, the broker's wallet says it didn't.
+    pub forgiven: Notional,
     /// Equity after each close time, oldest first: the series drawdown
     /// and Sharpe are computed from (for charts).
     pub equity_curve: Vec<(bot_core::Timestamp, Notional)>,
@@ -239,6 +243,7 @@ impl Report {
             wins: 0,
             funding: Notional::ZERO,
             dividends: Notional::ZERO,
+            forgiven: Notional::ZERO,
             fees: Notional::ZERO,
             applied: Vec::new(),
         };
@@ -277,6 +282,7 @@ impl Report {
         splits.sort_by_key(|s| s.at);
         let mut splits = splits.into_iter().peekable();
         let mut fills = run.fills.iter().peekable();
+        let mut forgiven = run.forgiven.iter().peekable();
         let mut equity = Vec::new();
         let mut curve = Vec::new();
         let mut exposed = 0usize;
@@ -315,6 +321,14 @@ impl Report {
                 }
                 if let Some(inst) = by_id.get(&f.instrument) {
                     ledger.apply(f, inst);
+                }
+                // What the venue absorbed at this forced close: the broker
+                // stamped it with the liquidation fill.
+                while let Some(g) =
+                    forgiven.next_if(|g| g.at == f.ts && g.instrument == f.instrument)
+                {
+                    ledger.cash += g.amount;
+                    ledger.forgiven += g.amount;
                 }
                 if fills.peek().is_none_or(|next| next.ts != f.ts) {
                     ledger.instant_done();
@@ -380,6 +394,7 @@ impl Report {
             cash_interest,
             funding: ledger.funding,
             dividends: ledger.dividends,
+            forgiven: ledger.forgiven,
             equity_curve: curve.into_iter().zip(equity).collect(),
             killed: run.killed.clone(),
         }
@@ -395,6 +410,7 @@ struct Ledger {
     wins: usize,
     funding: Notional,
     dividends: Notional,
+    forgiven: Notional,
     fees: Notional,
     /// Splits applied so far.
     applied: Vec<bot_core::Split>,
@@ -753,6 +769,13 @@ impl fmt::Display for Report {
         }
         if !self.dividends.is_zero() {
             write!(f, "\ndividends        {}", self.dividends.get().round_dp(8))?;
+        }
+        if !self.forgiven.is_zero() {
+            write!(
+                f,
+                "\nloss absorbed    {} (by the venue at forced closes: insurance fund, negative balance protection)",
+                self.forgiven.get().round_dp(8)
+            )?;
         }
         if let Some(e) = self.earn {
             write!(

@@ -212,6 +212,10 @@ there (isolated: its margin, cross: wallet), id `liq-N`; never loses past it.
 A bar that breaches LP liquidates BEFORE any of its fills except one at an open
 short of LP (path unknown → worse case; a stop past LP never fills first), and the
 liquidation cancels the symbol's pending orders (Binance; CFD close-out keeps them).
+Insurance only past the account's equity: cross floors the wallet at −(other cross
+UPNL), CFD close-out at −Σ other positions' (margin + UPNL); what was absorbed →
+`Broker::forgiven` (`Forgiven { at, instrument, amount }`) → `RunReport.forgiven` →
+report adds it to cash right after that liq fill (`Report.forgiven`, line "loss absorbed").
 Backtest: `BacktestProvider::with_perp(PerpSetup { terms, clearance })`
 → PerpPaperBroker (wallet = initial cash; asset classes = Perpetual only),
 `with_events` merges `Funding` (engine: Funding → ctx position refreshed,

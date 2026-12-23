@@ -60,7 +60,7 @@
 
 use super::broker::cap_at_limit;
 use super::{Decision, FeeModel, FillModel, OrderState, SlippageModel};
-use crate::{Broker, ExchangeError};
+use crate::{Broker, ExchangeError, Forgiven};
 use async_trait::async_trait;
 use bot_core::margin::{self, Brackets, MarginMode};
 use bot_core::{
@@ -138,6 +138,8 @@ pub struct PerpPaperBroker {
     next_liq: u64,
     /// Share of a stock CFD's dividend booked ([`DividendTerms`]).
     dividends: DividendTerms,
+    /// Losses absorbed at forced closes ([`Broker::forgiven`]).
+    forgiven: Vec<Forgiven>,
 }
 
 impl PerpPaperBroker {
@@ -190,6 +192,7 @@ impl PerpPaperBroker {
             marks: HashMap::new(),
             mark_bars: HashMap::new(),
             next_liq: 1,
+            forgiven: Vec::new(),
             dividends: DividendTerms::GROSS,
         })
     }
@@ -601,11 +604,15 @@ impl PerpPaperBroker {
         self.pending.retain(|o| o.order.instrument != *id);
         // The clearance fee comes out of the margin left at that price
         // (Binance), never more: isolated = its margin, cross = the wallet.
+        // Cross: the other cross positions' unrealized P&L is margin too
+        // (the liquidation price counts it), so it backs this loss before
+        // any insurance does.
         let entry = p.cost_basis().get() / p.qty().get();
         let pnl = p.qty().get() * (price.get() - entry);
+        let others = self.cross_others(Some(id)).2;
         let left = match self.mode(id) {
             MarginMode::Isolated => self.isolated_margin(id).get(),
-            MarginMode::Cross => self.wallet.get(),
+            MarginMode::Cross => self.wallet.get() + others.get(),
         } + pnl;
         let fee = Notional::new(
             (inst.notional(qty, price).get() * self.clearance)
@@ -627,15 +634,32 @@ impl PerpPaperBroker {
         .ok()?;
         tracing::warn!(instrument = %id, "paper perpetual liquidated");
         self.book(&fill, &inst, true).ok()?;
-        // Cross: a loss past the wallet is the venue's insurance fund's.
-        if self.wallet.is_negative() {
-            self.wallet = Notional::ZERO;
+        // Cross: a loss past the account's equity (wallet + the other
+        // cross positions' unrealized P&L) is the insurance fund's; a
+        // loss those profits cover stays the trader's (the wallet may go
+        // below zero while they are open).
+        if self.mode(id) == MarginMode::Cross && self.wallet + others < Notional::ZERO {
+            self.forgive(&fill, -others);
         }
         Some(fill)
     }
 }
 
 impl PerpPaperBroker {
+    /// Raises the wallet to `floor` after the forced close `fill`, and
+    /// records what the venue absorbed.
+    fn forgive(&mut self, fill: &Fill, floor: Notional) {
+        let amount = floor - self.wallet;
+        if amount.is_positive() {
+            self.wallet = floor;
+            self.forgiven.push(Forgiven {
+                at: fill.ts,
+                instrument: fill.instrument.clone(),
+                amount,
+            });
+        }
+    }
+
     /// A CFD's forced close at `price`: the ordinary taker fee (eToro
     /// charges its usual spread, no clearance fee), and the loss is the
     /// trader's in full, past the position's margin on a gap (the terms:
@@ -665,8 +689,16 @@ impl PerpPaperBroker {
         .ok()?;
         tracing::warn!(instrument = %inst.id, "paper CFD closed out: loss reached its margin limit");
         self.book(&fill, inst, false).ok()?;
-        if self.wallet.is_negative() {
-            self.wallet = Notional::ZERO;
+        // Negative balance protection is the account's: the other
+        // positions' margin and unrealized P&L still back this loss.
+        let others: Notional = self
+            .positions
+            .keys()
+            .filter(|k| **k != inst.id)
+            .map(|k| self.isolated_margin(k) + self.upnl(k))
+            .sum();
+        if self.wallet + others < Notional::ZERO {
+            self.forgive(&fill, -others);
         }
         Some(fill)
     }
@@ -1000,6 +1032,10 @@ impl Broker for PerpPaperBroker {
 
     fn open_orders(&self) -> Vec<Order> {
         self.pending.iter().map(|p| p.order.clone()).collect()
+    }
+
+    fn forgiven(&self) -> Vec<Forgiven> {
+        self.forgiven.clone()
     }
 }
 
@@ -1482,6 +1518,84 @@ mod tests {
         assert!(b.position(&z.id).is_flat());
         assert_eq!(b.position(&a.id).qty(), Qty::new(dec!(1)));
         assert_eq!(b.isolated_margin(&a.id), Notional::new(dec!(3000)));
+    }
+
+    /// Two cross 10x longs, wallet 8,000: 1 AAA and 1 ZZZ @ 30,000 (fee
+    /// 15 each) → wallet 7,970. AAA marks 40,000: UPNL +10,000,
+    /// maintenance 160. ZZZ's LP = (7970 − 160 + 10000 − 30000)/(0.004 −
+    /// 1) = 12,238.95…, sold at 12,238.9: loss 17,761.1; margin left =
+    /// 7,970 + 10,000 − 17,761.1 = 208.9, clearance 152.98625 fits →
+    /// wallet 7,970 − 17,761.1 − 152.98625 = −9,944.08625, equity with
+    /// AAA's profit 55.91375 (the old floor at 0 gave away 9,944.09).
+    #[tokio::test]
+    async fn a_cross_loss_covered_by_other_profits_is_not_forgiven() {
+        let mk = |sym: &str| {
+            Instrument::new(InstrumentSpec {
+                id: format!("binance-usdm:{sym}USDT").parse().unwrap(),
+                base: bot_core::Asset::new(sym).unwrap(),
+                ..(*perp()).clone()
+            })
+            .unwrap()
+        };
+        let (a, z) = (mk("AAA"), mk("ZZZ"));
+        let terms = PerpTerms {
+            leverage: 10,
+            mode: MarginMode::Cross,
+            brackets: brackets(),
+            close_out: None,
+        };
+        let mut b = PerpPaperBroker::new(
+            vec![a.clone(), z.clone()],
+            HashMap::from([(a.id.clone(), terms.clone()), (z.id.clone(), terms)]),
+            Box::new(NextOpenFillModel),
+            Box::new(BpsSlippage::new(dec!(0)).unwrap()),
+            Box::new(RateFee::new(dec!(0.0002), dec!(0.0005), FeeAsset::Quote).unwrap()),
+            Notional::new(dec!(8000)),
+            dec!(0.0125),
+        )
+        .unwrap();
+        let on = |i: &Instrument, n: i64, ohlc: [&str; 4]| {
+            MarketEvent::Candle(
+                bot_core::Candle::new(bot_core::CandleSpec {
+                    instrument: i.id.clone(),
+                    ..candle(n, ohlc).into()
+                })
+                .unwrap(),
+            )
+        };
+        let buy = |n: u32, i: &Instrument| {
+            Order::new(OrderSpec {
+                id: OrderId::new(format!("o-{n}")).unwrap(),
+                instrument: i.id.clone(),
+                side: Side::Buy,
+                size: Size::Base(Qty::new(dec!(1))),
+                kind: OrderKind::Market,
+                created_at: candle(0, ["1", "1", "1", "1"]).close_time,
+            })
+            .unwrap()
+        };
+        let flat = ["30000", "30000", "30000", "30000"];
+        for i in [&a, &z] {
+            b.settle(&on(i, 0, flat)).await.unwrap();
+        }
+        b.submit(buy(1, &a)).await.unwrap();
+        b.submit(buy(2, &z)).await.unwrap();
+        for i in [&a, &z] {
+            b.settle(&on(i, 1, flat)).await.unwrap();
+        }
+        assert_eq!(b.wallet(), Notional::new(dec!(7970)));
+        b.settle(&on(&a, 2, ["40000", "40000", "40000", "40000"]))
+            .await
+            .unwrap();
+        let f = b
+            .settle(&on(&z, 2, ["30000", "30000", "12000", "12500"]))
+            .await
+            .unwrap();
+        assert_eq!(f.len(), 1);
+        assert_eq!(f[0].price, Price::new(dec!(12238.9)));
+        assert_eq!(f[0].fee, Fee::Quote(Notional::new(dec!(152.98625))));
+        assert_eq!(b.wallet(), Notional::new(dec!(-9944.08625)));
+        assert_eq!(b.position(&a.id).qty(), Qty::new(dec!(1)));
     }
 
     /// Isolated 2x, wallet 1,000: long 10 @ 100 (fee 0.5) → margin 500,

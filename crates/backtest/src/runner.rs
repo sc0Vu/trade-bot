@@ -400,6 +400,47 @@ mod tests {
         assert_eq!(r.final_equity, Notional::new(dec!(889.175)));
     }
 
+    /// 1x CFD, cash 101: short 1 at t1's open 100 (fee 0.15) → margin
+    /// 100, wallet 0.85; the t2 sell is refused (no margin). t3 opens at
+    /// 300, past the 150 close-out: bought back at 300, loss 200, fee
+    /// 0.45 → wallet 0.85 + 100 − 200 − 0.45 = −99.6, floored at 0
+    /// (negative balance protection): the venue absorbs 99.6. The report
+    /// books the same: equity 101 − 0.15 − 200 − 0.45 + 99.6 = 0, not
+    /// −99.6.
+    #[tokio::test]
+    async fn a_loss_the_venue_absorbs_is_absorbed_in_the_report_too() {
+        let spot = btcusdt();
+        let id = spot.id.clone();
+        let provider = BacktestProvider::new(
+            vec![spot],
+            vec![
+                candle(&id, 0, ["100", "100", "100", "100"]),
+                candle(&id, 1, ["100", "100", "100", "100"]),
+                candle(&id, 2, ["100", "100", "100", "100"]),
+                candle(&id, 3, ["300", "300", "300", "300"]),
+            ],
+            PaperConfig {
+                fees: RateFee::new(dec!(0.0015), dec!(0.0015), FeeAsset::Quote).unwrap(),
+                slippage: BpsSlippage::zero(),
+                initial_cash: Notional::new(dec!(101)),
+            },
+        )
+        .as_cfds(1)
+        .unwrap();
+        let config = EngineConfig {
+            whitelist: vec![id],
+            history_len: 10,
+            ..Default::default()
+        };
+        let r = run_backtest(&provider, &mut Shorter, Params::default(), &config)
+            .await
+            .unwrap();
+        assert_eq!(r.fills, 2, "the short and the close-out");
+        assert_eq!(r.forgiven, Notional::new(dec!(99.6)));
+        assert_eq!(r.final_equity, Notional::ZERO);
+        assert!(!r.min_cash.is_negative(), "{}", r.min_cash);
+    }
+
     /// Sells 1 (base) at t0's close and again at t2's close.
     struct Shorter;
 

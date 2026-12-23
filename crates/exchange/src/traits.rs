@@ -92,6 +92,14 @@ pub trait Broker: Send {
         Vec::new()
     }
 
+    /// Losses the venue took over at a forced close (insurance fund,
+    /// negative balance protection), in the order they happened: the
+    /// account never paid them, so a report replaying fills must not
+    /// either. Default: none (spot; a live venue's books show it).
+    fn forgiven(&self) -> Vec<Forgiven> {
+        Vec::new()
+    }
+
     /// The id the venue knows order `id` by, for log lines only: never a
     /// decision input, so backtest and live stay identical. A live broker
     /// returns the client order id it sent; a fill recovered from an
@@ -143,4 +151,14 @@ pub trait Broker: Send {
             "this broker can't move funds between wallets",
         ))
     }
+}
+
+/// A loss the venue absorbed at a forced close: `amount` (positive) of
+/// quote the account kept that its fills say it lost, booked right after
+/// the liquidation fill on `instrument` stamped `at`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Forgiven {
+    pub at: bot_core::Timestamp,
+    pub instrument: bot_core::InstrumentId,
+    pub amount: bot_core::Notional,
 }
