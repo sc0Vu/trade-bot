@@ -8,7 +8,8 @@
 //! 1. **Facts** ([`Fact`]) are computed here, never by the model: returns,
 //!    drawdown, volatility and dividends from the cached venue bars (split
 //!    adjusted with the committed splits list), the benchmark's returns over
-//!    the same windows, annual figures from SEC EDGAR filings, two
+//!    the same windows, annual and quarterly figures from SEC EDGAR
+//!    filings, two
 //!    backtests (buy_and_hold, sma_trend) run through the `backtest`
 //!    command's code (model output, labelled so), and the newest cached
 //!    macro readings. Each has an id (`F1`, `F2`, …), a source and a
@@ -391,52 +392,100 @@ struct Entry<'a> {
     frame: Option<String>,
 }
 
-/// One annual figure from a 10-K.
+/// One reported figure for a period.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Annual {
-    /// Fiscal year end (`YYYY-MM-DD`).
+pub struct Period {
+    /// Period end (`YYYY-MM-DD`): the fiscal year's or quarter's.
     pub end: String,
+    /// SEC's calendar frame (`CY2024`, `CY2024Q3`).
+    pub frame: String,
     pub value: Decimal,
 }
 
-/// Annual values of the first `concepts` entry with any (US GAAP), newest
-/// first: 10-K rows whose SEC `frame` is a whole calendar year (`CY2024`,
-/// not a quarter or an instant), one per fiscal year end. The frame is
-/// SEC's own pick among duplicate filings of a period.
-fn annuals(cf: &CompanyFacts, concepts: &[&str], unit: &str) -> anyhow::Result<Vec<Annual>> {
+/// `f` is a whole calendar year frame (`CY2024`).
+fn year_frame(f: &str) -> bool {
+    f.len() == 6 && f.starts_with("CY") && f[2..].bytes().all(|b| b.is_ascii_digit())
+}
+
+/// `f` is a quarter duration frame (`CY2024Q3`; `CY2024Q3I`, an
+/// instant, is not): (year, quarter).
+fn quarter_frame(f: &str) -> Option<(u32, u32)> {
+    if f.len() != 8 || !f.starts_with("CY") || f.as_bytes()[6] != b'Q' {
+        return None;
+    }
+    let year = f[2..6].parse().ok()?;
+    let q = f[7..].parse().ok().filter(|q| (1..=4).contains(q))?;
+    Some((year, q))
+}
+
+/// Values of the first `concepts` entry with any (US GAAP), newest first:
+/// rows `keep` accepts (form and frame), one per period end and per
+/// frame. The frame is SEC's own pick among duplicate filings of a
+/// period (a 10-Q repeats last year's quarter; only one row carries it).
+fn periods(
+    cf: &CompanyFacts,
+    concepts: &[&str],
+    unit: &str,
+    keep: impl Fn(&str, &str) -> bool,
+) -> anyhow::Result<Vec<Period>> {
     let Some(gaap) = cf.facts.get("us-gaap") else {
         return Ok(Vec::new());
     };
-    let mut best: Vec<Annual> = Vec::new();
+    let mut best: Vec<Period> = Vec::new();
     for name in concepts {
         let Some(rows) = gaap.get(*name).and_then(|c| c.units.get(unit)) else {
             continue;
         };
-        let mut out: Vec<Annual> = Vec::new();
+        let mut out: Vec<Period> = Vec::new();
         for e in rows {
-            let whole_year = e.frame.as_deref().is_some_and(|f| {
-                f.len() == 6 && f.starts_with("CY") && f[2..].bytes().all(|b| b.is_ascii_digit())
-            });
-            if e.form != "10-K" || !whole_year || out.iter().any(|a| a.end == e.end) {
+            let Some(frame) = e.frame.as_deref() else {
+                continue;
+            };
+            if !keep(&e.form, frame) || out.iter().any(|a| a.end == e.end || a.frame == frame) {
                 continue;
             }
             let value = Decimal::from_str(e.val.get())
                 .or_else(|_| Decimal::from_scientific(e.val.get()))
                 .with_context(|| format!("SEC {name}: value {} isn't a number", e.val.get()))?;
-            out.push(Annual {
+            out.push(Period {
                 end: e.end.clone(),
+                frame: frame.to_owned(),
                 value,
             });
         }
         out.sort_by(|a, b| b.end.cmp(&a.end));
         // Companies switch tags (NVDA: Revenues → RevenueFromContract…):
-        // keep the concept with the newest year.
+        // keep the concept with the newest period.
         if out.first().map(|a| &a.end) > best.first().map(|a| &a.end) {
             best = out;
         }
     }
     Ok(best)
 }
+
+/// Annual values: 10-K rows whose frame is a whole calendar year (not a
+/// quarter or an instant), newest first.
+fn annuals(cf: &CompanyFacts, concepts: &[&str], unit: &str) -> anyhow::Result<Vec<Period>> {
+    periods(cf, concepts, unit, |form, frame| {
+        form == "10-K" && year_frame(frame)
+    })
+}
+
+/// Quarterly values: 10-Q or 10-K rows whose frame is a calendar quarter,
+/// newest first. Only the quarters SEC frames publish: a fiscal fourth
+/// quarter appears only where a filing reports those three months
+/// itself; it is never derived as the year less three quarters.
+fn quarters(cf: &CompanyFacts, concepts: &[&str], unit: &str) -> anyhow::Result<Vec<Period>> {
+    periods(cf, concepts, unit, |form, frame| {
+        (form == "10-Q" || form == "10-K") && quarter_frame(frame).is_some()
+    })
+}
+
+/// Revenue tags, old and new (the newest-reporting one is read).
+const REVENUE: &[&str] = &[
+    "Revenues",
+    "RevenueFromContractWithCustomerExcludingAssessedTax",
+];
 
 /// Billions with two decimals: 60922000000 → "60.92".
 fn billions(d: Decimal) -> String {
@@ -449,14 +498,7 @@ pub fn sec_facts(facts: &mut Facts, json: &str) -> anyhow::Result<()> {
     let cf: CompanyFacts = serde_json::from_str(json).context("reading SEC companyfacts")?;
     let src = "SEC EDGAR 10-K (companyfacts)";
     let name = cf.entity_name.clone();
-    let revenue = annuals(
-        &cf,
-        &[
-            "Revenues",
-            "RevenueFromContractWithCustomerExcludingAssessedTax",
-        ],
-        "USD",
-    )?;
+    let revenue = annuals(&cf, REVENUE, "USD")?;
     let income = annuals(&cf, &["NetIncomeLoss"], "USD")?;
     let eps = annuals(&cf, &["EarningsPerShareDiluted"], "USD/shares")?;
     let cash = annuals(&cf, &["NetCashProvidedByUsedInOperatingActivities"], "USD")?;
@@ -510,6 +552,53 @@ pub fn sec_facts(facts: &mut Facts, json: &str) -> anyhow::Result<()> {
         facts
             .notes
             .push(format!("SEC lists no annual revenue or income for {name}"));
+    }
+    quarter_facts(facts, &cf, &name)
+}
+
+/// Revenue and net income of the last four quarters SEC frames publish
+/// (newest first), and each of those revenues' growth over the same
+/// calendar quarter a year earlier, where SEC frames that one too.
+fn quarter_facts(facts: &mut Facts, cf: &CompanyFacts, name: &str) -> anyhow::Result<()> {
+    let src = "SEC EDGAR 10-Q/10-K quarters (companyfacts frames)";
+    let revenue = quarters(cf, REVENUE, "USD")?;
+    let income = quarters(cf, &["NetIncomeLoss"], "USD")?;
+    for (label, rows) in [("revenue", &revenue), ("net income", &income)] {
+        for q in rows.iter().take(4) {
+            facts.add(
+                format!(
+                    "{name} {label}, quarter ending {} (SEC frame {})",
+                    q.end, q.frame
+                ),
+                format!("{} bn USD", billions(q.value)),
+                q.end.clone(),
+                src,
+            );
+        }
+    }
+    for q in revenue.iter().take(4) {
+        let Some((year, n)) = quarter_frame(&q.frame) else {
+            continue;
+        };
+        let before = format!("CY{}Q{n}", year - 1);
+        if let Some(p) = revenue.iter().find(|p| p.frame == before)
+            && let Some(g) = q.value.checked_div(p.value)
+        {
+            facts.add(
+                format!(
+                    "{name} revenue growth, quarter ending {} vs quarter ending {} (SEC frames {} vs {})",
+                    q.end, p.end, q.frame, p.frame
+                ),
+                pct(g - Decimal::ONE),
+                format!("{} vs {}", q.end, p.end),
+                src,
+            );
+        }
+    }
+    if revenue.is_empty() && income.is_empty() {
+        facts.notes.push(format!(
+            "SEC frames no quarterly revenue or income for {name}"
+        ));
     }
     Ok(())
 }
@@ -1644,10 +1733,106 @@ mod tests {
                     "ACME CORP net margin, fiscal year ending 2024-12-31",
                     "25.0%"
                 ),
+                // The one quarter SEC frames: no year-earlier one to grow from.
+                (
+                    "ACME CORP revenue, quarter ending 2024-09-29 (SEC frame CY2024Q3)",
+                    "25.00 bn USD"
+                ),
             ]
         );
         assert_eq!(f.list[0].id, "F1");
         assert_eq!(f.list[6].id, "F7");
+    }
+
+    const QUARTERS: &str = r#"{"cik":2,"entityName":"QCO","facts":{"us-gaap":{
+      "RevenueFromContractWithCustomerExcludingAssessedTax":{"units":{"USD":[
+        {"end":"2023-10-29","val":18120000000,"form":"10-Q","frame":"CY2023Q3"},
+        {"end":"2024-04-28","val":26044000000,"form":"10-Q","frame":"CY2024Q1"},
+        {"end":"2024-07-28","val":30040000000,"form":"10-Q","frame":"CY2024Q2"},
+        {"end":"2024-07-28","val":1,"form":"10-Q","frame":"CY2024Q2I"},
+        {"end":"2024-10-27","val":35082000000,"form":"10-Q","frame":"CY2024Q3"},
+        {"end":"2024-10-27","val":35082000000,"form":"10-Q"},
+        {"end":"2024-10-27","val":91166000000,"form":"10-Q"},
+        {"end":"2025-01-26","val":39331000000,"form":"10-K","frame":"CY2024Q4"},
+        {"end":"2025-01-26","val":130497000000,"form":"8-K","frame":"CY2024Q4"}]}},
+      "NetIncomeLoss":{"units":{"USD":[
+        {"end":"2024-01-28","val":12285000000,"form":"10-K","frame":"CY2023Q4"},
+        {"end":"2024-04-28","val":14881000000,"form":"10-Q","frame":"CY2024Q1"},
+        {"end":"2024-07-28","val":16599000000,"form":"10-Q","frame":"CY2024Q2"},
+        {"end":"2024-10-27","val":19309000000,"form":"10-Q","frame":"CY2024Q3"},
+        {"end":"2025-01-26","val":22091000000,"form":"10-K","frame":"CY2024Q4"}]}}}}}"#;
+
+    #[test]
+    fn quarters_are_the_ones_sec_frames_and_grow_over_the_same_quarter() {
+        let mut f = Facts::default();
+        sec_facts(&mut f, QUARTERS).unwrap();
+        let got: Vec<(&str, &str)> = f
+            .list
+            .iter()
+            .map(|f| (f.label.as_str(), f.value.as_str()))
+            .collect();
+        // No whole-year frame: no annual facts. Revenue: the newest four
+        // framed quarters (the 10-K's Q4 included; the instant, the
+        // frameless duplicate and year-to-date rows, and the 8-K not).
+        // Net income: CY2023Q4 is the fifth. Growth only for CY2024Q3,
+        // the one with its CY2023Q3: 35.082 / 18.12 − 1 = +93.6%.
+        assert_eq!(
+            got,
+            [
+                (
+                    "QCO revenue, quarter ending 2025-01-26 (SEC frame CY2024Q4)",
+                    "39.33 bn USD"
+                ),
+                (
+                    "QCO revenue, quarter ending 2024-10-27 (SEC frame CY2024Q3)",
+                    "35.08 bn USD"
+                ),
+                (
+                    "QCO revenue, quarter ending 2024-07-28 (SEC frame CY2024Q2)",
+                    "30.04 bn USD"
+                ),
+                (
+                    "QCO revenue, quarter ending 2024-04-28 (SEC frame CY2024Q1)",
+                    "26.04 bn USD"
+                ),
+                (
+                    "QCO net income, quarter ending 2025-01-26 (SEC frame CY2024Q4)",
+                    "22.09 bn USD"
+                ),
+                (
+                    "QCO net income, quarter ending 2024-10-27 (SEC frame CY2024Q3)",
+                    "19.31 bn USD"
+                ),
+                (
+                    "QCO net income, quarter ending 2024-07-28 (SEC frame CY2024Q2)",
+                    "16.60 bn USD"
+                ),
+                (
+                    "QCO net income, quarter ending 2024-04-28 (SEC frame CY2024Q1)",
+                    "14.88 bn USD"
+                ),
+                (
+                    "QCO revenue growth, quarter ending 2024-10-27 vs quarter ending 2023-10-29 \
+                     (SEC frames CY2024Q3 vs CY2023Q3)",
+                    "+93.6%"
+                ),
+            ]
+        );
+        assert_eq!(f.list[8].as_of, "2024-10-27 vs 2023-10-29");
+        assert!(
+            f.notes.iter().any(|n| n.contains("no annual revenue")),
+            "{:?}",
+            f.notes
+        );
+    }
+
+    #[test]
+    fn only_duration_quarters_are_quarter_frames() {
+        assert_eq!(quarter_frame("CY2024Q3"), Some((2024, 3)));
+        assert_eq!(quarter_frame("CY2024Q3I"), None);
+        assert_eq!(quarter_frame("CY2024"), None);
+        assert_eq!(quarter_frame("CY2024Q5"), None);
+        assert!(year_frame("CY2024") && !year_frame("CY2024Q1"));
     }
 
     #[test]

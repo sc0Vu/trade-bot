@@ -1037,7 +1037,12 @@ trade-bot research --symbol NVDA                # writes data/research/NVDA-<dat
    dividends and yield, and the newest cached VIX, 3-month bill and
    10-year yield. With `SEC_USER_AGENT` set, the note adds three years
    of revenue, net income, operating cash flow and diluted EPS from SEC
-   EDGAR 10-K filings, plus revenue growth and net margin. Set it to a
+   EDGAR 10-K filings, plus revenue growth and net margin, and the last
+   four quarters of revenue and net income with each quarter's revenue
+   growth over the same quarter a year earlier. Quarters are only the
+   ones SEC's calendar frames publish (`CY2024Q3`): a fiscal fourth
+   quarter shows up only where a filing reports those three months, and
+   it is never worked out as the year minus three quarters. Set it to a
    name and contact email, as SEC asks of automated clients. It is cached
    for a day under `data/research/sec/`.
    Two backtests run on the cached bars through the `backtest` command's
