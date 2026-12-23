@@ -300,6 +300,25 @@ impl HistorySource for MaxPublicClient {
     }
 }
 
+/// OKX's fee needs a key (`/api/v5/account/trade-fee`): `fetch-data`
+/// caches none, and backtests take the published Regular-user rate
+/// (`cli`'s fallback).
+#[async_trait]
+impl HistorySource for exchange::okx::OkxPublicClient {
+    async fn instrument(&self, symbol: &Symbol) -> Result<Instrument, ExchangeError> {
+        exchange::okx::OkxPublicClient::instrument(self, symbol).await
+    }
+    async fn klines(
+        &self,
+        symbol: &Symbol,
+        interval: Interval,
+        start: Timestamp,
+        end: Timestamp,
+    ) -> Result<Vec<Candle>, ExchangeError> {
+        exchange::okx::OkxPublicClient::klines(self, symbol, interval, start, end).await
+    }
+}
+
 #[async_trait]
 impl HistorySource for exchange::revolut_x::RevxClient {
     async fn instrument(&self, symbol: &Symbol) -> Result<Instrument, ExchangeError> {

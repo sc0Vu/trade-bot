@@ -16,6 +16,7 @@ pub mod etoro;
 pub mod fills_mark;
 pub mod max;
 pub mod metrics;
+pub mod okx;
 pub mod paper;
 pub mod rate_limit;
 pub mod revolut_x;
