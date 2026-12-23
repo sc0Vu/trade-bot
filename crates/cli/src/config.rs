@@ -370,10 +370,14 @@ pub struct PaperSection {
     /// Starting balance in the first whitelisted instrument's quote asset
     /// (`"1000"`).
     pub initial_cash: Notional,
-    /// Maker and taker fee as a fraction (`"0.0015"`), charged in the
-    /// received asset.
-    #[serde(deserialize_with = "exact_decimal")]
-    pub fee: Decimal,
+    /// Maker and taker fee as a fraction (`"0.0015"`), charged as the
+    /// venue charges it (received asset on spot, quote on futures and
+    /// eToro). Omitted: the venue's own fee, read at start where the venue
+    /// publishes it (MAX VIP 0 keyless, USDⓈ-M the account's signed
+    /// commission per symbol), else its stated rate (Binance.US 0 / 0.02%,
+    /// eToro CFD 0.15%); see `PaperFees`.
+    #[serde(default, deserialize_with = "opt_exact_decimal")]
+    pub fee: Option<Decimal>,
     /// Taker slippage in basis points (`"20"`). Required, like
     /// `backtest --slippage-bps`: a market order never fills at the price
     /// the decision saw.
@@ -984,7 +988,9 @@ impl Config {
                 );
             }
             if self.paper.is_none() {
-                bail!("etoro.cfd needs a [paper] section (initial_cash, fee, slippage_bps)");
+                bail!(
+                    "etoro.cfd needs a [paper] section (initial_cash, slippage_bps; fee optional)"
+                );
             }
         }
         if self.exchange.venue == Venue::Etoro {
@@ -1010,7 +1016,7 @@ impl Config {
                 }
                 if self.paper.is_none() {
                     bail!(
-                        "perp.fills = \"local\" needs a [paper] section (initial_cash, fee, slippage_bps)"
+                        "perp.fills = \"local\" needs a [paper] section (initial_cash, slippage_bps; fee optional)"
                     );
                 }
             }
@@ -1037,7 +1043,7 @@ impl Config {
         if self.exchange.venue == Venue::BinanceUs {
             if self.mode == Mode::Paper && self.paper.is_none() {
                 bail!(
-                    "exchange.venue = \"binance-us\" needs a [paper] section (initial_cash, fee, slippage_bps)"
+                    "exchange.venue = \"binance-us\" needs a [paper] section (initial_cash, slippage_bps; fee optional)"
                 );
             }
             if self.exchange.interval == Interval::S1 {
@@ -1055,7 +1061,7 @@ impl Config {
             }
             if self.paper.is_none() {
                 bail!(
-                    "exchange.venue = \"max\" needs a [paper] section (initial_cash, fee, slippage_bps)"
+                    "exchange.venue = \"max\" needs a [paper] section (initial_cash, slippage_bps; fee optional)"
                 );
             }
             if self.exchange.interval == Interval::S1 {
@@ -1069,7 +1075,9 @@ impl Config {
             if !p.initial_cash.is_positive() {
                 bail!("paper.initial_cash must be positive");
             }
-            if p.fee < Decimal::ZERO || p.fee >= Decimal::ONE {
+            if p.fee
+                .is_some_and(|f| f < Decimal::ZERO || f >= Decimal::ONE)
+            {
                 bail!("paper.fee must be in [0, 1)");
             }
             if p.slippage_bps < Decimal::ZERO {
@@ -1380,8 +1388,14 @@ mod tests {
             assert_eq!(c.exchange.venue, Venue::Max);
             let p = c.paper.unwrap();
             assert_eq!(p.initial_cash, Notional::new(Decimal::from(30_000)));
-            assert_eq!(p.fee, Decimal::new(15, 4));
+            assert_eq!(p.fee, Some(Decimal::new(15, 4)));
             assert_eq!(p.slippage_bps, Decimal::from(20));
+            // fee omitted: loads, the venue's own fee is read at start.
+            let no_fee = MAX_PAPER.replace("fee = \"0.0015\"\n", "");
+            assert_ne!(no_fee, MAX_PAPER);
+            assert_eq!(parse(&no_fee).unwrap().paper.unwrap().fee, None);
+            let float_fee = MAX_PAPER.replace("fee = \"0.0015\"", "fee = 0.0015");
+            assert!(parse(&float_fee).is_err(), "a float");
             assert_eq!(
                 (p.slippage_extended_bps, p.slippage_overnight_bps),
                 (None, None)

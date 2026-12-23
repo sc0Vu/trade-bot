@@ -128,6 +128,59 @@ pub async fn brackets(client: &SignedClient, symbol: &Symbol) -> Result<Brackets
     parse_brackets(&text, symbol)
 }
 
+/// The account's maker and taker fee on `symbol`, as fractions (signed
+/// `/fapi/v1/commissionRate`, weight 20): what a paper run charges when
+/// `[paper] fee` is omitted. Read as text, never through f64.
+pub async fn commission(
+    client: &SignedClient,
+    symbol: &Symbol,
+) -> Result<(Decimal, Decimal), ExchangeError> {
+    let text = client
+        .signed_text(
+            Method::Get,
+            "/fapi/v1/commissionRate",
+            &[("symbol", symbol.to_string())],
+        )
+        .await?;
+    parse_commission(&text, symbol)
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawCommission<'a> {
+    symbol: String,
+    #[serde(borrow)]
+    maker_commission_rate: &'a RawValue,
+    #[serde(borrow)]
+    taker_commission_rate: &'a RawValue,
+}
+
+/// One `/fapi/v1/commissionRate` reply → `(maker, taker)`; refuses another
+/// symbol's answer and a rate outside `[0, 1)`.
+pub(crate) fn parse_commission(
+    text: &str,
+    symbol: &Symbol,
+) -> Result<(Decimal, Decimal), ExchangeError> {
+    let r: RawCommission =
+        serde_json::from_str(text).map_err(|e| decode(format!("commissionRate: {e}")))?;
+    if r.symbol != symbol.as_str() {
+        return Err(decode(format!(
+            "commissionRate: asked {symbol}, got {}",
+            r.symbol
+        )));
+    }
+    let num = |v: &RawValue, what: &str| crate::max::public::raw_decimal(v, what);
+    let maker = num(r.maker_commission_rate, "makerCommissionRate")?;
+    let taker = num(r.taker_commission_rate, "takerCommissionRate")?;
+    let ok = |x: Decimal| x >= Decimal::ZERO && x < Decimal::ONE;
+    if !(ok(maker) && ok(taker)) {
+        return Err(decode(format!(
+            "commissionRate: {maker} / {taker} out of [0, 1)"
+        )));
+    }
+    Ok((maker, taker))
+}
+
 fn decode(what: impl Into<String>) -> ExchangeError {
     ExchangeError::Decode(what.into())
 }
@@ -268,6 +321,22 @@ pub(crate) fn parse_brackets(text: &str, symbol: &Symbol) -> Result<Brackets, Ex
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Binance's documented reply shape (rates as strings, extra RPI
+    /// field ignored); another symbol's answer or a negative rate refused.
+    #[test]
+    fn commission_reads_text_rates_for_the_symbol_asked() {
+        let btc: Symbol = "BTCUSDT".parse().unwrap();
+        let body = r#"{"symbol":"BTCUSDT","makerCommissionRate":"0.0002","takerCommissionRate":"0.0004","rpiCommissionRate":"0.00005"}"#;
+        assert_eq!(
+            parse_commission(body, &btc).unwrap(),
+            (Decimal::new(2, 4), Decimal::new(4, 4))
+        );
+        let eth: Symbol = "ETHUSDT".parse().unwrap();
+        assert!(parse_commission(body, &eth).is_err());
+        let neg = r#"{"symbol":"BTCUSDT","makerCommissionRate":"-0.0001","takerCommissionRate":"0.0004"}"#;
+        assert!(parse_commission(neg, &btc).is_err());
+    }
     use rust_decimal_macros::dec;
 
     fn venue() -> bot_core::VenueId {

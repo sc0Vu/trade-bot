@@ -165,7 +165,10 @@ limit_timeout = 3
 # is not resumed. Money values are strings.
 # [paper]
 # initial_cash = "30000"   # in the first whitelisted instrument's quote (TWD here)
-# fee = "0.0016"           # MAX VIP 0 taker (/api/v2/vip_levels/0); yours if lower
+# fee = "0.0016"           # optional, one rate both sides; omitted = the venue's
+#                          # own: MAX VIP 0 read at start (/api/v2/vip_levels/0),
+#                          # USDⓈ-M your account's commission per symbol (signed),
+#                          # Binance.US 0 / 0.02% (announced), eToro CFD 0.15%
 # slippage_bps = "20"      # required; MAX books are thinner than Binance's
 # slippage_extended_bps = "6"    # optional: US pre/after-market (4:00-9:30,
 #                                # 16:00-20:00 New York); default slippage_bps

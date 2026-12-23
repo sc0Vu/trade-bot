@@ -313,8 +313,24 @@ async fn run_max_paper(cfg: config::Config) -> anyhow::Result<()> {
             warmup: cfg.engine.history_len,
             max_outage: std::time::Duration::from_secs(cfg.exchange.max_outage_secs),
             http_timeout: std::time::Duration::from_secs(cfg.exchange.http_timeout_secs),
-            fees: RateFee::new(paper.fee, paper.fee, FeeAsset::Received)
-                .context("paper.fee must be in [0, 1)")?,
+            fees: paper_fee(
+                paper,
+                FeeAsset::Received,
+                "MAX",
+                Some(
+                    MaxPublicClient::with_timeout(
+                        exchange::max::REST_URL,
+                        std::time::Duration::from_secs(cfg.exchange.http_timeout_secs),
+                    )
+                    .base_fees(),
+                ),
+                (
+                    MAX_VIP0_FEES.0,
+                    MAX_VIP0_FEES.1,
+                    "MAX VIP 0 as read 2026-12-21",
+                ),
+            )
+            .await?,
             slippage: paper.slippage()?,
             initial_cash: paper.initial_cash,
         },
@@ -342,8 +358,18 @@ async fn run_binance_us_paper(cfg: config::Config) -> anyhow::Result<()> {
             warmup: cfg.engine.history_len,
             max_outage: std::time::Duration::from_secs(cfg.exchange.max_outage_secs),
             http_timeout: std::time::Duration::from_secs(cfg.exchange.http_timeout_secs),
-            fees: RateFee::new(paper.fee, paper.fee, FeeAsset::Received)
-                .context("paper.fee must be in [0, 1)")?,
+            fees: paper_fee(
+                paper,
+                FeeAsset::Received,
+                "Binance.US",
+                None::<std::future::Ready<Result<(Decimal, Decimal), exchange::ExchangeError>>>,
+                (
+                    Decimal::ZERO,
+                    BINANCE_US_TAKER_FEE,
+                    "Binance.US 0% maker / 0.02% taker, announced 2026-04-22 (unverified)",
+                ),
+            )
+            .await?,
             slippage: paper.slippage()?,
             initial_cash: paper.initial_cash,
         },
@@ -432,8 +458,7 @@ async fn run_usdm_paper(cfg: config::Config) -> anyhow::Result<()> {
             warmup: cfg.engine.history_len,
             max_outage: Duration::from_secs(cfg.exchange.max_outage_secs),
             http_timeout: Duration::from_secs(cfg.exchange.http_timeout_secs),
-            fees: RateFee::new(paper.fee, paper.fee, FeeAsset::Quote)
-                .context("paper.fee must be in [0, 1)")?,
+            fees: usdm_paper_fees(paper, &signed, &cfg.whitelist).await?,
             slippage: paper.slippage()?,
             initial_cash: paper.initial_cash,
             terms,
@@ -807,8 +832,18 @@ async fn run_etoro_cfd_paper(cfg: config::Config, network: Network) -> anyhow::R
             cfd: false,
         },
         CfdPaper {
-            fees: RateFee::new(paper.fee, paper.fee, FeeAsset::Quote)
-                .context("paper.fee must be in [0, 1)")?,
+            fees: paper_fee(
+                paper,
+                FeeAsset::Quote,
+                "eToro",
+                None::<std::future::Ready<Result<(Decimal, Decimal), exchange::ExchangeError>>>,
+                (
+                    ETORO_CFD_FEE,
+                    ETORO_CFD_FEE,
+                    "eToro CFD 0.15% per side (demo probe 2026-11-23)",
+                ),
+            )
+            .await?,
             slippage: paper.slippage()?,
             initial_cash: paper.initial_cash,
             dividend_terms: cfg.etoro.as_ref().map_or_else(
@@ -1669,11 +1704,6 @@ async fn fetch_data(a: FetchArgs) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Caches each stock's dividends as eToro lists them
-/// (`<data_dir>/dividends/etoro/<STOCK>.toml`, see [`dividends`]),
-/// rewritten every fetch (eToro adds the next one when declared). A
-/// symbol and its `.RTH` twin share one list. Not a stock (an ETF, crypto)
-/// → none written, a note: eToro lists no ETF's dividends.
 /// eToro's CFD fee per side (probe on demo, 2026-11-23): `--cfd` without
 /// `--fee`. The what-if costs endpoint prices only the real asset.
 const ETORO_CFD_FEE: Decimal = Decimal::from_parts(15, 0, 0, false, 4);
@@ -1687,6 +1717,72 @@ const BINANCE_SPOT_FEE: Decimal = Decimal::from_parts(1, 0, 0, false, 3);
 /// Coinranking, 2026-12). Read from press, not from the venue: its fee
 /// endpoint needs a key.
 const BINANCE_US_TAKER_FEE: Decimal = Decimal::from_parts(2, 0, 0, false, 4);
+
+/// A USDⓈ-M paper run's fees per symbol: `[paper] fee` for all when set,
+/// else the account's own commission on each (signed, the key the
+/// brackets are read with; a failure stops the start: no guessed rate).
+async fn usdm_paper_fees(
+    paper: &config::PaperSection,
+    signed: &exchange::binance::SignedClient,
+    whitelist: &[InstrumentId],
+) -> anyhow::Result<exchange::paper::FeeTable> {
+    use exchange::paper::{FeeRule, FeeTable};
+    let rate = |m, t| {
+        RateFee::new(m, t, FeeAsset::Quote)
+            .map(FeeRule::Rate)
+            .context("paper.fee must be in [0, 1)")
+    };
+    if let Some(f) = paper.fee {
+        return Ok(FeeTable::new(rate(f, f)?));
+    }
+    let mut table = FeeTable::new(FeeRule::Rate(RateFee::zero()));
+    for id in whitelist {
+        let (maker, taker) = exchange::binance::usdm::commission(signed, id.symbol())
+            .await
+            .with_context(|| format!("{id}: commission rate (or set [paper] fee)"))?;
+        tracing::info!(instrument = %id, %maker, %taker, "paper fee: account commission");
+        table = table.with(id.clone(), rate(maker, taker)?);
+    }
+    Ok(table)
+}
+
+/// MAX's VIP 0 spot maker / taker on 2026-12-21: a MAX paper run's fee
+/// when `[paper] fee` is omitted and `/api/v2/vip_levels/0` can't be read.
+/// Never used silently: the run says which it charged.
+const MAX_VIP0_FEES: (Decimal, Decimal) = (
+    Decimal::from_parts(8, 0, 0, false, 4),
+    Decimal::from_parts(16, 0, 0, false, 4),
+);
+
+/// A local paper run's fee: `[paper] fee` (one rate, both sides) when set,
+/// else the venue's own, logged with its source. `fetch` reads the
+/// venue's published rate (MAX keyless VIP 0); `stated` is the rate the
+/// venue states elsewhere (press, probe) for venues with no keyless
+/// source.
+async fn paper_fee<F>(
+    paper: &config::PaperSection,
+    asset: FeeAsset,
+    venue: &str,
+    fetch: Option<F>,
+    stated: (Decimal, Decimal, &str),
+) -> anyhow::Result<RateFee>
+where
+    F: std::future::Future<Output = Result<(Decimal, Decimal), exchange::ExchangeError>>,
+{
+    let (maker, taker, source) = match (paper.fee, fetch) {
+        (Some(f), _) => (f, f, "[paper] fee".to_owned()),
+        (None, Some(fetch)) => match fetch.await {
+            Ok((m, t)) => (m, t, format!("{venue}'s published fee")),
+            Err(e) => {
+                tracing::warn!(error = %e, "{venue} fee unreadable; charging its stated fee");
+                (stated.0, stated.1, stated.2.to_owned())
+            }
+        },
+        (None, None) => (stated.0, stated.1, stated.2.to_owned()),
+    };
+    tracing::info!(%maker, %taker, source, "paper fee");
+    RateFee::new(maker, taker, asset).context("paper.fee must be in [0, 1)")
+}
 
 /// The fee of each of `ids` when `--fee` is omitted, with one note per
 /// symbol saying what is charged and where it came from: the venue's cached
@@ -1750,6 +1846,11 @@ fn venue_fees(
         .fold(FeeTable::new(default), |t, (id, r)| t.with(id, r)))
 }
 
+/// Caches each stock's dividends as eToro lists them
+/// (`<data_dir>/dividends/etoro/<STOCK>.toml`, see [`dividends`]),
+/// rewritten every fetch (eToro adds the next one when declared). A
+/// symbol and its `.RTH` twin share one list. Not a stock (an ETF, crypto)
+/// → none written, a note: eToro lists no ETF's dividends.
 async fn fetch_etoro_dividends(
     base: &str,
     data_dir: &Path,
@@ -2455,6 +2556,81 @@ mod tests {
     /// `--fee` omitted: each symbol's cached venue fee (eToro SPY $1 per
     /// order, BTC 0.99%), eToro `--cfd` 0.15%, Binance spot 0.1% with
     /// nothing cached; refused for binance-usdm and an unfetched symbol.
+    /// `[paper] fee` set: that rate both sides, the venue never asked.
+    /// Omitted: the venue's published fee; unreadable: its stated fee.
+    /// Checked on what a 1 BTC buy at 100 pays in quote (asset Quote).
+    #[tokio::test]
+    async fn paper_fee_prefers_config_then_published_then_stated() {
+        use bot_core::{Fee, Liquidity, Notional, Price, Qty, Side};
+        use exchange::paper::FeeModel;
+        use rust_decimal_macros::dec;
+        let i = bot_core::Instrument::new(bot_core::InstrumentSpec {
+            id: "binance:BTCUSDT".parse().unwrap(),
+            class: bot_core::AssetClass::Spot,
+            base: bot_core::Asset::new("BTC").unwrap(),
+            quote: bot_core::Asset::new("USDT").unwrap(),
+            tick_size: Price::new(dec!(0.01)),
+            lot_size: Qty::new(dec!(0.00001)),
+            min_qty: Qty::new(dec!(0.00001)),
+            min_notional: Notional::new(dec!(5)),
+            max_open_orders: None,
+            max_open_stops: None,
+            price_band: None,
+        })
+        .unwrap();
+        let taker = |f: RateFee| {
+            f.fee(
+                &i,
+                Side::Buy,
+                Qty::new(dec!(1)),
+                Price::new(dec!(100)),
+                Liquidity::Taker,
+            )
+        };
+        let maker = |f: RateFee| {
+            f.fee(
+                &i,
+                Side::Buy,
+                Qty::new(dec!(1)),
+                Price::new(dec!(100)),
+                Liquidity::Maker,
+            )
+        };
+        let paper = |fee| config::PaperSection {
+            initial_cash: Notional::new(dec!(1000)),
+            fee,
+            slippage_bps: dec!(5),
+            slippage_extended_bps: None,
+            slippage_overnight_bps: None,
+        };
+        let stated = (dec!(0.001), dec!(0.002), "stated");
+        let ok = || Some(std::future::ready(Ok((dec!(0.0003), dec!(0.0007)))));
+        let set = paper_fee(
+            &paper(Some(dec!(0.005))),
+            FeeAsset::Quote,
+            "v",
+            ok(),
+            stated,
+        )
+        .await
+        .unwrap();
+        assert_eq!(taker(set), Fee::Quote(Notional::new(dec!(0.5))));
+        assert_eq!(maker(set), Fee::Quote(Notional::new(dec!(0.5))));
+        let published = paper_fee(&paper(None), FeeAsset::Quote, "v", ok(), stated)
+            .await
+            .unwrap();
+        assert_eq!(taker(published), Fee::Quote(Notional::new(dec!(0.07))));
+        assert_eq!(maker(published), Fee::Quote(Notional::new(dec!(0.03))));
+        let down = Some(std::future::ready(Err(exchange::ExchangeError::Decode(
+            "x".into(),
+        ))));
+        let fallback = paper_fee(&paper(None), FeeAsset::Quote, "v", down, stated)
+            .await
+            .unwrap();
+        assert_eq!(taker(fallback), Fee::Quote(Notional::new(dec!(0.2))));
+        assert_eq!(maker(fallback), Fee::Quote(Notional::new(dec!(0.1))));
+    }
+
     #[test]
     fn venue_fees_charge_what_each_venue_states() {
         use backtest::{FeeKind, VenueFee};

@@ -1190,7 +1190,7 @@ mod tests {
         let c = r.cfg();
         assert_eq!(route(&c), Route::BinanceUsPaper);
         assert_eq!(c.whitelist[0].to_string(), "binance-us:BTCUSD");
-        assert_eq!(c.paper.as_ref().unwrap().fee.to_string(), "0.0002");
+        assert_eq!(c.paper.as_ref().unwrap().fee.unwrap().to_string(), "0.0002");
         assert!(!r.text().contains("network"), "{}", r.text());
     }
 

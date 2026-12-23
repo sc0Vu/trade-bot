@@ -763,7 +763,9 @@ by signed `GET /api/v3/account` + `canTrade`, bad key = error before first candl
    agree, checked live 2026-10-28).
    Config `exchange.venue = binance|max` (default binance; whitelist must
    match venue). MAX: `[paper]` {initial_cash, fee, slippage_bps — strings,
-   slippage required} required, no 1s, no rest/ws_url, `mode = "live"` /
+   slippage required; fee optional: omitted = venue's own (`main::paper_fee`: MAX
+   VIP 0 read at start, else 2026-12-21 rates; binance-us 0/0.02%; eToro CFD 0.15%;
+   USDⓈ-M `usdm::commission` signed per symbol → `FeeTable`), logged at start} required, no 1s, no rest/ws_url, `mode = "live"` /
    `--live` refused (`gate::decide_max`); `exchange.network` ignored.
    `cli::run_max_paper`: no creds, no db, API over in-memory books (as perp paper), no state resume
    (would contradict a flat broker), no close-out (nothing on MAX).

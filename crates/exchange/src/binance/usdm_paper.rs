@@ -20,7 +20,7 @@
 use super::PublicClient;
 use super::feed::{ReconnectingFeed, RestKlines, WsConnector};
 use super::usdm::{self, FundingRate};
-use crate::paper::{BpsSlippage, NextOpenFillModel, PerpPaperBroker, PerpTerms, RateFee};
+use crate::paper::{BpsSlippage, FeeTable, NextOpenFillModel, PerpPaperBroker, PerpTerms};
 use crate::rate_limit::RateLimiter;
 use crate::{Broker, ExchangeError, InstrumentQuery, MarketData, Provider};
 use async_trait::async_trait;
@@ -277,8 +277,9 @@ pub struct UsdmPaperConfig {
     pub warmup: usize,
     pub max_outage: Duration,
     pub http_timeout: Duration,
-    /// Paper fees (maker and taker), paid in the quote.
-    pub fees: RateFee,
+    /// Paper fees per instrument (maker and taker), paid in the quote:
+    /// symbols can differ (stock perps 0.04% vs BTC's rate).
+    pub fees: FeeTable,
     pub slippage: BpsSlippage,
     /// The paper wallet, in the quote.
     pub initial_cash: Notional,
@@ -365,7 +366,7 @@ impl Provider for UsdmPaperProvider {
             self.config.terms.clone(),
             Box::new(NextOpenFillModel),
             Box::new(self.config.slippage),
-            Box::new(self.config.fees),
+            Box::new(self.config.fees.clone()),
             self.config.initial_cash,
             self.config.clearance.unwrap_or(clearance),
         )?))

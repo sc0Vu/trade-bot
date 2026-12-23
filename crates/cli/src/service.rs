@@ -502,7 +502,9 @@ mod tests {
         let missing = std::env::temp_dir().join(format!("tb-no-env-{}", std::process::id()));
         let err = check_env_file(&missing).unwrap_err().to_string();
         assert!(err.contains("create it with your keys"), "{err}");
-        let err = check_env_file(&std::env::temp_dir()).unwrap_err().to_string();
+        let err = check_env_file(&std::env::temp_dir())
+            .unwrap_err()
+            .to_string();
         assert!(err.contains("is not a file"), "{err}");
     }
 
