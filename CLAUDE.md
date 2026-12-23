@@ -1712,17 +1712,31 @@ crates/
   api/         read-only HTTP API (axum): /status /positions /open-orders /orders /trades;
                no write route ever (orders only from strategy via risk)
   cli/         binary: run | backtest | sweep | fetch-data | fetch-macro | config | migrate | console | audit | research
-               (`research`: stock note; facts computed here (eToro daily bars split adjusted,
-               isolated >30% spike bars dropped + listed, 1/3/5 y returns, 52 w range, max fall,
-               vol, benchmark same windows cut at the stock's last bar, trailing dividends of
-               the symbol itself, newest vix / tbill_3m / ust_10y; SEC companyfacts 10-K rows
-               with a whole-year `frame`, newest tag wins, values raw text → Decimal, only with
-               env `SEC_USER_AGENT` (never stored), cached 24 h `data/research/sec/`), prose by
-               Claude (`anthropic` crate, beta messages, adaptive thinking, effort high,
-               server-side `fallbacks: default`; text after the last `fallback` block),
-               `research::check`: every number of a sentence in a fact it cites `[Fn]`, else
-               one retry with the problems (append-only), then `.rejected.md` + exit 1;
-               `--facts-only` = no API call; tests = SDK MockHttpClient, never the API)
+               (`research`: `trade-bot research --symbol S` = dated note on one stock:
+               facts computed here (`Fact` F1..: split-adjusted cached daily bars, isolated
+               30% spikes dropped + noted; 1/3/5 y returns, 52-week range, max fall, vol;
+               benchmark (`--benchmark` SPY) same windows cut at the stock's last bar; trailing
+               dividends of the symbol itself + yield; SEC companyfacts with env
+               `SEC_USER_AGENT` (never stored; cached 1 d `data/research/sec/`): 3 fiscal years
+               revenue / net income / operating cash / diluted EPS (10-K, frame CYyyyy, newest
+               tag wins, raw text → Decimal), growth, margin, last 4 quarters revenue + net
+               income (frame CYyyyyQn only: Q4 never derived as FY − Q1..Q3) + revenue growth vs
+               the same frame a year earlier; newest cached VIX / tbill_3m / ust_10y; backtests
+               via `backtest_report` with args parsed by the `backtest` parser (offline:
+               buy_and_hold + sma_trend SMA 50 band 0, 1d, last 5 y or the cache, starting 60
+               kept bars after the last dropped spike; cash 10000, entry 9000, venue's cached
+               fee, 5 bps, dividends replayed): total return, max fall, Sharpe, time in market,
+               refused orders, labelled model output; `--no-backtests`; failure = note) →
+               Claude (`anthropic` crate, beta messages, `--model` default claude-opus-5-6,
+               adaptive thinking, effort high, server-side `fallbacks: default`; text after the
+               last `fallback` block) writes prose citing `[Fn]`; `check`: every number in a
+               sentence (table row = one sentence) must be in a cited fact's label/value/date;
+               unsigned matches either sign, `-`/`−` needs a negative fact, `+` a non-negative
+               one (word flips not caught; en dash and parentheses never signs); one retry with
+               problems (append-only), else `<note>.rejected.md` + exit 1; `--facts-only` = no
+               API call; after a call one stderr line: tokens + USD at list price (opus-5-6/5-5
+               $4/$20, sonnet-5-6/5-5 $2/$10 per M; other models tokens only); tests use the
+               SDK's MockHttpClient, never the API)
                (`macro_data`: VIX (Cboe CSV), S&P 500 vs 200-day mean (FRED SP500, 10 y
                served), HY OAS (FRED BAMLH0A0HYM2, 3 y served); long stand-ins (licence
                cuts leave no crisis to test on): nasdaq (NASDAQCOM 1971, shown vs 200-day
