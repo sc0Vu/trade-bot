@@ -1073,6 +1073,11 @@ trade-bot research --symbol NVDA                # writes data/research/NVDA-<dat
    list of problems. If the second draft fails too, it is saved as
    `<note>.rejected.md` and the command exits 1.
 
+After the call, one line on stderr gives the tokens used and, for Opus
+5.6 / 5.5 and Sonnet 5.6 / 5.5, an estimate in USD at list price
+(thinking is counted in the output tokens). Other models get the token
+count only.
+
 The fact table and the data notes close the note, so a reader can check
 every figure. The checker proves each number was copied from a cited fact.
 It can't prove the sentence around the number reads it right: the table

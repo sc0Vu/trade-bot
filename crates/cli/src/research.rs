@@ -1259,13 +1259,64 @@ fn reply_text(content: &[BetaContentBlock]) -> String {
         .join("")
 }
 
+/// Tokens one reply used, and the model that answered it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Usage {
+    pub model: String,
+    pub input: u64,
+    pub output: u64,
+}
+
+/// List price in USD per million (input, output) tokens, standard tier,
+/// global routing: platform.claude.com/docs/en/about-claude/pricing, read
+/// 2026-12-24. Unknown model → `None`.
+fn price_per_million(model: &str) -> Option<(Decimal, Decimal)> {
+    match model {
+        "claude-opus-5-6" | "claude-opus-5-5" => Some((Decimal::from(4), Decimal::from(20))),
+        "claude-sonnet-5-6" | "claude-sonnet-5-5" => Some((Decimal::from(2), Decimal::from(10))),
+        _ => None,
+    }
+}
+
+/// One line on what the replies cost: tokens, and USD at list price when
+/// every answering model's price is known (an estimate: cache, batch and
+/// priority pricing aren't modelled; thinking is in the output tokens).
+pub fn cost_line(usage: &[Usage]) -> String {
+    let input: u64 = usage.iter().map(|u| u.input).sum();
+    let output: u64 = usage.iter().map(|u| u.output).sum();
+    let mut usd = Decimal::ZERO;
+    let mut unknown: Vec<&str> = Vec::new();
+    for u in usage {
+        match price_per_million(&u.model) {
+            Some((i, o)) => {
+                usd += (Decimal::from(u.input) * i + Decimal::from(u.output) * o)
+                    / Decimal::from(1_000_000u32)
+            }
+            None if !unknown.contains(&u.model.as_str()) => unknown.push(&u.model),
+            None => {}
+        }
+    }
+    let tokens = format!(
+        "{input} input + {output} output tokens over {} request(s)",
+        usage.len()
+    );
+    if unknown.is_empty() {
+        format!("cost: {tokens}, about {} USD at list price", fixed(usd, 2))
+    } else {
+        format!("cost: {tokens} (no price known for {})", unknown.join(", "))
+    }
+}
+
 /// Asks `model` for the prose and checks it: one retry with the problems
 /// listed. Returns the accepted text, or the last draft and its problems.
+/// Each reply's tokens go to `usage`, also when a later step fails: a
+/// reply is billed whatever happens next.
 pub async fn write(
     client: &Client,
     model: &str,
     symbol: &str,
     facts: &Facts,
+    usage: &mut Vec<Usage>,
 ) -> anyhow::Result<Result<String, (String, Vec<String>)>> {
     let mut prompt = format!(
         "Write a research note on {symbol} from these facts.\n\n{}",
@@ -1291,6 +1342,11 @@ pub async fn write(
             .create(params.clone())
             .await
             .context("asking Claude for the note")?;
+        usage.push(Usage {
+            model: message.model.as_str().to_owned(),
+            input: u64::try_from(message.usage.input_tokens).unwrap_or(0),
+            output: u64::try_from(message.usage.output_tokens).unwrap_or(0),
+        });
         match message.stop_reason {
             Some(BetaStopReason::Refusal) => bail!("Claude declined to write the note"),
             Some(BetaStopReason::MaxTokens) => bail!("the note ran past {MAX_TOKENS} tokens"),
@@ -1364,7 +1420,12 @@ pub async fn run(a: ResearchArgs) -> anyhow::Result<()> {
     if let Some(dir) = out.parent() {
         std::fs::create_dir_all(dir)?;
     }
-    match write(&client, &a.model, a.symbol.as_str(), &facts).await? {
+    let mut usage = Vec::new();
+    let written = write(&client, &a.model, a.symbol.as_str(), &facts, &mut usage).await;
+    if !usage.is_empty() {
+        eprintln!("{}", cost_line(&usage));
+    }
+    match written? {
         Ok(prose) => {
             std::fs::write(
                 &out,
@@ -2054,9 +2115,15 @@ mod tests {
     async fn an_accepted_draft_is_written_from_one_request() {
         let mock = MockHttpClient::new();
         mock.push_json(200, reply(text("NVDA fell 25.0% [F1].")));
-        let got = write(&client(&mock), DEFAULT_MODEL, "NVDA", &table())
-            .await
-            .unwrap();
+        let got = write(
+            &client(&mock),
+            DEFAULT_MODEL,
+            "NVDA",
+            &table(),
+            &mut Vec::new(),
+        )
+        .await
+        .unwrap();
         assert_eq!(got, Ok("NVDA fell 25.0% [F1].".to_owned()));
         let req = mock.last_request();
         let body = req.json();
@@ -2080,9 +2147,15 @@ mod tests {
         let mock = MockHttpClient::new();
         mock.push_json(200, reply(text("NVDA fell 26% [F1].")))
             .push_json(200, reply(text("NVDA fell 25.0% [F1].")));
-        let got = write(&client(&mock), DEFAULT_MODEL, "NVDA", &table())
-            .await
-            .unwrap();
+        let got = write(
+            &client(&mock),
+            DEFAULT_MODEL,
+            "NVDA",
+            &table(),
+            &mut Vec::new(),
+        )
+        .await
+        .unwrap();
         assert_eq!(got, Ok("NVDA fell 25.0% [F1].".to_owned()));
         let second = mock.requests()[1].json();
         let msgs = second["messages"].as_array().unwrap();
@@ -2096,9 +2169,15 @@ mod tests {
         let mock = MockHttpClient::new();
         mock.push_json(200, reply(text("Up 3% [F1].")))
             .push_json(200, reply(text("Up 4% [F1].")));
-        let got = write(&client(&mock), DEFAULT_MODEL, "NVDA", &table())
-            .await
-            .unwrap();
+        let got = write(
+            &client(&mock),
+            DEFAULT_MODEL,
+            "NVDA",
+            &table(),
+            &mut Vec::new(),
+        )
+        .await
+        .unwrap();
         let (draft, problems) = got.unwrap_err();
         assert_eq!(draft, "Up 4% [F1].");
         assert_eq!(problems.len(), 1);
@@ -2118,10 +2197,63 @@ mod tests {
                 {"type": "text", "text": "NVDA fell 25.0% [F1]."}
             ])),
         );
-        let got = write(&client(&mock), DEFAULT_MODEL, "NVDA", &table())
-            .await
-            .unwrap();
+        let got = write(
+            &client(&mock),
+            DEFAULT_MODEL,
+            "NVDA",
+            &table(),
+            &mut Vec::new(),
+        )
+        .await
+        .unwrap();
         assert_eq!(got, Ok("NVDA fell 25.0% [F1].".to_owned()));
+    }
+
+    #[test]
+    fn the_cost_line_prices_tokens_at_list_price() {
+        let u = |model: &str, input: u64, output: u64| Usage {
+            model: model.into(),
+            input,
+            output,
+        };
+        // Opus 5.6: 12,000 · 4 / 1e6 = 0.048, 6,000 · 20 / 1e6 = 0.12;
+        // Sonnet 5.6: 10,000 · 2 / 1e6 = 0.02, 2,000 · 10 / 1e6 = 0.02.
+        // Total 0.208 → 0.21.
+        assert_eq!(
+            cost_line(&[
+                u("claude-opus-5-6", 12_000, 6_000),
+                u("claude-sonnet-5-6", 10_000, 2_000)
+            ]),
+            "cost: 22000 input + 8000 output tokens over 2 request(s), about 0.21 USD at list price"
+        );
+        // A model with no price: tokens only, the model named once.
+        assert_eq!(
+            cost_line(&[
+                u("claude-x-1", 100, 50),
+                u("claude-x-1", 1, 1),
+                u("claude-opus-5-5", 1, 1)
+            ]),
+            "cost: 102 input + 52 output tokens over 3 request(s) (no price known for claude-x-1)"
+        );
+    }
+
+    #[tokio::test]
+    async fn every_reply_is_counted_also_a_refused_one() {
+        let mock = MockHttpClient::new();
+        mock.push_json(200, reply(text("Up 3% [F1].")))
+            .push_json(200, reply(text("Up 4% [F1].")));
+        let mut usage = Vec::new();
+        write(&client(&mock), DEFAULT_MODEL, "NVDA", &table(), &mut usage)
+            .await
+            .unwrap()
+            .unwrap_err();
+        // Each canned reply used 10 input, 20 output tokens.
+        let one = Usage {
+            model: DEFAULT_MODEL.into(),
+            input: 10,
+            output: 20,
+        };
+        assert_eq!(usage, [one.clone(), one]);
     }
 
     #[test]
