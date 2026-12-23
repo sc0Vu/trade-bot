@@ -35,6 +35,7 @@ only once you upload your config as a Secret File (see
 - [Backtesting](#backtesting)
 - [Console (web)](#console-web)
 - [Market indicators](#market-indicators)
+- [Research notes](#research-notes)
 - [Paper and live trading](#paper-and-live-trading)
 - [Running as a service](#running-as-a-service)
 - [Containers and Render](#containers-and-render)
@@ -1015,6 +1016,51 @@ handful of events.
 CNN's Fear & Greed index is not included: its endpoint refuses
 non-browser clients.
 
+## Research notes
+
+`trade-bot research` writes a dated note on one stock: the figures come
+from this program, the prose from Claude, and a checker ties each figure
+in the prose to its source.
+
+```sh
+trade-bot fetch-data --venue etoro --symbol NVDA --symbol SPY --interval 1d --from 2019-01-01
+trade-bot research --symbol NVDA --facts-only   # the fact table only: free, no API call
+trade-bot research --symbol NVDA                # writes data/research/NVDA-<date>.md
+```
+
+1. **Facts, computed here.** From the cached daily bars, put on today's
+   scale with `config/splits/`: the last close, 1/3/5-year returns, the
+   52-week range, the largest fall from a peak and annualized volatility.
+   Bars that jump more than 30% and come back the next day are left out
+   as data errors, and the note lists them. Also the benchmark's
+   returns over the same windows (`--benchmark`, default SPY), trailing
+   dividends and yield, and the newest cached VIX, 3-month bill and
+   10-year yield. With `SEC_USER_AGENT` set, the note adds three years
+   of revenue, net income, operating cash flow and diluted EPS from SEC
+   EDGAR 10-K filings, plus revenue growth and net margin. Set it to a
+   name and contact email, as SEC asks of automated clients. It is cached
+   for a day under `data/research/sec/`.
+2. **Prose, by Claude** (`--model`, default `claude-opus-5-6`). The model
+   gets only the fact table and must cite a fact id after every figure,
+   like `[F3]`. It gives no price targets and no trade advice, and it
+   labels its interpretation as opinion.
+3. **A checker.** Every number in a sentence must appear in a fact that
+   sentence cites. A draft that fails is sent back once with the list of
+   problems. If the second draft fails too, it is saved as
+   `<note>.rejected.md` and the command exits 1.
+
+The fact table and the data notes close the note, so a reader can check
+every figure. The checker proves each number was copied from a cited fact.
+It can't prove the sentence around the number reads it right: the table
+is there for that.
+
+Credentials: `ant auth login`, or set `ANTHROPIC_API_KEY`. The ant CLI is
+at <https://platform.claude.com/docs/en/cli-sdks-libraries/cli/quickstart>.
+Each note is one or two API requests. Opus 5.6 needs the organization's
+30-day data retention; under zero data retention pass `--model
+claude-opus-5-5`. The cost per note has not been measured. Tests use
+canned replies and never call the API.
+
 ## Paper and live trading
 
 Paper trading uses fake balances on one of two Binance environments. Keys
@@ -1476,7 +1522,8 @@ Render's settings. It's never in the image (invariant 7).
 
 `run` also applies pending migrations to its own database on start.
 `trade-bot audit` checks a run's books against themselves and the venue
-([Auditing the books](#auditing-the-books)).
+([Auditing the books](#auditing-the-books)). `trade-bot research` writes a
+stock research note ([Research notes](#research-notes)).
 
 ## Project layout
 

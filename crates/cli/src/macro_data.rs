@@ -337,7 +337,7 @@ impl Indicator {
         }
     }
 
-    fn name(self) -> &'static str {
+    pub(crate) fn name(self) -> &'static str {
         match self {
             Indicator::Vix => "VIX",
             Indicator::Sp500 => "S&P 500 vs 200-day average",
@@ -362,7 +362,7 @@ impl Indicator {
     }
 
     /// What the shown value is measured in.
-    fn unit(self) -> &'static str {
+    pub(crate) fn unit(self) -> &'static str {
         match self {
             Indicator::Vix => "points",
             Indicator::Sp500 | Indicator::Nasdaq => "% vs average",
@@ -500,7 +500,7 @@ impl Indicator {
         }
     }
 
-    fn source(self) -> &'static str {
+    pub(crate) fn source(self) -> &'static str {
         match self {
             Indicator::Vix => "Cboe VIX_History.csv",
             Indicator::Sp500 => "FRED SP500",

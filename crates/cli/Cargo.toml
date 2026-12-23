@@ -36,6 +36,13 @@ engine.workspace = true
 backtest.workspace = true
 storage.workspace = true
 migration.workspace = true
+# Claude API client for `research` (public beta). native-tls like the rest.
+anthropic = { version = "0.5.0", default-features = false, features = ["native-tls", "rt-tokio"] }
+
+[dev-dependencies.anthropic]
+version = "0.5.0"
+default-features = false
+features = ["native-tls", "rt-tokio", "test-util"]
 
 [features]
 # Statically linked OpenSSL; release builds turn it on (see exchange).

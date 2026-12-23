@@ -523,6 +523,7 @@ footer .wrap { display: flex; justify-content: space-between; gap: 16px; flex-wr
       <button class="tab" role="tab" aria-selected="false" aria-controls="p-sv" id="t-sv">service</button>
       <button class="tab" role="tab" aria-selected="false" aria-controls="p-vp" id="t-vp">vps</button>
       <button class="tab" role="tab" aria-selected="false" aria-controls="p-au" id="t-au">audit</button>
+      <button class="tab" role="tab" aria-selected="false" aria-controls="p-rs" id="t-rs">research</button>
     </div>
     <div class="term">
       <div class="term-bar" aria-hidden="true"><i></i><i></i><i></i><span>~/trade-bot</span></div>
@@ -601,6 +602,11 @@ params = { coins = ["QQQ", "MSFT", "META"], k = 1, lookback = 60, … }
 <span class="c"># Binance: balances / futures positions, every stored trade vs Binance's history</span>
 <span class="c"># Binance futures: funding vs income history too</span>
 <span class="c"># eToro: open positions one by one, closes vs trade history; exit 1 on any error</span></pre></div>
+<div class="panel" role="tabpanel" id="p-rs" aria-labelledby="t-rs" hidden><pre><span class="c"># a stock research note: figures computed here, prose by Claude, every figure checked</span>
+<span class="p">$ </span>trade-bot research --symbol NVDA --facts-only  <span class="c"># the fact table only, no API call</span>
+<span class="p">$ </span>ant auth login                                 <span class="c"># or set ANTHROPIC_API_KEY</span>
+<span class="p">$ </span>SEC_USER_AGENT="Name you@example.com" trade-bot research --symbol NVDA
+<span class="c"># → data/research/NVDA-&lt;date&gt;.md; a number not in a cited fact = draft refused</span></pre></div>
     </div>
     <div style="margin-top:18px; display:flex; flex-wrap:wrap; gap:10px">
       <a class="btn" href="https://render.com/deploy?repo=https://github.com/sc0Vu/trade-bot">Deploy to Render</a>

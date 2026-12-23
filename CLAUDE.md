@@ -1707,7 +1707,18 @@ crates/
   storage/     SeaORM entities + repositories
   api/         read-only HTTP API (axum): /status /positions /open-orders /orders /trades;
                no write route ever (orders only from strategy via risk)
-  cli/         binary: run | backtest | sweep | fetch-data | fetch-macro | config | migrate | console | audit
+  cli/         binary: run | backtest | sweep | fetch-data | fetch-macro | config | migrate | console | audit | research
+               (`research`: stock note; facts computed here (eToro daily bars split adjusted,
+               isolated >30% spike bars dropped + listed, 1/3/5 y returns, 52 w range, max fall,
+               vol, benchmark same windows cut at the stock's last bar, trailing dividends of
+               the symbol itself, newest vix / tbill_3m / ust_10y; SEC companyfacts 10-K rows
+               with a whole-year `frame`, newest tag wins, values raw text → Decimal, only with
+               env `SEC_USER_AGENT` (never stored), cached 24 h `data/research/sec/`), prose by
+               Claude (`anthropic` crate, beta messages, adaptive thinking, effort high,
+               server-side `fallbacks: default`; text after the last `fallback` block),
+               `research::check`: every number of a sentence in a fact it cites `[Fn]`, else
+               one retry with the problems (append-only), then `.rejected.md` + exit 1;
+               `--facts-only` = no API call; tests = SDK MockHttpClient, never the API)
                (`macro_data`: VIX (Cboe CSV), S&P 500 vs 200-day mean (FRED SP500, 10 y
                served), HY OAS (FRED BAMLH0A0HYM2, 3 y served); long stand-ins (licence
                cuts leave no crisis to test on): nasdaq (NASDAQCOM 1971, shown vs 200-day
@@ -1958,7 +1969,7 @@ Not finished until all hold — per task, not at end:
   label unverified. Mirrors owner's first-principles preference.
 
 ## Crates
-`tokio, async-trait, inventory, rhai (optional), reqwest, tokio-tungstenite, serde/serde_json,
+`tokio, async-trait, inventory, rhai (optional), anthropic (research), reqwest, tokio-tungstenite, serde/serde_json,
 rust_decimal, sea-orm, sea-orm-migration, figment, thiserror, anyhow, tracing, clap, toml,
 metrics, metrics-exporter-prometheus, metrics-process, axum`.
 (`barter-rs` option if later prefer ready-made framework over

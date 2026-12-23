@@ -17,6 +17,7 @@ mod macro_live;
 mod paper_books;
 mod preflight;
 mod quotes;
+mod research;
 #[cfg(test)]
 mod results_page;
 mod service;
@@ -97,6 +98,11 @@ enum Command {
     /// the stored holdings, then compare with the account (balances,
     /// positions, trade history). Exit 1 on any disagreement.
     Audit(audit::AuditArgs),
+    /// Write a dated research note on one stock: facts computed from the
+    /// cache (and SEC filings with SEC_USER_AGENT set), prose by Claude,
+    /// every figure checked against a cited fact. Costs an API call
+    /// unless `--facts-only`.
+    Research(research::ResearchArgs),
 }
 
 #[derive(Args)]
@@ -2118,6 +2124,10 @@ async fn real_main() -> anyhow::Result<()> {
         Command::Audit(a) => {
             init_logging(&config::log_filter(rust_log, None, "warn"));
             audit::run(a).await
+        }
+        Command::Research(a) => {
+            init_logging(&config::log_filter(rust_log, None, "warn"));
+            research::run(a).await
         }
         Command::Config { cmd } => {
             init_logging(&config::log_filter(rust_log, None, "warn"));
