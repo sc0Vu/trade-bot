@@ -141,16 +141,27 @@ fn run_flags(real: bool, live: bool, i_understand: bool) -> anyhow::Result<Vec<S
     }
 }
 
-/// Refuses an env file others can read: it holds keys.
-#[cfg(unix)]
+/// Refuses a missing env file, and on unix one others can read: it holds
+/// keys. Windows has no mode bits to read (ACLs decide), so there the file
+/// only has to exist, and a note says permissions went unchecked; `config
+/// check --env-file` and `audit --env-file` work there, only `service` is
+/// unix-only.
 pub(crate) fn check_env_file(path: &Path) -> anyhow::Result<()> {
-    use std::os::unix::fs::PermissionsExt;
     let meta = std::fs::metadata(path).with_context(|| {
         format!(
             "env file {}: create it with your keys, chmod 600",
             path.display()
         )
     })?;
+    if !meta.is_file() {
+        bail!("env file {} is not a file", path.display());
+    }
+    check_private(path, &meta)
+}
+
+#[cfg(unix)]
+fn check_private(path: &Path, meta: &std::fs::Metadata) -> anyhow::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
     let mode = meta.permissions().mode();
     if mode & 0o077 != 0 {
         bail!(
@@ -164,8 +175,13 @@ pub(crate) fn check_env_file(path: &Path) -> anyhow::Result<()> {
 }
 
 #[cfg(not(unix))]
-pub(crate) fn check_env_file(_: &Path) -> anyhow::Result<()> {
-    bail!("services are not supported on this platform")
+fn check_private(path: &Path, _: &std::fs::Metadata) -> anyhow::Result<()> {
+    eprintln!(
+        "note: env file {}: permissions not checked on this platform; keep it readable by \
+         you only (it holds keys)",
+        path.display()
+    );
+    Ok(())
 }
 
 fn install(a: InstallArgs) -> anyhow::Result<()> {
@@ -476,6 +492,18 @@ mod tests {
         ));
         assert!(p.contains("<string>/a&amp;b/&lt;c&gt;.toml</string>"));
         assert!(p.contains("<key>SuccessfulExit</key>"));
+    }
+
+    /// Every platform (Windows too, for `config check` / `audit
+    /// --env-file`): a missing path or a directory is refused with what to
+    /// do, never "not supported".
+    #[test]
+    fn a_missing_env_file_or_a_directory_is_refused_on_every_platform() {
+        let missing = std::env::temp_dir().join(format!("tb-no-env-{}", std::process::id()));
+        let err = check_env_file(&missing).unwrap_err().to_string();
+        assert!(err.contains("create it with your keys"), "{err}");
+        let err = check_env_file(&std::env::temp_dir()).unwrap_err().to_string();
+        assert!(err.contains("is not a file"), "{err}");
     }
 
     #[cfg(unix)]
