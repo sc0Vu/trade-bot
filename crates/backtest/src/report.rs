@@ -486,9 +486,11 @@ impl Ledger {
             return;
         }
         let notional = inst.notional(f.qty, f.price);
+        // A third-asset fee (BNB) valued in quote counts as a quote fee,
+        // as positions count it (`Position::apply`).
         let quote_fee = match &f.fee {
-            Fee::Quote(n) => *n,
-            Fee::Base(_) | Fee::Other { .. } => Notional::ZERO,
+            Fee::Quote(n) | Fee::Other { value: Some(n), .. } => *n,
+            Fee::Base(_) | Fee::Other { value: None, .. } => Notional::ZERO,
         };
         let pos = self
             .positions
@@ -891,6 +893,35 @@ mod tests {
             ..rf
         };
         assert_eq!(r.with_risk_free(&late).excess_sharpe, None);
+    }
+
+    /// A buy whose fee was paid in BNB, valued at 0.5 quote: cash 1000 −
+    /// 500 − 0.5 = 499.5 (the fee counts like a quote fee, as positions
+    /// count it); equity at c1's close 499.5 + 5·110 = 1049.5.
+    #[test]
+    fn a_third_asset_fee_costs_its_quote_value() {
+        let id = btcusdt().id.clone();
+        let candles = vec![
+            candle(&id, 0, ["100", "100", "100", "100"]),
+            candle(&id, 1, ["100", "110", "100", "110"]),
+        ];
+        let bnb = Fill::new(FillSpec {
+            fee: Fee::Other {
+                asset: bot_core::Asset::new("BNB").unwrap(),
+                amount: Qty::new(dec!(0.001)),
+                value: Some(Notional::new(dec!(0.5))),
+            },
+            ..fill(Side::Buy, dec!(5), dec!(100), dec!(0), HOUR).into()
+        })
+        .unwrap();
+        let run = RunReport {
+            fills: vec![bnb],
+            ..Default::default()
+        };
+        let r = Report::compute(&run, &candles, &[btcusdt()], Notional::new(dec!(1000)));
+        assert_eq!(r.min_cash, Notional::new(dec!(499.5)));
+        assert_eq!(r.final_equity, Notional::new(dec!(1049.5)));
+        assert_eq!(r.fees, Notional::new(dec!(0.5)));
     }
 
     /// Annualizing counts the bars the curve really has: 24/7 hourly =
