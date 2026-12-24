@@ -1463,11 +1463,19 @@ only with `--paper`, a production key only live; the start checks the key
 trade spot in cash mode) before anything else. Market orders: by base
 size, or a quote budget for buys (rounded down to 8 decimals), always
 with `banAmend` (OKX would otherwise shrink an order the balance can't
-cover and fill the rest silently); limit GTC / IOC / FOK. Not built:
-stop orders (OKX places them as algo orders; refused before sending),
-maker rebates and fees in a third currency (the run stops on one). Read
-from OKX's v5 docs on 2026-12-24; not yet run against demo trading with
-a demo key, never with real money.
+cover and fill the rest silently); limit GTC / IOC / FOK. Stops are OKX
+algo orders (`conditional`, stop-loss leg only, triggered by the last
+price; client id `tb<run tag>S<N>`): stop-market (a market order once
+triggered) and GTC stop-limit (IOC/FOK stop-limits are refused before
+sending), polled as algo orders until they trigger and then as the order
+they placed; cancelled, reconciled and refused as orphans like the rest.
+Unlike paper: OKX refuses a stop already through the last price (a buy
+stop below it, a sell stop above it; a rejection the strategy sees), may
+place a triggered order smaller than asked when the balance falls short
+(the books follow the fills), and holds nothing back for an untriggered
+stop. Not built: maker rebates and fees in a third currency (the run
+stops on one). Read from OKX's v5 docs on 2026-12-24; not yet run against
+demo trading with a demo key, never with real money.
 
 ```toml
 whitelist = ["BTCUSDT"]
@@ -1715,7 +1723,7 @@ deploy/       Prometheus, Alertmanager, Loki + Alloy, Grafana (compose) and aler
   single-asset margin, market and limit orders; not yet run with real money). eToro: the real
   asset, long only, USD-priced instruments, market orders plus
   market-if-touched buys and take-profit sells (demo-tested; not yet run
-  with real money). OKX spot: market and limit orders, no stops (demo trading
+  with real money). OKX spot: market, limit and stop orders (demo trading
   wired but not yet smoke-tested with a demo key; never run with real money).
   MAX and Alpaca are paper only (Alpaca never run against the venue: no key
   at hand); Revolut X backtests only (and not

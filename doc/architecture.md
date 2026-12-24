@@ -685,7 +685,18 @@ passphrase and ISO-ms timestamp headers; `OkxBroker` follows
 `BinanceBroker`'s rules (journal before submit, `clOrdId` `tb<tag>o<N>`,
 poll order + fills each settle, close only when ended and fills =
 `accFillSz`, account check while idle); reconcile and orphans as Binance
-(51603 = never placed / forgotten). A demo run reads demo trading's own
+(51603 = never placed / forgotten). Stops are algo orders, the way
+USDⓈ-M does them: `POST /trade/order-algo` `conditional` with the
+stop-loss leg (`slTriggerPx`, `slTriggerPxType` `last`, `slOrdPx` `-1`
+or the limit; a market buy says `tgtCcy` `base_ccy`); `trigger` orders
+were passed over because they refuse `tgtCcy` (51281), leaving a market
+buy's size unit unstated. The journal row holds the `algoId`, and the
+client id `tb<tag>S<N>` (an uppercase `S` can't occur in a lowercase run
+tag) tells reconcile and audit to read the row as an algo order: settle
+reads `/trade/order-algo` until `effective`, then polls the order in
+`ordIdList` like any other; cancel goes to `/trade/cancel-algos` until
+then (51416 "already triggered" → cancel the placed order). Startup's
+orphan scan reads `/trade/orders-algo-pending` too. A demo run reads demo trading's own
 candles and filters. Pair state (`okx::status`): each minute
 every whitelisted pair's `state` is read afresh
 (`/public/instruments?instId=`, weight 2) through the shared

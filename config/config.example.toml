@@ -60,7 +60,8 @@ whitelist = ["BTCUSDT", "ETHUSDT"]
 # real money = mode "live" + network "live" + run --live --i-understand.
 # Keys OKX_API_KEY / OKX_API_SECRET / OKX_API_PASSPHRASE (a demo trading
 # key for --paper, a production key for live: not interchangeable); books
-# data/<network>-okx.db. Stop orders are refused (not built).
+# data/<network>-okx.db. Stops go out as OKX algo orders (conditional,
+# last price); IOC/FOK stop-limits are refused.
 # "alpaca" (Alpaca, US stocks, alpaca:AAPL): even its free IEX bars need
 # ALPACA_API_KEY_ID + ALPACA_API_SECRET_KEY (a paper account's key will do;
 # README). mode = "paper" = Alpaca's bars (polled, no 1s), local fills,

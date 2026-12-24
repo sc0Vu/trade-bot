@@ -63,12 +63,17 @@ const BINANCE_ORDER_REJECTIONS: [i64; 12] = [
 /// 51116 / 51137 / 51138 price outside the limit, 51008 / 51127 / 51131
 /// insufficient balance, 51121 not a lot multiple, 51150 too many
 /// decimals; cancel: 51400 already filled, cancelled or unknown, 51410
-/// already being cancelled. Not here: 51149 (order timed out: placed or
-/// not unknown, the run stops and reconcile decides) and every 50xxx
-/// account, key, rate and system code.
-const OKX_ORDER_REJECTIONS: [i64; 18] = [
+/// already being cancelled. Stops (algo orders): 51047 / 51049 stop-loss
+/// trigger on the wrong side of its order price, 51250 / 51252 algo price
+/// or amount out of range, 51278 / 51280 stop-loss trigger already through
+/// the last price (buy below, sell above), 51416 cancel refused: already
+/// triggered. Not here: 51149 (order timed out: placed or not unknown, the
+/// run stops and reconcile decides), 51412 (means both "cancel timed out"
+/// and "already triggered") and every 50xxx account, key, rate and system
+/// code.
+const OKX_ORDER_REJECTIONS: [i64; 25] = [
     50122, 51005, 51006, 51008, 51020, 51116, 51120, 51121, 51127, 51131, 51137, 51138, 51150,
-    51201, 51202, 51203, 51400, 51410,
+    51201, 51202, 51203, 51400, 51410, 51047, 51049, 51250, 51252, 51278, 51280, 51416,
 ];
 
 impl ExchangeError {
@@ -235,10 +240,10 @@ mod tests {
     /// order that timed out (placed or not unknown) stop the run.
     #[test]
     fn okx_order_refusals_are_rejections_account_codes_are_not() {
-        for code in [51008, 51020, 51121, 51400] {
+        for code in [51008, 51020, 51121, 51400, 51278, 51280, 51416] {
             assert!(venue(code).is_order_rejection(), "{code}");
         }
-        for code in [50011, 50101, 50102, 50113, 50119, 51149, 51001, 1] {
+        for code in [50011, 50101, 50102, 50113, 50119, 51149, 51412, 51001, 1] {
             assert!(!venue(code).is_order_rejection(), "{code}");
         }
     }

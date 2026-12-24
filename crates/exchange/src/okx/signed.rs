@@ -191,7 +191,8 @@ impl OkxTransport for ReqwestOkx {
 /// OKX limits each private endpoint on its own, per user ID (trading ones
 /// per user ID and instrument), over 2 s (docs, read 2026-12-24): place,
 /// cancel, order details, pending orders and fills 60; fills history and
-/// balance 10; account config 5; server time 10 per IP. One shared window
+/// balance 10; account config 5; server time 10 per IP; the algo order
+/// endpoints (place, cancel, details, pending list) 20. One shared window
 /// of 60 with the smaller endpoints weighing 60/limit keeps each under its
 /// own, whatever the mix (conservative: the trading ones are per
 /// instrument).
@@ -199,6 +200,9 @@ pub fn weight(path: &str) -> u64 {
     match path {
         "/api/v5/trade/fills-history" | "/api/v5/account/balance" | "/api/v5/public/time" => 6,
         "/api/v5/account/config" => 12,
+        "/api/v5/trade/order-algo"
+        | "/api/v5/trade/cancel-algos"
+        | "/api/v5/trade/orders-algo-pending" => 3,
         _ => 1,
     }
 }
@@ -705,6 +709,24 @@ mod tests {
             None,
             "time is public"
         );
+    }
+
+    /// Each endpoint's share of the 60-a-window stays within its own
+    /// limit per 2 s (docs): 60 / weight ≥ requests allowed is never
+    /// exceeded. Algo endpoints: 20 → weight 3.
+    #[test]
+    fn weights_keep_each_endpoint_under_its_limit() {
+        for (path, limit) in [
+            ("/api/v5/trade/order", 60),
+            ("/api/v5/trade/fills-history", 10),
+            ("/api/v5/account/config", 5),
+            ("/api/v5/trade/order-algo", 20),
+            ("/api/v5/trade/cancel-algos", 20),
+            ("/api/v5/trade/orders-algo-pending", 20),
+        ] {
+            assert!(60 / weight(path) <= limit, "{path}");
+        }
+        assert_eq!(weight("/api/v5/trade/order-algo"), 3);
     }
 
     /// A 429 holds every later request; the error stops the run.

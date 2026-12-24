@@ -16,9 +16,36 @@
 //! zero to 8 dp: never above the budget), always with `banAmend` true (OKX
 //! would otherwise shrink a market order the balance can't cover and fill
 //! the rest silently); limit GTC / IOC / FOK (`ordType` `limit`, `ioc`,
-//! `fok`) sized in base. Stops are refused locally: OKX places them as
-//! algo orders (`/trade/order-algo`), not built. Reduce-only is checked
-//! locally (spot mode refuses the flag, 51139).
+//! `fok`) sized in base. Reduce-only is checked locally (spot mode refuses
+//! the flag, 51139).
+//!
+//! Stops (docs, Algo Trading, read 2026-12-24) are algo orders: `POST
+//! /api/v5/trade/order-algo`, `ordType` `conditional` (OKX's one-way stop
+//! order) with only the stop-loss leg: `slTriggerPx` = the stop,
+//! `slTriggerPxType` `last` (the only type spot takes, 51415; the backtest
+//! triggers on the bar's trade range too), `slOrdPx` `-1` (market) for a
+//! stop-market or the limit for a stop-limit (a GTC limit: IOC/FOK
+//! stop-limits are refused locally, the conditional order has no time in
+//! force). Sized in base; a stop-market buy says `tgtCcy` `base_ccy`
+//! (OKX's default for a market buy is the quote). Not `ordType` `trigger`:
+//! it refuses `tgtCcy` (51281), which would leave a market buy's `sz`
+//! unit undocumented. A stop's `algoClOrdId` is [`stop_client_id`] (an
+//! `S` after the run tag), so the journal row says it is an algo order;
+//! the row holds the `algoId`. `settle` reads the algo order (`GET
+//! /trade/order-algo?algoId=`) until it triggers (`effective`: the order
+//! it placed, `ordIdList` / `ordId`) and from then on polls that order as
+//! any other; `canceled` or `order_failed` (`failCode`, e.g. 51008) ends
+//! it unfilled. Cancel: `POST /trade/cancel-algos` while untriggered; once
+//! triggered, the order it placed.
+//!
+//! Known differences from the paper broker, all from the docs: OKX refuses
+//! a stop already through the last price (a buy's trigger below it, 51278;
+//! a sell's above it, 51280: a rejection) where paper triggers it on the
+//! next bar; a triggered order the balance can't cover may be placed
+//! smaller (docs, trigger orders; no `banAmend` on algo orders), where
+//! paper drops it (the books follow the fills either way); OKX freezes
+//! nothing for an untriggered stop (paper reserves a stop buy's cost; a
+//! stop sell is held back from later sells here as in paper).
 //!
 //! Fees (fills: `fee` negative = charged, in `feeCcy`): the base on a buy,
 //! the quote on a sell (OKX's default `feeType` 0, the received
@@ -42,8 +69,12 @@ use std::time::Duration;
 /// Decimal places sent for a quote budget (`sz` with `tgtCcy`
 /// `quote_ccy`).
 const QUOTE_DP: u32 = 8;
-/// OKX's limit on `clOrdId`: letters and digits, at most 32.
+/// OKX's limit on `clOrdId` and `algoClOrdId`: letters and digits, at most
+/// 32.
 pub const CLIENT_ID_MAX: usize = 32;
+/// Marks a stop's client id ([`stop_client_id`]): run tags are lowercase
+/// base 36, so an uppercase letter right after one can't be part of it.
+pub const STOP_MARK: char = 'S';
 /// Most fills one fills request answers (`limit` max, docs).
 const FILLS_PAGE: usize = 100;
 /// Pages read for one order before giving up (5,000 fills).
@@ -81,12 +112,47 @@ pub fn client_id(run_tag: &str, id: &OrderId) -> String {
     format!("{run_tag}{own}")
 }
 
+/// The `algoClOrdId` sent for stop `id` this run: [`client_id`] with
+/// [`STOP_MARK`] between the run tag and the id (`o-12` → `tb<tag>So12`),
+/// so the journal row alone tells reconcile and audit to read it as an
+/// algo order. A recovered id is returned as it is.
+pub fn stop_client_id(run_tag: &str, id: &OrderId) -> String {
+    let plain = client_id(run_tag, id);
+    match plain.strip_prefix(run_tag) {
+        Some(own) if !id.as_str().starts_with(crate::binance::CLIENT_ID_PREFIX) => {
+            format!("{run_tag}{STOP_MARK}{own}")
+        }
+        _ => plain,
+    }
+}
+
+/// True for a client id [`stop_client_id`] made: the bot's prefix, a run
+/// tag (lowercase letters and digits), then [`STOP_MARK`].
+pub fn is_stop_client_id(cid: &str) -> bool {
+    cid.strip_prefix(crate::binance::CLIENT_ID_PREFIX)
+        .and_then(|rest| {
+            rest.chars()
+                .find(|c| !(c.is_ascii_lowercase() || c.is_ascii_digit()))
+        })
+        == Some(STOP_MARK)
+}
+
+fn is_stop(o: &Order) -> bool {
+    matches!(
+        o.kind,
+        OrderKind::StopMarket { .. } | OrderKind::StopLimit { .. }
+    )
+}
+
 struct LiveOrder {
     order: Order,
     /// `clOrdId` as sent; the journal's key.
     client_id: String,
-    /// OKX's `ordId`. Status and cancel go by it, never by client id.
-    venue_id: i64,
+    /// OKX's `ordId`: from the ack, or for a stop once its algo order
+    /// triggered. Status and cancel go by it, never by client id.
+    venue_id: Option<i64>,
+    /// A stop's `algoId`.
+    algo_id: Option<i64>,
     /// Cancel sent; still polled until OKX reports it ended, so a fill
     /// that raced the cancel isn't lost.
     cancelling: bool,
@@ -119,6 +185,9 @@ pub struct OkxBroker {
     books: Arc<dyn Books>,
     recovered: Vec<Fill>,
     account_check: Option<(Duration, Option<std::time::Instant>)>,
+    /// Ids of the stops submitted this run: their client id is
+    /// [`stop_client_id`].
+    stop_ids: HashSet<OrderId>,
 }
 
 impl OkxBroker {
@@ -146,6 +215,7 @@ impl OkxBroker {
             books,
             recovered: Vec::new(),
             account_check: None,
+            stop_ids: HashSet::new(),
         })
     }
 
@@ -176,7 +246,43 @@ impl OkxBroker {
             .sum()
     }
 
+    /// A stop not yet triggered: reads its algo order. `Some(done)` while
+    /// there is no order to poll (`done`: it ended untriggered, row
+    /// closed); `None` once there is one (`venue_id` set).
+    async fn poll_algo(&mut self, idx: usize) -> Result<Option<bool>, ExchangeError> {
+        let Some(algo_id) = self.open[idx]
+            .algo_id
+            .filter(|_| self.open[idx].venue_id.is_none())
+        else {
+            return Ok(None);
+        };
+        match algo_state(&self.client, ("algoId", algo_id.to_string())).await? {
+            AlgoState::Working => Ok(Some(false)),
+            AlgoState::Triggered(id) => {
+                self.open[idx].venue_id = Some(id);
+                Ok(None)
+            }
+            AlgoState::Ended { fail_code } => {
+                if let Some(code) = fail_code {
+                    tracing::warn!(
+                        client_order_id = %self.open[idx].client_id,
+                        fail_code = %code,
+                        "OKX stop triggered but its order failed; ended unfilled"
+                    );
+                }
+                self.books.mark_closed(&self.open[idx].client_id).await?;
+                Ok(Some(true))
+            }
+        }
+    }
+
     async fn poll(&mut self, idx: usize) -> Result<(Vec<Fill>, Polled), ExchangeError> {
+        if let Some(done) = self.poll_algo(idx).await? {
+            return Ok((
+                Vec::new(),
+                if done { Polled::Done } else { Polled::Working },
+            ));
+        }
         let (inst, venue_id) = {
             let o = &self.open[idx];
             let inst = self
@@ -184,7 +290,10 @@ impl OkxBroker {
                 .get(&o.order.instrument)
                 .ok_or_else(|| ExchangeError::UnknownInstrument(o.order.instrument.clone()))?
                 .clone();
-            (inst, o.venue_id)
+            let id = o
+                .venue_id
+                .ok_or_else(|| ExchangeError::Decode("order without an OKX id".into()))?;
+            (inst, id)
         };
         let status = match order_status(&self.client, &inst, venue_id).await {
             Ok(s) => Some(s),
@@ -245,6 +354,88 @@ pub(super) struct Status {
     pub filled: Decimal,
     /// `ordId`.
     pub venue_id: i64,
+}
+
+/// What `GET /api/v5/trade/order-algo` says about a stop.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum AlgoState {
+    /// `live` or `pause`: not triggered.
+    Working,
+    /// `effective` (or `partially_effective`): triggered; the `ordId` of
+    /// the order it placed.
+    Triggered(i64),
+    /// `canceled`, or `order_failed` / `partially_failed` with OKX's
+    /// `failCode`: nothing was or will be placed.
+    Ended { fail_code: Option<String> },
+}
+
+/// Reads an algo order by `algoId` or `algoClOrdId` (`by`).
+pub(super) async fn algo_state(
+    client: &OkxSignedClient,
+    by: (&str, String),
+) -> Result<AlgoState, ExchangeError> {
+    let data = client.get("/api/v5/trade/order-algo", &[by]).await?;
+    parse_algo(&data)
+}
+
+/// Parses an algo order details `data` (module docs). The placed order is
+/// the first of `ordIdList`, else `ordId` (which the docs mark for
+/// deprecation).
+pub(super) fn parse_algo(data: &Value) -> Result<AlgoState, ExchangeError> {
+    let o = data
+        .as_array()
+        .and_then(|a| a.first())
+        .ok_or_else(|| ExchangeError::Decode("algo order details: no order".into()))?;
+    match o["state"].as_str() {
+        Some("live" | "pause") => Ok(AlgoState::Working),
+        Some("effective" | "partially_effective") => {
+            let listed = o["ordIdList"]
+                .as_array()
+                .and_then(|l| l.iter().filter_map(Value::as_str).find(|s| !s.is_empty()));
+            let id = listed
+                .or_else(|| o["ordId"].as_str().filter(|s| !s.is_empty()))
+                .ok_or_else(|| {
+                    ExchangeError::Decode("triggered algo order without ordId".into())
+                })?;
+            id.parse()
+                .map(AlgoState::Triggered)
+                .map_err(|_| ExchangeError::Decode("algo order ordId".into()))
+        }
+        Some("canceled") => Ok(AlgoState::Ended { fail_code: None }),
+        Some("order_failed" | "partially_failed") => Ok(AlgoState::Ended {
+            fail_code: o["failCode"]
+                .as_str()
+                .filter(|c| !c.is_empty() && *c != "0")
+                .map(str::to_owned),
+        }),
+        other => Err(ExchangeError::Decode(format!(
+            "algo order details: state {other:?}"
+        ))),
+    }
+}
+
+/// `algoId` of an algo order entry, as the journal's integer.
+pub(super) fn algo_id(o: &Value) -> Result<i64, ExchangeError> {
+    o["algoId"]
+        .as_str()
+        .and_then(|s| s.parse().ok())
+        .ok_or_else(|| ExchangeError::Decode("algoId".into()))
+}
+
+/// Cancels algo order `algo_id` on `inst` (`POST /trade/cancel-algos`
+/// takes a list; one entry here).
+pub(super) async fn cancel_algo(
+    client: &OkxSignedClient,
+    inst: &Instrument,
+    algo_id: i64,
+) -> Result<(), ExchangeError> {
+    client
+        .post_one(
+            "/api/v5/trade/cancel-algos",
+            &json!([{ "instId": inst_id(inst), "algoId": algo_id.to_string() }]),
+        )
+        .await
+        .map(|_| ())
 }
 
 /// Reads an order by OKX id.
@@ -473,9 +664,52 @@ pub(super) fn order_body(
             b["sz"] = json!(base(o.size)?);
         }
         OrderKind::StopMarket { .. } | OrderKind::StopLimit { .. } => {
-            return Err(ExchangeError::Rejected(
-                "stop orders on OKX are not supported yet (algo orders)",
-            ));
+            return Err(ExchangeError::Rejected("stops go through algo_body"));
+        }
+    }
+    Ok(b)
+}
+
+/// The `POST /api/v5/trade/order-algo` body for stop `o` (module docs), or
+/// a local refusal of what OKX's conditional order can't carry.
+pub(super) fn algo_body(
+    o: &Order,
+    inst: &Instrument,
+    client_id: &str,
+) -> Result<Value, ExchangeError> {
+    let Size::Base(q) = o.size else {
+        return Err(ExchangeError::Rejected(
+            "an OKX stop order is sized in base units",
+        ));
+    };
+    let mut b = json!({
+        "instId": inst_id(inst),
+        "tdMode": "cash",
+        "side": match o.side { Side::Buy => "buy", Side::Sell => "sell" },
+        "ordType": "conditional",
+        "sz": text(q.get()),
+        "algoClOrdId": client_id,
+        "slTriggerPxType": "last",
+    });
+    match o.kind {
+        OrderKind::StopMarket { stop } => {
+            b["slTriggerPx"] = json!(text(stop.get()));
+            b["slOrdPx"] = json!("-1");
+            if o.side == Side::Buy {
+                b["tgtCcy"] = json!("base_ccy");
+            }
+        }
+        OrderKind::StopLimit { stop, limit, tif } => {
+            if tif != TimeInForce::Gtc {
+                return Err(ExchangeError::Rejected(
+                    "an OKX stop-limit rests as a GTC limit (no IOC/FOK)",
+                ));
+            }
+            b["slTriggerPx"] = json!(text(stop.get()));
+            b["slOrdPx"] = json!(text(limit.get()));
+        }
+        OrderKind::Market | OrderKind::Limit { .. } => {
+            return Err(ExchangeError::Rejected("only stops go through algo_body"));
         }
     }
     Ok(b)
@@ -504,19 +738,34 @@ impl Broker for OkxBroker {
                 return Err(ExchangeError::Rejected("sell exceeds holding"));
             }
         }
-        let client_id = self.client_order_id(&order.id);
+        let stop = is_stop(&order);
+        let client_id = if stop {
+            stop_client_id(&self.run_tag, &order.id)
+        } else {
+            client_id(&self.run_tag, &order.id)
+        };
         if client_id.len() > CLIENT_ID_MAX {
             return Err(ExchangeError::Rejected(
                 "client order id longer than 32 chars",
             ));
         }
-        let body = order_body(&order, &inst, &client_id)?;
+        let (path, body) = if stop {
+            (
+                "/api/v5/trade/order-algo",
+                algo_body(&order, &inst, &client_id)?,
+            )
+        } else {
+            (
+                "/api/v5/trade/order",
+                order_body(&order, &inst, &client_id)?,
+            )
+        };
         // Journal first: if the request reaches OKX and the reply is lost,
         // the pending row is how a restart finds the order.
         self.books
             .insert_pending(&client_id, &order.instrument, order.side, order.created_at)
             .await?;
-        let ack = match self.client.post_one("/api/v5/trade/order", &body).await {
+        let ack = match self.client.post_one(path, &body).await {
             Ok(a) => a,
             Err(e) => {
                 // A refusal means no order exists. Anything else (timeout,
@@ -527,13 +776,22 @@ impl Broker for OkxBroker {
                 return Err(e);
             }
         };
-        let venue_id = venue_id(&ack)?;
-        self.books.mark_open(&client_id, venue_id).await?;
+        // A stop's row holds its algoId; its client id says so.
+        let ack_id = if stop {
+            algo_id(&ack)?
+        } else {
+            venue_id(&ack)?
+        };
+        self.books.mark_open(&client_id, ack_id).await?;
         let id = order.id.clone();
+        if stop {
+            self.stop_ids.insert(id.clone());
+        }
         self.open.push(LiveOrder {
             order,
             client_id,
-            venue_id,
+            venue_id: (!stop).then_some(ack_id),
+            algo_id: stop.then_some(ack_id),
             cancelling: false,
             seen_trades: HashSet::new(),
             seen_qty: Qty::ZERO,
@@ -542,23 +800,45 @@ impl Broker for OkxBroker {
     }
 
     async fn cancel(&mut self, id: OrderId) -> Result<(), ExchangeError> {
-        let o = self
+        let idx = self
             .open
-            .iter_mut()
-            .find(|o| o.order.id == id && !o.cancelling)
+            .iter()
+            .position(|o| o.order.id == id && !o.cancelling)
             .ok_or_else(|| ExchangeError::UnknownOrder(id.clone()))?;
         let inst = self
             .instruments
-            .get(&o.order.instrument)
-            .ok_or_else(|| ExchangeError::UnknownInstrument(o.order.instrument.clone()))?;
+            .get(&self.open[idx].order.instrument)
+            .ok_or_else(|| {
+                ExchangeError::UnknownInstrument(self.open[idx].order.instrument.clone())
+            })?
+            .clone();
+        if let (None, Some(algo_id)) = (self.open[idx].venue_id, self.open[idx].algo_id) {
+            match cancel_algo(&self.client, &inst, algo_id).await {
+                Ok(()) => {
+                    self.open[idx].cancelling = true;
+                    return Ok(());
+                }
+                // It may have triggered meanwhile (51416): then cancel the
+                // order it placed; if it hasn't, the refusal stands.
+                Err(e @ ExchangeError::Venue { .. }) => {
+                    if self.poll_algo(idx).await?.is_some() {
+                        return Err(e);
+                    }
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        let venue_id = self.open[idx]
+            .venue_id
+            .ok_or_else(|| ExchangeError::Decode("order without an OKX id".into()))?;
         self.client
             .post_one(
                 "/api/v5/trade/cancel-order",
-                &json!({ "instId": inst_id(inst), "ordId": o.venue_id.to_string() }),
+                &json!({ "instId": inst_id(&inst), "ordId": venue_id.to_string() }),
             )
             .await?;
         // Accepted is not cancelled (docs): polled until OKX says ended.
-        o.cancelling = true;
+        self.open[idx].cancelling = true;
         Ok(())
     }
 
@@ -613,9 +893,14 @@ impl Broker for OkxBroker {
             .collect()
     }
 
-    /// The `clOrdId` sent ([`client_id`]).
+    /// The `clOrdId` sent ([`client_id`]), or a stop's `algoClOrdId`
+    /// ([`stop_client_id`]).
     fn client_order_id(&self, id: &OrderId) -> String {
-        client_id(&self.run_tag, id)
+        if self.stop_ids.contains(id) {
+            stop_client_id(&self.run_tag, id)
+        } else {
+            client_id(&self.run_tag, id)
+        }
     }
 
     fn take_recovered_fills(&mut self) -> Vec<Fill> {
@@ -961,16 +1246,259 @@ pub(crate) mod tests {
             OrderKind::Market,
         );
         assert!(b.submit(sell).await.unwrap_err().is_order_rejection());
-        let stop = order(
+        // A stop sell is a sell too: beyond the holding, refused.
+        let stop_sell = order(
             "o-2",
-            Side::Buy,
+            Side::Sell,
             Size::Base(Qty::new(dec!(1))),
             OrderKind::StopMarket {
                 stop: Price::new(dec!(1)),
             },
         );
-        assert!(b.submit(stop).await.unwrap_err().is_order_rejection());
+        assert!(b.submit(stop_sell).await.unwrap_err().is_order_rejection());
+        // OKX's conditional order has no IOC: refused before sending.
+        let ioc = order(
+            "o-3",
+            Side::Buy,
+            Size::Base(Qty::new(dec!(1))),
+            OrderKind::StopLimit {
+                stop: Price::new(dec!(2)),
+                limit: Price::new(dec!(3)),
+                tif: TimeInForce::Ioc,
+            },
+        );
+        assert!(b.submit(ioc).await.unwrap_err().is_order_rejection());
         assert!(t.sent().is_empty());
+    }
+
+    fn stop_market(id: &str, side: Side, qty: Decimal, stop: Decimal) -> Order {
+        order(
+            id,
+            side,
+            Size::Base(Qty::new(qty)),
+            OrderKind::StopMarket {
+                stop: Price::new(stop),
+            },
+        )
+    }
+
+    /// One algo order details entry as OKX writes it (the docs' example,
+    /// cut to the fields read).
+    pub(crate) fn algo_row(algo: &str, state: &str, ord_ids: &[&str], fail: &str) -> String {
+        let list: Vec<String> = ord_ids.iter().map(|o| format!("\"{o}\"")).collect();
+        format!(
+            r#"[{{"algoId":"{algo}","algoClOrdId":"tbrunSo1","instId":"BTC-USDT","instType":"SPOT","ordType":"conditional","state":"{state}","ordIdList":[{}],"ordId":"{}","failCode":"{fail}","sz":"0.5","side":"buy"}}]"#,
+            list.join(","),
+            ord_ids.first().copied().unwrap_or("")
+        )
+    }
+
+    /// A stop's client id carries `S` after the run tag; ids without it,
+    /// other prefixes, and recovered ids aren't stops.
+    #[test]
+    fn stop_client_ids_are_marked() {
+        let tag = crate::binance::run_tag(1_700_000_000_000);
+        let id = OrderId::new("o-12").unwrap();
+        let s = stop_client_id(&tag, &id);
+        assert_eq!(s, format!("{tag}So12"));
+        assert!(s.len() <= CLIENT_ID_MAX && s.chars().all(|c| c.is_ascii_alphanumeric()));
+        assert!(is_stop_client_id(&s));
+        assert!(!is_stop_client_id(&client_id(&tag, &id)));
+        assert!(!is_stop_client_id("manualSo1"));
+        assert!(!is_stop_client_id("tbold-o-3"));
+        let recovered = OrderId::new("tbabcSo3").unwrap();
+        assert_eq!(stop_client_id(&tag, &recovered), "tbabcSo3");
+    }
+
+    /// Stop bodies (docs, Place algo order): conditional, stop-loss leg
+    /// only, last price; a market buy says base_ccy (OKX's market-buy
+    /// default is the quote); a stop-limit carries its limit as slOrdPx.
+    #[test]
+    fn algo_bodies_follow_the_docs() {
+        let i = btcusdt();
+        let buy = stop_market("o-1", Side::Buy, dec!(0.50), dec!(101.50));
+        assert_eq!(
+            algo_body(&buy, &i, "tbrunSo1").unwrap(),
+            json!({"instId":"BTC-USDT","tdMode":"cash","side":"buy","ordType":"conditional",
+                   "sz":"0.5","algoClOrdId":"tbrunSo1","slTriggerPxType":"last",
+                   "slTriggerPx":"101.5","slOrdPx":"-1","tgtCcy":"base_ccy"})
+        );
+        let sell = stop_market("o-2", Side::Sell, dec!(1), dec!(90));
+        let b = algo_body(&sell, &i, "x").unwrap();
+        assert_eq!(
+            (b["side"].as_str(), b["slOrdPx"].as_str()),
+            (Some("sell"), Some("-1"))
+        );
+        assert!(b.get("tgtCcy").is_none(), "base is a sell's default");
+        let limit = order(
+            "o-3",
+            Side::Sell,
+            Size::Base(Qty::new(dec!(1))),
+            OrderKind::StopLimit {
+                stop: Price::new(dec!(90)),
+                limit: Price::new(dec!(89.9)),
+                tif: TimeInForce::Gtc,
+            },
+        );
+        let b = algo_body(&limit, &i, "x").unwrap();
+        assert_eq!(
+            (b["slTriggerPx"].as_str(), b["slOrdPx"].as_str()),
+            (Some("90"), Some("89.9"))
+        );
+        assert!(
+            algo_body(
+                &order(
+                    "o-4",
+                    Side::Buy,
+                    Size::Base(Qty::new(dec!(1))),
+                    OrderKind::Market
+                ),
+                &i,
+                "x"
+            )
+            .is_err()
+        );
+    }
+
+    /// Algo states: live/pause working, effective → the placed order
+    /// (ordIdList first, else ordId), canceled / order_failed ended.
+    #[test]
+    fn algo_states_parse() {
+        let v = |s: &str| serde_json::from_str::<Value>(s).unwrap();
+        assert_eq!(
+            parse_algo(&v(&algo_row("9", "live", &[], "0"))).unwrap(),
+            AlgoState::Working
+        );
+        assert_eq!(
+            parse_algo(&v(&algo_row("9", "pause", &[], ""))).unwrap(),
+            AlgoState::Working
+        );
+        assert_eq!(
+            parse_algo(&v(&algo_row("9", "effective", &["77"], ""))).unwrap(),
+            AlgoState::Triggered(77)
+        );
+        let only_ord_id = r#"[{"algoId":"9","state":"effective","ordIdList":[],"ordId":"78"}]"#;
+        assert_eq!(
+            parse_algo(&v(only_ord_id)).unwrap(),
+            AlgoState::Triggered(78)
+        );
+        assert_eq!(
+            parse_algo(&v(&algo_row("9", "canceled", &[], ""))).unwrap(),
+            AlgoState::Ended { fail_code: None }
+        );
+        assert_eq!(
+            parse_algo(&v(&algo_row("9", "order_failed", &[], "51008"))).unwrap(),
+            AlgoState::Ended {
+                fail_code: Some("51008".into())
+            }
+        );
+        assert!(parse_algo(&v(&algo_row("9", "effective", &[], ""))).is_err());
+        assert!(parse_algo(&v(&algo_row("9", "mystery", &[], ""))).is_err());
+    }
+
+    /// Stop buy round trip: placed as an algo order, journaled under its
+    /// `S` client id with the algoId; untriggered → one algo read, no
+    /// fill; triggered → the order it placed (77) polled like any other,
+    /// its fill booked (0.5 − 0.0005 fee = 0.4995 BTC), row closed.
+    #[tokio::test]
+    async fn stop_buy_round_trip() {
+        let (mut b, t, db) = broker().await;
+        t.ok(r#"[{"algoId":"9","algoClOrdId":"tbrunSo1","sCode":"0","sMsg":""}]"#);
+        let id = b
+            .submit(stop_market("o-1", Side::Buy, dec!(0.5), dec!(101)))
+            .await
+            .unwrap();
+        assert_eq!(t.sent()[0].path, "/api/v5/trade/order-algo");
+        assert_eq!(body(&t, 0)["algoClOrdId"], "tbrunSo1");
+        assert_eq!(b.client_order_id(&id), "tbrunSo1");
+        let row = &db.store.unfinished_orders().await.unwrap()[0];
+        assert_eq!(
+            (row.client_order_id.as_str(), row.venue_order_id),
+            ("tbrunSo1", Some(9))
+        );
+
+        t.ok(&algo_row("9", "live", &[], "0"));
+        assert!(b.settle(&any_event()).await.unwrap().is_empty());
+        assert_eq!(t.paths()[1], "/api/v5/trade/order-algo?algoId=9");
+        assert_eq!(t.sent().len(), 2, "untriggered: the algo read only");
+        assert_eq!(b.open_orders().len(), 1);
+
+        t.ok(&algo_row("9", "effective", &["77"], ""));
+        t.ok(&order_row("77", "filled", "0.5"));
+        t.ok(&format!(
+            "[{}]",
+            fill_row("31", "77", "buy", "101.2", "0.5", "-0.0005", "BTC")
+        ));
+        let fills = b.settle(&any_event()).await.unwrap();
+        assert_eq!(fills.len(), 1);
+        assert_eq!(fills[0].order_id, id);
+        assert_eq!(fills[0].price, Price::new(dec!(101.2)));
+        assert_eq!(t.paths()[3], "/api/v5/trade/order?instId=BTC-USDT&ordId=77");
+        assert_eq!(b.position(&btcusdt().id).qty(), Qty::new(dec!(0.4995)));
+        assert!(b.open_orders().is_empty());
+        assert!(db.store.unfinished_orders().await.unwrap().is_empty());
+        let n = t.sent().len();
+        b.settle(&any_event()).await.unwrap();
+        assert_eq!(t.sent().len(), n, "nothing working, nothing asked");
+    }
+
+    /// An untriggered stop is cancelled through cancel-algos (a list) and
+    /// read until OKX says canceled; a failed trigger (51008) ends it too.
+    #[tokio::test]
+    async fn untriggered_stop_cancel_and_failure() {
+        let (mut b, t, db) = broker().await;
+        t.ok(r#"[{"algoId":"9","sCode":"0"}]"#);
+        let id = b
+            .submit(stop_market("o-1", Side::Buy, dec!(0.5), dec!(101)))
+            .await
+            .unwrap();
+        t.ok(r#"[{"algoId":"9","sCode":"0"}]"#);
+        b.cancel(id.clone()).await.unwrap();
+        assert_eq!(t.sent()[1].path, "/api/v5/trade/cancel-algos");
+        assert_eq!(body(&t, 1), json!([{"instId":"BTC-USDT","algoId":"9"}]));
+        assert_eq!(b.cancelling_orders().len(), 1);
+        assert!(b.cancel(id).await.is_err(), "never cancelled twice");
+        t.ok(&algo_row("9", "canceled", &[], ""));
+        assert!(b.settle(&any_event()).await.unwrap().is_empty());
+        assert!(b.cancelling_orders().is_empty());
+        assert!(db.store.unfinished_orders().await.unwrap().is_empty());
+
+        t.ok(r#"[{"algoId":"10","sCode":"0"}]"#);
+        b.submit(stop_market("o-2", Side::Buy, dec!(0.5), dec!(101)))
+            .await
+            .unwrap();
+        t.ok(&algo_row("10", "order_failed", &[], "51008"));
+        assert!(b.settle(&any_event()).await.unwrap().is_empty());
+        assert!(b.open_orders().is_empty());
+        assert!(db.store.unfinished_orders().await.unwrap().is_empty());
+    }
+
+    /// A cancel racing the trigger: cancel-algos refused (51416), the algo
+    /// read shows the order it placed, and that order is cancelled.
+    #[tokio::test]
+    async fn cancel_after_the_trigger_cancels_the_placed_order() {
+        let (mut b, t, _db) = broker().await;
+        t.ok(r#"[{"algoId":"9","sCode":"0"}]"#);
+        let id = b
+            .submit(stop_market("o-1", Side::Buy, dec!(0.5), dec!(101)))
+            .await
+            .unwrap();
+        t.reply(
+            200,
+            r#"{"code":"1","msg":"","data":[{"algoId":"9","sCode":"51416","sMsg":"Order has been triggered and can't be canceled"}]}"#,
+        );
+        t.ok(&algo_row("9", "effective", &["77"], ""));
+        t.ok(r#"[{"ordId":"77","sCode":"0"}]"#);
+        b.cancel(id).await.unwrap();
+        assert_eq!(t.sent()[3].path, "/api/v5/trade/cancel-order");
+        assert_eq!(body(&t, 3), json!({"instId":"BTC-USDT","ordId":"77"}));
+        assert_eq!(b.cancelling_orders().len(), 1);
+        // Polled as the placed order from here on.
+        t.ok(&order_row("77", "canceled", "0"));
+        t.ok("[]");
+        b.settle(&any_event()).await.unwrap();
+        assert_eq!(t.paths()[4], "/api/v5/trade/order?instId=BTC-USDT&ordId=77");
+        assert!(b.cancelling_orders().is_empty());
     }
 
     /// Cancel goes by ordId; the order stays (cancelling) until OKX says

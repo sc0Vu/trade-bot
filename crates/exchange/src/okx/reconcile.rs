@@ -10,12 +10,23 @@
 //! back) are recorded; without one, at startup, as never placed (as
 //! Binance's `-2013`), at exit left pending (the submit may still land).
 //!
-//! Startup also refuses orphans (open orders with this bot's `tb` prefix
-//! the books don't know) unless told to cancel them, and checks that the
-//! books hold no more of a coin than the account (`cashBal`).
+//! A stop's row (its client id from [`super::broker::stop_client_id`]) is
+//! read as an algo order first (`GET /trade/order-algo`, by `algoId`, or by
+//! `algoClOrdId` when the reply was lost): untriggered → cancelled
+//! (`cancel-algos`) and read again until it ends or triggers; ended
+//! untriggered → closed without fills; triggered → the order it placed is
+//! settled like any other. An algo order OKX doesn't know (51603) is
+//! handled as an unknown order is (assumed: the docs list no algo-specific
+//! code).
+//!
+//! Startup also refuses orphans (open orders, and pending algo orders,
+//! with this bot's `tb` prefix the books don't know) unless told to cancel
+//! them, and checks that the books hold no more of a coin than the
+//! account (`cashBal`).
 
 use super::broker::{
-    NO_SUCH_ORDER, inst_id, order_fills, order_status, parse_status, to_fill, trade_id,
+    AlgoState, NO_SUCH_ORDER, algo_id, algo_state, cancel_algo, inst_id, is_stop_client_id,
+    order_fills, order_status, parse_algo, parse_status, to_fill, trade_id,
 };
 use super::signed::OkxSignedClient;
 use crate::binance::CLIENT_ID_PREFIX;
@@ -32,6 +43,8 @@ use storage::JournalOrder;
 const CANCEL_ENDED: i64 = 51400;
 /// OKX: cancel refused because a cancel is already under way.
 const CANCEL_UNDER_WAY: i64 = 51410;
+/// OKX: algo cancel refused because it already triggered.
+const ALGO_TRIGGERED: i64 = 51416;
 /// Status polls per order before giving up on it settling.
 const ATTEMPTS: u32 = 10;
 /// Wait between polls while OKX catches up.
@@ -97,20 +110,61 @@ async fn close_out(
     phase: Phase,
     retry_delay: Duration,
 ) -> Result<Option<Vec<bot_core::Fill>>, ExchangeError> {
-    let lookup = match order.venue_order_id {
-        Some(id) => ("ordId", id.to_string()),
-        None => ("clOrdId", order.client_order_id.clone()),
-    };
-    let first = client
-        .get("/api/v5/trade/order", &[("instId", inst_id(inst)), lookup])
-        .await;
     let order_id = OrderId::new(order.client_order_id.as_str())
         .map_err(|e| ExchangeError::Decode(format!("journaled client id: {e}")))?;
+    let first = if is_stop_client_id(&order.client_order_id) {
+        let lookup = match order.venue_order_id {
+            Some(id) => ("algoId", id.to_string()),
+            None => ("algoClOrdId", order.client_order_id.clone()),
+        };
+        match settle_algo(client, inst, order, lookup, retry_delay).await {
+            // Triggered: settle the order it placed, as any other.
+            Ok(Some(placed)) => client
+                .get(
+                    "/api/v5/trade/order",
+                    &[("instId", inst_id(inst)), ("ordId", placed.to_string())],
+                )
+                .await
+                .map_err(|e| (e, Some(placed))),
+            // Ended untriggered: nothing filled.
+            Ok(None) => {
+                books.mark_closed(&order.client_order_id).await?;
+                return Ok(Some(Vec::new()));
+            }
+            // Placed (its algoId journaled) and OKX doesn't know it: the
+            // order it may have placed can't be found from here.
+            Err(ExchangeError::Venue {
+                code: NO_SUCH_ORDER,
+                ..
+            }) if order.venue_order_id.is_some() => {
+                tracing::warn!(
+                    client_order_id = %order.client_order_id,
+                    "OKX no longer knows this stop; closed without fills (check the account's \
+                     fills if it may have triggered)"
+                );
+                books.mark_closed(&order.client_order_id).await?;
+                return Ok(Some(Vec::new()));
+            }
+            Err(e) => Err((e, None)),
+        }
+    } else {
+        let lookup = match order.venue_order_id {
+            Some(id) => ("ordId", id.to_string()),
+            None => ("clOrdId", order.client_order_id.clone()),
+        };
+        client
+            .get("/api/v5/trade/order", &[("instId", inst_id(inst)), lookup])
+            .await
+            .map_err(|e| (e, order.venue_order_id))
+    };
     let status = match first {
-        Err(ExchangeError::Venue {
-            code: NO_SUCH_ORDER,
-            ..
-        }) => match order.venue_order_id {
+        Err((
+            ExchangeError::Venue {
+                code: NO_SUCH_ORDER,
+                ..
+            },
+            known,
+        )) => match known {
             None if !never_placed_closes(phase) => {
                 tracing::warn!(
                     client_order_id = %order.client_order_id,
@@ -129,7 +183,8 @@ async fn close_out(
                 return Ok(Some(fills.0));
             }
         },
-        other => parse_status(&other?)?,
+        Err((e, _)) => return Err(e),
+        Ok(data) => parse_status(&data)?,
     };
     let venue_id = status.venue_id;
     if !status.ended {
@@ -168,6 +223,51 @@ async fn close_out(
     )))
 }
 
+/// Brings stop `order`'s algo order (looked up `by` algoId or algoClOrdId)
+/// to an end: cancelled while untriggered, then read until it ended
+/// (`None`) or triggered (`Some(ordId)` of the order it placed).
+async fn settle_algo(
+    client: &OkxSignedClient,
+    inst: &Instrument,
+    order: &JournalOrder,
+    by: (&str, String),
+    retry_delay: Duration,
+) -> Result<Option<i64>, ExchangeError> {
+    let data = client.get("/api/v5/trade/order-algo", &[by]).await?;
+    // Read by algoId from here on, whichever way it was found.
+    let algo = data
+        .as_array()
+        .and_then(|a| a.first())
+        .map(algo_id)
+        .ok_or_else(|| ExchangeError::Decode("algo order details: no order".into()))??;
+    let mut state = parse_algo(&data)?;
+    if state == AlgoState::Working {
+        match cancel_algo(client, inst, algo).await {
+            Ok(())
+            | Err(ExchangeError::Venue {
+                code: CANCEL_ENDED | CANCEL_UNDER_WAY | ALGO_TRIGGERED,
+                ..
+            }) => {}
+            Err(e) => return Err(e),
+        }
+    }
+    for attempt in 0..=ATTEMPTS {
+        match state {
+            AlgoState::Triggered(id) => return Ok(Some(id)),
+            AlgoState::Ended { .. } => return Ok(None),
+            AlgoState::Working if attempt < ATTEMPTS => {
+                tokio::time::sleep(retry_delay).await;
+                state = algo_state(client, ("algoId", algo.to_string())).await?;
+            }
+            AlgoState::Working => break,
+        }
+    }
+    Err(ExchangeError::Decode(format!(
+        "stop {} did not end on OKX after a cancel; check the account before restarting",
+        order.client_order_id
+    )))
+}
+
 /// Records every fill OKX lists for `venue_id` (idempotently): the ones
 /// new to the books, and the base units of all of them.
 async fn record(
@@ -200,8 +300,10 @@ async fn record(
     Ok((new, seen.get()))
 }
 
-/// Open orders on a traded pair the books don't know: this bot's (`tb`
-/// prefix) refused or cancelled as `orphans` says, anyone else's logged.
+/// Open orders and pending stops (algo orders, `ordType` `conditional`:
+/// the kind this bot places) on a traded pair the books don't know: this
+/// bot's (`tb` prefix) refused or cancelled as `orphans` says, anyone
+/// else's logged.
 async fn unknown_open_orders(
     client: &OkxSignedClient,
     instruments: &[Instrument],
@@ -215,36 +317,58 @@ async fn unknown_open_orders(
                 &[("instType", "SPOT".to_owned()), ("instId", inst_id(inst))],
             )
             .await?;
-        for o in open
-            .as_array()
-            .ok_or_else(|| ExchangeError::Decode("orders-pending".into()))?
-        {
-            let cid = o["clOrdId"].as_str().unwrap_or("?");
+        let algos = client
+            .get(
+                "/api/v5/trade/orders-algo-pending",
+                &[
+                    ("ordType", "conditional".to_owned()),
+                    ("instType", "SPOT".to_owned()),
+                    ("instId", inst_id(inst)),
+                ],
+            )
+            .await?;
+        let list = |v: &serde_json::Value, what: &str| {
+            v.as_array()
+                .cloned()
+                .ok_or_else(|| ExchangeError::Decode(what.into()))
+        };
+        let regular = list(&open, "orders-pending")?
+            .into_iter()
+            .map(|o| (o["clOrdId"].as_str().unwrap_or("?").to_owned(), o, false));
+        let stops = list(&algos, "orders-algo-pending")?
+            .into_iter()
+            .map(|o| (o["algoClOrdId"].as_str().unwrap_or("?").to_owned(), o, true));
+        for (cid, o, stop) in regular.chain(stops) {
             if !cid.starts_with(CLIENT_ID_PREFIX) {
                 tracing::warn!(
                     instrument = %inst.id,
-                    client_order_id = cid,
+                    client_order_id = %cid,
                     "open order not placed by this bot; its fills are not counted"
                 );
             } else if orphans == Orphans::Cancel {
-                let ord = o["ordId"].as_str().unwrap_or_default().to_owned();
-                match client
-                    .post_one(
-                        "/api/v5/trade/cancel-order",
-                        &json!({ "instId": inst_id(inst), "ordId": ord }),
-                    )
-                    .await
-                {
-                    Ok(_)
+                let cancelled = if stop {
+                    cancel_algo(client, inst, algo_id(&o)?).await
+                } else {
+                    let ord = o["ordId"].as_str().unwrap_or_default().to_owned();
+                    client
+                        .post_one(
+                            "/api/v5/trade/cancel-order",
+                            &json!({ "instId": inst_id(inst), "ordId": ord }),
+                        )
+                        .await
+                        .map(|_| ())
+                };
+                match cancelled {
+                    Ok(())
                     | Err(ExchangeError::Venue {
-                        code: CANCEL_ENDED | CANCEL_UNDER_WAY,
+                        code: CANCEL_ENDED | CANCEL_UNDER_WAY | ALGO_TRIGGERED,
                         ..
                     }) => {}
                     Err(e) => return Err(e),
                 }
                 tracing::warn!(
                     instrument = %inst.id,
-                    client_order_id = cid,
+                    client_order_id = %cid,
                     "cancelled an order this bot placed under another database; its fills \
                      are not in the books"
                 );
@@ -334,7 +458,7 @@ pub async fn check_balances(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::okx::broker::tests::{btcusdt, fill_row, order_row};
+    use crate::okx::broker::tests::{algo_row, btcusdt, fill_row, order_row};
     use crate::okx::signed::fake::{FakeOkx, client};
     use crate::test_db::TempDb;
     use bot_core::{Side, Timestamp};
@@ -342,9 +466,13 @@ mod tests {
     use storage::{HoldingRepository, OrderJournal};
 
     async fn journal(db: &TempDb, venue_id: Option<i64>) {
+        journal_as(db, "tbold-o-3", venue_id).await;
+    }
+
+    async fn journal_as(db: &TempDb, cid: &str, venue_id: Option<i64>) {
         db.store
             .insert_pending(
-                "tbold-o-3",
+                cid,
                 &btcusdt().id,
                 Side::Buy,
                 // The fake client's clock: recent fills endpoint.
@@ -353,7 +481,7 @@ mod tests {
             .await
             .unwrap();
         if let Some(id) = venue_id {
-            db.store.mark_open("tbold-o-3", id).await.unwrap();
+            db.store.mark_open(cid, id).await.unwrap();
         }
     }
 
@@ -363,8 +491,10 @@ mod tests {
 
     const NONE_OPEN: &str = "[]";
 
-    /// Startup tail: no orders pending on OKX; no holding = no balance read.
+    /// Startup tail: no orders nor stops pending on OKX; no holding = no
+    /// balance read.
     fn startup_tail(t: &FakeOkx) {
+        t.ok(NONE_OPEN);
         t.ok(NONE_OPEN);
     }
 
@@ -448,20 +578,34 @@ mod tests {
     #[tokio::test]
     async fn orphans_are_refused_or_cancelled() {
         let pending = r#"[{"ordId":"9","clOrdId":"tbzzzzo1"},{"ordId":"8","clOrdId":"manual1"}]"#;
+        let stops = r#"[{"algoId":"6","algoClOrdId":"tbzzzzSo2"},{"algoId":"5","algoClOrdId":""}]"#;
         let (t, db) = (FakeOkx::default(), TempDb::new().await);
         t.ok(pending);
+        t.ok(stops);
         let e = run(&t, &db, Phase::Startup(Orphans::Refuse))
             .await
             .unwrap_err();
         assert!(e.to_string().contains("tbzzzzo1"), "{e}");
+        assert!(e.to_string().contains("tbzzzzSo2"), "{e}");
         assert!(!e.to_string().contains("manual1"), "{e}");
+        assert_eq!(
+            t.paths()[1],
+            "/api/v5/trade/orders-algo-pending?ordType=conditional&instType=SPOT&instId=BTC-USDT"
+        );
 
         let t = FakeOkx::default();
         t.ok(pending);
+        t.ok(stops);
         t.ok(r#"[{"ordId":"9","sCode":"0"}]"#);
+        t.ok(r#"[{"algoId":"6","sCode":"0"}]"#);
         run(&t, &db, Phase::Startup(Orphans::Cancel)).await.unwrap();
-        assert_eq!(t.sent()[1].body, r#"{"instId":"BTC-USDT","ordId":"9"}"#);
-        assert_eq!(t.sent().len(), 2, "only the bot's own is cancelled");
+        assert_eq!(t.sent()[2].body, r#"{"instId":"BTC-USDT","ordId":"9"}"#);
+        assert_eq!(t.sent()[3].path, "/api/v5/trade/cancel-algos");
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&t.sent()[3].body).unwrap(),
+            json!([{"instId":"BTC-USDT","algoId":"6"}])
+        );
+        assert_eq!(t.sent().len(), 4, "only the bot's own are cancelled");
     }
 
     /// More in the books than the account: the start is refused.
@@ -485,5 +629,86 @@ mod tests {
         startup_tail(&t);
         t.ok(r#"[{"details":[]}]"#);
         assert!(run(&t, &db, Phase::Startup(Orphans::Refuse)).await.is_err());
+    }
+
+    /// An untriggered stop (row = algoId 9) is cancelled through
+    /// cancel-algos and read until canceled: closed, no fills.
+    #[tokio::test]
+    async fn an_untriggered_stop_is_cancelled() {
+        let (t, db) = (FakeOkx::default(), TempDb::new().await);
+        journal_as(&db, "tboldSo3", Some(9)).await;
+        t.ok(&algo_row("9", "live", &[], "0"));
+        t.ok(r#"[{"algoId":"9","sCode":"0"}]"#);
+        t.ok(&algo_row("9", "canceled", &[], ""));
+        let r = run(&t, &db, Phase::Exit).await.unwrap();
+        assert_eq!((r.orders_closed, r.fills_recovered), (1, 0));
+        assert_eq!(
+            t.paths(),
+            [
+                "/api/v5/trade/order-algo?algoId=9",
+                "/api/v5/trade/cancel-algos",
+                "/api/v5/trade/order-algo?algoId=9"
+            ]
+        );
+        assert!(db.store.unfinished_orders().await.unwrap().is_empty());
+    }
+
+    /// A stop that triggered while the bot was down: the order it placed
+    /// (77, filled) is settled as any other and its fill recovered under
+    /// the stop's client id (holding 1 − 0.001 fee).
+    #[tokio::test]
+    async fn a_triggered_stop_settles_the_order_it_placed() {
+        let (t, db) = (FakeOkx::default(), TempDb::new().await);
+        journal_as(&db, "tboldSo3", Some(9)).await;
+        t.ok(&algo_row("9", "effective", &["77"], ""));
+        t.ok(&order_row("77", "filled", "1"));
+        t.ok(&format!(
+            "[{}]",
+            fill_row("1", "77", "buy", "100", "1", "-0.001", "BTC")
+        ));
+        let r = run(&t, &db, Phase::Exit).await.unwrap();
+        assert_eq!((r.orders_closed, r.fills_recovered), (1, 1));
+        assert_eq!(r.fills[0].order_id.as_str(), "tboldSo3");
+        assert_eq!(t.paths()[1], "/api/v5/trade/order?instId=BTC-USDT&ordId=77");
+        assert!(t.paths()[2].contains("ordId=77"));
+        let held = db.store.get_holding(&btcusdt().id).await.unwrap().unwrap();
+        assert_eq!(held.qty(), Qty::new(dec!(0.999)));
+        assert!(db.store.unfinished_orders().await.unwrap().is_empty());
+    }
+
+    /// A stop whose submit went unanswered is looked up by algoClOrdId;
+    /// unknown to OKX it is left at exit and closed at startup, as an
+    /// order. One OKX found that way is cancelled by its algoId.
+    #[tokio::test]
+    async fn a_stop_without_its_algo_id() {
+        let (t, db) = (FakeOkx::default(), TempDb::new().await);
+        journal_as(&db, "tboldSo3", None).await;
+        t.reply(
+            200,
+            r#"{"code":"51603","msg":"Order does not exist.","data":[]}"#,
+        );
+        let r = run(&t, &db, Phase::Exit).await.unwrap();
+        assert_eq!(r.orders_closed, 0);
+        assert_eq!(t.paths(), ["/api/v5/trade/order-algo?algoClOrdId=tboldSo3"]);
+        t.reply(
+            200,
+            r#"{"code":"51603","msg":"Order does not exist.","data":[]}"#,
+        );
+        startup_tail(&t);
+        let r = run(&t, &db, Phase::Startup(Orphans::Refuse)).await.unwrap();
+        assert_eq!(r.orders_closed, 1);
+
+        let (t, db) = (FakeOkx::default(), TempDb::new().await);
+        journal_as(&db, "tboldSo3", None).await;
+        t.ok(&algo_row("12", "live", &[], "0"));
+        t.ok(r#"[{"algoId":"12","sCode":"0"}]"#);
+        t.ok(&algo_row("12", "canceled", &[], ""));
+        run(&t, &db, Phase::Exit).await.unwrap();
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&t.sent()[1].body).unwrap(),
+            json!([{"instId":"BTC-USDT","algoId":"12"}])
+        );
+        assert_eq!(t.paths()[2], "/api/v5/trade/order-algo?algoId=12");
+        assert!(db.store.unfinished_orders().await.unwrap().is_empty());
     }
 }
