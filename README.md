@@ -1449,7 +1449,9 @@ books never above the account's cash balance (checked at start and once a
 minute while idle), one bot per symbol of one account. `run --paper`
 (network `testnet` or `demo`) trades OKX demo trading: every request
 carries `x-simulated-trading: 1`, and the candles and filters are demo
-trading's own (its order book is not production's). Real money takes all
+trading's own (its order book is not production's). OKX's caps of 500
+pending orders and 100 stop (TP/SL) orders per pair are checked before
+sending, in paper too. Real money takes all
 three locks: `mode = "live"`, `exchange.network = "live"`, `run --live
 --i-understand`.
 

@@ -331,6 +331,15 @@ pub(crate) fn parse_envelope(body: &str) -> Result<String, ExchangeError> {
         .map_or_else(|| "[]".to_owned(), |d| d.get().to_owned()))
 }
 
+/// OKX's pending-order cap per pair (limit, market, post-only: docs, General
+/// Info). OKX keeps algo orders outside it; `Instrument::check_open_count`
+/// counts stops in `max_open_orders` too (Binance's rule), so a stop takes
+/// one of these 500 locally: stricter than OKX, never looser.
+pub const MAX_OPEN_ORDERS: u32 = 500;
+/// OKX's cap on pending TP/SL algo orders per pair (docs, General Info:
+/// "TP/SL order: 100 per instrument"); stops are placed as those.
+pub const MAX_OPEN_STOPS: u32 = 100;
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct RawInstrument {
@@ -348,7 +357,11 @@ struct RawInstrument {
 /// minimum notional for spot (only `minSz`, in base), so it is 0 here: an
 /// order below what OKX would take passes locally and would be refused by
 /// the venue. Its price limits (`maxPxLmtPct`, `floatPxLmtPct`) are
-/// undocumented against which reference, so no band is checked. A pair
+/// undocumented against which reference, so no band is checked. Caps
+/// (docs, General Info, read 2026-12-24): [`MAX_OPEN_ORDERS`] pending
+/// orders per pair and [`MAX_OPEN_STOPS`] TP/SL algo orders per pair (the
+/// kind [`super::broker::OkxBroker`] places stops as), so paper refuses the
+/// order OKX would. A pair
 /// whose currency names aren't valid ids is skipped (none on 2026-12-23);
 /// two pairs spelling one symbol are an error.
 pub fn parse_instruments(data: &str, venue: &VenueId) -> Result<Vec<OkxMarket>, ExchangeError> {
@@ -375,8 +388,8 @@ pub fn parse_instruments(data: &str, venue: &VenueId) -> Result<Vec<OkxMarket>, 
             min_qty: Qty::new(dec(&r.min_sz, "minSz")?),
             min_notional: Notional::ZERO,
             price_band: None,
-            max_open_orders: None,
-            max_open_stops: None,
+            max_open_orders: Some(MAX_OPEN_ORDERS),
+            max_open_stops: Some(MAX_OPEN_STOPS),
         })
         .map_err(|e| inst(&e))?;
         if let Some(twin) = out.iter().find(|m| m.instrument.id == instrument.id) {
@@ -494,6 +507,11 @@ mod tests {
         // OKX publishes no spot minimum notional.
         assert_eq!(i.min_notional, Notional::ZERO);
         assert!(i.price_band.is_none());
+        // The docs' caps: 500 pending orders, 100 TP/SL algo orders a pair.
+        assert_eq!(
+            (i.max_open_orders, i.max_open_stops),
+            (Some(500), Some(100))
+        );
         let pepe = &ms[2].instrument;
         assert_eq!(pepe.tick_size, Price::new(dec!(0.0000000001)));
         assert_eq!(pepe.lot_size, Qty::new(dec!(1)));
