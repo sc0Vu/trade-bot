@@ -788,7 +788,7 @@ by signed `GET /api/v3/account` + `canTrade`, bad key = error before first candl
    match venue). MAX: `[paper]` {initial_cash, fee, slippage_bps — strings,
    slippage required; fee optional: omitted = venue's own (`main::paper_fee`: MAX
    VIP 0 read at start, else 2026-12-21 rates; binance-us 0/0.02%; eToro CFD 0.15%;
-   USDⓈ-M `usdm::commission` signed per symbol → `FeeTable`; OKX Regular tier; Alpaca 0), logged at start} required, no 1s, no rest/ws_url, `mode = "live"` /
+   USDⓈ-M `usdm::commission` signed per symbol → `FeeTable`; OKX Regular tier; Alpaca 0; Bybit per pair class), logged at start} required, no 1s, no rest/ws_url, `mode = "live"` /
    `--live` refused (`gate::decide_max`); `exchange.network` ignored.
    `cli::run_max_paper`: no creds, no db, API over in-memory books (as perp paper), no state resume
    (would contradict a flat broker), no close-out (nothing on MAX).
@@ -917,6 +917,28 @@ by signed `GET /api/v3/account` + `canTrade`, bad key = error before first candl
    dividend_tax (0.3) }`, no 1s, `mode = "live"` / `--live` refused. NEVER run against Alpaca
    (no key): canned HTTP only; `cargo test -p exchange live_alpaca -- --ignored`. Not built:
    orders, SIP, corporate-actions API, wizard entry.
+1h. **Bybit spot** — `exchange::bybit` (venue `bybit`, `bybit:BTCUSDT` = symbol `BTCUSDT`; docs
+   bybit-exchange.github.io/docs/v5 read 2026-12-24). Keyless REST `api.bybit.com`:
+   `BybitPublicClient` reads `/v5/market/instruments-info?category=spot` once per client (OnceCell;
+   no spot pagination): tick `tickSize`, lot `basePrecision`, min qty = lot (`minOrderQty`
+   deprecated), min notional `minOrderAmt` (quote), no band. `retCode` ≠ 0 → `Venue`. Klines
+   `/v5/market/kline`: strings, `[start, o, h, l, c, volume, turnover]` newest first, quote volume =
+   `turnover`, 1000 per request, `start`/`end` inclusive, paged back by `end`; no closed flag (newest
+   row = forming) → kept only if close < the reply's `time` (Bybit's clock). Bars `1 5 15 60 240 D`
+   (UTC days); 1s refused (10001). Limit 600 req / 5 s per IP (80%); 403 (ban ≥ 10 min, also
+   geo-block) or 429 → hold 10 min. `fetch-data`/`backtest --venue bybit`: fee cached per pair =
+   published VIP 0 by class (help center 2026-12-24, unverified: fee endpoint keyed): crypto
+   0.1/0.1%, fiat quote (EUR USD PLN AED …) 0.15/0.2%, adventure/xstocks 0.2/0.2%; received asset;
+   unfetched → refused. Paper: `Route::BybitPaper` → `bybit::paper::BybitPaperProvider`
+   (`BybitWsConnector` `wss://stream.bybit.com/v5/public/spot` `kline.<iv>.<SYM>`, only `confirm`
+   true (~0.7 s after the bar), ≤ 10 topics per subscribe (an unknown topic refuses the whole
+   request → feed error, reconnect), `{"op":"ping"}` every 20 s, SILENT_AFTER/stale as Binance, +
+   `BybitRestKlines` in `ReconnectingFeed`; PaperBroker over Bybit filters with a `FeeTable`
+   (`[paper] fee` else each pair's published rate); pair not `Trading` refused at start);
+   `StatusWatch(BybitStatus)` 60 s per symbol, ≠ `Trading` or unlisted → `TradingStatus { trading:
+   false }`. `[paper]` required, no 1s, no URL overrides / key vars, `mode = "live"` / `--live`
+   refused; no orders built. Smoke 2026-12-24: 1m buy_and_hold, buy on first live bar, fill at next
+   open.
 1c. **eToro** — `exchange::etoro` (docs api-portal.etoro.com, read
    2026-11-18; OpenAPI v1.417.0). A broker: positions, not an order book.
    Keys `ETORO_PUBLIC_KEY` (x-api-key) + `ETORO_PRIVATE_KEY` (x-user-key),
