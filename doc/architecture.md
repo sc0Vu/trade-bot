@@ -19,6 +19,7 @@ that pins it is named.
 - [eToro](#etoro)
 - [MAX (MaiCoin)](#max-maicoin)
 - [OKX](#okx)
+- [Bybit](#bybit)
 - [Alpaca](#alpaca)
 - [Books: journal, ledger, holdings](#books-journal-ledger-holdings)
 - [Restarts](#restarts)
@@ -73,7 +74,7 @@ MarketData ──MarketEvent──> Engine loop ──> Strategy.on_event() ─�
 | `core` (package `bot-core`) | Money newtypes, ids, `Instrument`, `Candle`, `Order`, `Fill`, `Position`, `MarketEvent`, `Signal`. No I/O. | — |
 | `strategy` | `Strategy` trait, `Context`, registry, indicators (ATR, return volatility, EMA), built-in strategies | core |
 | `storage` | Repository traits and their SeaORM implementation | core, migration |
-| `exchange` | `Provider` / `MarketData` / `Broker` traits, the paper brokers (spot, perpetual), Binance spot and USDⓈ-M, eToro, MAX, OKX | core, storage |
+| `exchange` | `Provider` / `MarketData` / `Broker` traits, the paper brokers (spot, perpetual), Binance spot and USDⓈ-M, eToro, MAX, OKX, Bybit | core, storage |
 | `engine` | The event loop and risk checks | core, strategy, exchange |
 | `backtest` | Kline cache, `BacktestProvider`, report | core, engine, exchange, strategy |
 | `api` | Read-only HTTP API over live state and the books | core, engine, storage |
@@ -703,6 +704,27 @@ every whitelisted pair's `state` is read afresh
 `StatusWatch`; anything but `live` (`suspend`, `preopen`, `test`,
 `rebase`, `post_only`: market orders refused there too) is
 `TradingStatus { trading: false }`, back to `live` is `true`.
+
+## Bybit
+
+`exchange::bybit` (venue `bybit`, `bybit:BTCUSDT` = Bybit's `BTCUSDT`)
+reads Bybit's keyless v5 REST: the spot instrument list once per client
+(one reply, no pagination for spot; the symbol is always base + quote),
+candles newest first, 1,000 a page, paged back with `end` (inclusive)
+under a fixed `start`. REST rows carry no "closed" flag and the newest is
+the forming bar: a bar is kept only when its close is before the reply's
+`time`, Bybit's clock (a slow or fast local clock can neither drop a
+closed bar nor take a forming one). Every number is a JSON string, parsed
+exactly. Bybit limits REST per IP, 600 requests per 5 s, any endpoint;
+past it, HTTP 403 and a ban of at least 10 minutes, so a 403 holds every
+request for 10 minutes. A run is the backtest model on Bybit's live bars,
+like OKX: the public spot WebSocket's closed candles (`confirm` true,
+about 0.7 s after the bar ends), subscribed ten topics per request (spot's
+maximum; one unknown topic refuses its whole request), `{"op":"ping"}`
+every 20 s, behind `ReconnectingFeed`, with `StatusWatch` asking each pair
+by symbol every minute (spot lists only `Trading` pairs, so a missing pair
+is halted) and the local `PaperBroker` (fees per pair through a
+`FeeTable`). No signed client: no order reaches Bybit.
 
 ## Alpaca
 

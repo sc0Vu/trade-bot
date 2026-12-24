@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>trade-bot</title>
-<meta name="description" content="An event-driven trading bot in Rust. Backtests and live runs execute the same strategy code through the same engine loop. Binance spot and perpetuals, Binance.US, eToro, MAX, OKX, Alpaca, Revolut X.">
+<meta name="description" content="An event-driven trading bot in Rust. Backtests and live runs execute the same strategy code through the same engine loop. Binance spot and perpetuals, Binance.US, eToro, MAX, OKX, Bybit, Alpaca, Revolut X.">
 <meta name="theme-color" content="#0a0e14">
 <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><rect width='32' height='32' rx='7' fill='%230a0e14'/><path d='M6 22l6-7 5 4 9-11' stroke='%2334d399' stroke-width='3' fill='none' stroke-linecap='round' stroke-linejoin='round'/></svg>">
 <style>
@@ -323,6 +323,13 @@ footer .wrap { display: flex; justify-content: space-between; gap: 16px; flex-wr
         <div class="caps"><span class="cap ok">backtest</span><span class="cap ok">paper</span><span class="cap part">orders: not yet run with a demo key</span></div>
       </div>
       <div class="venue">
+        <h3>Bybit</h3>
+        <p class="what">Bybit spot, keyless: backtests on its history and paper trading on its live bars with the
+          local fill model, each pair charged its published fee. No signed client, so the bot never sends Bybit an
+          order.</p>
+        <div class="caps"><span class="cap ok">backtest</span><span class="cap ok">paper</span><span class="cap no">orders</span></div>
+      </div>
+      <div class="venue">
         <h3>Alpaca</h3>
         <p class="what">US stocks. Its free IEX bars need an API key (a paper account's will do): backtests on raw
           history with splits and dividends replayed, and paper trading on the same bars with the local fill model.
@@ -446,7 +453,7 @@ footer .wrap { display: flex; justify-content: space-between; gap: 16px; flex-wr
           <li>Market orders fill at the next candle's open, taker, with slippage you must specify; optionally higher at US night and pre/after-market hours (eToro's 24/5 stocks).</li>
           <li>Resting limits fill only when price trades <em>through</em> them (on eToro, a touch: its limits execute at market).</li>
           <li>Stop and target in one candle: the model assumes the worse.</li>
-          <li>Fees as the venue states them unless you pass <code>--fee</code>: MAX's base maker/taker rates, eToro's $1 per stock order or its crypto rate, read by <code>fetch-data</code>.</li>
+          <li>Fees as the venue states them unless you pass <code>--fee</code>: MAX's base maker/taker rates, eToro's $1 per stock order or its crypto rate, Bybit's published rate for the pair's class, read by <code>fetch-data</code>.</li>
           <li>Thin markets: <code>--max-volume-share 0.1</code> fills an order only on a bar where it is at most 10% of the volume traded; a bigger one waits, never fills in part.</li>
         </ol>
       </div>

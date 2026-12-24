@@ -190,7 +190,7 @@ are errors, so a typo fails loudly instead of falling back to a default.
 | top level | `mode` | `"paper"` (default) or `"live"` |
 | top level | `name` | Optional bot name (`a-z 0-9 _ -`, up to 64). Several bots on one machine each get their own default database (`data/<network>[-usdm\|-etoro]-<name>.db`) and kill-switch marker; also give each its own `[api] listen` port if the API is on. Two runs on the same database are refused: the second names the first's process id (lock file `<db>.lock`, freed when that run ends, even by a crash). Two bots sending orders on the same symbol of the same account and network are refused too, whatever their databases (other sub-account keys are fine; local paper runs aren't locked) |
 | top level | `whitelist` | The only instruments the bot may trade, bare symbols on `exchange.venue`, e.g. `["BTCUSDT"]`, or full ids (`["binance:BTCUSDT"]`). In strategy params, a string naming a whitelisted symbol (`coin = "BTCUSDT"`, `coins = [...]`, map keys) gets its venue too; a symbol on two venues (a spot + perpetual hedge) must be written in full |
-| `[exchange]` | `venue` | `"binance"` (default, spot), `"binance-usdm"` (perpetuals), `"etoro"`, `"max"`, `"binance-us"`, `"okx"` (spot: local paper with `[paper]`, orders on demo trading or production without) or `"revolut-x"` (data and backtests only); the whitelist must use the same venue |
+| `[exchange]` | `venue` | `"binance"` (default, spot), `"binance-usdm"` (perpetuals), `"etoro"`, `"max"`, `"binance-us"`, `"okx"` (spot: local paper with `[paper]`, orders on demo trading or production without), `"bybit"` (spot, local paper only) or `"revolut-x"` (data and backtests only); the whitelist must use the same venue |
 | `[exchange]` | `network` | `"testnet"` (default), `"demo"` or `"live"` |
 | `[exchange]` | `interval` | Candle width: `1s`, `1m`, `5m`, `15m`, `1h`, `4h`, `1d` |
 | `[exchange]` | `http_timeout_secs` | Longest one REST request may take (default 10) |
@@ -199,7 +199,7 @@ are errors, so a typo fails loudly instead of falling back to a default.
 | `[exchange]` | `key_env`, `secret_env`, `passphrase_env` (OKX only) | Names of the environment variables holding this run's keys (default `BINANCE_API_KEY` / `BINANCE_API_SECRET`, eToro `ETORO_PUBLIC_KEY` / `ETORO_PRIVATE_KEY`, OKX `OKX_API_KEY` / `OKX_API_SECRET` / `OKX_API_PASSPHRASE`). Name others to run several accounts, such as Binance sub-accounts (each has its own key), side by side: give each run its own `name` too, so each keeps its own books |
 | `[exchange]` | `rate_budget` | Share of the venue's request limits this run uses, as a string (default `"0.8"`). Binance limits per IP and eToro per key, whatever the process: runs sharing one should split it (`"0.4"` each for two) |
 | `[exchange]` | `user_stream` | Binance spot: learn of fills over the user-data WebSocket, REST still authoritative (default `true`) |
-| `[paper]` | `initial_cash`, `slippage_bps`, optional `fee` (omitted: the venue's own, read at start where published), optional `slippage_extended_bps` / `slippage_overnight_bps` (US pre/after-market and night, New York time) | Local paper broker for MAX, Binance.US, OKX, Alpaca, `binance-usdm` with `fills = "local"` and eToro CFD paper |
+| `[paper]` | `initial_cash`, `slippage_bps`, optional `fee` (omitted: the venue's own, read at start where published), optional `slippage_extended_bps` / `slippage_overnight_bps` (US pre/after-market and night, New York time) | Local paper broker for MAX, Binance.US, OKX, Bybit, Alpaca, `binance-usdm` with `fills = "local"` and eToro CFD paper |
 | `[perp]` | `fills`, `leverage`, `margin`, `brackets_from`, `clearance`, `[perp.symbols.<SYMBOL>]` (`leverage`, `margin`) | Perpetuals (`binance-usdm`): local paper fills or venue orders, leverage, isolated or cross margin, per symbol if needed |
 | `[alpaca]` | `account`, `splits_file`, `dividend_tax` | Alpaca paper runs: whose key it is (`"paper"` default or `"live"`), more splits, share of a dividend withheld from a long (default `"0.3"`) |
 | `[etoro]` | `w8ben_signed` | Set `true` once your W-8BEN is on file; a real account refuses US stocks without it |
@@ -495,6 +495,25 @@ OKX US charges more), in the received asset as OKX does.
 ```sh
 cargo run -p cli -- fetch-data --venue okx --symbol BTCUSDT --interval 1d --from 2025-01-01
 cargo run -p cli -- backtest --venue okx --strategy sma_trend --params p.toml \
+    --symbol BTCUSDT --interval 1d --from 2025-03-01 --to 2026-12-01 --slippage-bps 5
+```
+
+`--venue bybit` reads Bybit spot (`bybit:BTCUSDT`), keyless: filters from
+`/v5/market/instruments-info` (tick `tickSize`, lot `basePrecision`, minimum
+order value `minOrderAmt`; Bybit no longer checks `minOrderQty`), candles
+1,000 to a request from `/v5/market/kline`, quote volume (`turnover`) exact.
+Bybit's REST rows carry no "closed" flag and the newest is the bar still
+forming, so a bar is kept only once Bybit's own clock (the reply's `time`)
+is past its close. Day bars are UTC days. No 1s bars. Without `--fee` a
+backtest charges what `fetch-data` cached: the VIP 0 rate Bybit's help
+center publishes for the pair's class (read 2026-12-24; unverified, the
+account's own rate needs a key): 0.1% maker and taker on crypto pairs,
+0.15% / 0.2% on fiat pairs (EUR, USD, ...), 0.2% on Adventure Zone and
+xStocks pairs, in the received asset as Bybit charges it.
+
+```sh
+cargo run -p cli -- fetch-data --venue bybit --symbol BTCUSDT --interval 1d --from 2025-01-01
+cargo run -p cli -- backtest --venue bybit --strategy sma_trend --params p.toml \
     --symbol BTCUSDT --interval 1d --from 2025-03-01 --to 2026-12-01 --slippage-bps 5
 ```
 
@@ -1491,6 +1510,31 @@ against the account's `cashBal`, stored trades against OKX's 3-month
 fills history, fills of the bot's own orders (a triggered stop's placed
 order included) that the books lack.
 
+### Bybit
+
+A run on `exchange.venue = "bybit"` is local paper on Bybit's live
+candles: its public spot WebSocket (closed bars only; the bot sends
+`{"op":"ping"}` every 20 s, as Bybit asks), warm-up and gap backfill over
+REST, the local paper broker over Bybit's filters. No key is read and no
+order is sent: the bot has no signed Bybit client, so `mode = "live"` and
+`--live` are refused. `[paper]` is required; no 1s bars (Bybit has none).
+Without `[paper] fee` each pair pays its published VIP 0 rate (see the
+backtest section). Each pair's listing is read every minute during the
+run: a pair Bybit stops listing (it shows spot pairs only while
+`Trading`) is halted for the strategy, and its orders refused. Checked on
+2026-12-24: a 1m buy_and_hold bought on the first live bar and filled at
+the next open.
+
+```toml
+whitelist = ["BTCUSDT"]
+[exchange]
+venue = "bybit"
+interval = "1m"
+[paper]
+initial_cash = "1000"    # USDT, the first instrument's quote
+slippage_bps = "5"       # fee omitted: 0.1% on crypto pairs (VIP 0)
+```
+
 ### Alpaca
 
 A run on `exchange.venue = "alpaca"` is local paper on Alpaca's IEX bars,
@@ -1726,7 +1770,7 @@ deploy/       Prometheus, Alertmanager, Loki + Alloy, Grafana (compose) and aler
   market-if-touched buys and take-profit sells (demo-tested; not yet run
   with real money). OKX spot: market, limit and stop orders (demo trading
   wired but not yet smoke-tested with a demo key; never run with real money).
-  MAX and Alpaca are paper only (Alpaca never run against the venue: no key
+  MAX, Bybit and Alpaca are paper only (Alpaca never run against the venue: no key
   at hand); Revolut X backtests only (and not
   yet run with a real key); options are planned but not implemented.
 - A market-data outage longer than `exchange.max_outage_secs` (default 10
