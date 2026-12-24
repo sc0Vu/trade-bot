@@ -319,6 +319,39 @@ impl HistorySource for exchange::okx::OkxPublicClient {
     }
 }
 
+/// Bybit's own fee needs a key (`/v5/account/fee-rate`): `fetch-data`
+/// caches the VIP 0 rate Bybit's fee tables publish for the pair's class
+/// (crypto, fiat, Adventure Zone / xStocks), labelled unverified.
+#[async_trait]
+impl HistorySource for exchange::bybit::BybitPublicClient {
+    async fn instrument(&self, symbol: &Symbol) -> Result<Instrument, ExchangeError> {
+        exchange::bybit::BybitPublicClient::instrument(self, symbol).await
+    }
+    async fn klines(
+        &self,
+        symbol: &Symbol,
+        interval: Interval,
+        start: Timestamp,
+        end: Timestamp,
+    ) -> Result<Vec<Candle>, ExchangeError> {
+        exchange::bybit::BybitPublicClient::klines(self, symbol, interval, start, end).await
+    }
+    async fn fee(&self, symbol: &Symbol) -> Result<Option<VenueFee>, ExchangeError> {
+        let f = self.market(symbol).await?.fee();
+        Ok(Some(VenueFee {
+            kind: FeeKind::Rate {
+                maker: f.maker,
+                taker: f.taker,
+            },
+            source: format!(
+                "Bybit VIP 0 {} fee table, help center 2026-12-24 (unverified: its fee \
+                 endpoint needs a key)",
+                f.table
+            ),
+        }))
+    }
+}
+
 /// Alpaca publishes no fee endpoint (US stocks trade commission-free):
 /// `fetch-data` caches none, and backtests take `cli`'s stated default.
 #[async_trait]

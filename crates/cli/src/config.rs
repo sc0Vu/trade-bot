@@ -407,6 +407,10 @@ pub enum Venue {
     /// `OKX_API_PASSPHRASE`): `run --paper` = demo trading (network testnet
     /// or demo), real money through the live gate's three locks.
     Okx,
+    /// Bybit spot (`bybit:BTCUSDT`): keyless candles and filters, so
+    /// `fetch-data` and backtests need no account. Runs are refused until
+    /// the paper route lands; no order is ever sent to Bybit.
+    Bybit,
     /// Alpaca, US stocks (`alpaca:AAPL`): bars and assets need a key even
     /// on the free plan (`ALPACA_API_KEY_ID` / `ALPACA_API_SECRET_KEY`).
     /// `fetch-data`, backtests and paper runs (Alpaca's bars, local
@@ -427,6 +431,7 @@ impl Venue {
             Self::RevolutX => exchange::revolut_x::VENUE,
             Self::Okx => exchange::okx::VENUE,
             Self::Alpaca => exchange::alpaca::VENUE,
+            Self::Bybit => exchange::bybit::VENUE,
         };
         VenueId::new(name).unwrap_or_else(|_| unreachable!("valid venue id"))
     }
@@ -815,7 +820,7 @@ impl ExchangeSection {
                 exchange::alpaca::KEY_ID_VAR,
                 exchange::alpaca::SECRET_KEY_VAR,
             ),
-            Venue::Max => return None,
+            Venue::Max | Venue::Bybit => return None,
         };
         Some((
             self.key_env.clone().unwrap_or_else(|| key.to_owned()),
@@ -879,6 +884,9 @@ impl ExchangeSection {
             let Some(name) = name else { continue };
             if self.venue == Venue::Max {
                 bail!("exchange.{field}: MAX takes no key");
+            }
+            if self.venue == Venue::Bybit {
+                bail!("exchange.{field}: a Bybit run reads no key (no orders on Bybit)");
             }
             let ok = !name.is_empty()
                 && name

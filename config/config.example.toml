@@ -67,6 +67,8 @@ whitelist = ["BTCUSDT", "ETHUSDT"]
 # README). mode = "paper" = Alpaca's bars (polled, no 1s), local fills,
 # [paper] required, optional [alpaca] below; mode = "live" is refused (no
 # orders on Alpaca yet). Never run against Alpaca by this project.
+# "bybit" (Bybit spot, bybit:BTCUSDT): fetch-data and backtest only so
+# far, keyless; no orders on Bybit.
 # "binance-usdm" (USDⓈ-M perpetuals): whitelist binance-usdm: instruments,
 # [perp] required. [perp] fills = "local" (default): paper on live futures
 # prices with local fills ([paper] required); "venue": orders on

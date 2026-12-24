@@ -1240,6 +1240,7 @@ fn data_url(venue: Venue) -> &'static str {
         Venue::BinanceUs => exchange::binance::US_REST_URL,
         Venue::RevolutX => exchange::revolut_x::REST_URL,
         Venue::Okx => exchange::okx::REST_URL,
+        Venue::Bybit => exchange::bybit::REST_URL,
         Venue::Alpaca => exchange::alpaca::DATA_URL,
     }
 }
@@ -1940,6 +1941,7 @@ async fn fetch_data(a: FetchArgs) -> anyhow::Result<()> {
         Venue::BinanceUsdm => Box::new(PublicClient::usdm(base.clone())),
         Venue::BinanceUs => Box::new(PublicClient::binance_us(base.clone())),
         Venue::Okx => Box::new(exchange::okx::OkxPublicClient::new(base.clone())),
+        Venue::Bybit => Box::new(exchange::bybit::BybitPublicClient::new(base.clone())),
         // Revolut X serves candles only to a signed request.
         Venue::RevolutX => Box::new(exchange::revolut_x::RevxClient::new(
             base.clone(),
@@ -2689,6 +2691,29 @@ mod tests {
         assert_eq!((a.venue, a.base_url), (Venue::Okx, None));
     }
 
+    /// Bybit: its own ids and keyless host; `fetch-data --venue bybit`
+    /// parses with no key in the environment.
+    #[test]
+    fn bybit_fetch_is_keyless() {
+        assert_eq!(Venue::Bybit.id().as_str(), "bybit");
+        assert_eq!(data_url(Venue::Bybit), "https://api.bybit.com");
+        let cli = Cli::try_parse_from([
+            "cli",
+            "fetch-data",
+            "--venue",
+            "bybit",
+            "--symbol",
+            "BTCUSDT",
+            "--from",
+            "2024-01-01",
+        ])
+        .unwrap();
+        let Command::FetchData(a) = cli.command else {
+            panic!("not fetch-data");
+        };
+        assert_eq!((a.venue, a.base_url), (Venue::Bybit, None));
+    }
+
     /// Alpaca: its own ids and data host; the key's account picks the
     /// trading host (paper unless told).
     #[test]
@@ -3215,6 +3240,18 @@ mod tests {
             &dir,
             &args("max", &[]),
             &[id("max:BTCUSDT")],
+            FeeAsset::Received,
+            &mut notes,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(e.contains("run fetch-data"), "{e}");
+        // Bybit: its rate comes only from what fetch-data cached (the
+        // pair's class decides it), never a guess.
+        let e = venue_fees(
+            &dir,
+            &args("bybit", &[]),
+            &[id("bybit:BTCUSDT")],
             FeeAsset::Received,
             &mut notes,
         )

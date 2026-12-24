@@ -210,6 +210,9 @@ pub fn route(cfg: &Config, live: bool, i_understand: bool) -> anyhow::Result<Rou
         Venue::RevolutX => anyhow::bail!(
             "Revolut X runs are not built yet: fetch-data and backtest --venue revolut-x only"
         ),
+        Venue::Bybit => anyhow::bail!(
+            "Bybit runs are not built yet: fetch-data and backtest --venue bybit only"
+        ),
         // No orders yet: paper on Alpaca's bars only.
         Venue::Alpaca => {
             anyhow::ensure!(
@@ -277,6 +280,7 @@ pub fn books_route(cfg: &Config) -> anyhow::Result<Route> {
             anyhow::bail!("a local paper run keeps its books in memory: nothing on disk to audit")
         }
         Venue::RevolutX => anyhow::bail!("Revolut X runs keep no books yet"),
+        Venue::Bybit => anyhow::bail!("Bybit runs keep no books yet"),
         Venue::Alpaca => {
             anyhow::bail!("a local paper run keeps its books in memory: nothing on disk to audit")
         }
@@ -389,6 +393,12 @@ mod tests {
         assert!(e.contains("not built yet"), "{e}");
         assert!(route(&revx, true, true).is_err());
         assert!(books_route(&revx).is_err());
+        // Bybit: data and backtests only so far, no run of any kind.
+        let bybit = cfg("", "bybit:BTCUSDT", "[exchange]\nvenue = \"bybit\"");
+        let e = route(&bybit, false, false).unwrap_err().to_string();
+        assert!(e.contains("not built yet"), "{e}");
+        assert!(route(&bybit, true, true).is_err());
+        assert!(books_route(&bybit).is_err());
         // Alpaca: local paper on its bars; no orders, so no live run of
         // any kind, and no books on disk.
         let alpaca = cfg(
