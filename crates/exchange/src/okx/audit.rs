@@ -7,9 +7,15 @@
 //! [`MAX_PAGES`]), back to the oldest stored trade: every stored OKX trade
 //! in that window must be there with the same side, size, price, time,
 //! liquidity and fee; every fill of a journaled order must be stored.
-//! Stored trades older than 3 months can't be checked (a note).
+//! Stored trades older than 3 months can't be checked (a note). A stop's
+//! journal row holds its `algoId` while its fills carry the order it
+//! placed: each stop row of the window is read as an algo order (`GET
+//! /trade/order-algo`, at most [`MAX_ALGO_LOOKUPS`]) and, if it
+//! triggered, that order counts as the bot's.
 
-use super::broker::{inst_id, to_fill, trade_id};
+use super::broker::{
+    AlgoState, NO_SUCH_ORDER, algo_state, inst_id, is_stop_client_id, to_fill, trade_id,
+};
 use super::reconcile::cash_balances;
 use super::signed::OkxSignedClient;
 use crate::ExchangeError;
@@ -23,6 +29,9 @@ use storage::{JournalOrder, LoggedTrade};
 
 /// Pages of fills history read per pair (5,000 fills).
 pub const MAX_PAGES: usize = 50;
+/// Stops read as algo orders per pair, newest first (each weighs 3 of the
+/// private window: 200 take about 20 s).
+pub const MAX_ALGO_LOOKUPS: usize = 200;
 /// How far back `/trade/fills-history` reaches (docs: 3 months; 90 days).
 const HORIZON_MS: i64 = 90 * 86_400_000;
 
@@ -141,11 +150,43 @@ async fn history(
     let Some(oldest) = checkable.iter().map(|(_, t)| t.fill.ts.as_millis()).min() else {
         return Ok(out);
     };
-    let ours: HashSet<String> = orders
-        .iter()
-        .filter(|o| o.instrument == inst.id)
-        .filter_map(|o| o.venue_order_id.map(|v| v.to_string()))
-        .collect();
+    let mut ours = HashSet::new();
+    let mut stops = Vec::new();
+    for o in orders.iter().filter(|o| o.instrument == inst.id) {
+        let Some(v) = o.venue_order_id else { continue };
+        if !is_stop_client_id(&o.client_order_id) {
+            ours.insert(v.to_string());
+        } else if o.created_at.as_millis() >= horizon {
+            stops.push((o.created_at, v));
+        }
+    }
+    stops.sort_by_key(|(at, _)| std::cmp::Reverse(*at));
+    let mut forgotten = 0;
+    for (_, algo) in stops.iter().take(MAX_ALGO_LOOKUPS) {
+        match algo_state(client, ("algoId", algo.to_string())).await {
+            Ok(AlgoState::Triggered(placed)) => {
+                ours.insert(placed.to_string());
+            }
+            Ok(AlgoState::Working | AlgoState::Ended { .. }) => {}
+            Err(ExchangeError::Venue {
+                code: NO_SUCH_ORDER,
+                ..
+            }) => forgotten += 1,
+            Err(e) => return Err(e),
+        }
+    }
+    if stops.len() > MAX_ALGO_LOOKUPS || forgotten > 0 {
+        out.push(Finding::note(
+            id,
+            format!(
+                "{} journaled stop(s) not resolved to the order they placed ({} past the \
+                 {MAX_ALGO_LOOKUPS} read, {forgotten} unknown to OKX): their fills, if any, \
+                 count as not the bot's",
+                stops.len().saturating_sub(MAX_ALGO_LOOKUPS) + forgotten,
+                stops.len().saturating_sub(MAX_ALGO_LOOKUPS)
+            ),
+        ));
+    }
 
     let mut venue: HashMap<String, Value> = HashMap::new();
     let mut after: Option<String> = None;
@@ -403,5 +444,40 @@ mod tests {
             "{f:?}"
         );
         assert!(db.store.get_holding(&btcusdt().id).await.unwrap().is_some());
+    }
+
+    /// A stop's row holds its algoId (9); the order it placed (77) is
+    /// found through the algo order, so 77's fill missing from the books
+    /// is an error, not someone else's fill.
+    #[tokio::test]
+    async fn a_triggered_stops_fills_are_the_bots() {
+        let db = books().await;
+        db.store
+            .insert_pending(
+                "tboldSo2",
+                &btcusdt().id,
+                Side::Buy,
+                Timestamp::from_millis(1_708_587_373_000),
+            )
+            .await
+            .unwrap();
+        db.store.mark_open("tboldSo2", 9).await.unwrap();
+        let t = FakeOkx::default();
+        t.ok(r#"[{"details":[{"ccy":"BTC","cashBal":"1.998"}]}]"#);
+        t.ok(r#"[{"algoId":"9","state":"effective","ordIdList":["77"],"ordId":"77"}]"#);
+        t.ok(&format!(
+            "[{},{}]",
+            fill_row("1", "5", "buy", "100", "1", "-0.001", "BTC"),
+            fill_row("2", "77", "buy", "100", "1", "-0.001", "BTC"),
+        ));
+        let f = audit(&t, &db).await;
+        assert_eq!(t.paths()[1], "/api/v5/trade/order-algo?algoId=9");
+        let e = errors(&f);
+        assert_eq!(e.len(), 1, "{f:?}");
+        assert!(e[0].contains("missing from the books (2)"), "{f:?}");
+        assert!(
+            !f.iter()
+                .any(|f| f.text.contains("aren't from this database"))
+        );
     }
 }

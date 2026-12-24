@@ -1488,7 +1488,8 @@ interval = "1m"
 
 `trade-bot audit` reads an OKX run's books too: each coin's holding
 against the account's `cashBal`, stored trades against OKX's 3-month
-fills history.
+fills history, fills of the bot's own orders (a triggered stop's placed
+order included) that the books lack.
 
 ### Alpaca
 
