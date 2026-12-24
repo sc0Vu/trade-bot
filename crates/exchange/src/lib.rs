@@ -11,6 +11,7 @@
 pub mod alpaca;
 pub mod audit;
 pub mod binance;
+pub mod bybit;
 pub mod dividend_watch;
 mod error;
 pub mod etoro;
