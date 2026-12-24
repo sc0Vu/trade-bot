@@ -683,7 +683,10 @@ Calmar (CAGR over max drawdown), the longest drawdown in days (from a peak
 until equity regains it, or to the end), profit factor (gross gains over
 gross losses of closed trades), expectancy (mean realized P&L per closed
 trade) and turnover (everything bought and sold, over mean equity, per
-year: 2× means the account's value went in and out once a year). CAGR and
+year: 2× means the account's value went in and out once a year), plus
+one-day VaR and CVaR at 95% (historical, from daily equity: the loss the
+worst 5% of days reached, and their average; none under 20 daily returns;
+past days, not a forecast). CAGR and
 Calmar take a root, so they are approximations for display, never used
 in a decision. Sharpe
 is measured over a zero rate. `--risk-free tbill_3m` adds Sharpe over the

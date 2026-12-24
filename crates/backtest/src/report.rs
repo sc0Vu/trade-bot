@@ -129,6 +129,15 @@ pub struct Report {
     /// of the curve's span: 2 = the account's average value bought and
     /// sold back once a year. `None` with no span or mean equity ≤ 0.
     pub turnover: Option<Decimal>,
+    /// One-day historical value at risk at 95%: the loss (fraction of the
+    /// day's starting equity, positive = loss) that the worst 5% of daily
+    /// returns reach, the k-th worst with k = ⌈0.05·n⌉, no interpolation.
+    /// Daily = equity at each UTC day's last curve point, so the figure
+    /// doesn't depend on the bar interval. `None` under
+    /// [`MIN_VAR_DAYS`] daily returns. Past days only: no forecast.
+    pub var_95: Option<Decimal>,
+    /// Expected shortfall (CVaR) at 95%: mean loss of those k worst days.
+    pub cvar_95: Option<Decimal>,
     /// Equity after each close time, oldest first: the series drawdown
     /// and Sharpe are computed from (for charts).
     pub equity_curve: Vec<(bot_core::Timestamp, Notional)>,
@@ -172,6 +181,10 @@ const JULIAN_YEAR_MS: i64 = 36_525 * 864_000;
 /// quarter. Shorter, the compounding exponent (> 4) turns noise into a
 /// headline figure.
 pub const MIN_CAGR_DAYS: i64 = 90;
+
+/// Fewest daily returns [`Report::var_95`] is computed from: with fewer,
+/// the 5% tail is a single day picked by luck.
+pub const MIN_VAR_DAYS: usize = 20;
 
 impl Report {
     /// Builds the report from a finished run and the candles it replayed.
@@ -412,6 +425,7 @@ impl Report {
             (ledger.closed > 0).then(|| Decimal::from(ledger.wins) / Decimal::from(ledger.closed));
         let max_dd = max_drawdown(initial_cash, &equity);
         let cagr = cagr(&curve, &equity);
+        let tail = tail_risk(&curve, &equity);
         Self {
             initial_cash,
             final_equity,
@@ -426,6 +440,8 @@ impl Report {
             expectancy: (ledger.closed > 0)
                 .then(|| Notional::new(ledger.closed_pnl.get() / Decimal::from(ledger.closed))),
             turnover: turnover(ledger.traded, &curve, &equity),
+            var_95: tail.map(|t| t.0),
+            cvar_95: tail.map(|t| t.1),
             fills: run.fills.len(),
             closed_trades: ledger.closed,
             win_rate,
@@ -655,6 +671,36 @@ fn longest_drawdown_days(
         }
     }
     Decimal::from(longest) / Decimal::from(DAY_MS)
+}
+
+/// [`Report::var_95`] and [`Report::cvar_95`] from the curve's daily
+/// returns (each UTC day's last point; a day without a point is skipped,
+/// its move lands in the next day's return).
+fn tail_risk(curve: &[bot_core::Timestamp], equity: &[Notional]) -> Option<(Decimal, Decimal)> {
+    let mut closes: Vec<Notional> = Vec::new();
+    let mut last_day = None;
+    for (t, &e) in curve.iter().zip(equity) {
+        let day = t.as_millis().div_euclid(DAY_MS);
+        if last_day == Some(day) {
+            if let Some(c) = closes.last_mut() {
+                *c = e;
+            }
+        } else {
+            closes.push(e);
+            last_day = Some(day);
+        }
+    }
+    let mut r = returns(&closes);
+    if r.len() < MIN_VAR_DAYS {
+        return None;
+    }
+    r.sort();
+    // k = ⌈0.05·n⌉ = ⌈n / 20⌉.
+    let k = r.len().div_ceil(20);
+    let worst = &r[..k];
+    let var = -worst[k - 1];
+    let cvar = -(worst.iter().sum::<Decimal>() / Decimal::from(k));
+    Some((var, cvar))
 }
 
 /// [`Report::turnover`].
@@ -900,6 +946,16 @@ impl fmt::Display for Report {
             "turnover (ann.)  {}",
             self.turnover
                 .map_or("n/a".into(), |t| format!("{}x", t.round_dp(2)))
+        )?;
+        writeln!(
+            f,
+            "VaR 95% (1 day)  {}",
+            self.var_95.map_or("n/a".into(), pct)
+        )?;
+        writeln!(
+            f,
+            "CVaR 95% (1 day) {}",
+            self.cvar_95.map_or("n/a".into(), pct)
         )?;
         writeln!(
             f,
@@ -1253,6 +1309,34 @@ mod tests {
         // +10 and −10: gains / losses 1, mean P&L 0.
         assert_eq!(r.profit_factor, Some(dec!(1)));
         assert_eq!(r.expectancy, Some(Notional::ZERO));
+    }
+
+    /// 41 daily closes (40 daily returns → k = ⌈40/20⌉ = 2): equity 100
+    /// every day except day 10 at 95 (100 → 95 = −5%) and day 20 at 97
+    /// (−3%); the recoveries are gains, the rest 0. Day 5 also has an
+    /// earlier point at 50 that day's later 100 replaces (only a day's last
+    /// point counts). VaR = 3%, CVaR = (5 + 3) / 2 = 4%. With 19 returns
+    /// (20 closes): n/a.
+    #[test]
+    fn var_and_cvar_from_daily_closes() {
+        let ts = |h: i64| bot_core::Timestamp::from_millis(h * HOUR);
+        let mut curve = Vec::new();
+        let mut equity = Vec::new();
+        for d in 0..41i64 {
+            if d == 5 {
+                curve.push(ts(d * 24 + 1));
+                equity.push(Notional::new(dec!(50)));
+            }
+            curve.push(ts(d * 24 + 23));
+            equity.push(Notional::new(match d {
+                10 => dec!(95),
+                20 => dec!(97),
+                _ => dec!(100),
+            }));
+        }
+        assert_eq!(tail_risk(&curve, &equity), Some((dec!(0.03), dec!(0.04))));
+        let (c, e) = (&curve[..21], &equity[..21]); // days 0..=19: 20 closes
+        assert_eq!(tail_risk(c, e), None);
     }
 
     /// Two years of 365.25 days (17,532 h), cash 1000, no fees:

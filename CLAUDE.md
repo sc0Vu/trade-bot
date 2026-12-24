@@ -1271,7 +1271,9 @@ by signed `GET /api/v3/account` + `canTrade`, bad key = error before first candl
    only), `longest_drawdown_days` (peak from initial cash until equity ≥ it again, or to the end),
    `profit_factor` (Σ gains / Σ losses of closing fills' realized, None without a loss),
    `expectancy` (mean realized per closed trade), `turnover` (Σ fill notional / mean equity per
-   365.25-day year of the span); printed + console rows (not results page: hand-entered). `CashInterest { rate: RiskFree, share }`
+   365.25-day year of the span), `var_95` / `cvar_95` (historical one-day at 95%: daily = each UTC
+   day's last curve point, k = ⌈n/20⌉ worst returns, VaR = k-th worst loss, CVaR = their mean loss,
+   no interpolation; None under `MIN_VAR_DAYS` 20); printed + console rows (not results page: hand-entered). `CashInterest { rate: RiskFree, share }`
    (`BacktestProvider::with_cash_interest` → `Report::compute_with_cash`; CLI
    `--cash-interest <rate key> [--cash-share r ∈ (0, 1], default 1]`, spot only:
    perp/cfd/hedge refused): positive ledger cash outside earn × rate% at step start

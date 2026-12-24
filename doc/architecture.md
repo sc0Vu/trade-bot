@@ -1205,7 +1205,8 @@ become the same arguments the `backtest` command takes and run through
 the same function, and the benchmark is the `buy_and_hold` strategy on
 the same dates and costs. So a result on the page is the CLI's result.
 Both columns also show Sortino, time in market, CAGR, Calmar, longest
-drawdown, profit factor, expectancy, turnover, fees paid and Sharpe
+drawdown, profit factor, expectancy, turnover, one-day VaR / CVaR at
+95%, fees paid and Sharpe
 over a rate series (`tbill_3m` by default; empty means Sharpe over zero
 only), the same figures as `backtest --risk-free`. An optional rate for
 idle cash (and its share) is `backtest --cash-interest`, applied to both
