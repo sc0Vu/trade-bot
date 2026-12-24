@@ -408,8 +408,9 @@ pub enum Venue {
     /// or demo), real money through the live gate's three locks.
     Okx,
     /// Bybit spot (`bybit:BTCUSDT`): keyless candles and filters, so
-    /// `fetch-data` and backtests need no account. Runs are refused until
-    /// the paper route lands; no order is ever sent to Bybit.
+    /// `fetch-data` and backtests need no account; paper runs on Bybit's
+    /// live candles with local fills (`[paper]` required, no key, no 1s).
+    /// No order is sent to Bybit: live mode is refused.
     Bybit,
     /// Alpaca, US stocks (`alpaca:AAPL`): bars and assets need a key even
     /// on the free plan (`ALPACA_API_KEY_ID` / `ALPACA_API_SECRET_KEY`).
@@ -1197,6 +1198,25 @@ impl Config {
                 bail!("exchange.rest_url and ws_url are Binance overrides; remove them for OKX");
             }
         }
+        if self.exchange.venue == Venue::Bybit {
+            if self.mode == Mode::Live {
+                bail!(
+                    "live orders on Bybit are not supported; use mode = \"paper\" (Bybit \
+                     prices, local fills)"
+                );
+            }
+            if self.paper.is_none() {
+                bail!(
+                    "exchange.venue = \"bybit\" needs a [paper] section (initial_cash, slippage_bps; fee optional)"
+                );
+            }
+            if self.exchange.interval == Interval::S1 {
+                bail!("Bybit serves no 1s bars; set exchange.interval to 1m or longer");
+            }
+            if self.exchange.rest_url.is_some() || self.exchange.ws_url.is_some() {
+                bail!("exchange.rest_url and ws_url are Binance overrides; remove them for Bybit");
+            }
+        }
         if self.alpaca.is_some() && self.exchange.venue != Venue::Alpaca {
             bail!("[alpaca] is for exchange.venue = \"alpaca\"");
         }
@@ -1777,6 +1797,47 @@ mod tests {
                 .replace("venue = \"alpaca\"", "venue = \"okx\"")
                 .replace("\"AAPL\"", "\"BTCUSDT\"");
             assert!(parse(&format!("{okx}\n[alpaca]\n")).is_err());
+            Ok(())
+        });
+    }
+
+    /// Bybit: `[paper]` required (fee optional), no key names, no 1s, no
+    /// URL overrides, live mode refused.
+    #[test]
+    fn bybit_is_paper_only() {
+        const BYBIT: &str = r#"
+            whitelist = ["BTCUSDT"]
+            [exchange]
+            venue = "bybit"
+            [paper]
+            initial_cash = "1000"
+            slippage_bps = "5"
+            [strategy]
+            name = "buy_and_hold"
+            params = { coin = "BTCUSDT", quote_amount = "100", fee = "0.001", slippage_bps = "5" }
+        "#;
+        Jail::expect_with(|_| {
+            let c = parse(BYBIT).unwrap();
+            assert_eq!(c.whitelist[0].to_string(), "bybit:BTCUSDT");
+            assert_eq!(c.exchange.key_vars(), None);
+            assert!(c.paper.as_ref().unwrap().fee.is_none());
+            let start = BYBIT.find("[paper]").unwrap();
+            let end = BYBIT.find("[strategy]").unwrap();
+            let without = format!("{}{}", &BYBIT[..start], &BYBIT[end..]);
+            let err = parse(&without).unwrap_err().to_string();
+            assert!(err.contains("[paper]"), "{err}");
+            let live = format!("mode = \"live\"\n{BYBIT}");
+            let err = parse(&live).unwrap_err().to_string();
+            assert!(err.contains("not supported"), "{err}");
+            let venue = "venue = \"bybit\"";
+            for extra in [
+                "interval = \"1s\"",
+                "rest_url = \"https://api.bybit.com\"",
+                "key_env = \"BYBIT_KEY\"",
+            ] {
+                let bad = BYBIT.replace(venue, &format!("{venue}\n{extra}"));
+                assert!(parse(&bad).is_err(), "{extra}");
+            }
             Ok(())
         });
     }

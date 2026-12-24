@@ -226,6 +226,14 @@ async fn run_bot(a: RunArgs, cfg: config::Config) -> anyhow::Result<()> {
             }
             run_alpaca_paper(cfg).await
         }
+        Route::BybitPaper => {
+            if a.cancel_orphans {
+                tracing::warn!(
+                    "--cancel-orphans ignored: a Bybit paper run places no orders on Bybit"
+                );
+            }
+            run_bybit_paper(cfg).await
+        }
         Route::Spot(_) | Route::BinanceUsOrders => run_spot(cfg, route, a.cancel_orphans).await,
     }
 }
@@ -252,6 +260,7 @@ fn instrument_locks(
         | Route::BinanceUsPaper
         | Route::OkxPaper
         | Route::AlpacaPaper
+        | Route::BybitPaper
         | Route::EtoroCfdPaper(_) => {
             return Ok(Vec::new());
         }
@@ -623,6 +632,78 @@ async fn run_alpaca_paper(cfg: config::Config) -> anyhow::Result<()> {
         "starting: Alpaca bars, local paper fills, nothing sent to Alpaca",
     )
     .await
+}
+
+/// A Bybit paper run: as [`run_okx_paper`] on Bybit's live candles (no
+/// orders on Bybit); fees in the received asset, as Bybit charges spot
+/// fees, per pair ([`bybit_paper_fees`]).
+async fn run_bybit_paper(cfg: config::Config) -> anyhow::Result<()> {
+    use exchange::bybit::paper::{BybitPaperConfig, BybitPaperProvider};
+    let paper = cfg
+        .paper
+        .as_ref()
+        .context("exchange.venue = \"bybit\" needs a [paper] section")?;
+    let http_timeout = std::time::Duration::from_secs(cfg.exchange.http_timeout_secs);
+    let client =
+        exchange::bybit::BybitPublicClient::with_timeout(exchange::bybit::REST_URL, http_timeout);
+    let provider = BybitPaperProvider::new(
+        BybitPaperConfig {
+            interval: cfg.exchange.interval,
+            warmup: cfg.engine.history_len,
+            max_outage: std::time::Duration::from_secs(cfg.exchange.max_outage_secs),
+            http_timeout,
+            fees: bybit_paper_fees(paper, &client, &cfg.whitelist).await?,
+            slippage: paper.slippage()?,
+            initial_cash: paper.initial_cash,
+        },
+        cfg.whitelist.clone(),
+    );
+    run_local_paper(
+        &cfg,
+        &provider,
+        "starting: Bybit prices, local paper fills, nothing sent to Bybit",
+    )
+    .await
+}
+
+/// A Bybit paper run's fees, in the received asset: `[paper] fee` (one
+/// rate, both sides, every pair) when set, else each pair's VIP 0 rate from
+/// Bybit's published tables for its class
+/// ([`exchange::bybit::published_fee`]: crypto 0.1%, fiat 0.15% / 0.2%,
+/// Adventure Zone / xStocks 0.2%), logged per pair (unverified: Bybit's
+/// fee endpoint needs a key).
+async fn bybit_paper_fees(
+    paper: &config::PaperSection,
+    client: &exchange::bybit::BybitPublicClient,
+    whitelist: &[InstrumentId],
+) -> anyhow::Result<FeeTable> {
+    use exchange::paper::FeeRule;
+    let rate = |maker, taker| {
+        RateFee::new(maker, taker, FeeAsset::Received)
+            .map(FeeRule::Rate)
+            .context("paper.fee must be in [0, 1)")
+    };
+    if let Some(f) = paper.fee {
+        tracing::info!(maker = %f, taker = %f, source = "[paper] fee", "paper fee");
+        return Ok(FeeTable::new(rate(f, f)?));
+    }
+    let mut table = FeeTable::new(FeeRule::Rate(RateFee::zero()));
+    for id in whitelist {
+        let f = client
+            .market(id.symbol())
+            .await
+            .with_context(|| format!("{id}: Bybit pair (or set [paper] fee)"))?
+            .fee();
+        tracing::info!(
+            instrument = %id,
+            maker = %f.maker,
+            taker = %f.taker,
+            table = f.table,
+            "paper fee: Bybit VIP 0 published rate, 2026-12-24 (unverified)"
+        );
+        table = table.with(id.clone(), rate(f.maker, f.taker)?);
+    }
+    Ok(table)
 }
 
 /// The engine over a local paper `provider` (live prices, in-memory paper
@@ -3025,6 +3106,90 @@ mod tests {
             .unwrap();
         assert_eq!(taker(fallback), Fee::Quote(Notional::new(dec!(0.2))));
         assert_eq!(maker(fallback), Fee::Quote(Notional::new(dec!(0.1))));
+    }
+
+    /// A Bybit paper run's fee per pair: a local server plays Bybit with a
+    /// crypto pair and an xStocks pair. Without `[paper] fee` each pays its
+    /// published VIP 0 rate in the received asset: selling 10 at 200
+    /// (2,000) costs 2 USDT on BTCUSDT (0.1%), 4 on AAPLXUSDT (0.2%);
+    /// buying 10 BTC costs 0.01 BTC. With `[paper] fee` 0.005 every pair
+    /// pays it: 10 on the same sale.
+    #[tokio::test]
+    async fn bybit_paper_fees_follow_each_pairs_table() {
+        use bot_core::{Fee, Liquidity, Price, Qty, Side};
+        use exchange::paper::FeeModel;
+        use rust_decimal_macros::dec;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut s, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 4096];
+            let _ = s.read(&mut buf).await.unwrap();
+            let row = |sym: &str, base: &str, kind: &str| {
+                format!(
+                    r#"{{"symbol":"{sym}","baseCoin":"{base}","quoteCoin":"USDT","status":"Trading","lotSizeFilter":{{"basePrecision":"0.000001","minOrderAmt":"5"}},"priceFilter":{{"tickSize":"0.01"}},"symbolType":"{kind}"}}"#
+                )
+            };
+            let body = format!(
+                r#"{{"retCode":0,"retMsg":"OK","result":{{"category":"spot","list":[{},{}]}},"time":1798102517076}}"#,
+                row("BTCUSDT", "BTC", ""),
+                row("AAPLXUSDT", "AAPLX", "xstocks")
+            );
+            let reply = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            s.write_all(reply.as_bytes()).await.unwrap();
+        });
+        let client = exchange::bybit::BybitPublicClient::new(format!("http://{addr}"));
+        let ids: Vec<InstrumentId> = vec![
+            "bybit:BTCUSDT".parse().unwrap(),
+            "bybit:AAPLXUSDT".parse().unwrap(),
+        ];
+        let paper = |fee| config::PaperSection {
+            initial_cash: Notional::new(dec!(1000)),
+            fee,
+            slippage_bps: dec!(5),
+            slippage_extended_bps: None,
+            slippage_overnight_bps: None,
+        };
+        let insts: Vec<bot_core::Instrument> = {
+            let mut v = Vec::new();
+            for id in &ids {
+                v.push(client.instrument(id.symbol()).await.unwrap());
+            }
+            v
+        };
+        server.await.unwrap();
+        let table = bybit_paper_fees(&paper(None), &client, &ids).await.unwrap();
+        let fee = |t: &FeeTable, i: usize, side| {
+            t.fee(
+                &insts[i],
+                side,
+                Qty::new(dec!(10)),
+                Price::new(dec!(200)),
+                Liquidity::Taker,
+            )
+        };
+        assert_eq!(
+            fee(&table, 0, Side::Sell),
+            Fee::Quote(Notional::new(dec!(2)))
+        );
+        assert_eq!(
+            fee(&table, 1, Side::Sell),
+            Fee::Quote(Notional::new(dec!(4)))
+        );
+        assert_eq!(fee(&table, 0, Side::Buy), Fee::Base(Qty::new(dec!(0.01))));
+        let set = bybit_paper_fees(&paper(Some(dec!(0.005))), &client, &ids)
+            .await
+            .unwrap();
+        for i in 0..2 {
+            assert_eq!(
+                fee(&set, i, Side::Sell),
+                Fee::Quote(Notional::new(dec!(10)))
+            );
+        }
     }
 
     #[test]

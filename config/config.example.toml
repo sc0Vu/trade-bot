@@ -67,8 +67,10 @@ whitelist = ["BTCUSDT", "ETHUSDT"]
 # README). mode = "paper" = Alpaca's bars (polled, no 1s), local fills,
 # [paper] required, optional [alpaca] below; mode = "live" is refused (no
 # orders on Alpaca yet). Never run against Alpaca by this project.
-# "bybit" (Bybit spot, bybit:BTCUSDT): fetch-data and backtest only so
-# far, keyless; no orders on Bybit.
+# "bybit" (Bybit spot, bybit:BTCUSDT): keyless. mode = "paper" = as MAX:
+# Bybit's live candles (no 1s), local fills, [paper] required (fee omitted
+# = each pair's published VIP 0 rate, unverified); mode = "live" is
+# refused (no orders on Bybit).
 # "binance-usdm" (USDⓈ-M perpetuals): whitelist binance-usdm: instruments,
 # [perp] required. [perp] fills = "local" (default): paper on live futures
 # prices with local fills ([paper] required); "venue": orders on
@@ -188,7 +190,7 @@ limit_timeout = 3
 #                           # without a treaty); shorts pay gross. Dividends:
 #                           # config/dividends/alpaca.toml (SPY, QQQ) only
 
-# The local paper broker, for venue = "max", "binance-us", "okx", "alpaca"
+# The local paper broker, for venue = "max", "binance-us", "okx", "bybit", "alpaca"
 # and local perp fills (Binance paper runs use its testnet or demo network instead). Same model as `backtest`: an order
 # fills at the next bar's open, taker fills slipped. Positions live in
 # memory, so every run starts flat from initial_cash; saved strategy state

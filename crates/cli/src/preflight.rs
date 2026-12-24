@@ -36,6 +36,8 @@ pub enum Route {
     OkxOrders(Network),
     /// Alpaca's IEX bars, local paper fills (no orders on Alpaca yet).
     AlpacaPaper,
+    /// Bybit prices, local paper fills (no orders on Bybit).
+    BybitPaper,
     /// Orders on Binance.US: real money only (no testnet), through all
     /// three locks; never run by this project (no account).
     BinanceUsOrders,
@@ -67,6 +69,7 @@ impl Route {
             | Self::BinanceUsPaper
             | Self::OkxPaper
             | Self::AlpacaPaper
+            | Self::BybitPaper
             | Self::EtoroCfdPaper(_) => {
                 return None;
             }
@@ -94,10 +97,13 @@ impl Route {
     }
 
     /// False for the local paper runs that read no key at all (MAX,
-    /// Binance.US and OKX paper); every other run needs its venue's keys
+    /// Binance.US, OKX and Bybit paper); every other run needs its venue's keys
     /// (USDⓈ-M paper signs its bracket read, eToro CFD paper reads eToro).
     pub fn reads_keys(self) -> bool {
-        !matches!(self, Self::MaxPaper | Self::BinanceUsPaper | Self::OkxPaper)
+        !matches!(
+            self,
+            Self::MaxPaper | Self::BinanceUsPaper | Self::OkxPaper | Self::BybitPaper
+        )
     }
 
     /// What the run does, in a few words.
@@ -123,6 +129,7 @@ impl Route {
             Self::OkxOrders(Network::Live) => "orders on OKX spot (real money)".into(),
             Self::OkxOrders(_) => "orders on OKX demo trading".into(),
             Self::AlpacaPaper => "Alpaca bars, local paper fills; nothing sent to Alpaca".into(),
+            Self::BybitPaper => "Bybit prices, local paper fills; nothing sent to Bybit".into(),
             Self::BinanceUsOrders => "orders on Binance.US (real money; never tested there)".into(),
             Self::EtoroCfdPaper(_) => {
                 "eToro prices, local CFD paper fills (shorts, 1x); nothing sent to eToro".into()
@@ -210,9 +217,15 @@ pub fn route(cfg: &Config, live: bool, i_understand: bool) -> anyhow::Result<Rou
         Venue::RevolutX => anyhow::bail!(
             "Revolut X runs are not built yet: fetch-data and backtest --venue revolut-x only"
         ),
-        Venue::Bybit => anyhow::bail!(
-            "Bybit runs are not built yet: fetch-data and backtest --venue bybit only"
-        ),
+        // No signed client: paper on Bybit's live prices only.
+        Venue::Bybit => {
+            anyhow::ensure!(
+                !live && cfg.mode == config::Mode::Paper,
+                "live orders on Bybit are not supported; run it with --paper and mode = \
+                 \"paper\" (Bybit prices, local paper fills)"
+            );
+            Route::BybitPaper
+        }
         // No orders yet: paper on Alpaca's bars only.
         Venue::Alpaca => {
             anyhow::ensure!(
@@ -280,7 +293,9 @@ pub fn books_route(cfg: &Config) -> anyhow::Result<Route> {
             anyhow::bail!("a local paper run keeps its books in memory: nothing on disk to audit")
         }
         Venue::RevolutX => anyhow::bail!("Revolut X runs keep no books yet"),
-        Venue::Bybit => anyhow::bail!("Bybit runs keep no books yet"),
+        Venue::Bybit => {
+            anyhow::bail!("a local paper run keeps its books in memory: nothing on disk to audit")
+        }
         Venue::Alpaca => {
             anyhow::bail!("a local paper run keeps its books in memory: nothing on disk to audit")
         }
@@ -393,11 +408,18 @@ mod tests {
         assert!(e.contains("not built yet"), "{e}");
         assert!(route(&revx, true, true).is_err());
         assert!(books_route(&revx).is_err());
-        // Bybit: data and backtests only so far, no run of any kind.
-        let bybit = cfg("", "bybit:BTCUSDT", "[exchange]\nvenue = \"bybit\"");
-        let e = route(&bybit, false, false).unwrap_err().to_string();
-        assert!(e.contains("not built yet"), "{e}");
-        assert!(route(&bybit, true, true).is_err());
+        // Bybit: local paper on its prices; no orders, so no live run of
+        // any kind, and no books on disk.
+        let bybit = cfg(
+            "",
+            "bybit:BTCUSDT",
+            &format!("[exchange]\nvenue = \"bybit\"\n{PAPER}"),
+        );
+        assert_eq!(route(&bybit, false, false).unwrap(), Route::BybitPaper);
+        let e = route(&bybit, true, true).unwrap_err().to_string();
+        assert!(e.contains("not supported"), "{e}");
+        assert!(!Route::BybitPaper.is_live() && !Route::BybitPaper.reads_keys());
+        assert_eq!(Route::BybitPaper.books_url(&bybit.db, None), None);
         assert!(books_route(&bybit).is_err());
         // Alpaca: local paper on its bars; no orders, so no live run of
         // any kind, and no books on disk.

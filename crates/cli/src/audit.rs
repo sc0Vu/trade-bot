@@ -135,6 +135,7 @@ pub async fn run(a: AuditArgs) -> anyhow::Result<()> {
         | Route::BinanceUsPaper
         | Route::OkxPaper
         | Route::AlpacaPaper
+        | Route::BybitPaper
         | Route::EtoroCfdPaper(_) => {
             unreachable!("books_route refuses paper runs")
         }
@@ -363,6 +364,7 @@ pub async fn run(a: AuditArgs) -> anyhow::Result<()> {
         | Route::BinanceUsPaper
         | Route::OkxPaper
         | Route::AlpacaPaper
+        | Route::BybitPaper
         | Route::EtoroCfdPaper(_) => {
             unreachable!("books_route refuses paper runs")
         }

@@ -465,13 +465,14 @@ fn pick_strategy(p: &mut Prompt) -> anyhow::Result<String> {
     })
 }
 
-const VENUES: [&str; 6] = [
+const VENUES: [&str; 7] = [
     "binance",
     "binance-usdm",
     "max",
     "etoro",
     "binance-us",
     "okx",
+    "bybit",
 ];
 
 /// Default tickers for an eToro stock config: broad ETFs, then large caps
@@ -620,14 +621,17 @@ fn ask_all(p: &mut Prompt, doc: &mut DocumentMut) -> anyhow::Result<()> {
             p.say("  eToro paper = the demo account (keys from it)")?;
         }
         _ => {
-            // MAX, Binance.US, OKX and local perp fills ignore it: nothing
-            // is sent.
+            // MAX, Binance.US, OKX, Bybit and local perp fills ignore it:
+            // nothing is sent.
             table(doc, "exchange").remove("network");
         }
     }
 
-    let paper =
-        venue == "max" || venue == "binance-us" || venue == "okx" || (usdm && fills == "local");
+    let paper = venue == "max"
+        || venue == "binance-us"
+        || venue == "okx"
+        || venue == "bybit"
+        || (usdm && fills == "local");
     let fee_default = match venue.as_str() {
         "binance-usdm" => "0.0005",
         // VIP 0 taker (a paper fee is one rate for both sides).
@@ -636,6 +640,8 @@ fn ask_all(p: &mut Prompt, doc: &mut DocumentMut) -> anyhow::Result<()> {
         "binance-us" => "0.0002",
         // Regular-user taker (okx.com/fees, 2026-12-23); maker 0.0008.
         "okx" => "0.001",
+        // VIP 0 crypto pairs, both sides (Bybit help center, 2026-12-24).
+        "bybit" => "0.001",
         _ => "0.001",
     };
     let mut paper_costs = None;
@@ -1217,6 +1223,30 @@ mod tests {
         assert_eq!(route(&c), Route::OkxPaper);
         assert_eq!(c.whitelist[0].to_string(), "okx:BTCUSDT");
         assert_eq!(c.exchange.interval, bot_core::Interval::S1);
+        assert_eq!(c.paper.as_ref().unwrap().fee.unwrap().to_string(), "0.001");
+        assert!(!r.text().contains("network"), "{}", r.text());
+    }
+
+    /// Bybit: a local paper run (no orders on Bybit), fee default its VIP 0
+    /// crypto rate, no network question.
+    #[test]
+    fn bybit_asks_for_a_paper_broker() {
+        let mut a = vec![
+            "buy_and_hold",
+            "bybit",
+            "BTCUSDT",
+            "1m",
+            "1000",
+            "",
+            "5",
+            "",
+        ];
+        a.extend([""; 5]); // coin, quote_amount, fee, slippage_bps, name
+        let r = drive("bybit", None, &a, false);
+        let c = r.cfg();
+        assert_eq!(route(&c), Route::BybitPaper);
+        assert_eq!(c.whitelist[0].to_string(), "bybit:BTCUSDT");
+        assert_eq!(c.exchange.interval, bot_core::Interval::M1);
         assert_eq!(c.paper.as_ref().unwrap().fee.unwrap().to_string(), "0.001");
         assert!(!r.text().contains("network"), "{}", r.text());
     }
