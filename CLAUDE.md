@@ -869,8 +869,19 @@ by signed `GET /api/v3/account` + `canTrade`, bad key = error before first candl
    hold 5 s; `OKX_ORDER_REJECTIONS` (51008 funds, 51020 min, 51400/51410 cancel races, …) =
    order rejections, 51149 (timed out) not. `okx::broker::OkxBroker` = BinanceBroker rules:
    tdMode cash, clOrdId `tb<tag>o<N>`, journal before submit, market by base or quote budget
-   (8 dp toward zero), `banAmend=true`, limit GTC/IOC/FOK; stops refused locally (algo orders
-   not built: paper parity gap); settle polls `/trade/order` + fills by ordId (`/trade/fills`
+   (8 dp toward zero), `banAmend=true`, limit GTC/IOC/FOK; stops = algo orders (`POST /trade/order-algo`
+   `conditional`, stop-loss leg only: `slTriggerPx`, `slTriggerPxType` last (spot's only, 51415),
+   `slOrdPx` −1 market / limit (GTC; IOC/FOK stop-limit refused locally), market buy `tgtCcy`
+   base_ccy; `trigger` not used: refuses tgtCcy, 51281); `algoClOrdId` `tb<tag>S<N>` (`S` after the
+   lowercase run tag = stop row: `is_stop_client_id`), journal id = algoId; settle reads
+   `/trade/order-algo?algoId` until `effective` (`ordIdList` / `ordId`), then polls that order;
+   `canceled` / `order_failed` = ended unfilled; cancel `cancel-algos`, refused (51416 triggered) →
+   re-read, cancel the placed order; reconcile reads S rows as algo first (algoId, else algoClOrdId;
+   51603 with algoId = closed, warn: assumed code), orphan scan adds
+   `orders-algo-pending?ordType=conditional`; audit resolves stop rows (≤ 200, 90 d) to their placed
+   order; caps 500 orders (stops counted) / 100 stops per pair (paper too); vs paper (docs): stop
+   already through last price refused (51278 / 51280), triggered order may be placed smaller on a
+   short balance, nothing frozen while untriggered; algo endpoints weight 3; settle polls `/trade/order` + fills by ordId (`/trade/fills`
    ≤ 2 d else `/fills-history`), closed when ended and fills = accFillSz; 51603 = gone; fee =
    −`fee` in feeCcy (base → Base, quote → Quote; rebate / third ccy → error); account check
    (`cashBal` ≥ books per base) every 60 s idle. Reconcile (`okx::reconcile`, start + exit,
