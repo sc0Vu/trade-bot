@@ -11,7 +11,10 @@
 //! `["1798099200000","47822.6",…]`); they are parsed exactly into
 //! `Decimal` (invariant 1).
 
+pub mod paper;
 pub mod public;
+pub mod status;
+pub mod ws;
 
 pub use public::BybitPublicClient;
 
