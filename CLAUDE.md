@@ -793,7 +793,7 @@ by signed `GET /api/v3/account` + `canTrade`, bad key = error before first candl
    match venue). MAX: `[paper]` {initial_cash, fee, slippage_bps — strings,
    slippage required; fee optional: omitted = venue's own (`main::paper_fee`: MAX
    VIP 0 read at start, else 2026-12-21 rates; binance-us 0/0.02%; eToro CFD 0.15%;
-   USDⓈ-M `usdm::commission` signed per symbol → `FeeTable`; OKX Regular tier; Alpaca 0; Bybit per pair class), logged at start} required, no 1s, no rest/ws_url, `mode = "live"` /
+   USDⓈ-M `usdm::commission` signed per symbol → `FeeTable`; OKX Regular tier; Alpaca 0; Bybit per pair class; Hyperliquid base tier), logged at start} required, no 1s, no rest/ws_url, `mode = "live"` /
    `--live` refused (`gate::decide_max`); `exchange.network` ignored.
    `cli::run_max_paper`: no creds, no db, API over in-memory books (as perp paper), no state resume
    (would contradict a flat broker), no close-out (nothing on MAX).
@@ -949,6 +949,27 @@ by signed `GET /api/v3/account` + `canTrade`, bad key = error before first candl
    false }`. `[paper]` required, no 1s, no URL overrides / key vars, `mode = "live"` / `--live`
    refused; no orders built. Smoke 2026-12-24: 1m buy_and_hold, buy on first live bar, fill at next
    open.
+1i. **Hyperliquid perps** — `exchange::hyperliquid` (venue `hyperliquid`, `hyperliquid:BTC` = coin `BTC`,
+   class `Perpetual`, quote USDC; docs read 2026-12-25). Keyless `POST api.hyperliquid.xyz/info`:
+   `metaAndAssetCtxs` once per client (OnceCell; case-insensitive coin, two matching → refused; kPEPE,
+   0G names): lot = min qty = 10^−szDecimals, min notional $10, no band/caps; tick = 5 sig figs,
+   ≤ 6 − szDecimals dp (`tick_for`) from today's markPx (none → finest). Margin tables → `Brackets`:
+   rate = 1/(2·tier max leverage), cum = Binance's, table id < 50 = one tier, tier 0 ≠ maxLeverage →
+   refused; liq price `px − side·margin/size/(1 − rate·side)` = same root as Binance FAQ →
+   `margin::liquidation_price` reused; clearance 0. Not modelled: partial liquidation > $100k, backstop,
+   fill worse than LP. `candleSnapshot` strings, ≤ 5000 newest per coin+interval, forming bar dropped
+   (local clock, 2 s skew), quote volume ≈ v·(o+h+l+c)/4, no 1s. `fundingHistory` hourly (2023: 8 h),
+   500/page, no price. Limits 1200 weight/min per IP, info 20, 80%; 429 → hold 10 s. Fee default
+   0.015% maker / 0.045% taker base tier (unverified). `fetch-data`/`backtest --venue hyperliquid`
+   (funding via `backtest::FundingHistory`; `PerpData` liquidation_fee 0 + brackets; no mark history →
+   trade bar + warning; funding valued at bar open). Paper: `Route::HyperliquidPaper` →
+   `HyperliquidPaperProvider` = `FundingWatch`(oracle price at poll) ∘ `StatusWatch`(delisted/unlisted =
+   not trading, 60 s) ∘ `HyperliquidFeed` (REST poll 3 s after each boundary, not ws: ws pushes forming
+   bars only, last push missed a bar's final trade 2026-12-25; tradeless minutes filled flat at last
+   close, volume 0; warm-up ≥ 1000 bars back) + `PerpPaperBroker` (clearance `[perp] clearance` else 0).
+   Config: `[paper]` + `[perp]` required (fills local only), leverage ≤ coin maxLeverage, cross refused
+   on onlyIsolated, no 1s / URL overrides / key vars, live refused; no db/resume. Smoke 2026-12-25: 1m
+   sma_long_short BTC, fill at next open, fee 0.045%. No signed client: no order ever sent.
 1c. **eToro** — `exchange::etoro` (docs api-portal.etoro.com, read
    2026-11-18; OpenAPI v1.417.0). A broker: positions, not an order book.
    Keys `ETORO_PUBLIC_KEY` (x-api-key) + `ETORO_PRIVATE_KEY` (x-user-key),
