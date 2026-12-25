@@ -8,6 +8,16 @@
 //! send the text `ping` (answered `pong`) whenever it has heard nothing for
 //! under 30 s (docs, read 2026-12-23), so the stream pings after
 //! [`PING_AFTER`] of silence.
+//!
+//! A subscription OKX refuses for one pair (code 60018, "instId:X doesn't
+//! exist": the pair was delisted or renamed mid-run) refuses that pair
+//! alone: OKX answers each arg of a request apart, and the others stream
+//! on (checked 2026-12-25 with BTC-USDT beside two unknown pairs: one
+//! `subscribe` ack, one `error` per unknown pair, then BTC's bars). The
+//! stream reports the pair as `MarketEvent::TradingStatus { trading:
+//! false }` (stamped with its newest delivered close time; the
+//! reconnecting feed raises it to its own) and keeps going; every pair
+//! refused is an error. Any other refusal is an error too.
 
 use super::public::{OkxPublicClient, bar, parse_row};
 use crate::binance::feed::{Connector, KlineSource};
@@ -17,7 +27,7 @@ use async_trait::async_trait;
 use bot_core::{Candle, InstrumentId, Interval, MarketEvent, Timestamp};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::time::Duration;
 use tokio::time::Instant;
 use tokio_tungstenite::tungstenite::Message;
@@ -48,12 +58,19 @@ pub struct OkxKlineStream {
     /// `ping_after`).
     pinged: Instant,
     silent_after: Duration,
+    /// Pairs OKX refused on this connection.
+    refused: HashSet<InstrumentId>,
+    /// Their halts, not yet handed out.
+    pending: VecDeque<MarketEvent>,
+    /// Close time of the newest candle this stream delivered.
+    newest: Option<Timestamp>,
 }
 
 impl OkxKlineStream {
     /// Connects to `url` (normally [`super::WS_URL`]) and subscribes to
-    /// the candles of `pairs` (our id, OKX instId) at `interval`; a refused
-    /// subscription arrives as an error from [`MarketData::next`].
+    /// the candles of `pairs` (our id, OKX instId) at `interval`. A pair
+    /// OKX refuses arrives as a halt from [`MarketData::next`], every pair
+    /// refused (or any other refusal) as an error.
     pub async fn connect(
         url: &str,
         pairs: &[(InstrumentId, String)],
@@ -96,7 +113,30 @@ impl OkxKlineStream {
             heard: now,
             pinged: now,
             silent_after: crate::binance::ws::SILENT_AFTER,
+            refused: HashSet::new(),
+            pending: VecDeque::new(),
+            newest: None,
         })
+    }
+
+    /// Records `id` as refused: its halt is queued, or, once no pair is
+    /// left, the error.
+    fn refuse(&mut self, id: InstrumentId) -> Result<(), ExchangeError> {
+        if !self.refused.insert(id.clone()) {
+            return Ok(());
+        }
+        tracing::debug!(instrument = %id, "OKX refused the candle subscription");
+        if self.refused.len() >= self.by_inst.len() {
+            return Err(ExchangeError::Feed(
+                "OKX refused the candles of every pair".into(),
+            ));
+        }
+        self.pending.push_back(MarketEvent::TradingStatus {
+            instrument: id,
+            trading: false,
+            ts: self.newest.unwrap_or(Timestamp::from_millis(0)),
+        });
+        Ok(())
     }
 }
 
@@ -104,6 +144,9 @@ impl OkxKlineStream {
 impl MarketData for OkxKlineStream {
     async fn next(&mut self) -> Result<Option<MarketEvent>, ExchangeError> {
         loop {
+            if let Some(e) = self.pending.pop_front() {
+                return Ok(Some(e));
+            }
             let silent_at = self.heard + self.silent_after;
             let ping_at = self.heard.max(self.pinged) + self.ping_after;
             let wake = self.deadline.min(ping_at).min(silent_at);
@@ -137,11 +180,16 @@ impl MarketData for OkxKlineStream {
                     if text.as_str() == "pong" {
                         continue;
                     }
-                    let closed =
-                        parse_candle_message(&text, &self.by_inst, &self.channel, self.interval)?;
-                    if let Some(c) = closed.into_iter().last() {
-                        self.deadline = Instant::now() + self.stale_after;
-                        return Ok(Some(MarketEvent::Candle(c)));
+                    match parse_candle_message(&text, &self.by_inst, &self.channel, self.interval)?
+                    {
+                        Parsed::Candles(closed) => {
+                            if let Some(c) = closed.into_iter().last() {
+                                self.deadline = Instant::now() + self.stale_after;
+                                self.newest = Some(c.close_time);
+                                return Ok(Some(MarketEvent::Candle(c)));
+                            }
+                        }
+                        Parsed::Refused(id) => self.refuse(id)?,
                     }
                 }
                 Message::Close(frame) => {
@@ -155,17 +203,29 @@ impl MarketData for OkxKlineStream {
     }
 }
 
-/// Parses one OKX WebSocket message into the closed candles it carries
-/// (none for forming-bar pushes and the subscription ack). Errors on an
-/// `error` event (a refused subscription), another channel, an
-/// unsubscribed pair, or a malformed row. Rows share REST's layout
-/// ([`parse_row`]): quote volume is `volCcyQuote`, exact.
+/// What one OKX WebSocket message says.
+#[derive(Debug, PartialEq)]
+pub(crate) enum Parsed {
+    /// The closed candles it carries (none for forming-bar pushes and the
+    /// subscription ack).
+    Candles(Vec<Candle>),
+    /// OKX refused this subscribed pair (60018: it doesn't exist).
+    Refused(InstrumentId),
+}
+
+/// OKX's code for a subscription to a pair it doesn't have.
+const NO_SUCH_PAIR: &str = "60018";
+
+/// Parses one OKX WebSocket message. Errors on an `error` event other
+/// than 60018 naming a subscribed pair, another channel, an unsubscribed
+/// pair, or a malformed row. Rows share REST's layout ([`parse_row`]):
+/// quote volume is `volCcyQuote`, exact.
 pub(crate) fn parse_candle_message(
     text: &str,
     by_inst: &HashMap<String, InstrumentId>,
     channel: &str,
     interval: Interval,
-) -> Result<Vec<Candle>, ExchangeError> {
+) -> Result<Parsed, ExchangeError> {
     #[derive(serde::Deserialize)]
     struct Arg {
         channel: String,
@@ -183,15 +243,22 @@ pub(crate) fn parse_candle_message(
     let m: Msg = serde_json::from_str(text)
         .map_err(|e| ExchangeError::Decode(format!("OKX message: {e}: {text}")))?;
     if m.event.as_deref() == Some("error") {
-        return Err(ExchangeError::Feed(format!(
-            "OKX refused: {} {}",
-            m.code.unwrap_or_default(),
-            m.msg.unwrap_or_default()
-        )));
+        let (code, msg) = (m.code.unwrap_or_default(), m.msg.unwrap_or_default());
+        // "…,instId:NOPE-USDT doesn't exist. …": the error carries no
+        // `arg`, only this text.
+        let named = msg
+            .split("instId:")
+            .nth(1)
+            .and_then(|rest| rest.split([' ', ',']).next())
+            .and_then(|inst| by_inst.get(inst));
+        return match named {
+            Some(id) if code == NO_SUCH_PAIR => Ok(Parsed::Refused(id.clone())),
+            _ => Err(ExchangeError::Feed(format!("OKX refused: {code} {msg}"))),
+        };
     }
     let (Some(arg), Some(rows)) = (m.arg, m.data) else {
         // Acks (`subscribe`), notices: nothing to emit.
-        return Ok(Vec::new());
+        return Ok(Parsed::Candles(Vec::new()));
     };
     if arg.channel != channel {
         return Err(ExchangeError::Decode(format!(
@@ -207,7 +274,7 @@ pub(crate) fn parse_candle_message(
         out.extend(parse_row(r, id, interval)?.1);
     }
     out.sort_by_key(|c| c.open_time);
-    Ok(out)
+    Ok(Parsed::Candles(out))
 }
 
 /// [`Connector`] for OKX's candle WebSocket: resolves each id's instId
@@ -291,11 +358,19 @@ mod tests {
         )
     }
 
+    fn candles(p: Parsed) -> Vec<Candle> {
+        match p {
+            Parsed::Candles(cs) => cs,
+            other => panic!("{other:?}"),
+        }
+    }
+
     #[test]
     fn only_confirmed_rows_become_candles() {
         let none = parse_candle_message(&push("0"), &pairs(), "candle1m", Interval::M1).unwrap();
-        assert!(none.is_empty());
-        let cs = parse_candle_message(&push("1"), &pairs(), "candle1m", Interval::M1).unwrap();
+        assert!(candles(none).is_empty());
+        let cs =
+            candles(parse_candle_message(&push("1"), &pairs(), "candle1m", Interval::M1).unwrap());
         let c = &cs[0];
         assert_eq!(c.instrument.to_string(), "okx:BTCUSDT");
         assert_eq!(c.open_time, Timestamp::from_millis(1_798_022_460_000));
@@ -308,10 +383,17 @@ mod tests {
         assert_eq!(c.quote_volume, Notional::new(dec!(147700.12)));
         let ack = r#"{"id":"candles","event":"subscribe","arg":{"channel":"candle1m","instId":"BTC-USDT"},"connId":"a4d3ae55"}"#;
         assert!(
-            parse_candle_message(ack, &pairs(), "candle1m", Interval::M1)
-                .unwrap()
+            candles(parse_candle_message(ack, &pairs(), "candle1m", Interval::M1).unwrap())
                 .is_empty()
         );
+    }
+
+    /// OKX's refusal of one pair, as answered on 2026-12-25 (one such
+    /// frame per unknown pair of the request, beside the others' acks).
+    fn refusal(inst: &str, code: &str) -> String {
+        format!(
+            r#"{{"id":"candles","event":"error","msg":"Subscribe failed, wrong URL or id:candles,channel:candle1m,instId:{inst} doesn't exist. Please use the correct URL, channel and parameters referring to API document.","code":"{code}","connId":"c3032f1a"}}"#
+        )
     }
 
     #[test]
@@ -319,10 +401,94 @@ mod tests {
         assert!(parse_candle_message(&push("1"), &pairs(), "candle1H", Interval::H1).is_err());
         let eth = push("1").replace("BTC-USDT", "ETH-USDT");
         assert!(parse_candle_message(&eth, &pairs(), "candle1m", Interval::M1).is_err());
-        // As OKX answered an unknown pair on 2026-12-23.
-        let refused = r#"{"id":"candles","event":"error","msg":"Subscribe failed, wrong URL or id:candles,channel:candle1s,instId:NOPE-USDT doesn't exist. Please use the correct URL, channel and parameters referring to API document.","code":"60018","connId":"bd82c517"}"#;
-        let e = parse_candle_message(refused, &pairs(), "candle1m", Interval::M1).unwrap_err();
+        // A refusal of a pair never asked for says something is wrong.
+        let e = parse_candle_message(
+            &refusal("NOPE-USDT", "60018"),
+            &pairs(),
+            "candle1m",
+            Interval::M1,
+        )
+        .unwrap_err();
         assert!(e.to_string().contains("60018"), "{e}");
+    }
+
+    /// 60018 naming a subscribed pair refuses that pair; another code
+    /// naming it is an error, as is 60018 naming none.
+    #[test]
+    fn a_missing_subscribed_pair_is_refused_alone() {
+        assert_eq!(
+            parse_candle_message(
+                &refusal("BTC-USDT", "60018"),
+                &pairs(),
+                "candle1m",
+                Interval::M1
+            )
+            .unwrap(),
+            Parsed::Refused("okx:BTCUSDT".parse().unwrap())
+        );
+        assert!(
+            parse_candle_message(
+                &refusal("BTC-USDT", "60012"),
+                &pairs(),
+                "candle1m",
+                Interval::M1
+            )
+            .is_err()
+        );
+        let vague = r#"{"event":"error","msg":"Illegal request","code":"60018","connId":"x"}"#;
+        assert!(parse_candle_message(vague, &pairs(), "candle1m", Interval::M1).is_err());
+    }
+
+    /// A local server playing OKX with two pairs: ETH is refused, BTC
+    /// acked and streams. ETH's halt comes first, stamped 0 (nothing
+    /// delivered yet: the reconnecting feed restamps it), then BTC's bar.
+    /// A second server refuses the only pair: an error.
+    #[tokio::test]
+    async fn a_refused_pair_halts_and_the_other_streams() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (eth_refused, closed) = (refusal("ETH-USDT", "60018"), push("1"));
+        let server = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
+            let _sub = ws.next().await;
+            let ack = r#"{"id":"candles","event":"subscribe","arg":{"channel":"candle1m","instId":"BTC-USDT"},"connId":"c3032f1a"}"#;
+            ws.send(Message::Text(ack.into())).await.unwrap();
+            ws.send(Message::Text(eth_refused.into())).await.unwrap();
+            ws.send(Message::Text(closed.into())).await.unwrap();
+            let (tcp, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
+            let _sub = ws.next().await;
+            let btc_refused = refusal("BTC-USDT", "60018");
+            ws.send(Message::Text(btc_refused.into())).await.unwrap();
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        });
+        let url = format!("ws://{addr}");
+        let both = vec![
+            ("okx:BTCUSDT".parse().unwrap(), "BTC-USDT".to_owned()),
+            ("okx:ETHUSDT".parse().unwrap(), "ETH-USDT".to_owned()),
+        ];
+        let mut feed = OkxKlineStream::connect(&url, &both, Interval::M1)
+            .await
+            .unwrap();
+        assert_eq!(
+            feed.next().await.unwrap(),
+            Some(MarketEvent::TradingStatus {
+                instrument: "okx:ETHUSDT".parse().unwrap(),
+                trading: false,
+                ts: Timestamp::from_millis(0),
+            })
+        );
+        let Some(MarketEvent::Candle(c)) = feed.next().await.unwrap() else {
+            panic!("no candle");
+        };
+        assert_eq!(c.instrument.to_string(), "okx:BTCUSDT");
+        let mut alone = OkxKlineStream::connect(&url, &both[..1], Interval::M1)
+            .await
+            .unwrap();
+        let e = alone.next().await.unwrap_err();
+        assert!(e.to_string().contains("every pair"), "{e}");
+        server.abort();
     }
 
     /// A local server playing OKX: checks the subscription, answers the
@@ -445,5 +611,30 @@ mod tests {
         );
         assert!(live.close_time > backfill.last().unwrap().close_time);
         eprintln!("backfill {} bars, then live {:?}", backfill.len(), live);
+    }
+
+    /// Against OKX itself (run with `--ignored`): BTC-USDT beside a pair
+    /// OKX doesn't have. The unknown pair's halt comes, then BTC's next
+    /// closed 1s bar.
+    #[tokio::test]
+    #[ignore = "network: live OKX"]
+    async fn live_unknown_pair_halts_alone() {
+        let pairs = vec![
+            ("okx:BTCUSDT".parse().unwrap(), "BTC-USDT".to_owned()),
+            ("okx:NOPEUSDT".parse().unwrap(), "NOPE-USDT".to_owned()),
+        ];
+        let mut feed = OkxKlineStream::connect(super::super::WS_URL, &pairs, Interval::S1)
+            .await
+            .unwrap();
+        let first = feed.next().await.unwrap().unwrap();
+        assert!(
+            matches!(&first, MarketEvent::TradingStatus { instrument, trading: false, .. } if instrument.to_string() == "okx:NOPEUSDT"),
+            "{first:?}"
+        );
+        let Some(MarketEvent::Candle(c)) = feed.next().await.unwrap() else {
+            panic!("no candle");
+        };
+        assert_eq!(c.instrument.to_string(), "okx:BTCUSDT");
+        eprintln!("{first:?}, then {c:?}");
     }
 }
