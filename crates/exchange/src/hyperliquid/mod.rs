@@ -5,8 +5,9 @@
 //!
 //! Keyless only: [`public`] reads the perpetuals' reference data, margin
 //! tables, candles and funding history from the one info endpoint
-//! (`POST /info`). No order is ever sent to Hyperliquid and no wallet is
-//! used.
+//! (`POST /info`); [`feed`] polls closed candles; [`paper`] pairs them with
+//! the local perpetual paper broker; [`status`] follows each coin's
+//! listing. No order is ever sent to Hyperliquid and no wallet is used.
 //!
 //! Numbers arrive as JSON strings (`"szDecimals"` and leverage are
 //! integers); prices and sizes are parsed exactly into `Decimal`
@@ -49,18 +50,22 @@
 //!   the book fill being worse than the liquidation price, and the
 //!   backstop (below 2/3 of maintenance: the rest of the margin is lost).
 //! - **Mark price.** Hyperliquid publishes no mark-price history and no
-//!   mark candles: backtests check liquidation on the trade bar's range (a
-//!   warning says so).
+//!   mark candles: backtests and paper runs check liquidation on the trade
+//!   bar's range (a warning says so).
 //! - **Funding.** Hourly (8-hourly in the oldest history, 2023), capped at
 //!   0.5%/hour, paid on the oracle price (docs, "Funding"). The history
 //!   carries no price: a backtest values a settlement at the open of the
-//!   bar containing it.
+//!   bar containing it, a paper run at the oracle price read when the
+//!   settlement is first seen ([`paper`]).
 //! - **Fees.** Base tier (Tier 0, under $5M 14-day volume) 0.045% taker /
 //!   0.015% maker on perps (docs, "Fees"), in USDC: [`BASE_TAKER_FEE`],
 //!   [`BASE_MAKER_FEE`]; unverified against an account (its rate depends on
 //!   its volume and staking).
 
+pub mod feed;
+pub mod paper;
 pub mod public;
+pub mod status;
 
 pub use public::{HyperliquidClient, PerpCoin};
 
