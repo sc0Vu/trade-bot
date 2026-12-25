@@ -201,14 +201,16 @@ impl HyperliquidFeed {
         }
     }
 
+    /// Each coin's newest `warmup` closed bars. Read at least
+    /// [`CATCH_UP`] bars back, so a coin quiet for the whole warm-up still
+    /// has a last close to fill its bars from.
     async fn warm_up(&self, now: i64) -> Result<Vec<Candle>, ExchangeError> {
         let bar = self.interval.as_millis();
         let end = self.newest_closed_open(now) + bar;
-        let start = end
-            - i64::try_from(self.warmup)
-                .unwrap_or(i64::MAX / bar)
-                .min(CATCH_UP * 10)
-                * bar;
+        let back = i64::try_from(self.warmup)
+            .unwrap_or(i64::MAX)
+            .clamp(CATCH_UP, CATCH_UP * 10);
+        let start = end - back * bar;
         let mut all = Vec::new();
         for id in &self.ids {
             let bars = self
@@ -398,7 +400,9 @@ mod tests {
 
     /// At 10:00:03 (minute 600 + 3 s) the newest closed bar is minute 599.
     /// Warm-up of 3: BTC served 597..599; ETH's last trade was in minute
-    /// 597, so 598 and 599 are filled flat at its close (7), volume 0.
+    /// 597, so 598 and 599 are filled flat at its close (7), volume 0. SOL
+    /// last traded in minute 100, long before the warm-up: its bars are
+    /// filled from that close (3).
     #[tokio::test]
     async fn warm_up_fills_a_quiet_coins_closed_bars() {
         let now = 600 * M + 3_000;
@@ -408,10 +412,11 @@ mod tests {
             bar("BTC", 598, dec!(3)),
             bar("BTC", 599, dec!(4)),
             bar("ETH", 597, dec!(7)),
+            bar("SOL", 100, dec!(3)),
         ];
-        let f = feed(bars, 3);
+        let mut f = feed(bars, 3);
+        f.ids.push("hyperliquid:SOL".parse().unwrap());
         let warm = f.warm_up(now).await.unwrap();
-        let mut f = f;
         f.take(warm, true);
         let got: Vec<_> = f.queue.drain(..).map(|e| label(&e)).collect();
         assert_eq!(
@@ -419,10 +424,13 @@ mod tests {
             vec![
                 (false, "BTC".into(), 597, dec!(2), dec!(1)),
                 (false, "ETH".into(), 597, dec!(7), dec!(1)),
+                (false, "SOL".into(), 597, dec!(3), dec!(0)),
                 (false, "BTC".into(), 598, dec!(3), dec!(1)),
                 (false, "ETH".into(), 598, dec!(7), dec!(0)),
+                (false, "SOL".into(), 598, dec!(3), dec!(0)),
                 (false, "BTC".into(), 599, dec!(4), dec!(1)),
                 (false, "ETH".into(), 599, dec!(7), dec!(0)),
+                (false, "SOL".into(), 599, dec!(3), dec!(0)),
             ]
         );
     }
