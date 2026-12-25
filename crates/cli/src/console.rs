@@ -789,7 +789,10 @@ fn check_input(c: &Console, r: &BacktestRequest) -> Result<CheckInput, Failure> 
     // Blank: no fee. These checks compare a run with itself (cut and
     // uninterrupted, or future rewritten), so the fee doesn't decide them.
     let fee = optional_fee(&r.fee)?.unwrap_or_default();
-    let quote_fee = matches!(r.venue, Venue::Etoro | Venue::BinanceUsdm);
+    let quote_fee = matches!(
+        r.venue,
+        Venue::Etoro | Venue::BinanceUsdm | Venue::Hyperliquid
+    );
     let fees = exchange::paper::RateFee::new(
         fee,
         fee,

@@ -71,6 +71,8 @@ whitelist = ["BTCUSDT", "ETHUSDT"]
 # Bybit's live candles (no 1s), local fills, [paper] required (fee omitted
 # = each pair's published VIP 0 rate, unverified); mode = "live" is
 # refused (no orders on Bybit).
+# "hyperliquid" (Hyperliquid perpetuals, hyperliquid:BTC, USDC): fetch-data
+# and backtest only so far, keyless (no wallet); no orders on Hyperliquid.
 # "binance-usdm" (USDⓈ-M perpetuals): whitelist binance-usdm: instruments,
 # [perp] required. [perp] fills = "local" (default): paper on live futures
 # prices with local fills ([paper] required); "venue": orders on

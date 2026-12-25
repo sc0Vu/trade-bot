@@ -352,6 +352,36 @@ impl HistorySource for exchange::bybit::BybitPublicClient {
     }
 }
 
+/// Hyperliquid's own rate depends on the account (volume tier, staking),
+/// read only by its address: `fetch-data` caches the base tier (Tier 0)
+/// perps rate the docs publish, labelled unverified.
+#[async_trait]
+impl HistorySource for exchange::hyperliquid::HyperliquidClient {
+    async fn instrument(&self, symbol: &Symbol) -> Result<Instrument, ExchangeError> {
+        exchange::hyperliquid::HyperliquidClient::instrument(self, symbol).await
+    }
+    async fn klines(
+        &self,
+        symbol: &Symbol,
+        interval: Interval,
+        start: Timestamp,
+        end: Timestamp,
+    ) -> Result<Vec<Candle>, ExchangeError> {
+        exchange::hyperliquid::HyperliquidClient::klines(self, symbol, interval, start, end).await
+    }
+    async fn fee(&self, _symbol: &Symbol) -> Result<Option<VenueFee>, ExchangeError> {
+        Ok(Some(VenueFee {
+            kind: FeeKind::Rate {
+                maker: exchange::hyperliquid::BASE_MAKER_FEE,
+                taker: exchange::hyperliquid::BASE_TAKER_FEE,
+            },
+            source: "Hyperliquid base tier perps fee, docs 2026-12-25 (unverified: an \
+                     account's rate depends on its volume and staking)"
+                .to_owned(),
+        }))
+    }
+}
+
 /// Alpaca publishes no fee endpoint (US stocks trade commission-free):
 /// `fetch-data` caches none, and backtests take `cli`'s stated default.
 #[async_trait]

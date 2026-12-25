@@ -412,6 +412,10 @@ pub enum Venue {
     /// live candles with local fills (`[paper]` required, no key, no 1s).
     /// No order is sent to Bybit: live mode is refused.
     Bybit,
+    /// Hyperliquid perpetuals (`hyperliquid:BTC`, quoted in USDC): keyless
+    /// candles, funding and margin tables, so `fetch-data` and backtests
+    /// need no account or wallet. No order is sent to Hyperliquid.
+    Hyperliquid,
     /// Alpaca, US stocks (`alpaca:AAPL`): bars and assets need a key even
     /// on the free plan (`ALPACA_API_KEY_ID` / `ALPACA_API_SECRET_KEY`).
     /// `fetch-data`, backtests and paper runs (Alpaca's bars, local
@@ -433,6 +437,7 @@ impl Venue {
             Self::Okx => exchange::okx::VENUE,
             Self::Alpaca => exchange::alpaca::VENUE,
             Self::Bybit => exchange::bybit::VENUE,
+            Self::Hyperliquid => exchange::hyperliquid::VENUE,
         };
         VenueId::new(name).unwrap_or_else(|_| unreachable!("valid venue id"))
     }
@@ -821,7 +826,7 @@ impl ExchangeSection {
                 exchange::alpaca::KEY_ID_VAR,
                 exchange::alpaca::SECRET_KEY_VAR,
             ),
-            Venue::Max | Venue::Bybit => return None,
+            Venue::Max | Venue::Bybit | Venue::Hyperliquid => return None,
         };
         Some((
             self.key_env.clone().unwrap_or_else(|| key.to_owned()),
@@ -888,6 +893,11 @@ impl ExchangeSection {
             }
             if self.venue == Venue::Bybit {
                 bail!("exchange.{field}: a Bybit run reads no key (no orders on Bybit)");
+            }
+            if self.venue == Venue::Hyperliquid {
+                bail!(
+                    "exchange.{field}: a Hyperliquid run reads no key (no orders on Hyperliquid)"
+                );
             }
             let ok = !name.is_empty()
                 && name

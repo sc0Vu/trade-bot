@@ -1322,6 +1322,7 @@ fn data_url(venue: Venue) -> &'static str {
         Venue::RevolutX => exchange::revolut_x::REST_URL,
         Venue::Okx => exchange::okx::REST_URL,
         Venue::Bybit => exchange::bybit::REST_URL,
+        Venue::Hyperliquid => exchange::hyperliquid::REST_URL,
         Venue::Alpaca => exchange::alpaca::DATA_URL,
     }
 }
@@ -1535,7 +1536,7 @@ async fn backtest_report(
         .iter()
         .map(|s| InstrumentId::new(venue.clone(), s.clone()))
         .collect();
-    let perp = a.venue == Venue::BinanceUsdm;
+    let perp = matches!(a.venue, Venue::BinanceUsdm | Venue::Hyperliquid);
     // A hedge: Binance spot symbols plus USDⓈ-M ones, two wallets.
     let hedged: Vec<InstrumentId> = a
         .perp_symbol
@@ -1715,7 +1716,9 @@ async fn backtest_report(
             })
             .with_events(events);
     } else if (a.leverage.is_some() && !a.cfd) || a.clearance.is_some() {
-        anyhow::bail!("--leverage and --clearance are for --venue binance-usdm or --perp-symbol");
+        anyhow::bail!(
+            "--leverage and --clearance are for --venue binance-usdm, hyperliquid or --perp-symbol"
+        );
     }
     if let Some(ratio) = a.earn_ratio {
         anyhow::ensure!(
@@ -1883,9 +1886,12 @@ fn perp_setup(
     notes: &mut Vec<String>,
 ) -> anyhow::Result<(backtest::PerpSetup, Vec<MarketEvent>)> {
     use bot_core::margin::MarginMode;
+    let venue = ids
+        .first()
+        .map_or_else(|| "binance-usdm".to_owned(), |i| i.venue().to_string());
     let leverage = a
         .leverage
-        .context("--venue binance-usdm needs --leverage")?;
+        .with_context(|| format!("--venue {venue} needs --leverage"))?;
     anyhow::ensure!(leverage >= 1, "--leverage must be >= 1");
     let mode = match a.margin {
         MarginArg::Isolated => MarginMode::Isolated,
@@ -1897,7 +1903,7 @@ fn perp_setup(
     for id in ids {
         let data = dir
             .read_perp(id)
-            .with_context(|| format!("{id}: run fetch-data --venue binance-usdm"))?;
+            .with_context(|| format!("{id}: run fetch-data --venue {venue}"))?;
         let brackets = data.brackets.with_context(|| {
             format!("{id}: no margin brackets cached; fetch-data --venue binance-usdm with BINANCE_API_KEY/SECRET set")
         })?;
@@ -1926,7 +1932,11 @@ fn perp_setup(
         }
         events.extend(ev);
         let marks = dir.read_marks(id, a.interval)?;
-        if marks.is_empty() {
+        if marks.is_empty() && venue == exchange::hyperliquid::VENUE {
+            notes.push(format!(
+                "warning: {id}: Hyperliquid publishes no mark-price history: liquidation checked on last price"
+            ));
+        } else if marks.is_empty() {
             notes.push(format!(
                 "warning: {id}: no mark-price bars cached: liquidation checked on last price (fetch-data again)"
             ));
@@ -2023,6 +2033,7 @@ async fn fetch_data(a: FetchArgs) -> anyhow::Result<()> {
         Venue::BinanceUs => Box::new(PublicClient::binance_us(base.clone())),
         Venue::Okx => Box::new(exchange::okx::OkxPublicClient::new(base.clone())),
         Venue::Bybit => Box::new(exchange::bybit::BybitPublicClient::new(base.clone())),
+        Venue::Hyperliquid => Box::new(exchange::hyperliquid::HyperliquidClient::new(base.clone())),
         // Revolut X serves candles only to a signed request.
         Venue::RevolutX => Box::new(exchange::revolut_x::RevxClient::new(
             base.clone(),
@@ -2059,6 +2070,9 @@ async fn fetch_data(a: FetchArgs) -> anyhow::Result<()> {
         );
         if a.venue == Venue::BinanceUsdm {
             fetch_perp_data(&base, &dir, &id, a.interval, a.from, to, a.brackets_from).await?;
+        }
+        if a.venue == Venue::Hyperliquid {
+            fetch_hyperliquid_perp_data(&base, &dir, &id, a.from, to).await?;
         }
     }
     if a.venue == Venue::Etoro {
@@ -2362,6 +2376,42 @@ async fn fetch_perp_data(
         &backtest::PerpData {
             liquidation_fee: info.liquidation_fee,
             brackets,
+        },
+    )?;
+    Ok(())
+}
+
+/// Caches what a Hyperliquid perp backtest needs besides candles: the
+/// funding history over `[from, to)` and the coin's margin tiers as
+/// brackets (keyless, from `metaAndAssetCtxs`), clearance 0 (Hyperliquid
+/// charges no clearance fee). Hyperliquid publishes no mark-price history:
+/// nothing to cache for it.
+async fn fetch_hyperliquid_perp_data(
+    base: &str,
+    dir: &DataDir,
+    id: &InstrumentId,
+    from: Timestamp,
+    to: Timestamp,
+) -> anyhow::Result<()> {
+    let client = exchange::hyperliquid::HyperliquidClient::new(base.to_owned());
+    let f = backtest::fetch_funding(&client, dir, id, from, to)
+        .await
+        .with_context(|| format!("fetching {id} funding"))?;
+    println!(
+        "{id} funding: {} downloaded, {} cached",
+        f.downloaded, f.cached
+    );
+    let coin = client.coin(id.symbol()).await?;
+    println!(
+        "{id} margin tiers: {} (max leverage {})",
+        coin.brackets.iter().count(),
+        coin.max_leverage
+    );
+    dir.write_perp(
+        id,
+        &backtest::PerpData {
+            liquidation_fee: Decimal::ZERO,
+            brackets: Some(coin.brackets.clone()),
         },
     )?;
     Ok(())
@@ -2793,6 +2843,171 @@ mod tests {
             panic!("not fetch-data");
         };
         assert_eq!((a.venue, a.base_url), (Venue::Bybit, None));
+    }
+
+    /// Hyperliquid: its own ids and keyless host; `fetch-data --venue
+    /// hyperliquid` needs no key or wallet.
+    #[test]
+    fn hyperliquid_fetch_is_keyless() {
+        assert_eq!(Venue::Hyperliquid.id().as_str(), "hyperliquid");
+        assert_eq!(data_url(Venue::Hyperliquid), "https://api.hyperliquid.xyz");
+        let cli = Cli::try_parse_from([
+            "cli",
+            "fetch-data",
+            "--venue",
+            "hyperliquid",
+            "--symbol",
+            "BTC",
+            "--from",
+            "2026-12-01",
+        ])
+        .unwrap();
+        let Command::FetchData(a) = cli.command else {
+            panic!("not fetch-data");
+        };
+        assert_eq!((a.venue, a.base_url), (Venue::Hyperliquid, None));
+    }
+
+    /// A Hyperliquid perp backtest from the cache `fetch-data` writes:
+    /// candles, the coin's margin tiers (40x, keyless), the base-tier fee,
+    /// funding without a price. buy_and_hold's 100 USDC budget buys 100 /
+    /// 100 = 1 BTC of notional at bar 1's open (a perp's quote size is
+    /// notional; the fee comes from the wallet). Funding 0.0001 at 3h +
+    /// 5 ms is valued at bar 3's open (100, no mark): −1·100·0.0001 =
+    /// −0.01. No mark history: the warning says so.
+    #[tokio::test]
+    async fn hyperliquid_backtests_from_the_cache() {
+        use bot_core::{
+            Asset, AssetClass, Candle, CandleSpec, Instrument, InstrumentSpec, Price, Qty,
+        };
+        use rust_decimal_macros::dec;
+        const HOUR: i64 = 3_600_000;
+        let dir = std::env::temp_dir().join(format!("bt-hl-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let data = DataDir::new(dir.clone());
+        let id: InstrumentId = "hyperliquid:BTC".parse().unwrap();
+        data.write_instrument(
+            &Instrument::new(InstrumentSpec {
+                id: id.clone(),
+                class: AssetClass::Perpetual,
+                base: Asset::new("BTC").unwrap(),
+                quote: Asset::new("USDC").unwrap(),
+                tick_size: Price::new(dec!(1)),
+                lot_size: Qty::new(dec!(0.00001)),
+                min_qty: Qty::new(dec!(0.00001)),
+                min_notional: Notional::new(dec!(10)),
+                max_open_orders: None,
+                max_open_stops: None,
+                price_band: None,
+            })
+            .unwrap(),
+        )
+        .unwrap();
+        let bars: Vec<Candle> = (0..6)
+            .map(|i: i64| {
+                Candle::new(CandleSpec {
+                    instrument: id.clone(),
+                    interval: Interval::H1,
+                    open_time: Timestamp::from_millis(i * HOUR),
+                    close_time: Timestamp::from_millis(i * HOUR + HOUR - 1),
+                    open: Price::new(dec!(100)),
+                    high: Price::new(dec!(101)),
+                    low: Price::new(dec!(99)),
+                    close: Price::new(dec!(100)),
+                    volume: Qty::new(dec!(1)),
+                    quote_volume: Notional::new(dec!(100)),
+                })
+                .unwrap()
+            })
+            .collect();
+        data.write_klines(&id, Interval::H1, &bars).unwrap();
+        let meta = r#"[{"universe":[{"szDecimals":5,"name":"BTC","maxLeverage":40,"marginTableId":56}],
+            "marginTables":[[56,{"marginTiers":[{"lowerBound":"0.0","maxLeverage":40},{"lowerBound":"150000000.0","maxLeverage":20}]}]]},
+            [{"markPx":"100.0","oraclePx":"100.0"}]]"#;
+        let coin = exchange::hyperliquid::public::parse_meta(meta, &Venue::Hyperliquid.id())
+            .unwrap()
+            .remove(0);
+        data.write_perp(
+            &id,
+            &backtest::PerpData {
+                liquidation_fee: Decimal::ZERO,
+                brackets: Some(coin.brackets),
+            },
+        )
+        .unwrap();
+        data.write_funding(
+            &id,
+            &[backtest::FundingRate {
+                ts: Timestamp::from_millis(3 * HOUR + 5),
+                rate: dec!(0.0001),
+                mark: None,
+            }],
+        )
+        .unwrap();
+        data.write_fee(
+            &id,
+            &backtest::VenueFee {
+                kind: backtest::FeeKind::Rate {
+                    maker: exchange::hyperliquid::BASE_MAKER_FEE,
+                    taker: exchange::hyperliquid::BASE_TAKER_FEE,
+                },
+                source: "Hyperliquid base tier".into(),
+            },
+        )
+        .unwrap();
+        let params = dir.join("p.toml");
+        std::fs::write(
+            &params,
+            "coin = \"BTC\"\nquote_amount = \"100\"\nfee = \"0.00045\"\nslippage_bps = \"0\"\n",
+        )
+        .unwrap();
+        let Command::Backtest(a) = Cli::parse_from([
+            "cli",
+            "backtest",
+            "--strategy",
+            "buy_and_hold",
+            "--venue",
+            "hyperliquid",
+            "--symbol",
+            "BTC",
+            "--interval",
+            "1h",
+            "--from",
+            "1970-01-01",
+            "--to",
+            "1970-01-02",
+            "--initial-cash",
+            "1000",
+            "--slippage-bps",
+            "0",
+            "--history-len",
+            "1",
+            "--leverage",
+            "1",
+            "--params",
+            &params.display().to_string(),
+            "--data-dir",
+            &dir.display().to_string(),
+        ])
+        .command
+        else {
+            panic!("not backtest");
+        };
+        let p = Params::from_toml(&std::fs::read_to_string(&params).unwrap()).unwrap();
+        let (r, notes) = backtest_report(&a, p).await.unwrap();
+        assert_eq!(r.fills, 1, "{notes:?}");
+        assert_eq!(r.funding, Notional::new(dec!(-0.01)), "{notes:?}");
+        assert!(
+            notes
+                .iter()
+                .any(|n| n.contains("publishes no mark-price history")),
+            "{notes:?}"
+        );
+        assert!(
+            notes.iter().any(|n| n.contains("Hyperliquid base tier")),
+            "{notes:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Alpaca: its own ids and data host; the key's account picks the

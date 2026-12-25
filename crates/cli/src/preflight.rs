@@ -217,6 +217,9 @@ pub fn route(cfg: &Config, live: bool, i_understand: bool) -> anyhow::Result<Rou
         Venue::RevolutX => anyhow::bail!(
             "Revolut X runs are not built yet: fetch-data and backtest --venue revolut-x only"
         ),
+        Venue::Hyperliquid => anyhow::bail!(
+            "Hyperliquid runs are not built yet: fetch-data and backtest --venue hyperliquid only"
+        ),
         // No signed client: paper on Bybit's live prices only.
         Venue::Bybit => {
             anyhow::ensure!(
@@ -293,6 +296,7 @@ pub fn books_route(cfg: &Config) -> anyhow::Result<Route> {
             anyhow::bail!("a local paper run keeps its books in memory: nothing on disk to audit")
         }
         Venue::RevolutX => anyhow::bail!("Revolut X runs keep no books yet"),
+        Venue::Hyperliquid => anyhow::bail!("Hyperliquid runs keep no books yet"),
         Venue::Bybit => {
             anyhow::bail!("a local paper run keeps its books in memory: nothing on disk to audit")
         }

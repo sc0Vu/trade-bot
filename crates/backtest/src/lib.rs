@@ -27,7 +27,9 @@ pub use listing::{Delisting, cut_at_gaps, parse_splits, read_delistings, read_sp
 pub use lookahead::{
     BuildStrategy, LookaheadError, LookaheadReport, check_lookahead, check_lookahead_with_events,
 };
-pub use perp::{FundingRate, PerpData, fetch_funding, fetch_marks, funding_events, mark_events};
+pub use perp::{
+    FundingHistory, FundingRate, PerpData, fetch_funding, fetch_marks, funding_events, mark_events,
+};
 pub use provider::{BacktestProvider, HedgeSetup, PaperConfig, PerpSetup};
 pub use quality::{SuspectMove, suspect_moves};
 pub use report::{

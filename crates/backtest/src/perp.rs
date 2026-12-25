@@ -17,7 +17,8 @@ use crate::DataError;
 use crate::FetchSummary;
 use crate::data::{DataDir, io, write_atomic};
 use bot_core::margin::Brackets;
-use bot_core::{Candle, Decimal, InstrumentId, Interval, MarketEvent, Timestamp};
+use bot_core::{Candle, Decimal, InstrumentId, Interval, MarketEvent, Symbol, Timestamp};
+use exchange::ExchangeError;
 use exchange::binance::PublicClient;
 pub use exchange::binance::usdm::FundingRate;
 use serde::{Deserialize, Serialize};
@@ -145,10 +146,47 @@ impl DataDir {
     }
 }
 
+/// Where [`fetch_funding`] downloads settlements from: a venue's keyless
+/// funding history.
+#[async_trait::async_trait]
+pub trait FundingHistory: Sync {
+    /// Settlements of `symbol` with `start <= ts < end`, oldest first.
+    async fn funding_rates(
+        &self,
+        symbol: &Symbol,
+        start: Timestamp,
+        end: Timestamp,
+    ) -> Result<Vec<FundingRate>, ExchangeError>;
+}
+
+#[async_trait::async_trait]
+impl FundingHistory for PublicClient {
+    async fn funding_rates(
+        &self,
+        symbol: &Symbol,
+        start: Timestamp,
+        end: Timestamp,
+    ) -> Result<Vec<FundingRate>, ExchangeError> {
+        PublicClient::funding_rates(self, symbol, start, end).await
+    }
+}
+
+#[async_trait::async_trait]
+impl FundingHistory for exchange::hyperliquid::HyperliquidClient {
+    async fn funding_rates(
+        &self,
+        symbol: &Symbol,
+        start: Timestamp,
+        end: Timestamp,
+    ) -> Result<Vec<FundingRate>, ExchangeError> {
+        exchange::hyperliquid::HyperliquidClient::funding_rates(self, symbol, start, end).await
+    }
+}
+
 /// Brings `id`'s funding cache up to `[from, to)`, downloading only
 /// before the first or after the last cached settlement (as klines).
 pub async fn fetch_funding(
-    client: &PublicClient,
+    client: &dyn FundingHistory,
     dir: &DataDir,
     id: &InstrumentId,
     from: Timestamp,
