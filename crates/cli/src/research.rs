@@ -839,13 +839,15 @@ async fn add_backtests(
         ),
         (
             "sma_trend",
-            format!("sma_trend (SMA {BT_SMA}, band 0)"),
-            format!("coin = {coin}\nsma_period = {BT_SMA}\nband_pct = \"0\"\n{costs}"),
+            format!("sma_trend (SMA {BT_SMA}, band 0, entries reinvest realized P&L)"),
+            format!(
+                "coin = {coin}\nsma_period = {BT_SMA}\nband_pct = \"0\"\nreinvest = true\n{costs}"
+            ),
         ),
     ];
     let src = format!(
         "trade-bot backtest, model output: {} cached fee, {BT_SLIPPAGE_BPS} bps slippage, \
-         dividends replayed, {BT_CASH} USD cash, {BT_ENTRY} USD per entry",
+         dividends replayed, {BT_CASH} USD cash, {BT_ENTRY} USD per entry (sma_trend: plus its realized P&L)",
         a.venue
     );
     let last_day = day(last);
@@ -900,13 +902,11 @@ async fn add_backtests(
                 format!("{}%", fixed(x * Decimal::ONE_HUNDRED, 1)),
             );
         }
-        // Entries are a fixed amount: once losses take cash below it, every
-        // later buy is refused and the strategy sits out the rest.
+        // sma_trend reinvests (entry = 9000 + realized P&L), so losses shrink
+        // its entries instead of pricing it out; a refusal left is worth a fact.
         if r.rejected_signals > 0 {
             add(
-                &format!(
-                    "orders refused (each entry is a fixed {BT_ENTRY} USD; after losses cash may not cover one)"
-                ),
+                &format!("orders refused (entry {BT_ENTRY} USD, sma_trend plus its realized P&L)"),
                 r.rejected_signals.to_string(),
             );
         }
@@ -1731,7 +1731,7 @@ mod tests {
         // Equity 10000 − 81.768206 · (110.055 − 89.955) − 2 = 8354.4590594:
         // −16.46%, the low too (peak = the starting 10000). Held days
         // 61..70: 10 / 80.
-        let sma = "sma_trend (SMA 50, band 0)";
+        let sma = "sma_trend (SMA 50, band 0, entries reinvest realized P&L)";
         assert_eq!(value(&format!("{sma}: total return")), "-16.5%");
         assert_eq!(
             value(&format!("{sma}: largest fall of equity from a peak")),
@@ -1754,9 +1754,16 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn buys_refused_after_losses_are_a_fact() {
-        // As above, then 3 days at 130: sma_trend wants back in at each of
-        // their closes, but its cash (8354.46) no longer covers a 9000 entry.
+    async fn sma_trend_reenters_with_what_its_losses_left() {
+        // As above, then 3 days at 130. Realized after the first round trip:
+        // 81.768206 · (89.955 − 110.055) − 2 fees = −1645.5409406, so the
+        // entry is 9000 − 1645.5409406 = 7354.4590594 (cash 8354.4590594
+        // covers it; a fixed 9000 would be refused). Day 80's close 130 >
+        // SMA(50) (29·100 + 10·110 + 10·90 + 130) / 50 = 100.6 → buy at
+        // day 81's open 130.065: ⌊(7354.4590594 − 1) / 130.065⌋ = 56.536801
+        // units, cash 1000.000037335. Equity at 130: 8349.784167335,
+        // −16.50% (the low, under the 8354.46 before). Held days 61..70 and
+        // 81..82: 12 / 83 = 14.5%. Nothing refused.
         let closes: Vec<Decimal> = (0..83)
             .map(|i| match i {
                 0..60 => dec!(100),
@@ -1773,20 +1780,26 @@ mod tests {
             .collect();
         let mut f = Facts::default();
         add_backtests(&mut f, &acme_args(&dir), &bars, &[]).await;
-        let refused: Vec<(&str, &str)> = f
-            .list
-            .iter()
-            .filter(|x| x.label.contains("orders refused"))
-            .map(|x| (x.label.as_str(), x.value.as_str()))
-            .collect();
+        let value = |metric: &str| {
+            f.list
+                .iter()
+                .find(|x| {
+                    x.label
+                        == format!(
+                            "ACME backtest (model output), sma_trend (SMA 50, band 0, entries reinvest realized P&L): {metric}"
+                        )
+                })
+                .unwrap_or_else(|| panic!("{metric}: {:#?}", f.list))
+                .value
+                .clone()
+        };
+        assert_eq!(value("total return"), "-16.5%");
+        assert_eq!(value("largest fall of equity from a peak"), "-16.5%");
         assert_eq!(
-            refused,
-            [(
-                "ACME backtest (model output), sma_trend (SMA 50, band 0): orders refused \
-                 (each entry is a fixed 9000 USD; after losses cash may not cover one)",
-                "3"
-            )]
+            value("time in market (share of daily closes holding the stock)"),
+            "14.5%"
         );
+        assert!(!f.list.iter().any(|x| x.label.contains("orders refused")));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

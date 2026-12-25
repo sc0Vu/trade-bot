@@ -1824,7 +1824,7 @@ crates/
                income (frame CYyyyyQn only: Q4 never derived as FY − Q1..Q3) + revenue growth vs
                the same frame a year earlier; newest cached VIX / tbill_3m / ust_10y; backtests
                via `backtest_report` with args parsed by the `backtest` parser (offline:
-               buy_and_hold + sma_trend SMA 50 band 0, 1d, last 5 y or the cache, starting 60
+               buy_and_hold + sma_trend SMA 50 band 0 reinvest, 1d, last 5 y or the cache, starting 60
                kept bars after the last dropped spike; cash 10000, entry 9000, venue's cached
                fee, 5 bps, dividends replayed): total return, max fall, Sharpe, time in market,
                refused orders, labelled model output; `--no-backtests`; failure = note) →
