@@ -501,6 +501,20 @@ backfilling so nothing closes unseen in between, and drops bars it already
 emitted. Missed bars are merged by (close time, instrument), as the backtest
 orders them.
 
+A venue refusing *one pair's* subscription mid-run (OKX and Bybit, when
+a pair is delisted or renamed) halts that pair, not the feed: the stream
+reports `TradingStatus { trading: false }` for it and keeps streaming the
+others, and `ReconnectingFeed` warns once, stamps the halt no earlier
+than the newest bar it delivered (or with the next bar's time if none
+yet), and leaves the pair out of REST backfills, which the venue can't
+serve either. Every reconnect subscribes it again; its first live bar is
+preceded by `trading: true`. A healthy connection doesn't retry it: a
+refusal means the pair is gone, and staying halted is the safe reading.
+Every pair refused is still a feed error. `StatusWatch` folds the
+feed's halts with its own polls, so the engine sees one answer: a pair is
+halted while either says so (a poll calling a pair trading doesn't
+resume one with no bars).
+
 **Fills.** `settle` polls each open or cancelling order's status and its
 `myTrades`. An order is dropped only when Binance reports it closed *and* its
 trades add up to `executedQty`, since the two endpoints can lag each other.
@@ -676,7 +690,9 @@ weighing 2, keeps any mix under each limit. A run is the backtest model
 on OKX's live bars, like MAX: the business WebSocket's closed candles
 (`confirm` "1", pushed once per bar, empty bars included) behind
 `ReconnectingFeed`, a text `ping` after 20 s of silence (OKX closes a
-connection silent for 30 s), and the local `PaperBroker`. No signed
+connection silent for 30 s), and the local `PaperBroker`. OKX refuses
+an unknown pair's subscription arg by arg (60018 naming the `instId`);
+that pair is halted and the rest stream on (see Feed). No signed
 client there. Orders (`okx::{signed, broker, reconcile, provider,
 audit}`, route `OkxOrders(network)`, a config without `[paper]`): an
 `OkxSignedClient` bound to one environment (demo trading puts
@@ -720,7 +736,9 @@ past it, HTTP 403 and a ban of at least 10 minutes, so a 403 holds every
 request for 10 minutes. A run is the backtest model on Bybit's live bars,
 like OKX: the public spot WebSocket's closed candles (`confirm` true,
 about 0.7 s after the bar ends), subscribed ten topics per request (spot's
-maximum; one unknown topic refuses its whole request), `{"op":"ping"}`
+maximum; one unknown topic refuses its whole request, naming only the
+first, so a refused request is sent again one topic per request and a
+refused lone topic halts its pair, see Feed), `{"op":"ping"}`
 every 20 s, behind `ReconnectingFeed`, with `StatusWatch` asking each pair
 by symbol every minute (spot lists only `Trading` pairs, so a missing pair
 is halted) and the local `PaperBroker` (fees per pair through a

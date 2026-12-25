@@ -1444,7 +1444,11 @@ bars work (OKX streams them). A pair
 not `live` is refused at start, and each pair's state is read every
 minute during the run: a pair OKX suspends (any state but `live`:
 `suspend`, `preopen`, `test`, `rebase`, `post_only`) is halted for the
-strategy and the paper broker until it is live again. Checked on 2026-12-23: a 1m buy_and_hold bought on the
+strategy and the paper broker until it is live again. A pair OKX
+stops streaming mid-run (its candle subscription refused: delisted or
+renamed) is halted the same way while the other pairs stream on; it is
+subscribed again whenever the feed reconnects. Only every pair refused
+stops the run. Checked on 2026-12-23: a 1m buy_and_hold bought on the
 first live bar and filled at the next open.
 
 ```toml
@@ -1521,7 +1525,10 @@ order is sent: the bot has no signed Bybit client, so `mode = "live"` and
 Without `[paper] fee` each pair pays its published VIP 0 rate (see the
 backtest section). Each pair's listing is read every minute during the
 run: a pair Bybit stops listing (it shows spot pairs only while
-`Trading`) is halted for the strategy, and its orders refused. Checked on
+`Trading`) is halted for the strategy, and its orders refused. A pair
+whose candle subscription Bybit refuses mid-run is halted the same way
+while the others stream on, and subscribed again whenever the feed
+reconnects; only every pair refused stops the run. Checked on
 2026-12-24: a 1m buy_and_hold bought on the first live bar and filled at
 the next open.
 
