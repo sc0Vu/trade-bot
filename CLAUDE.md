@@ -622,7 +622,12 @@ ABI — compiler mismatch UB).
    `"x": true` closed bars emitted; dropped/stalled socket → `feed::ReconnectingFeed` reconnects (backoff
    1s→60s, ≤ `exchange.max_outage_secs` 600, then error stops run), subscribe
    then backfill gap over REST (all but newest per coin = `Backfill`, newest =
-   `Candle`), dedup by last close time; backfill cut at oldest coin's newest
+   `Candle`), dedup by last close time; refused pairs (OKX, Bybit: pair
+   dropped mid-run): stream emits `TradingStatus { trading: false }` → `ReconnectingFeed` warns once,
+   stamps it ≥ newest close delivered (none yet → next bar's time), skips it in REST backfill,
+   resubscribes it on every reconnect (never on a healthy connection), its first live bar again
+   preceded by `trading: true` (missed bars not fetched); `StatusWatch` folds feed halts with its
+   polls (halted while either says so); backfill cut at oldest coin's newest
    bar (coins fetched in turn; later extra bar would run time backwards),
    rest left to stream (warm-up fetches 60 extra); REST bars judged closed by Binance
    server time (`/time`), MAX by local clock ±2 s; bars inside the settle margin
@@ -856,7 +861,10 @@ by signed `GET /api/v3/account` + `canTrade`, bad key = error before first candl
    URL overrides / key vars, `mode = "live"` / `--live` refused. Smoke 2026-12-23: 1m
    buy_and_hold, buy on first live bar, fill at next open. Pair state (`okx::status`):
    `StatusWatch(OkxStatus)` on every OKX feed (paper + orders), 60 s, `state` ≠ "live" →
-   `TradingStatus { trading: false }`; unknown pair (51001) = not trading. Orders (docs read
+   `TradingStatus { trading: false }`; unknown pair (51001) = not trading. Ws refusal of one pair (60018
+   naming a subscribed `instId`; OKX answers each arg apart, checked 2026-12-25) → stream emits
+   `TradingStatus { trading: false }` for it (other refusal / every pair refused → feed error; see
+   Refused pairs, requirement 1). Orders (docs read
    2026-12-24): config without `[paper]` → `Route::OkxOrders(network)` (`gate::decide`:
    testnet/demo = OKX demo trading, live = three locks); books `data/<network>-okx.db`,
    instrument lock as spot. Keys env `OKX_API_KEY` / `OKX_API_SECRET` / `OKX_API_PASSPHRASE`
@@ -932,7 +940,9 @@ by signed `GET /api/v3/account` + `canTrade`, bad key = error before first candl
    unfetched → refused. Paper: `Route::BybitPaper` → `bybit::paper::BybitPaperProvider`
    (`BybitWsConnector` `wss://stream.bybit.com/v5/public/spot` `kline.<iv>.<SYM>`, only `confirm`
    true (~0.7 s after the bar), ≤ 10 topics per subscribe (an unknown topic refuses the whole
-   request → feed error, reconnect), `{"op":"ping"}` every 20 s, SILENT_AFTER/stale as Binance, +
+   request, `ret_msg` names only the first, checked 2026-12-25 → resent one topic per request
+   (`<req_id>-k`); a one-topic refusal naming its topic → `TradingStatus { trading: false }`, rest
+   stream on; naming none / unknown req_id / every pair refused → feed error), `{"op":"ping"}` every 20 s, SILENT_AFTER/stale as Binance, +
    `BybitRestKlines` in `ReconnectingFeed`; PaperBroker over Bybit filters with a `FeeTable`
    (`[paper] fee` else each pair's published rate); pair not `Trading` refused at start);
    `StatusWatch(BybitStatus)` 60 s per symbol, ≠ `Trading` or unlisted → `TradingStatus { trading:
