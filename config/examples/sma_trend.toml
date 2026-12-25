@@ -19,6 +19,7 @@ coin = "BTCUSDT"
 sma_period = 200        # closes in the average; <= engine.history_len
 band_pct = "0.01"       # 1% dead zone each side, against whipsaw
 quote_amount = "100"    # USDT per entry (quote-budget market buy)
+# reinvest = true       # entry = quote_amount + realized P&L (gains compound, losses shrink it)
 fee = "0.001"
 slippage_bps = "5"
 

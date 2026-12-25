@@ -32,6 +32,16 @@ struct SmaTrendParams {
     /// Quote spent each time the strategy goes long (`"1000"` USDT), as a
     /// quote-budget market buy: never more than this is spent.
     quote_amount: Notional,
+    /// Each entry spends `quote_amount` + the coin's realized P&L so far
+    /// (books: fees, dividends and funding in it), so gains compound and
+    /// losses shrink the next entry instead of making it unaffordable (a
+    /// fixed entry above what losses left is refused every time, and the
+    /// strategy sits out the rest of the run). Read from the position, so
+    /// it survives a restart; on live books it counts every realized trade
+    /// of the coin stored there, the bot's earlier runs included. An entry
+    /// ≤ 0 buys nothing. Default false: fixed `quote_amount`.
+    #[serde(default)]
+    reinvest: bool,
     /// Dead zone around the average, as a fraction (`"0.01"` = 1%): go long
     /// only above `sma * (1 + band_pct)`, go to cash only below
     /// `sma * (1 - band_pct)`. `"0"` (the default) means none.
@@ -98,6 +108,15 @@ impl SmaTrend {
     /// filters at `c`'s close. `None` is cash: flat, or dust a buy's base fee
     /// left that can't be sold. Treating dust as long would leave the
     /// strategy unable to sell it and unwilling to buy again.
+    /// Quote the next entry spends: [`SmaTrendParams::reinvest`].
+    fn entry(&self, ctx: &Context) -> Notional {
+        if self.p.reinvest {
+            self.p.quote_amount + ctx.position(&self.p.coin).realized_pnl()
+        } else {
+            self.p.quote_amount
+        }
+    }
+
     fn long_units(&self, ctx: &Context, c: &Candle) -> Option<bot_core::Qty> {
         let inst = ctx.instrument(&self.p.coin)?;
         let units = inst.round_qty(ctx.position(&self.p.coin).qty());
@@ -144,12 +163,18 @@ impl Strategy for SmaTrend {
         let close = c.close.get();
         let band = self.p.band_pct;
         match self.long_units(ctx, c) {
-            None if close > sma * (Decimal::ONE + band) => vec![Signal::Submit {
-                instrument: coin.clone(),
-                side: Side::Buy,
-                size: Size::Quote(self.p.quote_amount),
-                kind: OrderKind::Market,
-            }],
+            None if close > sma * (Decimal::ONE + band) => {
+                let entry = self.entry(ctx);
+                if !entry.is_positive() {
+                    return Vec::new();
+                }
+                vec![Signal::Submit {
+                    instrument: coin.clone(),
+                    side: Side::Buy,
+                    size: Size::Quote(entry),
+                    kind: OrderKind::Market,
+                }]
+            }
             Some(units) if close < sma * (Decimal::ONE - band) => vec![Signal::Submit {
                 instrument: coin.clone(),
                 side: Side::Sell,
@@ -293,6 +318,46 @@ mod tests {
             "still above"
         );
         assert_eq!(bar(s.as_mut(), &mut ctx, 5, "105"), vec![sell(dec!(8.991))]);
+    }
+
+    /// Flat with realized P&L r in the books: `reinvest` buys 1000 + r on
+    /// the cross up (−250 → 750, +250 → 1250); r = −1000 → entry 0, no
+    /// buy. Without `reinvest` the entry stays 1000 whatever r is.
+    #[test]
+    fn reinvest_sizes_the_entry_from_realized_pnl() {
+        let flat_with = |ctx: &mut Context, r: Decimal| {
+            driver::set_position(
+                ctx,
+                Position::from_parts(
+                    btcusdt().id.clone(),
+                    Qty::ZERO,
+                    Notional::ZERO,
+                    Notional::new(r),
+                )
+                .unwrap(),
+            );
+        };
+        let entry_after = |extra: &str, r: Decimal| {
+            let mut s = build(NAME, &params(extra)).unwrap();
+            let mut ctx = ctx();
+            flat_with(&mut ctx, r);
+            for (i, p) in [(0, "100"), (1, "100"), (2, "100")] {
+                assert!(bar(s.as_mut(), &mut ctx, i, p).is_empty());
+            }
+            bar(s.as_mut(), &mut ctx, 3, "110")
+        };
+        let quote = |q: Decimal| {
+            vec![Signal::Submit {
+                instrument: btcusdt().id.clone(),
+                side: Side::Buy,
+                size: Size::Quote(Notional::new(q)),
+                kind: OrderKind::Market,
+            }]
+        };
+        assert_eq!(entry_after("reinvest = true", dec!(-250)), quote(dec!(750)));
+        assert_eq!(entry_after("reinvest = true", dec!(250)), quote(dec!(1250)));
+        assert!(entry_after("reinvest = true", dec!(-1000)).is_empty());
+        assert_eq!(entry_after("", dec!(-250)), quote(dec!(1000)));
     }
 
     /// With a 5% band the bar-5 close of 105 is above 109 * 0.95 = 103.55:

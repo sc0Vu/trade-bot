@@ -1518,7 +1518,8 @@ refused for margin, equity 318.182).
 `sma_trend` — one coin, long or flat (cash = defensive; v1 spot no short).
 Long while close > SMA(`sma_period` closes, current bar included) ×
 (1 + `band_pct`); cash below SMA × (1 − `band_pct`). Buy = quote-budget market
-(`quote_amount`), sell = lot-rounded full holding. "Cash" = holding not
+(`quote_amount`; `reinvest = true` → + the position's realized P&L from books, entry ≤ 0 = no buy:
+fixed entry above what losses left = refused forever), sell = lot-rounded full holding. "Cash" = holding not
 sellable under venue filters (`check_market`, every built-in) (dust from base fee counts as cash, else never
 rebuys). No decision while an order on coin is open. `fee`/`slippage_bps`
 required, range-checked, unused in decisions. `history_len` ≥ `sma_period`.

@@ -127,6 +127,19 @@ async fn every_strategy_survives_a_restart() {
                 fee = "0.001"
                 slippage_bps = "10""#,
         },
+        // Entry from the books' realized P&L: a restart must size it alike.
+        Case {
+            strategy: "sma_trend",
+            fixture: "sma_trend",
+            coins: BTC,
+            bars: 7,
+            params: r#"coin = "binance:BTCUSDT"
+                sma_period = 3
+                quote_amount = "1009.08"
+                reinvest = true
+                fee = "0.001"
+                slippage_bps = "10""#,
+        },
         Case {
             strategy: "sma_long_short",
             fixture: "sma_trend",
