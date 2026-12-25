@@ -16,6 +16,7 @@ pub mod dividend_watch;
 mod error;
 pub mod etoro;
 pub mod fills_mark;
+pub mod hyperliquid;
 pub mod max;
 pub mod metrics;
 pub mod okx;
