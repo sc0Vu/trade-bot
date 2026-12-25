@@ -36,6 +36,21 @@
 //!   warm-up, or a reconnect's gap, back to when it stopped, and those
 //!   bars would be lost (the stream only brings new ones).
 //!
+//! - **A pair the venue stops serving is halted, not the feed.** A live
+//!   stream that has its subscription to one pair refused (OKX, Bybit:
+//!   the pair was delisted or renamed mid-run) reports
+//!   `MarketEvent::TradingStatus { trading: false }` for it and keeps
+//!   streaming the rest. The feed warns once, stamps the event with the
+//!   newest close time it has delivered (held for the next bar's time if
+//!   none yet: the feed never runs backwards), skips the pair's REST
+//!   backfill on reconnects (the venue can't serve it), and resubscribes
+//!   it with every reconnect: the first live bar that comes for it again
+//!   is preceded by `TradingStatus { trading: true }` at that bar's time.
+//!   Its bars from while it was refused are not fetched. A healthy
+//!   connection never retries it: a refusal means the pair is gone, and a
+//!   halted pair is the safe reading until something reconnects. Every
+//!   pair refused stays an error (the stream reports it as one).
+//!
 //! Missed bars are merged across coins by (close time, instrument), the
 //! order the backtest feed uses. Errors other than feed errors (a
 //! malformed message) are not retried: they say something is wrong, not
@@ -45,7 +60,7 @@ use super::{KlineStream, PublicClient};
 use crate::{ExchangeError, MarketData};
 use async_trait::async_trait;
 use bot_core::{Candle, InstrumentId, Interval, MarketEvent, Timestamp};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::time::Duration;
 
 const FIRST_BACKOFF: Duration = Duration::from_secs(1);
@@ -98,6 +113,12 @@ pub struct ReconnectingFeed {
     /// Close time of the last candle emitted per coin.
     last: HashMap<InstrumentId, Timestamp>,
     queue: VecDeque<MarketEvent>,
+    /// Pairs the venue refused to stream (see the module docs), until a
+    /// live bar of theirs comes again.
+    refused: HashSet<InstrumentId>,
+    /// Refused pairs reported before any bar was delivered: their halt
+    /// waits for the next bar's time.
+    held: Vec<InstrumentId>,
 }
 
 impl ReconnectingFeed {
@@ -119,6 +140,8 @@ impl ReconnectingFeed {
             live: None,
             last: HashMap::new(),
             queue: VecDeque::new(),
+            refused: HashSet::new(),
+            held: Vec::new(),
         }
     }
 
@@ -164,6 +187,9 @@ impl ReconnectingFeed {
             }
             if first && self.warmup == 0 {
                 continue;
+            }
+            if self.refused.contains(id) {
+                continue; // the venue dropped it: REST can't serve it either
             }
             let max = if first {
                 self.warmup + WARMUP_SLACK
@@ -277,7 +303,27 @@ impl MarketData for ReconnectingFeed {
                         continue; // already delivered by the backfill
                     }
                     self.last.insert(c.instrument.clone(), c.close_time);
-                    return Ok(Some(MarketEvent::Candle(c)));
+                    return Ok(Some(self.before_candle(c)));
+                }
+                Ok(Some(MarketEvent::TradingStatus {
+                    instrument,
+                    trading: false,
+                    ts,
+                })) => {
+                    if !self.refused.insert(instrument.clone()) {
+                        continue; // refused again after a reconnect: known
+                    }
+                    tracing::warn!(%instrument, "venue refused the pair's candles; halted while the other pairs stream on");
+                    match self.last.values().max() {
+                        Some(newest) => {
+                            return Ok(Some(MarketEvent::TradingStatus {
+                                instrument,
+                                trading: false,
+                                ts: ts.max(*newest),
+                            }));
+                        }
+                        None => self.held.push(instrument),
+                    }
                 }
                 Ok(Some(other)) => return Ok(Some(other)),
                 // A live stream never ends on its own: treat it as a drop.
@@ -290,6 +336,39 @@ impl MarketData for ReconnectingFeed {
 }
 
 impl ReconnectingFeed {
+    /// The live candle `c`, preceded (through the queue) by the halts
+    /// held for a time and, if `c`'s pair was refused, its resumption:
+    /// all stamped with `c`'s close time.
+    fn before_candle(&mut self, c: Candle) -> MarketEvent {
+        let ts = c.close_time;
+        let mut pre: Vec<MarketEvent> = self
+            .held
+            .drain(..)
+            .map(|instrument| MarketEvent::TradingStatus {
+                instrument,
+                trading: false,
+                ts,
+            })
+            .collect();
+        if self.refused.remove(&c.instrument) {
+            tracing::info!(instrument = %c.instrument, "candles flowing again for a refused pair");
+            pre.push(MarketEvent::TradingStatus {
+                instrument: c.instrument.clone(),
+                trading: true,
+                ts,
+            });
+        }
+        let mut pre = pre.into_iter();
+        let Some(first) = pre.next() else {
+            return MarketEvent::Candle(c);
+        };
+        self.queue.push_front(MarketEvent::Candle(c));
+        for e in pre.rev() {
+            self.queue.push_front(e);
+        }
+        first
+    }
+
     fn drop_live(&mut self, why: &str) {
         tracing::warn!(reason = why, "market data feed lost; reconnecting");
         metrics::counter!(crate::metrics::FEED_RECONNECTS).increment(1);
@@ -444,7 +523,15 @@ mod tests {
             since: Option<Timestamp>,
             max: usize,
         ) -> Result<Vec<Candle>, ExchangeError> {
-            let mut v: Vec<Candle> = self.0[id]
+            // A pair missing here is one the venue no longer serves (OKX
+            // 51001): an error that would stop the run.
+            let Some(all) = self.0.get(id) else {
+                return Err(ExchangeError::Venue {
+                    code: 51001,
+                    msg: format!("{id} doesn't exist"),
+                });
+            };
+            let mut v: Vec<Candle> = all
                 .iter()
                 .filter(|c| since.is_none_or(|s| c.close_time > s))
                 .cloned()
@@ -757,6 +844,93 @@ mod tests {
                 "C:ETHUSDT@2",
                 "C:BTCUSDT@3",
                 "C:ETHUSDT@3"
+            ]
+        );
+    }
+
+    fn halt(coin: &str, trading: bool, ts: i64) -> MarketEvent {
+        MarketEvent::TradingStatus {
+            instrument: id(coin),
+            trading,
+            ts: Timestamp::from_millis(ts),
+        }
+    }
+
+    /// The next `n` events as given.
+    async fn events(f: &mut ReconnectingFeed, n: usize) -> Vec<MarketEvent> {
+        let mut out = Vec::new();
+        for _ in 0..n {
+            out.push(f.next().await.unwrap().unwrap());
+        }
+        out
+    }
+
+    /// ETH's subscription is refused after its bar 0 (the stream stamps
+    /// the halt 0, knowing no better): the halt comes at ETH 0's close
+    /// (59,999 ms), the newest delivered, and BTC streams on. After a drop
+    /// the reconnect backfills BTC only (asking REST for ETH would fail
+    /// the run: History has no ETH), the repeated refusal is not repeated
+    /// downstream, and ETH's first bar on the new connection (bar 3, close
+    /// 4·60,000 − 1) is preceded by its resumption at that time.
+    #[tokio::test(start_paused = true)]
+    async fn a_refused_pair_is_halted_and_the_others_stream_on() {
+        let conns = Connections::default();
+        conns.push(Ok(Script(
+            VecDeque::from(vec![
+                MarketEvent::Candle(bar("BTCUSDT", 0)),
+                MarketEvent::Candle(bar("ETHUSDT", 0)),
+                halt("ETHUSDT", false, 0),
+                MarketEvent::Candle(bar("BTCUSDT", 1)),
+            ]),
+            drop_err(),
+        )));
+        conns.push(Ok(Script(
+            VecDeque::from(vec![
+                halt("ETHUSDT", false, 0),
+                MarketEvent::Candle(bar("BTCUSDT", 3)),
+                MarketEvent::Candle(bar("ETHUSDT", 3)),
+            ]),
+            None,
+        )));
+        let mut f = feed(
+            &conns,
+            vec![("BTCUSDT", vec![0, 1, 2])],
+            &["BTCUSDT", "ETHUSDT"],
+            0,
+        );
+        assert_eq!(
+            events(&mut f, 8).await,
+            vec![
+                MarketEvent::Candle(bar("BTCUSDT", 0)),
+                MarketEvent::Candle(bar("ETHUSDT", 0)),
+                halt("ETHUSDT", false, 59_999),
+                MarketEvent::Candle(bar("BTCUSDT", 1)),
+                MarketEvent::Candle(bar("BTCUSDT", 2)),
+                MarketEvent::Candle(bar("BTCUSDT", 3)),
+                halt("ETHUSDT", true, 4 * MIN - 1),
+                MarketEvent::Candle(bar("ETHUSDT", 3)),
+            ]
+        );
+    }
+
+    /// Refused before any bar was delivered: the halt waits for the first
+    /// bar and takes its close time (59,999 ms).
+    #[tokio::test(start_paused = true)]
+    async fn a_refusal_before_any_bar_waits_for_one() {
+        let conns = Connections::default();
+        conns.push(Ok(Script(
+            VecDeque::from(vec![
+                halt("ETHUSDT", false, 0),
+                MarketEvent::Candle(bar("BTCUSDT", 0)),
+            ]),
+            None,
+        )));
+        let mut f = feed(&conns, vec![], &["BTCUSDT", "ETHUSDT"], 0);
+        assert_eq!(
+            events(&mut f, 2).await,
+            vec![
+                halt("ETHUSDT", false, 59_999),
+                MarketEvent::Candle(bar("BTCUSDT", 0)),
             ]
         );
     }
