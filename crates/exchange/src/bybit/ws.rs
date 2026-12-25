@@ -8,6 +8,17 @@
 //! acknowledgement) and cuts a connection after 10 minutes without ping or
 //! data (docs, "Connect", read 2026-12-24), so the stream pings every
 //! [`PING_EVERY`].
+//!
+//! One unknown topic refuses its whole subscribe request (`success`
+//! false, `ret_msg` naming only the first unknown topic: checked
+//! 2026-12-25 with BTCUSDT beside two unknown pairs, BTC got no bars), so
+//! a refused request of several topics is sent again one topic per
+//! request. A one-topic request refused with its topic in `ret_msg` means
+//! that pair is gone (delisted or renamed mid-run): the stream reports it
+//! as `MarketEvent::TradingStatus { trading: false }` (stamped with its
+//! newest delivered close time; the reconnecting feed raises it to its
+//! own) and keeps going. Every pair refused, or a refusal naming none, is
+//! an error.
 
 use super::public::{BybitPublicClient, candle, interval_code};
 use crate::binance::feed::{Connector, KlineSource};
@@ -17,7 +28,7 @@ use async_trait::async_trait;
 use bot_core::{Candle, InstrumentId, Interval, MarketEvent, Timestamp};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::json;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::time::Duration;
 use tokio::time::Instant;
 use tokio_tungstenite::tungstenite::Message;
@@ -49,13 +60,22 @@ pub struct BybitKlineStream {
     /// When the last ping went out.
     pinged: Instant,
     silent_after: Duration,
+    /// Subscribe requests sent, by `req_id`: their topics.
+    requests: HashMap<String, Vec<String>>,
+    /// Pairs Bybit refused on this connection.
+    refused: HashSet<InstrumentId>,
+    /// Their halts, not yet handed out.
+    pending: VecDeque<MarketEvent>,
+    /// Close time of the newest candle this stream delivered.
+    newest: Option<Timestamp>,
 }
 
 impl BybitKlineStream {
     /// Connects to `url` (normally [`super::WS_URL`]) and subscribes to
     /// the candles of `pairs` (our id, Bybit symbol) at `interval`, ten
-    /// topics per request; a refused subscription arrives as an error from
-    /// [`MarketData::next`].
+    /// topics per request. A pair Bybit refuses arrives as a halt from
+    /// [`MarketData::next`], every pair refused (or a refusal naming none)
+    /// as an error.
     pub async fn connect(
         url: &str,
         pairs: &[(InstrumentId, String)],
@@ -82,12 +102,11 @@ impl BybitKlineStream {
             .cloned()
             .zip(pairs.iter().map(|(id, _)| id.clone()))
             .collect();
+        let mut requests = HashMap::new();
         for (n, chunk) in topics.chunks(ARGS_PER_SUBSCRIBE).enumerate() {
-            let sub = json!({ "req_id": format!("candles-{n}"), "op": "subscribe", "args": chunk });
-            socket
-                .send(Message::Text(sub.to_string().into()))
-                .await
-                .map_err(feed)?;
+            let req_id = format!("candles-{n}");
+            send_subscribe(&mut socket, &req_id, chunk).await?;
+            requests.insert(req_id, chunk.to_vec());
         }
         let stale = stale_after(interval);
         let now = Instant::now();
@@ -101,14 +120,80 @@ impl BybitKlineStream {
             heard: now,
             pinged: now,
             silent_after: crate::binance::ws::SILENT_AFTER,
+            requests,
+            refused: HashSet::new(),
+            pending: VecDeque::new(),
+            newest: None,
         })
     }
+
+    /// Handles Bybit refusing request `req_id`: several topics → each
+    /// sent again alone (one unknown topic refuses them all); one topic
+    /// named in `msg` → that pair is refused (its halt queued, or the
+    /// error once no pair is left); anything else → an error.
+    async fn refused_request(&mut self, req_id: &str, msg: &str) -> Result<(), ExchangeError> {
+        let topics = self.requests.remove(req_id).unwrap_or_default();
+        match topics.as_slice() {
+            [] => Err(ExchangeError::Feed(format!(
+                "Bybit refused unknown request {req_id:?}: {msg}"
+            ))),
+            [topic] => {
+                let Some(id) = self
+                    .by_topic
+                    .get(topic)
+                    .filter(|_| msg.contains(topic.as_str()))
+                else {
+                    return Err(ExchangeError::Feed(format!("Bybit refused {topic}: {msg}")));
+                };
+                let id = id.clone();
+                if !self.refused.insert(id.clone()) {
+                    return Ok(());
+                }
+                tracing::debug!(instrument = %id, "Bybit refused the candle subscription");
+                if self.refused.len() >= self.by_topic.len() {
+                    return Err(ExchangeError::Feed(
+                        "Bybit refused the candles of every pair".into(),
+                    ));
+                }
+                self.pending.push_back(MarketEvent::TradingStatus {
+                    instrument: id,
+                    trading: false,
+                    ts: self.newest.unwrap_or(Timestamp::from_millis(0)),
+                });
+                Ok(())
+            }
+            several => {
+                for (k, topic) in several.iter().enumerate() {
+                    let one = format!("{req_id}-{k}");
+                    send_subscribe(&mut self.socket, &one, std::slice::from_ref(topic)).await?;
+                    self.requests.insert(one, vec![topic.clone()]);
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
+/// Sends one subscribe request for `topics` as `req_id`.
+async fn send_subscribe(
+    socket: &mut Socket,
+    req_id: &str,
+    topics: &[String],
+) -> Result<(), ExchangeError> {
+    let sub = json!({ "req_id": req_id, "op": "subscribe", "args": topics });
+    socket
+        .send(Message::Text(sub.to_string().into()))
+        .await
+        .map_err(|e| ExchangeError::Feed(e.to_string()))
 }
 
 #[async_trait]
 impl MarketData for BybitKlineStream {
     async fn next(&mut self) -> Result<Option<MarketEvent>, ExchangeError> {
         loop {
+            if let Some(e) = self.pending.pop_front() {
+                return Ok(Some(e));
+            }
             let silent_at = self.heard + self.silent_after;
             let ping_at = self.pinged + self.ping_every;
             let wake = self.deadline.min(ping_at).min(silent_at);
@@ -139,10 +224,17 @@ impl MarketData for BybitKlineStream {
             self.heard = Instant::now();
             match msg {
                 Message::Text(text) => {
-                    let closed = parse_candle_message(&text, &self.by_topic, self.interval)?;
-                    if let Some(c) = closed.into_iter().last() {
-                        self.deadline = Instant::now() + self.stale_after;
-                        return Ok(Some(MarketEvent::Candle(c)));
+                    match parse_candle_message(&text, &self.by_topic, self.interval)? {
+                        Parsed::Candles(closed) => {
+                            if let Some(c) = closed.into_iter().last() {
+                                self.deadline = Instant::now() + self.stale_after;
+                                self.newest = Some(c.close_time);
+                                return Ok(Some(MarketEvent::Candle(c)));
+                            }
+                        }
+                        Parsed::Refused { req_id, msg } => {
+                            self.refused_request(&req_id, &msg).await?;
+                        }
                     }
                 }
                 Message::Close(frame) => {
@@ -156,15 +248,24 @@ impl MarketData for BybitKlineStream {
     }
 }
 
-/// Parses one Bybit WebSocket message into the closed candles it carries
-/// (none for forming-bar pushes, pongs and subscription acks). Errors on a
-/// refused operation (`success` false), a topic not subscribed, or a
+/// What one Bybit WebSocket message says.
+#[derive(Debug, PartialEq)]
+pub(crate) enum Parsed {
+    /// The closed candles it carries (none for forming-bar pushes, pongs
+    /// and subscription acks).
+    Candles(Vec<Candle>),
+    /// Bybit refused subscribe request `req_id`, saying `msg`.
+    Refused { req_id: String, msg: String },
+}
+
+/// Parses one Bybit WebSocket message. Errors on a refused operation
+/// other than a subscribe with a `req_id`, a topic not subscribed, or a
 /// malformed bar. Quote volume is `turnover`, exact.
 pub(crate) fn parse_candle_message(
     text: &str,
     by_topic: &HashMap<String, InstrumentId>,
     interval: Interval,
-) -> Result<Vec<Candle>, ExchangeError> {
+) -> Result<Parsed, ExchangeError> {
     #[derive(serde::Deserialize)]
     struct Bar {
         start: i64,
@@ -181,21 +282,25 @@ pub(crate) fn parse_candle_message(
         success: Option<bool>,
         ret_msg: Option<String>,
         op: Option<String>,
+        req_id: Option<String>,
         topic: Option<String>,
         data: Option<Vec<Bar>>,
     }
     let m: Msg = serde_json::from_str(text)
         .map_err(|e| ExchangeError::Decode(format!("Bybit message: {e}: {text}")))?;
     if m.success == Some(false) {
-        return Err(ExchangeError::Feed(format!(
-            "Bybit refused {}: {}",
-            m.op.unwrap_or_default(),
-            m.ret_msg.unwrap_or_default()
-        )));
+        let msg = m.ret_msg.unwrap_or_default();
+        return match (m.op.as_deref(), m.req_id) {
+            (Some("subscribe"), Some(req_id)) => Ok(Parsed::Refused { req_id, msg }),
+            (op, _) => Err(ExchangeError::Feed(format!(
+                "Bybit refused {}: {msg}",
+                op.unwrap_or_default()
+            ))),
+        };
     }
     let (Some(topic), Some(bars)) = (m.topic, m.data) else {
         // Acks (`subscribe`), pongs: nothing to emit.
-        return Ok(Vec::new());
+        return Ok(Parsed::Candles(Vec::new()));
     };
     let id = by_topic
         .get(&topic)
@@ -210,7 +315,7 @@ pub(crate) fn parse_candle_message(
         )?);
     }
     out.sort_by_key(|c| c.open_time);
-    Ok(out)
+    Ok(Parsed::Candles(out))
 }
 
 /// [`Connector`] for Bybit's candle WebSocket: checks each id is a listed
@@ -300,11 +405,27 @@ mod tests {
         )
     }
 
+    fn candles(p: Parsed) -> Vec<Candle> {
+        match p {
+            Parsed::Candles(cs) => cs,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// Bybit refusing request `req_id` for unknown `symbol`, as answered on
+    /// 2026-12-25 (the whole request refused, only the first unknown topic
+    /// named).
+    fn refusal(req_id: &str, symbol: &str) -> String {
+        format!(
+            r#"{{"success":false,"ret_msg":"Invalid symbol :[kline.1.{symbol}]","conn_id":"d2a1","req_id":"{req_id}","op":"subscribe"}}"#
+        )
+    }
+
     #[test]
     fn only_confirmed_bars_become_candles() {
         let none = parse_candle_message(&push(false), &topics(), Interval::M1).unwrap();
-        assert!(none.is_empty());
-        let cs = parse_candle_message(&push(true), &topics(), Interval::M1).unwrap();
+        assert!(candles(none).is_empty());
+        let cs = candles(parse_candle_message(&push(true), &topics(), Interval::M1).unwrap());
         let c = &cs[0];
         assert_eq!(c.instrument.to_string(), "bybit:BTCUSDT");
         assert_eq!(c.open_time, Timestamp::from_millis(1_798_102_500_000));
@@ -325,9 +446,7 @@ mod tests {
             r#"{"success":true,"ret_msg":"pong","conn_id":"d2a1","op":"ping"}"#,
         ] {
             assert!(
-                parse_candle_message(quiet, &topics(), Interval::M1)
-                    .unwrap()
-                    .is_empty()
+                candles(parse_candle_message(quiet, &topics(), Interval::M1).unwrap()).is_empty()
             );
         }
     }
@@ -336,9 +455,108 @@ mod tests {
     fn refuses_what_it_did_not_ask_for() {
         let eth = push(true).replace("BTCUSDT", "ETHUSDT");
         assert!(parse_candle_message(&eth, &topics(), Interval::M1).is_err());
-        let refused = r#"{"success":false,"ret_msg":"Invalid symbol :[kline.1.NOPEUSDT]","conn_id":"d2a1","req_id":"candles-0","op":"subscribe"}"#;
-        let e = parse_candle_message(refused, &topics(), Interval::M1).unwrap_err();
-        assert!(e.to_string().contains("NOPEUSDT"), "{e}");
+        // A refused subscribe goes to the stream, which knows its topics.
+        assert_eq!(
+            parse_candle_message(&refusal("candles-0", "NOPEUSDT"), &topics(), Interval::M1)
+                .unwrap(),
+            Parsed::Refused {
+                req_id: "candles-0".into(),
+                msg: "Invalid symbol :[kline.1.NOPEUSDT]".into()
+            }
+        );
+        // Any other refused operation is an error.
+        let ping = r#"{"success":false,"ret_msg":"bad ping","conn_id":"d2a1","op":"ping"}"#;
+        let e = parse_candle_message(ping, &topics(), Interval::M1).unwrap_err();
+        assert!(e.to_string().contains("bad ping"), "{e}");
+    }
+
+    /// A local server playing Bybit, its answers derived from what Bybit
+    /// did on 2026-12-25. BTC, ETH and NOPE go in one request; Bybit
+    /// refuses it naming NOPE; the client sends each topic again alone
+    /// (`candles-0-0` .. `-2`); BTC and ETH are acked, NOPE refused again.
+    /// NOPE's halt comes (stamped 0: nothing delivered yet), then BTC's
+    /// bar. A second server: NOPE alone, refused → an error; a third:
+    /// BTC alone, refused without naming it → an error.
+    #[tokio::test]
+    async fn a_refused_pair_halts_and_the_others_stream() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let closed = push(true);
+        let server = tokio::spawn(async move {
+            let next_sub = |v: Option<Result<Message, _>>| -> Value {
+                let Some(Ok(Message::Text(t))) = v else {
+                    panic!("no subscription");
+                };
+                serde_json::from_str(&t).unwrap()
+            };
+            let (tcp, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
+            let sub = next_sub(ws.next().await);
+            assert_eq!(sub["req_id"], "candles-0");
+            assert_eq!(sub["args"].as_array().unwrap().len(), 3);
+            ws.send(Message::Text(refusal("candles-0", "NOPEUSDT").into()))
+                .await
+                .unwrap();
+            for (k, topic) in ["kline.1.BTCUSDT", "kline.1.ETHUSDT", "kline.1.NOPEUSDT"]
+                .iter()
+                .enumerate()
+            {
+                let sub = next_sub(ws.next().await);
+                let req_id = format!("candles-0-{k}");
+                assert_eq!(sub["req_id"], req_id.as_str());
+                assert_eq!(sub["args"], json!([topic]));
+                let answer = if topic.contains("NOPE") {
+                    refusal(&req_id, "NOPEUSDT")
+                } else {
+                    format!(
+                        r#"{{"success":true,"ret_msg":"subscribe","conn_id":"d2a1","req_id":"{req_id}","op":"subscribe"}}"#
+                    )
+                };
+                ws.send(Message::Text(answer.into())).await.unwrap();
+            }
+            ws.send(Message::Text(closed.into())).await.unwrap();
+            let (tcp, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
+            let _sub = ws.next().await;
+            ws.send(Message::Text(refusal("candles-0", "NOPEUSDT").into()))
+                .await
+                .unwrap();
+            let (tcp, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
+            let _sub = ws.next().await;
+            let vague = r#"{"success":false,"ret_msg":"error:handler not found","conn_id":"d2a1","req_id":"candles-0","op":"subscribe"}"#;
+            ws.send(Message::Text(vague.into())).await.unwrap();
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        });
+        let url = format!("ws://{addr}");
+        let pair = |s: &str| (format!("bybit:{s}").parse().unwrap(), s.to_owned());
+        let three = vec![pair("BTCUSDT"), pair("ETHUSDT"), pair("NOPEUSDT")];
+        let mut feed = BybitKlineStream::connect(&url, &three, Interval::M1)
+            .await
+            .unwrap();
+        assert_eq!(
+            feed.next().await.unwrap(),
+            Some(MarketEvent::TradingStatus {
+                instrument: "bybit:NOPEUSDT".parse().unwrap(),
+                trading: false,
+                ts: Timestamp::from_millis(0),
+            })
+        );
+        let Some(MarketEvent::Candle(c)) = feed.next().await.unwrap() else {
+            panic!("no candle");
+        };
+        assert_eq!(c.instrument.to_string(), "bybit:BTCUSDT");
+        let mut alone = BybitKlineStream::connect(&url, &three[2..], Interval::M1)
+            .await
+            .unwrap();
+        let e = alone.next().await.unwrap_err();
+        assert!(e.to_string().contains("every pair"), "{e}");
+        let mut vague = BybitKlineStream::connect(&url, &three[..1], Interval::M1)
+            .await
+            .unwrap();
+        let e = vague.next().await.unwrap_err();
+        assert!(e.to_string().contains("handler not found"), "{e}");
+        server.abort();
     }
 
     /// A local server playing Bybit: 12 pairs arrive as two subscribe
@@ -507,5 +725,29 @@ mod tests {
                 break;
             }
         }
+    }
+
+    /// Against Bybit itself (run with `--ignored`): BTCUSDT and ETHUSDT in
+    /// one request with a pair Bybit doesn't have. The request is refused
+    /// and resent per topic; the unknown pair's halt comes, then the next
+    /// closed 1m bar of BTC or ETH.
+    #[tokio::test]
+    #[ignore = "network: live Bybit"]
+    async fn live_unknown_pair_halts_alone() {
+        let pair = |s: &str| (format!("bybit:{s}").parse().unwrap(), s.to_owned());
+        let pairs = vec![pair("BTCUSDT"), pair("NOPEUSDT"), pair("ETHUSDT")];
+        let mut feed = BybitKlineStream::connect(super::super::WS_URL, &pairs, Interval::M1)
+            .await
+            .unwrap();
+        let first = feed.next().await.unwrap().unwrap();
+        assert!(
+            matches!(&first, MarketEvent::TradingStatus { instrument, trading: false, .. } if instrument.to_string() == "bybit:NOPEUSDT"),
+            "{first:?}"
+        );
+        let Some(MarketEvent::Candle(c)) = feed.next().await.unwrap() else {
+            panic!("no candle");
+        };
+        assert_ne!(c.instrument.to_string(), "bybit:NOPEUSDT");
+        eprintln!("{first:?}, then {c:?}");
     }
 }
