@@ -20,6 +20,7 @@ that pins it is named.
 - [MAX (MaiCoin)](#max-maicoin)
 - [OKX](#okx)
 - [Bybit](#bybit)
+- [Hyperliquid](#hyperliquid)
 - [Alpaca](#alpaca)
 - [Books: journal, ledger, holdings](#books-journal-ledger-holdings)
 - [Restarts](#restarts)
@@ -74,7 +75,7 @@ MarketData ──MarketEvent──> Engine loop ──> Strategy.on_event() ─�
 | `core` (package `bot-core`) | Money newtypes, ids, `Instrument`, `Candle`, `Order`, `Fill`, `Position`, `MarketEvent`, `Signal`. No I/O. | — |
 | `strategy` | `Strategy` trait, `Context`, registry, indicators (ATR, return volatility, EMA), built-in strategies | core |
 | `storage` | Repository traits and their SeaORM implementation | core, migration |
-| `exchange` | `Provider` / `MarketData` / `Broker` traits, the paper brokers (spot, perpetual), Binance spot and USDⓈ-M, eToro, MAX, OKX, Bybit | core, storage |
+| `exchange` | `Provider` / `MarketData` / `Broker` traits, the paper brokers (spot, perpetual), Binance spot and USDⓈ-M, eToro, MAX, OKX, Bybit, Hyperliquid | core, storage |
 | `engine` | The event loop and risk checks | core, strategy, exchange |
 | `backtest` | Kline cache, `BacktestProvider`, report | core, engine, exchange, strategy |
 | `api` | Read-only HTTP API over live state and the books | core, engine, storage |
@@ -743,6 +744,33 @@ every 20 s, behind `ReconnectingFeed`, with `StatusWatch` asking each pair
 by symbol every minute (spot lists only `Trading` pairs, so a missing pair
 is halted) and the local `PaperBroker` (fees per pair through a
 `FeeTable`). No signed client: no order reaches Bybit.
+
+## Hyperliquid
+
+`exchange::hyperliquid` (venue `hyperliquid`, `hyperliquid:BTC` = coin
+`BTC`, class `Perpetual`, quote USDC) reads Hyperliquid's keyless info
+endpoint (`POST /info`, JSON body). `metaAndAssetCtxs` gives each coin's
+`szDecimals`, `maxLeverage`, margin table and mark price, read once per
+client. Tick: 5 significant figures, at most 6 − `szDecimals` decimals, so
+it depends on the price; taken from today's mark (`tick_for`). Lot
+10^−`szDecimals`, minimum order value $10. Margin tiers map onto
+`Brackets`: maintenance rate = 1/(2·max leverage), deduction = Binance's
+cum (`cum_n = cum_{n−1} + lower_n·(rate_n − rate_{n−1})`); Hyperliquid's
+liquidation price, `price − side·margin/size/(1 − rate·side)`, has the same
+root as Binance's formula, so `margin::liquidation_price` serves both;
+clearance 0. Candles: `candleSnapshot`, all strings, newest 5,000 per coin
+and interval in one reply, forming bar included (dropped by the local
+clock, 2 s skew), quote volume estimated v·(o+h+l+c)/4. Funding:
+`fundingHistory`, 500 a page, no price (backtest: bar open; paper: oracle
+price at poll). Limits 1200 weight/min per IP, info 20 each. The paper run
+polls REST rather than the WebSocket: the socket pushes the forming bar on
+each trade with no closed flag, and the last push before the boundary
+missed the bar's final trade when checked. `HyperliquidFeed` polls 3 s
+after each boundary, fills minutes without trades flat at the last close
+(volume 0, as Hyperliquid's history) once a later bar or the close is
+known, newest bar per coin as `Candle`, older ones `Backfill`; wrapped in
+`StatusWatch` (delisted coin = halted) and `FundingWatch`, fills by the
+local `PerpPaperBroker`. No signed client: no order reaches Hyperliquid.
 
 ## Alpaca
 

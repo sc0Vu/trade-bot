@@ -190,7 +190,7 @@ are errors, so a typo fails loudly instead of falling back to a default.
 | top level | `mode` | `"paper"` (default) or `"live"` |
 | top level | `name` | Optional bot name (`a-z 0-9 _ -`, up to 64). Several bots on one machine each get their own default database (`data/<network>[-usdm\|-etoro]-<name>.db`) and kill-switch marker; also give each its own `[api] listen` port if the API is on. Two runs on the same database are refused: the second names the first's process id (lock file `<db>.lock`, freed when that run ends, even by a crash). Two bots sending orders on the same symbol of the same account and network are refused too, whatever their databases (other sub-account keys are fine; local paper runs aren't locked) |
 | top level | `whitelist` | The only instruments the bot may trade, bare symbols on `exchange.venue`, e.g. `["BTCUSDT"]`, or full ids (`["binance:BTCUSDT"]`). In strategy params, a string naming a whitelisted symbol (`coin = "BTCUSDT"`, `coins = [...]`, map keys) gets its venue too; a symbol on two venues (a spot + perpetual hedge) must be written in full |
-| `[exchange]` | `venue` | `"binance"` (default, spot), `"binance-usdm"` (perpetuals), `"etoro"`, `"max"`, `"binance-us"`, `"okx"` (spot: local paper with `[paper]`, orders on demo trading or production without), `"bybit"` (spot, local paper only) or `"revolut-x"` (data and backtests only); the whitelist must use the same venue |
+| `[exchange]` | `venue` | `"binance"` (default, spot), `"binance-usdm"` (perpetuals), `"etoro"`, `"max"`, `"binance-us"`, `"okx"` (spot: local paper with `[paper]`, orders on demo trading or production without), `"bybit"` (spot, local paper only), `"hyperliquid"` (perpetuals, keyless, local paper only) or `"revolut-x"` (data and backtests only); the whitelist must use the same venue |
 | `[exchange]` | `network` | `"testnet"` (default), `"demo"` or `"live"` |
 | `[exchange]` | `interval` | Candle width: `1s`, `1m`, `5m`, `15m`, `1h`, `4h`, `1d` |
 | `[exchange]` | `http_timeout_secs` | Longest one REST request may take (default 10) |
@@ -199,8 +199,8 @@ are errors, so a typo fails loudly instead of falling back to a default.
 | `[exchange]` | `key_env`, `secret_env`, `passphrase_env` (OKX only) | Names of the environment variables holding this run's keys (default `BINANCE_API_KEY` / `BINANCE_API_SECRET`, eToro `ETORO_PUBLIC_KEY` / `ETORO_PRIVATE_KEY`, OKX `OKX_API_KEY` / `OKX_API_SECRET` / `OKX_API_PASSPHRASE`). Name others to run several accounts, such as Binance sub-accounts (each has its own key), side by side: give each run its own `name` too, so each keeps its own books |
 | `[exchange]` | `rate_budget` | Share of the venue's request limits this run uses, as a string (default `"0.8"`). Binance limits per IP and eToro per key, whatever the process: runs sharing one should split it (`"0.4"` each for two) |
 | `[exchange]` | `user_stream` | Binance spot: learn of fills over the user-data WebSocket, REST still authoritative (default `true`) |
-| `[paper]` | `initial_cash`, `slippage_bps`, optional `fee` (omitted: the venue's own, read at start where published), optional `slippage_extended_bps` / `slippage_overnight_bps` (US pre/after-market and night, New York time) | Local paper broker for MAX, Binance.US, OKX, Bybit, Alpaca, `binance-usdm` with `fills = "local"` and eToro CFD paper |
-| `[perp]` | `fills`, `leverage`, `margin`, `brackets_from`, `clearance`, `[perp.symbols.<SYMBOL>]` (`leverage`, `margin`) | Perpetuals (`binance-usdm`): local paper fills or venue orders, leverage, isolated or cross margin, per symbol if needed |
+| `[paper]` | `initial_cash`, `slippage_bps`, optional `fee` (omitted: the venue's own, read at start where published), optional `slippage_extended_bps` / `slippage_overnight_bps` (US pre/after-market and night, New York time) | Local paper broker for MAX, Binance.US, OKX, Bybit, Alpaca, Hyperliquid, `binance-usdm` with `fills = "local"` and eToro CFD paper |
+| `[perp]` | `fills`, `leverage`, `margin`, `brackets_from`, `clearance`, `[perp.symbols.<SYMBOL>]` (`leverage`, `margin`) | Perpetuals (`binance-usdm`, `hyperliquid`): local paper fills or venue orders (Binance only), leverage, isolated or cross margin, per symbol if needed; Hyperliquid takes its brackets from its public margin tables (`brackets_from` and `fills` don't apply, `clearance` defaults to 0) |
 | `[alpaca]` | `account`, `splits_file`, `dividend_tax` | Alpaca paper runs: whose key it is (`"paper"` default or `"live"`), more splits, share of a dividend withheld from a long (default `"0.3"`) |
 | `[etoro]` | `w8ben_signed` | Set `true` once your W-8BEN is on file; a real account refuses US stocks without it |
 | `[etoro]` | `dividend_tax` | Share of a dividend withheld from a long in a CFD paper run (string, default `"0.3"`); shorts pay it gross |
@@ -724,6 +724,43 @@ historical (on old, low prices today's coarser tick makes taker fills
 slightly worse: SOL at about 1.84 in 2021 with a 0.01 tick costs up to
 about 0.5% per fill), and a whitelist chosen today carries survivorship
 bias.
+
+### Hyperliquid perpetuals
+
+`--venue hyperliquid` backtests Hyperliquid's perpetuals
+(`hyperliquid:BTC`, `hyperliquid:kPEPE`: the coin's name, quoted in USDC)
+without a key or wallet: everything comes from its public info endpoint.
+`fetch-data` caches the candles, the funding history and the coin's
+margin tiers. Hyperliquid keeps only the newest 5,000 bars of each coin
+and interval (about 3.5 days of 1m, 7 months of 1h, 13 years of 1d), so
+fetch early and keep the cache. Funding is paid every hour (8-hourly in
+the oldest 2023 records). Read from the docs on 2026-12-25, not checked
+against an account:
+
+- Fee without `--fee`: the base tier, 0.015% maker and 0.045% taker, in
+  USDC (an account's rate falls with volume and staking).
+- Prices: at most 5 significant figures and 6 − `szDecimals` decimals;
+  the bot takes the tick from today's price (BTC near $50,000: $1).
+  Lot = 10^−`szDecimals`, minimum order value $10.
+- Margin: each tier's maintenance rate is half the initial margin at its
+  maximum leverage, so the Binance bracket arithmetic applies unchanged;
+  the liquidation price is the same root as Binance's formula. No
+  clearance fee: what is left of the margin stays with you.
+- Hyperliquid liquidates on its mark price but publishes no mark history:
+  backtests check the trade bar's range (a warning says so), and funding
+  records carry no price, so the bar's open values each payment (in paper,
+  the oracle price at the poll).
+
+Not modelled: partial liquidation of positions above $100,000 (20% at a
+time), the backstop liquidation, and a liquidation filled worse than its
+price.
+
+```sh
+cargo run -p cli -- fetch-data --venue hyperliquid --symbol BTC --interval 1h --from 2026-06-01
+cargo run -p cli -- backtest --venue hyperliquid --strategy sma_long_short --params p.toml \
+    --symbol BTC --interval 1h --from 2026-06-15 --to 2026-12-01 --slippage-bps 2 \
+    --leverage 2 --margin isolated
+```
 
 ### Hedges: spot and perpetual together
 
@@ -1542,6 +1579,34 @@ initial_cash = "1000"    # USDT, the first instrument's quote
 slippage_bps = "5"       # fee omitted: 0.1% on crypto pairs (VIP 0)
 ```
 
+### Hyperliquid
+
+A run on `exchange.venue = "hyperliquid"` is local perp paper on
+Hyperliquid's live candles and funding: no key, no wallet, nothing sent
+but public info requests; `mode = "live"` and `--live` are refused.
+`[paper]` and `[perp]` are required (leverage refused above the coin's
+maximum, cross refused on an isolated-only coin). Candles are polled over
+REST 3 s after each bar closes (the WebSocket pushes only the forming
+bar, and its last push before the close can miss the final trade); a
+minute without a trade is filled flat at the last close with no volume,
+as Hyperliquid's own history does. Funding is polled every 5 minutes and
+valued at the oracle price then. A coin Hyperliquid delists is halted for
+the strategy. No 1s bars. Checked on 2026-12-25: a 1m sma_long_short on
+BTC bought on a live bar and filled at the next open, fee 0.045%.
+
+```toml
+whitelist = ["BTC"]
+[exchange]
+venue = "hyperliquid"
+interval = "1m"
+[paper]
+initial_cash = "1000"    # USDC
+slippage_bps = "2"       # fee omitted: base tier 0.015% / 0.045%
+[perp]
+leverage = 2
+margin = "isolated"
+```
+
 ### Alpaca
 
 A run on `exchange.venue = "alpaca"` is local paper on Alpaca's IEX bars,
@@ -1777,7 +1842,7 @@ deploy/       Prometheus, Alertmanager, Loki + Alloy, Grafana (compose) and aler
   market-if-touched buys and take-profit sells (demo-tested; not yet run
   with real money). OKX spot: market, limit and stop orders (demo trading
   wired but not yet smoke-tested with a demo key; never run with real money).
-  MAX, Bybit and Alpaca are paper only (Alpaca never run against the venue: no key
+  MAX, Bybit, Hyperliquid and Alpaca are paper only (Alpaca never run against the venue: no key
   at hand); Revolut X backtests only (and not
   yet run with a real key); options are planned but not implemented.
 - A market-data outage longer than `exchange.max_outage_secs` (default 10
