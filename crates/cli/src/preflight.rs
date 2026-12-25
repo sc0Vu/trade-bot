@@ -38,6 +38,9 @@ pub enum Route {
     AlpacaPaper,
     /// Bybit prices, local paper fills (no orders on Bybit).
     BybitPaper,
+    /// Hyperliquid perp prices and funding, local paper fills and margin
+    /// (no orders on Hyperliquid).
+    HyperliquidPaper,
     /// Orders on Binance.US: real money only (no testnet), through all
     /// three locks; never run by this project (no account).
     BinanceUsOrders,
@@ -70,6 +73,7 @@ impl Route {
             | Self::OkxPaper
             | Self::AlpacaPaper
             | Self::BybitPaper
+            | Self::HyperliquidPaper
             | Self::EtoroCfdPaper(_) => {
                 return None;
             }
@@ -97,12 +101,16 @@ impl Route {
     }
 
     /// False for the local paper runs that read no key at all (MAX,
-    /// Binance.US, OKX and Bybit paper); every other run needs its venue's keys
+    /// Binance.US, OKX, Bybit and Hyperliquid paper); every other run needs its venue's keys
     /// (USDⓈ-M paper signs its bracket read, eToro CFD paper reads eToro).
     pub fn reads_keys(self) -> bool {
         !matches!(
             self,
-            Self::MaxPaper | Self::BinanceUsPaper | Self::OkxPaper | Self::BybitPaper
+            Self::MaxPaper
+                | Self::BinanceUsPaper
+                | Self::OkxPaper
+                | Self::BybitPaper
+                | Self::HyperliquidPaper
         )
     }
 
@@ -130,6 +138,11 @@ impl Route {
             Self::OkxOrders(_) => "orders on OKX demo trading".into(),
             Self::AlpacaPaper => "Alpaca bars, local paper fills; nothing sent to Alpaca".into(),
             Self::BybitPaper => "Bybit prices, local paper fills; nothing sent to Bybit".into(),
+            Self::HyperliquidPaper => {
+                "Hyperliquid perp prices and funding, local paper fills and margin; nothing \
+                 sent to Hyperliquid"
+                    .into()
+            }
             Self::BinanceUsOrders => "orders on Binance.US (real money; never tested there)".into(),
             Self::EtoroCfdPaper(_) => {
                 "eToro prices, local CFD paper fills (shorts, 1x); nothing sent to eToro".into()
@@ -217,9 +230,15 @@ pub fn route(cfg: &Config, live: bool, i_understand: bool) -> anyhow::Result<Rou
         Venue::RevolutX => anyhow::bail!(
             "Revolut X runs are not built yet: fetch-data and backtest --venue revolut-x only"
         ),
-        Venue::Hyperliquid => anyhow::bail!(
-            "Hyperliquid runs are not built yet: fetch-data and backtest --venue hyperliquid only"
-        ),
+        // No signed client: paper on Hyperliquid's live prices only.
+        Venue::Hyperliquid => {
+            anyhow::ensure!(
+                !live && cfg.mode == config::Mode::Paper,
+                "live orders on Hyperliquid are not supported; run it with --paper and mode = \
+                 \"paper\" (Hyperliquid prices, local paper fills and margin)"
+            );
+            Route::HyperliquidPaper
+        }
         // No signed client: paper on Bybit's live prices only.
         Venue::Bybit => {
             anyhow::ensure!(
@@ -296,7 +315,9 @@ pub fn books_route(cfg: &Config) -> anyhow::Result<Route> {
             anyhow::bail!("a local paper run keeps its books in memory: nothing on disk to audit")
         }
         Venue::RevolutX => anyhow::bail!("Revolut X runs keep no books yet"),
-        Venue::Hyperliquid => anyhow::bail!("Hyperliquid runs keep no books yet"),
+        Venue::Hyperliquid => {
+            anyhow::bail!("a local paper run keeps its books in memory: nothing on disk to audit")
+        }
         Venue::Bybit => {
             anyhow::bail!("a local paper run keeps its books in memory: nothing on disk to audit")
         }
@@ -420,6 +441,18 @@ mod tests {
             &format!("[exchange]\nvenue = \"bybit\"\n{PAPER}"),
         );
         assert_eq!(route(&bybit, false, false).unwrap(), Route::BybitPaper);
+        // Hyperliquid: local perp paper on its prices; no orders, no key.
+        let hl = cfg(
+            "mode = \"paper\"",
+            "hyperliquid:BTC",
+            &format!("[exchange]\nvenue = \"hyperliquid\"\n{PAPER}\n[perp]\nleverage = 2\n"),
+        );
+        assert_eq!(route(&hl, false, false).unwrap(), Route::HyperliquidPaper);
+        let e = route(&hl, true, true).unwrap_err().to_string();
+        assert!(e.contains("not supported"), "{e}");
+        assert!(!Route::HyperliquidPaper.is_live() && !Route::HyperliquidPaper.reads_keys());
+        assert_eq!(Route::HyperliquidPaper.books_url(&hl.db, None), None);
+        assert!(books_route(&hl).is_err());
         let e = route(&bybit, true, true).unwrap_err().to_string();
         assert!(e.contains("not supported"), "{e}");
         assert!(!Route::BybitPaper.is_live() && !Route::BybitPaper.reads_keys());

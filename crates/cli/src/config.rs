@@ -414,7 +414,9 @@ pub enum Venue {
     Bybit,
     /// Hyperliquid perpetuals (`hyperliquid:BTC`, quoted in USDC): keyless
     /// candles, funding and margin tables, so `fetch-data` and backtests
-    /// need no account or wallet. No order is sent to Hyperliquid.
+    /// need no account or wallet; paper runs on Hyperliquid's live candles
+    /// and funding with local fills and margin (`[paper]` + `[perp]`, no
+    /// key, no 1s). No order is sent to Hyperliquid: live mode is refused.
     Hyperliquid,
     /// Alpaca, US stocks (`alpaca:AAPL`): bars and assets need a key even
     /// on the free plan (`ALPACA_API_KEY_ID` / `ALPACA_API_SECRET_KEY`).
@@ -1178,8 +1180,43 @@ impl Config {
                     "exchange.rest_url and ws_url are spot overrides; remove them for binance-usdm"
                 );
             }
+        } else if self.exchange.venue == Venue::Hyperliquid {
+            if self.mode == Mode::Live {
+                bail!(
+                    "live orders on Hyperliquid are not supported; use mode = \"paper\" \
+                     (Hyperliquid prices, local fills and margin)"
+                );
+            }
+            if self.paper.is_none() {
+                bail!(
+                    "exchange.venue = \"hyperliquid\" needs a [paper] section (initial_cash, slippage_bps; fee optional)"
+                );
+            }
+            let Some(perp) = &self.perp else {
+                bail!("exchange.venue = \"hyperliquid\" needs a [perp] section (leverage, margin)");
+            };
+            if perp.fills != PerpFills::Local {
+                bail!("perp.fills = \"venue\": no orders on Hyperliquid; remove it (local fills)");
+            }
+            if perp.leverage == 0 {
+                bail!("perp.leverage must be >= 1");
+            }
+            if perp
+                .clearance
+                .is_some_and(|c| c < Decimal::ZERO || c >= Decimal::ONE)
+            {
+                bail!("perp.clearance must be in [0, 1)");
+            }
+            if self.exchange.interval == Interval::S1 {
+                bail!("Hyperliquid serves no 1s bars; set exchange.interval to 1m or longer");
+            }
+            if self.exchange.rest_url.is_some() || self.exchange.ws_url.is_some() {
+                bail!(
+                    "exchange.rest_url and ws_url are Binance overrides; remove them for Hyperliquid"
+                );
+            }
         } else if self.perp.is_some() {
-            bail!("[perp] is for exchange.venue = \"binance-usdm\"");
+            bail!("[perp] is for exchange.venue = \"binance-usdm\" or \"hyperliquid\"");
         }
         if self.exchange.venue == Venue::BinanceUs {
             if self.mode == Mode::Paper && self.paper.is_none() {
@@ -1846,6 +1883,55 @@ mod tests {
                 "key_env = \"BYBIT_KEY\"",
             ] {
                 let bad = BYBIT.replace(venue, &format!("{venue}\n{extra}"));
+                assert!(parse(&bad).is_err(), "{extra}");
+            }
+            Ok(())
+        });
+    }
+
+    /// Hyperliquid: `[paper]` and `[perp]` required (local fills only), no
+    /// key names, no 1s, no URL overrides, live mode refused.
+    #[test]
+    fn hyperliquid_is_perp_paper_only() {
+        const HL: &str = r#"
+            whitelist = ["BTC"]
+            [exchange]
+            venue = "hyperliquid"
+            [paper]
+            initial_cash = "1000"
+            slippage_bps = "5"
+            [perp]
+            leverage = 3
+            [strategy]
+            name = "sma_long_short"
+            params = { coin = "BTC", sma_period = 20, band_pct = "0.01", notional = "500", fee = "0.00045", slippage_bps = "5" }
+        "#;
+        Jail::expect_with(|_| {
+            let c = parse(HL).unwrap();
+            assert_eq!(c.whitelist[0].to_string(), "hyperliquid:BTC");
+            assert_eq!(c.exchange.key_vars(), None);
+            assert_eq!(c.perp.as_ref().unwrap().leverage, 3);
+            let cut = |from: &str, to: &str| {
+                let (a, b) = (HL.find(from).unwrap(), HL.find(to).unwrap());
+                format!("{}{}", &HL[..a], &HL[b..])
+            };
+            let err = parse(&cut("[paper]", "[perp]")).unwrap_err().to_string();
+            assert!(err.contains("[paper]"), "{err}");
+            let err = parse(&cut("[perp]", "[strategy]")).unwrap_err().to_string();
+            assert!(err.contains("[perp]"), "{err}");
+            let live = format!("mode = \"live\"\n{HL}");
+            let err = parse(&live).unwrap_err().to_string();
+            assert!(err.contains("not supported"), "{err}");
+            let venue_fills = HL.replace("leverage = 3", "leverage = 3\nfills = \"venue\"");
+            let err = parse(&venue_fills).unwrap_err().to_string();
+            assert!(err.contains("no orders on Hyperliquid"), "{err}");
+            let venue = "venue = \"hyperliquid\"";
+            for extra in [
+                "interval = \"1s\"",
+                "rest_url = \"https://api.hyperliquid.xyz\"",
+                "key_env = \"HL_KEY\"",
+            ] {
+                let bad = HL.replace(venue, &format!("{venue}\n{extra}"));
                 assert!(parse(&bad).is_err(), "{extra}");
             }
             Ok(())

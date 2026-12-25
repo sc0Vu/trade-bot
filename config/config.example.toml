@@ -71,8 +71,12 @@ whitelist = ["BTCUSDT", "ETHUSDT"]
 # Bybit's live candles (no 1s), local fills, [paper] required (fee omitted
 # = each pair's published VIP 0 rate, unverified); mode = "live" is
 # refused (no orders on Bybit).
-# "hyperliquid" (Hyperliquid perpetuals, hyperliquid:BTC, USDC): fetch-data
-# and backtest only so far, keyless (no wallet); no orders on Hyperliquid.
+# "hyperliquid" (Hyperliquid perpetuals, hyperliquid:BTC, USDC): keyless
+# (no wallet). mode = "paper" = Hyperliquid's live candles (polled, no 1s)
+# and funding, local fills and margin; [paper] and [perp] required (fills
+# local only, brackets from Hyperliquid's margin tables, clearance default
+# 0; fee omitted = its base tier 0.015% / 0.045%, unverified); mode =
+# "live" is refused (no orders on Hyperliquid).
 # "binance-usdm" (USDⓈ-M perpetuals): whitelist binance-usdm: instruments,
 # [perp] required. [perp] fills = "local" (default): paper on live futures
 # prices with local fills ([paper] required); "venue": orders on
@@ -145,9 +149,13 @@ freefall_candles = 60
 order_type = "limit"
 limit_timeout = 3
 
-# Margin of a perpetual paper run (exchange.venue = "binance-usdm" only;
-# required there). Brackets come from the account: BINANCE_API_KEY /
-# BINANCE_API_SECRET must be set and belong to brackets_from's network.
+# Margin of a perpetual run (exchange.venue = "binance-usdm" or
+# "hyperliquid"; required there). binance-usdm: brackets come from the
+# account: BINANCE_API_KEY / BINANCE_API_SECRET must be set and belong to
+# brackets_from's network. hyperliquid: brackets from its public margin
+# tables, no key; fills and brackets_from don't apply (local fills only),
+# clearance defaults to 0 (Hyperliquid charges none), leverage refused
+# above the coin's maxLeverage.
 # [perp]
 # fills = "local"           # "local" (paper, local broker) or "venue" (orders on Binance)
 # leverage = 2              # every symbol; refused above the bracket's max
@@ -192,8 +200,8 @@ limit_timeout = 3
 #                           # without a treaty); shorts pay gross. Dividends:
 #                           # config/dividends/alpaca.toml (SPY, QQQ) only
 
-# The local paper broker, for venue = "max", "binance-us", "okx", "bybit", "alpaca"
-# and local perp fills (Binance paper runs use its testnet or demo network instead). Same model as `backtest`: an order
+# The local paper broker, for venue = "max", "binance-us", "okx", "bybit", "alpaca",
+# "hyperliquid" and local perp fills (Binance paper runs use its testnet or demo network instead). Same model as `backtest`: an order
 # fills at the next bar's open, taker fills slipped. Positions live in
 # memory, so every run starts flat from initial_cash; saved strategy state
 # is not resumed. Money values are strings.

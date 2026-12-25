@@ -234,6 +234,14 @@ async fn run_bot(a: RunArgs, cfg: config::Config) -> anyhow::Result<()> {
             }
             run_bybit_paper(cfg).await
         }
+        Route::HyperliquidPaper => {
+            if a.cancel_orphans {
+                tracing::warn!(
+                    "--cancel-orphans ignored: a Hyperliquid paper run places no orders on Hyperliquid"
+                );
+            }
+            run_hyperliquid_paper(cfg).await
+        }
         Route::Spot(_) | Route::BinanceUsOrders => run_spot(cfg, route, a.cancel_orphans).await,
     }
 }
@@ -261,6 +269,7 @@ fn instrument_locks(
         | Route::OkxPaper
         | Route::AlpacaPaper
         | Route::BybitPaper
+        | Route::HyperliquidPaper
         | Route::EtoroCfdPaper(_) => {
             return Ok(Vec::new());
         }
@@ -704,6 +713,109 @@ async fn bybit_paper_fees(
         table = table.with(id.clone(), rate(f.maker, f.taker)?);
     }
     Ok(table)
+}
+
+/// A Hyperliquid perp paper run: its live candles and funding, the local
+/// perp broker with `[paper]` costs and `[perp]` leverage and margin over
+/// brackets from Hyperliquid's keyless margin tables ([`hyperliquid_terms`]),
+/// clearance `[perp] clearance` else 0 (Hyperliquid charges none). No key,
+/// no wallet, no db, no state resume; nothing sent to Hyperliquid but info
+/// requests.
+async fn run_hyperliquid_paper(cfg: config::Config) -> anyhow::Result<()> {
+    use exchange::hyperliquid::paper::{HyperliquidPaperConfig, HyperliquidPaperProvider};
+    let paper = cfg
+        .paper
+        .as_ref()
+        .context("exchange.venue = \"hyperliquid\" needs a [paper] section")?;
+    let perp = cfg
+        .perp
+        .as_ref()
+        .context("exchange.venue = \"hyperliquid\" needs a [perp] section")?;
+    let http_timeout = Duration::from_secs(cfg.exchange.http_timeout_secs);
+    let client = Arc::new(HyperliquidPaperProvider::client(http_timeout));
+    let terms = hyperliquid_terms(perp, &client, &cfg.whitelist).await?;
+    let provider = HyperliquidPaperProvider::new(
+        HyperliquidPaperConfig {
+            interval: cfg.exchange.interval,
+            warmup: cfg.engine.history_len,
+            max_outage: Duration::from_secs(cfg.exchange.max_outage_secs),
+            http_timeout,
+            fees: hyperliquid_paper_fees(paper)?,
+            slippage: paper.slippage()?,
+            initial_cash: paper.initial_cash,
+            terms,
+            clearance: perp.clearance.unwrap_or(Decimal::ZERO),
+        },
+        cfg.whitelist.clone(),
+        client,
+    );
+    run_local_paper(
+        &cfg,
+        &provider,
+        "starting: Hyperliquid perp prices and funding, local paper fills and margin, nothing sent to Hyperliquid",
+    )
+    .await
+}
+
+/// Each whitelisted coin's paper terms: `[perp]` leverage and margin mode
+/// (per symbol where set) over the coin's brackets. Refused before any
+/// trade: leverage above the coin's `maxLeverage`, cross margin on an
+/// isolated-only coin.
+async fn hyperliquid_terms(
+    perp: &config::PerpSection,
+    client: &exchange::hyperliquid::HyperliquidClient,
+    whitelist: &[InstrumentId],
+) -> anyhow::Result<std::collections::HashMap<InstrumentId, exchange::paper::PerpTerms>> {
+    let mut terms = std::collections::HashMap::new();
+    for id in whitelist {
+        let coin = client
+            .coin(id.symbol())
+            .await
+            .with_context(|| format!("{id}: Hyperliquid perpetual"))?;
+        let m = perp.margin_for(id);
+        anyhow::ensure!(
+            m.leverage <= coin.max_leverage,
+            "{id}: Hyperliquid allows at most {}x on {}",
+            coin.max_leverage,
+            coin.coin
+        );
+        anyhow::ensure!(
+            !(coin.only_isolated && m.mode == bot_core::margin::MarginMode::Cross),
+            "{id}: Hyperliquid trades {} isolated only; set its margin = \"isolated\"",
+            coin.coin
+        );
+        terms.insert(
+            id.clone(),
+            exchange::paper::PerpTerms {
+                leverage: m.leverage,
+                mode: m.mode,
+                brackets: coin.brackets.clone(),
+                close_out: None,
+            },
+        );
+    }
+    Ok(terms)
+}
+
+/// A Hyperliquid paper run's fee, in USDC: `[paper] fee` (both sides) when
+/// set, else the base-tier perps rate the docs publish (0.015% maker /
+/// 0.045% taker, unverified: an account's rate depends on its volume and
+/// staking), logged.
+fn hyperliquid_paper_fees(paper: &config::PaperSection) -> anyhow::Result<FeeTable> {
+    use exchange::hyperliquid::{BASE_MAKER_FEE, BASE_TAKER_FEE};
+    let (maker, taker, source) = match paper.fee {
+        Some(f) => (f, f, "[paper] fee"),
+        None => (
+            BASE_MAKER_FEE,
+            BASE_TAKER_FEE,
+            "Hyperliquid base tier, docs 2026-12-25 (unverified)",
+        ),
+    };
+    tracing::info!(%maker, %taker, source, "paper fee");
+    let rule = RateFee::new(maker, taker, FeeAsset::Quote)
+        .map(exchange::paper::FeeRule::Rate)
+        .context("paper.fee must be in [0, 1)")?;
+    Ok(FeeTable::new(rule))
 }
 
 /// The engine over a local paper `provider` (live prices, in-memory paper

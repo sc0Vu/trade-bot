@@ -465,7 +465,7 @@ fn pick_strategy(p: &mut Prompt) -> anyhow::Result<String> {
     })
 }
 
-const VENUES: [&str; 7] = [
+const VENUES: [&str; 8] = [
     "binance",
     "binance-usdm",
     "max",
@@ -473,6 +473,7 @@ const VENUES: [&str; 7] = [
     "binance-us",
     "okx",
     "bybit",
+    "hyperliquid",
 ];
 
 /// Default tickers for an eToro stock config: broad ETFs, then large caps
@@ -538,13 +539,28 @@ fn ask_all(p: &mut Prompt, doc: &mut DocumentMut) -> anyhow::Result<()> {
                 .map(|s| s.strip_suffix("USDT").unwrap_or(s).to_owned())
                 .collect()
         }
+    } else if venue == "hyperliquid" && old_venue != "hyperliquid" {
+        // Hyperliquid names perps by coin (hyperliquid:BTC), not by pair.
+        old_symbols
+            .iter()
+            .map(|s| {
+                s.strip_suffix("USDT")
+                    .or_else(|| s.strip_suffix("USDC"))
+                    .unwrap_or(s)
+                    .to_owned()
+            })
+            .collect()
     } else {
         old_symbols
             .iter()
             .map(|s| s.trim_end_matches(".RTH").to_owned())
             .collect()
     };
-    let example = if venue == "etoro" { "SPY" } else { "BTCUSDT" };
+    let example = match venue.as_str() {
+        "etoro" => "SPY",
+        "hyperliquid" => "BTC",
+        _ => "BTCUSDT",
+    };
     let symbols = p.ask_valid(
         "Instruments (comma-separated symbols)",
         &default_symbols.join(","),
@@ -600,6 +616,8 @@ fn ask_all(p: &mut Prompt, doc: &mut DocumentMut) -> anyhow::Result<()> {
     table(doc, "exchange")["interval"] = value(interval);
 
     let usdm = venue == "binance-usdm";
+    // Hyperliquid perps: local fills only (no orders on Hyperliquid).
+    let hyperliquid = venue == "hyperliquid";
     let fills = if usdm {
         let d = str_at(doc, &["perp", "fills"])
             .unwrap_or("local")
@@ -631,6 +649,7 @@ fn ask_all(p: &mut Prompt, doc: &mut DocumentMut) -> anyhow::Result<()> {
         || venue == "binance-us"
         || venue == "okx"
         || venue == "bybit"
+        || hyperliquid
         || (usdm && fills == "local");
     let fee_default = match venue.as_str() {
         "binance-usdm" => "0.0005",
@@ -642,6 +661,8 @@ fn ask_all(p: &mut Prompt, doc: &mut DocumentMut) -> anyhow::Result<()> {
         "okx" => "0.001",
         // VIP 0 crypto pairs, both sides (Bybit help center, 2026-12-24).
         "bybit" => "0.001",
+        // Base-tier perps taker (docs, 2026-12-25); maker 0.00015.
+        "hyperliquid" => "0.00045",
         _ => "0.001",
     };
     let mut paper_costs = None;
@@ -667,7 +688,7 @@ fn ask_all(p: &mut Prompt, doc: &mut DocumentMut) -> anyhow::Result<()> {
     } else {
         doc.remove("paper");
     }
-    if usdm {
+    if usdm || hyperliquid {
         let lev = int_at(doc, &["perp", "leverage"]).unwrap_or(1);
         let margin = str_at(doc, &["perp", "margin"])
             .unwrap_or("isolated")
@@ -686,15 +707,22 @@ fn ask_all(p: &mut Prompt, doc: &mut DocumentMut) -> anyhow::Result<()> {
         let t = table(doc, "perp");
         t["leverage"] = value(lev);
         t["margin"] = value(&margin);
-        t["fills"] = value(&fills);
-        if fills == "local" {
+        if hyperliquid {
+            // Local fills only; brackets come from Hyperliquid's own
+            // keyless margin tables.
+            t.remove("fills");
+            t.remove("brackets_from");
+        } else {
+            t["fills"] = value(&fills);
+        }
+        if usdm && fills == "local" {
             let b = p.choose(
                 "Network your API key belongs to (margin brackets are read signed)",
                 &["demo", "testnet"],
                 &brackets,
             )?;
             table(doc, "perp")["brackets_from"] = value(b);
-        } else {
+        } else if usdm {
             table(doc, "perp").remove("brackets_from");
         }
     } else {
@@ -1249,6 +1277,28 @@ mod tests {
         assert_eq!(c.exchange.interval, bot_core::Interval::M1);
         assert_eq!(c.paper.as_ref().unwrap().fee.unwrap().to_string(), "0.001");
         assert!(!r.text().contains("network"), "{}", r.text());
+    }
+
+    /// Hyperliquid: a local perp paper run (no orders, no key), coins by
+    /// name (BTCUSDT → BTC), leverage and margin asked, no fills, network
+    /// or bracket question; the example's own paper fee kept.
+    #[test]
+    fn hyperliquid_asks_for_paper_and_perp_terms() {
+        // venue, symbols, interval, cash, fee, slip, leverage, margin,
+        // history, 6 params, name
+        let mut a = vec!["sma_long_short", "hyperliquid"];
+        a.extend(["", "", "", "", "", "2", "", ""]);
+        a.extend([""; 7]);
+        let r = drive("hyperliquid", None, &a, false);
+        let c = r.cfg();
+        assert_eq!(route(&c), Route::HyperliquidPaper);
+        assert_eq!(c.whitelist[0].to_string(), "hyperliquid:BTC");
+        assert_eq!(param(&c, "coin").as_str(), Some("hyperliquid:BTC"));
+        assert_eq!(c.paper.as_ref().unwrap().fee.unwrap().to_string(), "0.0005");
+        let perp = c.perp.as_ref().unwrap();
+        assert_eq!(perp.leverage, 2);
+        assert!(!r.text().contains("network"), "{}", r.text());
+        assert!(!r.text().contains("Network your API key"), "{}", r.text());
     }
 
     /// The perp example keeps its sections on USDⓈ-M; moved to spot, they
