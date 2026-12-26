@@ -37,6 +37,7 @@ pub const EXAMPLES: &[(&str, &str)] = examples![
     "donchian_breakout",
     "dual_ma_cross",
     "funding_carry",
+    "funding_spread",
     "grid",
     "ichimoku",
     "long_short_momentum",

@@ -188,7 +188,7 @@ impl LongShortMomentum {
 }
 
 /// True when `c` closes on a multiple of `every` bars since the epoch.
-fn on_schedule(c: &Candle, every: i64) -> bool {
+pub(crate) fn on_schedule(c: &Candle, every: i64) -> bool {
     let bar = c.interval.as_millis();
     bar > 0 && ((c.close_time.as_millis() + 1) / bar) % every == 0
 }

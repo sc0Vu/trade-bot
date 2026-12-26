@@ -4,7 +4,7 @@ Most people should write a script instead: no Rust, no rebuild, and the
 console checks and backtests it ([scripting.md](scripting.md)). A built-in
 is for strategies that need full speed, every event type (funding,
 delistings, halts), or code shared with other built-ins. Built-ins run in
-backtests, paper and live like the 28 that ship.
+backtests, paper and live like the 30 that ship.
 
 ## 1. The file
 

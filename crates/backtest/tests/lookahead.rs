@@ -8,7 +8,7 @@
 //! engine or broker that peeked ahead would break this.
 
 use backtest::{BacktestProvider, DataDir, PaperConfig};
-use bot_core::{InstrumentId, Interval, Notional, Timestamp};
+use bot_core::{InstrumentId, Interval, MarketEvent, Notional, Price, Timestamp};
 use engine::EngineConfig;
 use exchange::paper::{BpsSlippage, FeeAsset, RateFee};
 use rust_decimal_macros::dec;
@@ -20,6 +20,19 @@ const HOUR: i64 = 3_600_000;
 /// for `ids`, with costs (0.1% fee, 10 bps): it must pass, and not
 /// vacuously (the rewrite must change some later fill).
 async fn property(fixture: &str, ids: &[&str], bars: i64, strategy: &str, params: &str) {
+    property_with(fixture, ids, bars, strategy, params, &[]).await;
+}
+
+/// [`property`] with `events` merged into every run
+/// (`check_lookahead_with_events`).
+async fn property_with(
+    fixture: &str,
+    ids: &[&str],
+    bars: i64,
+    strategy: &str,
+    params: &str,
+    events: &[MarketEvent],
+) {
     let ids: Vec<InstrumentId> = ids.iter().map(|s| s.parse().unwrap()).collect();
     let dir = DataDir::new(format!(
         "{}/tests/fixtures/{fixture}",
@@ -49,9 +62,10 @@ async fn property(fixture: &str, ids: &[&str], bars: i64, strategy: &str, params
         history_len: 10,
         ..Default::default()
     };
-    let r = backtest::check_lookahead(
+    let r = backtest::check_lookahead_with_events(
         cached.instruments(),
         cached.candles(),
+        events,
         paper,
         &|_| strategy::build(strategy, &params),
         &params,
@@ -331,6 +345,40 @@ async fn long_short_momentum_never_lets_the_future_change_the_past() {
            band = "0.05"
            fee = "0.001"
            slippage_bps = "10""#,
+    )
+    .await;
+}
+
+/// Spot fixture with hourly funding settlements: the lowest-funding coin
+/// (BTC, ETH, SOL in turn, three hours each) is held, the short leg flat.
+/// The funding stays as it is; the candles after each cut are rewritten.
+#[tokio::test]
+async fn funding_spread_never_lets_the_future_change_the_past() {
+    let mut events = Vec::new();
+    for h in 0..12_i64 {
+        for (i, sym) in BTC_ETH_SOL.iter().enumerate() {
+            let low = (h / 3) % 3 == i as i64;
+            events.push(MarketEvent::Funding {
+                instrument: sym.parse().unwrap(),
+                rate: if low { dec!(-0.0001) } else { dec!(0.0001) },
+                mark: Price::new(dec!(1)),
+                ts: Timestamp::from_millis(h * HOUR),
+            });
+        }
+    }
+    property_with(
+        "top_k_momentum",
+        BTC_ETH_SOL,
+        12,
+        "funding_spread",
+        r#"coins = ["binance:BTCUSDT", "binance:ETHUSDT", "binance:SOLUSDT"]
+           k = 1
+           window_hours = 2
+           capital = "6000"
+           band = "0.05"
+           fee = "0.001"
+           slippage_bps = "10""#,
+        &events,
     )
     .await;
 }

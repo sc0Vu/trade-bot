@@ -503,6 +503,7 @@ footer .wrap { display: flex; justify-content: space-between; gap: 16px; flex-wr
           <tr data-k="trend"><td>ichimoku</td><td>Trends confirmed twice: price clear of the cloud and Tenkan over Kijun.</td><td class="fails">Late entries and exits; a wide cloud gives back much of a move.</td></tr>
           <tr data-k="trend"><td>supertrend</td><td>Trends, with an ATR trailing stop that only ratchets toward price.</td><td class="fails">Turns: gives back up to mult ATRs each time; chop that crosses the band.</td></tr>
           <tr data-k="other"><td>funding_carry<span class="k">hedge</span></td><td>Perpetual funding: long spot, short the perpetual while funding pays shorts; market-neutral. Backtest only.</td><td class="fails">Funding turning negative; rallies force exits. Moving cash between the wallets helps, still under T-bills.</td></tr>
+          <tr data-k="multi other"><td>funding_spread<span class="k">shorts</span></td><td>Perpetual funding across coins: short the ones whose longs pay the most, long the ones paying the least; market-neutral.</td><td class="fails">Squeezes: the coin paying the most is often the one rising fastest. Small spreads between big coins; four fills per rotation.</td></tr>
           <tr data-k="other"><td>turn_of_month</td><td>The equity calendar effect: held over each month's last days and the first bars of the next, cash otherwise.</td><td class="fails">Published anomalies fade; out of the market most of the time, so it misses most of a bull run.</td></tr>
           <tr data-k="trend"><td>trailing_stop</td><td>Capping the fall from the best close: sells a set % off the peak, buys back a set % off the trough.</td><td class="fails">Chop: sells near lows, rebuys higher; crashes gap past the stop.</td></tr>
           <tr data-k="trend"><td>dual_ma_cross</td><td>Trends: long while the fast average is above the slow one.</td><td class="fails">Ranges and lag.</td></tr>
@@ -562,7 +563,7 @@ footer .wrap { display: flex; justify-content: space-between; gap: 16px; flex-wr
 <span class="p">$ </span>shasum -a 256 -c SHA256SUMS --ignore-missing
 <span class="p">$ </span>tar xzf trade_bot_&lt;os&gt;_&lt;arch&gt;.&lt;version&gt;.tar.gz
 <span class="c"># Windows: unzip trade_bot_windows_amd64.&lt;version&gt;.zip and run trade-bot.exe</span></pre></div>
-<div class="panel" role="tabpanel" id="p-st" aria-labelledby="t-st" hidden><pre><span class="c"># 29 built-ins, each with a runnable example (installed under ~/.local/share/trade-bot)</span>
+<div class="panel" role="tabpanel" id="p-st" aria-labelledby="t-st" hidden><pre><span class="c"># 30 built-ins, each with a runnable example (installed under ~/.local/share/trade-bot)</span>
 <span class="p">$ </span>trade-bot config list                   <span class="c"># one line per strategy</span>
 <span class="p">$ </span>trade-bot config init --out my.toml     <span class="c"># asks: venue, coins, interval, each param</span>
 <span class="p">$ </span>trade-bot config check --config my.toml <span class="c"># what run would refuse, without connecting</span>

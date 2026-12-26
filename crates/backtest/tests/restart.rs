@@ -17,7 +17,10 @@
 //! restart after the reconcile rebuilds the same book. Nor has
 //! `volatility_breakout`: flat it always has a buy stop working, long its
 //! exit, so no cut is idle. It is stateless (books + last bar), and its
-//! unit tests cover deciding from whatever the reconcile left.
+//! unit tests cover deciding from whatever the reconcile left. Nor have
+//! `funding_carry` and `funding_spread`: they decide on
+//! `MarketEvent::Funding`, which this candle-only replay doesn't carry;
+//! their unit tests save, restore and decide alike.
 
 mod common;
 
