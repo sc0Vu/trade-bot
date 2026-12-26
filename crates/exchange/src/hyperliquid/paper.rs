@@ -15,16 +15,25 @@
 //! event). Hyperliquid's funding records carry no price; funding is paid
 //! on the oracle price, so each new settlement is valued at the oracle
 //! price read when it is first seen (at most a poll after the hour), an
-//! approximation (a backtest takes the trade bar's open instead). No mark
-//! price is published as bars: liquidation is checked on the trade bar.
+//! approximation (a backtest takes the trade bar's open instead).
+//!
+//! Liquidation: Hyperliquid liquidates on its mark price and publishes no
+//! mark bars, so [`MarkSampler`] samples the live mark over a WebSocket
+//! (pushes ~1 s apart, mark updated ~3–4 s) and [`MarkWatch`], outermost,
+//! delivers each closed bar's sampled mark bar just before it
+//! (`MarketEvent::Mark`); the broker checks liquidation on it. A bar not
+//! sampled whole (the first, a reconnect) falls back to its trade range
+//! with a warning. The sampled range can only be narrower than the venue's
+//! ([`super::mark`]).
 
 use super::HyperliquidClient;
 use super::feed::HyperliquidFeed;
+use super::mark::{self, MarkSampler};
 use super::public::find;
 use super::status::{HyperliquidStatus, STATUS_POLL};
 use crate::binance::status::StatusWatch;
 use crate::binance::usdm::FundingRate;
-use crate::binance::usdm_paper::{FUNDING_POLL, FundingSource, FundingWatch};
+use crate::binance::usdm_paper::{FUNDING_POLL, FundingSource, FundingWatch, MarkWatch};
 use crate::paper::{BpsSlippage, FeeTable, NextOpenFillModel, PerpPaperBroker, PerpTerms};
 use crate::rate_limit::RateLimiter;
 use crate::{Broker, ExchangeError, InstrumentQuery, MarketData, Provider};
@@ -155,12 +164,22 @@ impl Provider for HyperliquidPaperProvider {
             self.universe.clone(),
             STATUS_POLL,
         ));
-        Ok(Box::new(FundingWatch::new(
+        let funding = Box::new(FundingWatch::new(
             status,
             Box::new(HyperliquidFunding(self.client.clone())),
             self.universe.clone(),
             Timestamp::from_millis(super::public::now_ms()),
             FUNDING_POLL,
+        ));
+        let mut coins = Vec::with_capacity(self.universe.len());
+        for id in &self.universe {
+            let c = self.client.coin(id.symbol()).await?;
+            coins.push((id.symbol().clone(), c.coin.clone()));
+        }
+        // Outermost: nothing can come between a mark bar and its trade bar.
+        Ok(Box::new(MarkWatch::new(
+            funding,
+            Box::new(MarkSampler::start(mark::WS_URL, coins)),
         )))
     }
 

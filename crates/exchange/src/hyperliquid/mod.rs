@@ -6,8 +6,9 @@
 //! Keyless only: [`public`] reads the perpetuals' reference data, margin
 //! tables, candles and funding history from the one info endpoint
 //! (`POST /info`); [`feed`] polls closed candles; [`paper`] pairs them with
-//! the local perpetual paper broker; [`status`] follows each coin's
-//! listing. No order is ever sent to Hyperliquid and no wallet is used.
+//! the local perpetual paper broker; [`mark`] samples the live mark price
+//! into bars for it; [`status`] follows each coin's listing. No order is
+//! ever sent to Hyperliquid and no wallet is used.
 //!
 //! Numbers arrive as JSON strings (`"szDecimals"` and leverage are
 //! integers); prices and sizes are parsed exactly into `Decimal`
@@ -49,9 +50,13 @@
 //!   partial liquidation of positions over 100,000 USDC (20% at a time),
 //!   the book fill being worse than the liquidation price, and the
 //!   backstop (below 2/3 of maintenance: the rest of the margin is lost).
-//! - **Mark price.** Hyperliquid publishes no mark-price history and no
-//!   mark candles: backtests and paper runs check liquidation on the trade
-//!   bar's range (a warning says so).
+//! - **Mark price.** Liquidation is on the mark price ("Liquidations use
+//!   the mark price", docs "Liquidations", read 2026-12-26), a median of
+//!   oracle-, book- and CEX-based prices updated ~every 3 s. Hyperliquid
+//!   publishes no mark-price history and no mark candles: backtests check
+//!   liquidation on the trade bar's range (a warning says so); paper runs
+//!   sample the live mark ([`mark`]) and check each fully sampled bar on
+//!   its sampled mark range, others on the trade range.
 //! - **Funding.** Hourly (8-hourly in the oldest history, 2023), capped at
 //!   0.5%/hour, paid on the oracle price (docs, "Funding"). The history
 //!   carries no price: a backtest values a settlement at the open of the
@@ -63,6 +68,7 @@
 //!   its volume and staking).
 
 pub mod feed;
+pub mod mark;
 pub mod paper;
 pub mod public;
 pub mod status;
