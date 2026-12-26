@@ -688,7 +688,7 @@ by signed `GET /api/v3/account` + `canTrade`, bad key = error before first candl
    startup (in `provider.broker()`) and every exit incl. error and signal
    (`close_out`). SIGINT/SIGTERM/SIGHUP all = stop + close out (`cli::shutdown`);
    supervisor: `trade-bot service install|remove|status` (`cli::service`;
-   templates `deploy/service/trade-bot.{service,plist}`, embedded; user-level
+   templates `deploy/service/trade-bot.{service,plist}`, embedded; `service status` = parsed state (`service::query`); user-level
    systemd unit / launchd agent; keys only via `--env-file`, refused unless
    mode 600; live config only with `--live --i-understand` typed at
    install; restart on failure only; exit code 3 = `NEEDS_A_PERSON` (kill
@@ -1929,6 +1929,15 @@ crates/
                3 s timeout, token from the named env var, never stored) → per bot P&L (qty·mark −
                basis; mark = quote if newer than last bar, else close), totals per quote currency
                (venue/suffix, no FX), tripped kill markers; page refreshes every 15 s;
+               services (`console::services`): `GET /api/services` = what `service install` wrote
+               (`service::installed`: template shape + `run` argv; nothing else nameable) + state
+               (`service::query`: `systemctl --user show` / `launchctl print` + `ps -o etime=`), kill
+               marker, linked bots.json entry; `POST /api/services/{name}` {action start|stop|restart,
+               confirm} → 202, one action per service at a time (409), fixed argv via `service::Runner`
+               (tests: fake): systemd `reset-failed` + `--no-block`, launchd kickstart/bootstrap/bootout;
+               stop only via the manager (SIGTERM → close-out; console never signals); start refused
+               while the marker exists (409) and, live service (`--live` argv), unless confirm = name (400);
+               other OS → unsupported;
                catalog / scripts get+put / example params / check / lookahead
                (`check_lookahead`) / restart (`check_restart`; both 10 cuts,
                decision bars only, `meaningful` flag) / backtest via
@@ -1942,7 +1951,7 @@ crates/
                (Chrome/Edge/Brave/Chromium `--app=`, else default browser) +
                stop when no page holds `/api/alive` (SSE) for 30 s (first: 120 s);
                port busy with a console (manifest name) → new window only;
-               writes only `<scripts_dir>/<[a-z0-9_]{1,64}>.rhai` and `<data_dir>/bots.json`; one backtest at
+               writes only `<scripts_dir>/<[a-z0-9_]{1,64}>.rhai` and `<data_dir>/bots.json`, and starts/stops installed services; one backtest at
                a time; no keys, no orders; `Report.equity_curve` for the chart;
                run config: POST `/api/config/step` {answers} = `wizard::step`:
                replays answers through `wizard::build` (shared with `config init`;
