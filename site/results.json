@@ -1454,6 +1454,72 @@
      "command": "trade-bot backtest --venue binance --strategy sma_trend --symbol BTCUSDT --interval 4h --from 2018-03-01 --to 2026-12-01 --initial-cash 3000 --fee 0.001 --slippage-bps 5 --history-len 600 --params p.toml"
     }
    ]
+  },
+  {
+   "id": "pair-reversion-btc-eth",
+   "title": "BTC/ETH ratio mean reversion",
+   "question": "Does holding whichever of BTC and ETH is cheap against the other (the ratio far from its mean) beat holding both?",
+   "measured": "2026-12-26",
+   "market": "Binance BTCUSDT and ETHUSDT spot, daily bars",
+   "window": [
+    "2018-01-01",
+    "2026-11-01"
+   ],
+   "method": "walk-forward",
+   "costs": "fee 0.1%, slippage 5 bps",
+   "sizing": "$9,000 of $10,000 in one coin at a time (pair_reversion) or split 50/50 and held; walk-forward: 31 windows of 365 days' training, 90 days' test (2019-01-01 to 2026-08-22), best Sharpe picked, each window from flat",
+   "rows": [
+    {
+     "name": "BTC and ETH 50/50, held, 2019 – Oct 2026",
+     "role": "benchmark",
+     "final": "165683.79",
+     "start": "10000",
+     "return_pct": "+1556.8",
+     "max_drawdown_pct": "76.53",
+     "sharpe": "0.88",
+     "note": "rebalance with a 45-point band: bought once, never rebalanced",
+     "strategy": "rebalance",
+     "params": "weights = { BTCUSDT = \"0.5\", ETHUSDT = \"0.5\" }\ncapital = \"9000\"\nband = \"0.45\"\nfee = \"0.001\"\nslippage_bps = \"5\"\n",
+     "command": "trade-bot backtest --venue binance --strategy rebalance --symbol BTCUSDT,ETHUSDT --interval 1d --from 2019-01-01 --to 2026-11-01 --initial-cash 10000 --fee 0.001 --slippage-bps 5 --history-len 100 --params p.toml"
+    },
+    {
+     "name": "pair_reversion, 30 days, 2 sd, 2019 – Oct 2026",
+     "role": "strategy",
+     "final": "81956.37",
+     "start": "10000",
+     "return_pct": "+719.6",
+     "max_drawdown_pct": "78.63",
+     "sharpe": "0.74",
+     "note": "the example's textbook settings; 87 fills",
+     "strategy": "pair_reversion",
+     "params": "coins = [\"BTCUSDT\", \"ETHUSDT\"]\ncapital = \"9000\"\nperiod = 30\nentry_z = \"2\"\nband = \"0.05\"\nfee = \"0.001\"\nslippage_bps = \"5\"\n",
+     "command": "trade-bot backtest --venue binance --strategy pair_reversion --symbol BTCUSDT,ETHUSDT --interval 1d --from 2019-01-01 --to 2026-11-01 --initial-cash 10000 --fee 0.001 --slippage-bps 5 --history-len 100 --params p.toml"
+    },
+    {
+     "name": "BTC and ETH 50/50 held, test windows chained",
+     "role": "benchmark",
+     "return_pct": "+2638.35",
+     "note": "BTC alone +2152.04%, ETH alone +2246.44%",
+     "strategy": "rebalance",
+     "params": "weights = { BTCUSDT = \"0.5\", ETHUSDT = \"0.5\" }\ncapital = \"9000\"\nfee = \"0.001\"\nslippage_bps = \"5\"\n[sweep]\nband = [\"0.45\"]\n",
+     "command": "trade-bot sweep --venue binance --strategy rebalance --params grid.toml --symbol BTCUSDT,ETHUSDT --interval 1d --from 2018-01-01 --to 2026-11-01 --initial-cash 10000 --fee 0.001 --slippage-bps 5 --history-len 100 --train-days 365 --test-days 90 --objective sharpe"
+    },
+    {
+     "name": "pair_reversion, picks chained",
+     "role": "strategy",
+     "return_pct": "+188.64",
+     "note": "grid period {10, 30, 90} × entry_z {1, 1.5, 2, 2.5}; median combination +532.91%; pick beat the median in 13 of 31 windows; deflated Sharpe > 0.95 in 7 of 31",
+     "strategy": "pair_reversion",
+     "params": "coins = [\"BTCUSDT\", \"ETHUSDT\"]\ncapital = \"9000\"\nband = \"0.05\"\nfee = \"0.001\"\nslippage_bps = \"5\"\n[sweep]\nperiod = [10, 30, 90]\nentry_z = [\"1\", \"1.5\", \"2\", \"2.5\"]\n",
+     "command": "trade-bot sweep --venue binance --strategy pair_reversion --params grid.toml --symbol BTCUSDT,ETHUSDT --interval 1d --from 2018-01-01 --to 2026-11-01 --initial-cash 10000 --fee 0.001 --slippage-bps 5 --history-len 100 --train-days 365 --test-days 90 --objective sharpe"
+    }
+   ],
+   "verdict": "no-edge",
+   "finding": "The ratio trended instead of reverting: ETH/BTC fell from 0.080 (December 2021) to 0.022 (April 2025), and the rule kept buying the loser. Out of sample the picks trailed even the median setting (+189% against +533%), and both trailed holding the pair (+2638%) by an order of magnitude; on the full span the textbook settings ended at half of holding, with no smaller drawdown.",
+   "setup": [
+    "trade-bot fetch-data --symbol BTCUSDT,ETHUSDT --interval 1d --from 2017-09-07"
+   ],
+   "source": "config/examples/pair_reversion.toml"
   }
  ]
 }
