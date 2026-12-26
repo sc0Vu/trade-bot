@@ -875,6 +875,27 @@ cash, so the view shows P&L, not account equity. A bot behind a token
 that token. The console reads the token from its own environment and
 never writes it to disk.
 
+**Services on this machine.** Under the bots, the console lists every bot
+installed with `trade-bot service install` (see
+[Running as a service](#running-as-a-service)), as systemd or launchd
+reports it: running, stopped or failed, its pid and since when, its last
+exit code (3 = the kill switch), whether its kill switch is set, and the
+*My bots* entry it is (same name, the config's `name`, or its `[api]`
+address). Each has Start, Stop and Restart:
+- Stop goes through the service manager (`systemctl --user stop`,
+  `launchctl bootout`), so the bot gets SIGTERM and closes out (open
+  orders cancelled, positions stay); the console never kills a process.
+  On macOS a stopped agent is unloaded until you start it here or log in
+  again.
+- Start is refused while the bot's kill switch is set. Review why it
+  tripped, then run the bot once by hand with `--clear-kill-switch` (or
+  delete the marker file the page names), and start it again.
+- A service installed live (`--live --i-understand`) starts or restarts
+  only after you type its name on the page.
+
+Only services the bot installed can be named, one action at a time each.
+Linux and macOS only.
+
 **As an app.** `trade-bot console --app` opens the console in its own
 window (Chrome, Edge, Brave or Chromium in app mode, else your default
 browser) and stops 30 s after you close the last window; run it again
@@ -1766,6 +1787,9 @@ trade-bot service remove trade-bot-etoro-demo     # stops it (closes out) and de
   start at boot. macOS: the agent starts at login. Windows: use the
   container.
 - The templates are in `deploy/service/` for setting it up by hand.
+- `trade-bot console` lists the installed services with their state and
+  starts, stops or restarts them through the same service manager (see
+  *Services on this machine* under the console).
 
 ### On a VPS (any provider)
 

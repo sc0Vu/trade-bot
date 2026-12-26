@@ -1081,7 +1081,9 @@ service (systemd user unit, launchd agent) from the templates in
 each start reconciling first. Keys come from an env file only the user
 can read; a live config is installed only with the live flags typed at
 install. A run the kill switch stopped exits with code 3, which systemd
-does not restart.
+does not restart. `service status` and the console read the state back
+through the same parsers (`service::query`: `systemctl --user show
+--property ...`, `launchctl print gui/<uid>/<label>` plus `ps -o etime=`).
 
 ## Observability
 
@@ -1410,8 +1412,30 @@ use the console to reach any other address.
 - **Kill switches:** tripped markers under `<data_dir>/kill-switch/` are
   listed.
 
-It reads no keys and places no orders. Since it can write
-`strategies/*.rhai`, which a later run would execute, it accepts only
+*Services on this machine* (`console::services`, `GET /api/services`,
+`POST /api/services/{name}` with `{action, confirm}`) lists the services
+`trade-bot service install` wrote, read back from their files
+(`service::installed`: our template's shape and a `run` command line;
+other units and agents in the directory are skipped), with each one's
+state from its manager, its kill-switch marker (`preflight::kill_marker`
+of its config, under its working directory) and the bot-list entry it is.
+- **Actions** go through the manager with a fixed argument list, never a
+  shell (`service::Runner`; tests use a fake that runs nothing). systemd:
+  `reset-failed`, then `start | stop | restart --no-block`. launchd: start
+  = `kickstart` when loaded, else `bootstrap` of the file; stop =
+  `bootout`; restart = bootout, wait until unloaded, bootstrap. Stopping is
+  always the manager's SIGTERM (the bot closes out), with its timeout
+  (120 s) before a kill; the console never signals a process itself.
+- **Refusals:** a name not in the installed set (before any command), a
+  start or restart while the kill-switch marker exists (the bot would exit
+  3 anyway; the answer says how to clear it), a live service
+  (`--live` in its command line, which install wrote only with both flags
+  typed) without its name typed as `confirm`, and a second action on a
+  service while one runs.
+
+It reads no keys and places no orders itself. Since it can write
+`strategies/*.rhai`, which a later run would execute, and start or stop
+installed services, it accepts only
 requests from its own page: the `Host` must be its loopback address (a
 page using DNS rebinding can't pass), an `Origin` must match, and every
 write is JSON, which a cross-site form can't send without a CORS
