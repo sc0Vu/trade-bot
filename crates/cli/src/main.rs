@@ -341,6 +341,7 @@ async fn run_spot(cfg: config::Config, route: Route, cancel_orphans: bool) -> an
         history_len: cfg.engine.history_len,
         delist_exit: cfg.engine.delist_exit(),
         kill_switch: cfg.engine.kill_switch(),
+        ..Default::default()
     };
     match (exchange, network) {
         (SpotExchange::BinanceUs, _) => eprintln!(
@@ -437,6 +438,7 @@ async fn run_okx(
         history_len: cfg.engine.history_len,
         delist_exit: cfg.engine.delist_exit(),
         kill_switch: cfg.engine.kill_switch(),
+        ..Default::default()
     };
     if env == Env::Live {
         eprintln!("LIVE: sending real orders to OKX");
@@ -846,6 +848,7 @@ async fn run_local_paper<P: exchange::Provider + Sync>(
         history_len: cfg.engine.history_len,
         delist_exit: cfg.engine.delist_exit(),
         kill_switch: cfg.engine.kill_switch(),
+        ..Default::default()
     };
     if !cfg.paper.as_ref().is_some_and(|p| p.persist) {
         let fed = macro_live::WithIndicators::new(provider, indicators);
@@ -1115,6 +1118,7 @@ async fn run_usdm_orders(
         history_len: cfg.engine.history_len,
         delist_exit: cfg.engine.delist_exit(),
         kill_switch: cfg.engine.kill_switch(),
+        ..Default::default()
     };
     if network == Network::Live {
         eprintln!("LIVE: sending real orders to Binance USDⓈ-M futures");
@@ -1214,6 +1218,7 @@ async fn run_etoro(cfg: config::Config, network: Network, cfd: bool) -> anyhow::
         history_len: cfg.engine.history_len,
         delist_exit: cfg.engine.delist_exit(),
         kill_switch: cfg.engine.kill_switch(),
+        ..Default::default()
     };
     let quote_source = quotes::EtoroQuotes(&provider);
     if account == Account::Real {
@@ -1942,6 +1947,7 @@ async fn backtest_report(
             capital: Notional::new(a.initial_cash),
             max_drawdown: d,
         }),
+        ..Default::default()
     };
     let mut report = run_backtest(&provider, strategy.as_mut(), params, &config).await?;
     if let Some(key) = &a.risk_free {

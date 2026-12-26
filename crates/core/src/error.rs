@@ -24,6 +24,10 @@ pub enum Error {
     /// A market-wide series value that would be known before its day ended.
     #[error("invalid indicator value: {0}")]
     InvalidIndicator(&'static str),
+    /// A regulatory filing that is malformed or known before it was
+    /// accepted.
+    #[error("invalid filing: {0}")]
+    InvalidFiling(&'static str),
     #[error("invalid order: {0}")]
     InvalidOrder(&'static str),
     #[error("invalid fill: {0}")]

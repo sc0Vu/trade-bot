@@ -27,6 +27,75 @@ pub struct EngineConfig {
     /// Stop the strategy once the run's equity falls this far from its
     /// peak (see [`KillSwitch`]); `None`: never.
     pub kill_switch: Option<KillSwitch>,
+    /// What regulatory filings (`MarketEvent::Filing`) make the engine
+    /// refuse or close. Inert while no filing arrives.
+    pub filings: FilingGate,
+    /// What a broken quote peg (`MarketEvent::Depeg`) makes the engine
+    /// refuse or close. Inert while no depeg arrives.
+    pub depeg: DepegGate,
+}
+
+/// The engine's response to an issuer's SEC 8-K filings, whatever the
+/// strategy does. For `window` after a filing reporting item 1.03
+/// (bankruptcy or receivership) became known, orders that would open or
+/// add on the instrument are refused, as from a delisting announcement
+/// (equity in a bankrupt issuer is usually cancelled or worth little; a
+/// filing within the window that only confirms a plan counts as well). Item
+/// 3.01 (listing notice) likewise when `listing_notice` is on. Orders that
+/// reduce a position always go through.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FilingGate {
+    /// Refuse opening orders after an item 1.03.
+    pub bankruptcy: bool,
+    /// Refuse opening orders after an item 3.01. Also reported for a
+    /// voluntary move between exchanges: a false alarm costs the window's
+    /// new entries on that stock.
+    pub listing_notice: bool,
+    /// After an item 1.03 (within `window`) the engine also closes the
+    /// position at market, as the delisting exit does.
+    pub exit_on_bankruptcy: bool,
+    /// How long after the filing became known the gate holds.
+    pub window: Duration,
+}
+
+/// Default [`FilingGate::window`]: a year, about as long as a Chapter 11
+/// case runs; an issuer that emerges files again (item 1.03 on the plan's
+/// confirmation), which restarts it.
+pub const DEFAULT_FILING_WINDOW: Duration = Duration::from_secs(365 * 86_400);
+
+impl Default for FilingGate {
+    fn default() -> Self {
+        Self {
+            bankruptcy: true,
+            listing_notice: true,
+            exit_on_bankruptcy: false,
+            window: DEFAULT_FILING_WINDOW,
+        }
+    }
+}
+
+/// The engine's response to a quote asset losing its USD peg
+/// (`MarketEvent::Depeg`), whatever the strategy does. While the peg is
+/// broken a price quoted in the coin moves with the coin: a strategy
+/// reading a rise of BTCUSDC as BTC's rise would buy on the quote's fall.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DepegGate {
+    /// Refuse orders that would open or add on instruments quoted in a
+    /// depegged asset.
+    pub refuse: bool,
+    /// Also close those positions at market while depegged. A spot sell
+    /// is paid in the depegged coin itself: this flattens price exposure,
+    /// it doesn't get out of the coin.
+    pub exit: bool,
+}
+
+impl Default for DepegGate {
+    fn default() -> Self {
+        Self {
+            refuse: true,
+            exit: false,
+        }
+    }
 }
 
 /// A drawdown limit for the whole run, enforced by the engine whatever the
@@ -64,6 +133,8 @@ impl Default for EngineConfig {
             history_len: 500,
             delist_exit: DEFAULT_DELIST_EXIT,
             kill_switch: None,
+            filings: FilingGate::default(),
+            depeg: DepegGate::default(),
         }
     }
 }
@@ -212,6 +283,8 @@ async fn run_inner<P: Provider + ?Sized>(
         exit_sells: HashSet::new(),
         peak: config.kill_switch.map(|k| k.capital),
         killed: None,
+        filings: config.filings,
+        depeg: config.depeg,
     };
 
     strategy.on_start(&mut ctx);
@@ -341,6 +414,25 @@ async fn run_inner<P: Provider + ?Sized>(
         if let MarketEvent::Indicator(v) = &event {
             driver::push_indicator(&mut ctx, v.clone());
         }
+        if let MarketEvent::Filing(f) = &event {
+            if f.has_item(bot_core::ITEM_BANKRUPTCY) || f.has_item(bot_core::ITEM_LISTING_NOTICE) {
+                tracing::warn!(instrument = %f.instrument, form = %f.form, items = %f.items.join(","), accession = %f.accession, "filing: bankruptcy or listing notice");
+            } else {
+                tracing::debug!(instrument = %f.instrument, form = %f.form, items = %f.items.join(","), "filing");
+            }
+            driver::push_filing(&mut ctx, f.clone());
+        }
+        if let MarketEvent::Depeg {
+            asset, depegged, ..
+        } = &event
+        {
+            if *depegged {
+                tracing::warn!(%asset, "quote asset depegged: no new positions quoted in it");
+            } else {
+                tracing::info!(%asset, "quote asset back on its peg");
+            }
+            driver::set_depegged(&mut ctx, asset.clone(), *depegged);
+        }
         driver::set_now(&mut ctx, ts);
         // A backfilled candle is history like any other; whether it is a
         // decision is the strategy's `on_event` (the default says no).
@@ -358,6 +450,7 @@ async fn run_inner<P: Provider + ?Sized>(
             check_fault(strategy)?;
         }
         run.exit_delisting(&ctx, config).await?;
+        run.exit_guarded(&ctx, config).await?;
         if let (Some(ks), MarketEvent::Candle(_)) = (config.kill_switch, &event)
             && run.killed.is_none()
             && let Some(reason) = run.drawdown_breach(&ctx, config, ks)
@@ -457,6 +550,49 @@ struct Run<'a> {
     peak: Option<Notional>,
     /// Set when the kill switch trips: the strategy is muted from then on.
     killed: Option<String>,
+    filings: FilingGate,
+    depeg: DepegGate,
+}
+
+/// Whether a filing reporting `item` on `id` became known within `window`
+/// before now.
+fn filed_within(ctx: &Context, id: &InstrumentId, item: &str, window: Duration) -> bool {
+    let (Some(at), Some(now)) = (ctx.filed(id, item), ctx.now()) else {
+        return false;
+    };
+    let window = i64::try_from(window.as_millis()).unwrap_or(i64::MAX);
+    now.as_millis().saturating_sub(at.as_millis()) < window
+}
+
+/// Why the filing or depeg gate refuses an order that opens or adds on
+/// `id` (metric code, reason), if one does.
+fn guarded(
+    ctx: &Context,
+    filings: FilingGate,
+    depeg: DepegGate,
+    id: &InstrumentId,
+) -> Option<(&'static str, &'static str)> {
+    if filings.bankruptcy && filed_within(ctx, id, bot_core::ITEM_BANKRUPTCY, filings.window) {
+        return Some((
+            "bankruptcy",
+            "issuer filed for bankruptcy (8-K item 1.03): only orders that reduce the position",
+        ));
+    }
+    if filings.listing_notice
+        && filed_within(ctx, id, bot_core::ITEM_LISTING_NOTICE, filings.window)
+    {
+        return Some((
+            "listing_notice",
+            "issuer filed a listing notice (8-K item 3.01): only orders that reduce the position",
+        ));
+    }
+    if depeg.refuse && ctx.quote_depegged(id) {
+        return Some((
+            "depeg",
+            "quote asset is off its USD peg: only orders that reduce the position",
+        ));
+    }
+    None
 }
 
 /// Whether a `side` order on `id` could open or add to a position rather
@@ -512,6 +648,34 @@ impl Run<'_> {
             }
             self.close_instrument(ctx, id, now, "delisting exit")
                 .await?;
+        }
+        Ok(())
+    }
+
+    /// The engine's exits for the filing and depeg gates, when configured:
+    /// an instrument whose issuer filed for bankruptcy within the window
+    /// (`FilingGate::exit_on_bankruptcy`), or quoted in a depegged asset
+    /// (`DepegGate::exit`), is closed as the delisting exit closes one,
+    /// retried each event until flat.
+    async fn exit_guarded(
+        &mut self,
+        ctx: &Context,
+        config: &EngineConfig,
+    ) -> Result<(), EngineError> {
+        let Some(now) = ctx.now() else {
+            return Ok(());
+        };
+        for id in &config.whitelist {
+            let why = if self.filings.exit_on_bankruptcy
+                && filed_within(ctx, id, bot_core::ITEM_BANKRUPTCY, self.filings.window)
+            {
+                "bankruptcy exit"
+            } else if self.depeg.exit && ctx.quote_depegged(id) {
+                "depeg exit"
+            } else {
+                continue;
+            };
+            self.close_instrument(ctx, id, now, why).await?;
         }
         Ok(())
     }
@@ -785,6 +949,16 @@ impl Run<'_> {
                     metrics::counter!(m::REJECTED, "source" => "risk", "code" => "delisting")
                         .increment(1);
                     Err("instrument is scheduled for delisting: only orders that reduce the position".to_owned())
+                }
+                Signal::Submit {
+                    instrument, side, ..
+                } if opens(ctx, instrument, *side)
+                    && guarded(ctx, self.filings, self.depeg, instrument).is_some() =>
+                {
+                    let (code, why) = guarded(ctx, self.filings, self.depeg, instrument)
+                        .unwrap_or(("risk", "refused"));
+                    metrics::counter!(m::REJECTED, "source" => "risk", "code" => code).increment(1);
+                    Err(why.to_owned())
                 }
                 Signal::Submit { .. } | Signal::Reduce { .. } => {
                     let (instrument, side, size, kind, reduce) = match &signal {
@@ -1973,6 +2147,231 @@ mod tests {
         let (mut s, params) = buy_and_hold("1000");
         let r = run(&provider, s.as_mut(), params, &config()).await.unwrap();
         assert_eq!(r.fills.len(), 1);
+    }
+
+    fn filing(items: &[&str], known: i64) -> MarketEvent {
+        MarketEvent::Filing(
+            bot_core::Filing::new(bot_core::FilingSpec {
+                instrument: btcusdt().id.clone(),
+                form: "8-K".into(),
+                items: items.iter().map(|s| (*s).to_owned()).collect(),
+                accession: "0001193125-23-111754".into(),
+                accepted_at: Timestamp::from_millis(known),
+                known_at: Timestamp::from_millis(known),
+            })
+            .unwrap(),
+        )
+    }
+
+    /// Market orders of 1 BTC at the candles opening at the given hours.
+    struct Plan(Vec<(i64, Side)>);
+    impl Strategy for Plan {
+        fn name(&self) -> &str {
+            "plan"
+        }
+        fn on_candle(&mut self, _: &mut Context, c: &bot_core::Candle) -> Vec<Signal> {
+            let hour = c.open_time.as_millis() / HOUR;
+            self.0
+                .iter()
+                .filter(|(h, _)| *h == hour)
+                .map(|(_, side)| Signal::Submit {
+                    instrument: c.instrument.clone(),
+                    side: *side,
+                    size: Size::Base(bot_core::Qty::new(dec!(1))),
+                    kind: OrderKind::Market,
+                })
+                .collect()
+        }
+    }
+
+    /// (hour of fill, side) of a run's fills, and its refusals' reasons.
+    fn outcome(r: &RunReport) -> (Vec<(i64, Side)>, Vec<String>) {
+        (
+            r.fills
+                .iter()
+                .map(|f| (f.ts.as_millis() / HOUR, f.side))
+                .collect(),
+            r.rejections.iter().map(|x| x.reason.clone()).collect(),
+        )
+    }
+
+    /// Bought at c0 (filled at c1's open, 1h); the 8-K with item 1.03 is
+    /// known at 2h, between c1 and c2. The sell decided at c3 (fills at
+    /// c4's open, 4h) goes through; the buy decided at c5 is refused as
+    /// opening; a plain 8-K (item 2.02) refuses nothing.
+    #[tokio::test]
+    async fn a_bankruptcy_filing_refuses_buys_and_lets_sells_through() {
+        let plan = || Plan(vec![(0, Side::Buy), (3, Side::Sell), (5, Side::Buy)]);
+        let events = |items: &[&str]| {
+            let mut e = flat_bars(0, 2);
+            e.push(filing(items, 2 * HOUR));
+            e.extend(flat_bars(2, 8));
+            e
+        };
+        let provider = TestProvider::new(events(&["1.03", "9.01"]), dec!(0), dec!(0));
+        let r = run(&provider, &mut plan(), Params::default(), &config())
+            .await
+            .unwrap();
+        let (fills, refused) = outcome(&r);
+        assert_eq!(fills, vec![(1, Side::Buy), (4, Side::Sell)]);
+        assert_eq!(refused.len(), 1);
+        assert!(refused[0].contains("bankruptcy"), "{refused:?}");
+
+        let provider = TestProvider::new(events(&["2.02", "9.01"]), dec!(0), dec!(0));
+        let r = run(&provider, &mut plan(), Params::default(), &config())
+            .await
+            .unwrap();
+        assert_eq!(
+            outcome(&r).0,
+            vec![(1, Side::Buy), (4, Side::Sell), (6, Side::Buy)]
+        );
+    }
+
+    /// A 1.03 known at 0 with a 2h window: the buy decided at c1 (closes
+    /// 2h − 1 ms, 1 ms inside it) is refused, the one at c2 (3h − 1 ms)
+    /// fills at c3's open.
+    #[tokio::test]
+    async fn the_filing_gate_ends_with_its_window() {
+        let mut events = vec![filing(&["1.03"], 0)];
+        events.extend(flat_bars(0, 5));
+        let provider = TestProvider::new(events, dec!(0), dec!(0));
+        let config = EngineConfig {
+            filings: FilingGate {
+                window: Duration::from_secs(2 * 3600),
+                ..FilingGate::default()
+            },
+            ..config()
+        };
+        let mut plan = Plan(vec![(1, Side::Buy), (2, Side::Buy)]);
+        let r = run(&provider, &mut plan, Params::default(), &config)
+            .await
+            .unwrap();
+        let (fills, refused) = outcome(&r);
+        assert_eq!(fills, vec![(3, Side::Buy)]);
+        assert_eq!(refused.len(), 1);
+    }
+
+    /// Item 3.01 refuses opening orders by default, and nothing once
+    /// `listing_notice` is off; it never forces an exit.
+    #[tokio::test]
+    async fn a_listing_notice_refuses_buys_unless_switched_off() {
+        let mut events = vec![filing(&["3.01", "7.01"], 0)];
+        events.extend(flat_bars(0, 3));
+        let provider = TestProvider::new(events.clone(), dec!(0), dec!(0));
+        let (mut s, params) = buy_and_hold("1000");
+        let r = run(&provider, s.as_mut(), params, &config()).await.unwrap();
+        assert!(r.fills.is_empty());
+        assert!(
+            r.rejections[0].reason.contains("3.01"),
+            "{:?}",
+            r.rejections
+        );
+
+        let provider = TestProvider::new(events, dec!(0), dec!(0));
+        let (mut s, params) = buy_and_hold("1000");
+        let config = EngineConfig {
+            filings: FilingGate {
+                listing_notice: false,
+                exit_on_bankruptcy: true,
+                ..FilingGate::default()
+            },
+            ..config()
+        };
+        let r = run(&provider, s.as_mut(), params, &config).await.unwrap();
+        assert_eq!(outcome(&r), (vec![(1, Side::Buy)], vec![]));
+    }
+
+    /// buy_and_hold bought 10 BTC at c1's open; the 1.03 is known at 2h.
+    /// With `exit_on_bankruptcy` the engine sells on that event (created
+    /// at 2h, so not on c2, which opens at exactly 2h): filled at c3's
+    /// open. Off (the default), the holding stays.
+    #[tokio::test]
+    async fn the_bankruptcy_exit_closes_the_position_when_asked() {
+        let events = || {
+            let mut e = flat_bars(0, 2);
+            e.push(filing(&["1.03"], 2 * HOUR));
+            e.extend(flat_bars(2, 6));
+            e
+        };
+        let provider = TestProvider::new(events(), dec!(0), dec!(0));
+        let (mut s, params) = buy_and_hold("1000");
+        let exit = EngineConfig {
+            filings: FilingGate {
+                exit_on_bankruptcy: true,
+                ..FilingGate::default()
+            },
+            ..config()
+        };
+        let r = run(&provider, s.as_mut(), params, &exit).await.unwrap();
+        let got: Vec<(i64, Side, Qty)> = r
+            .fills
+            .iter()
+            .map(|f| (f.ts.as_millis() / HOUR, f.side, f.qty))
+            .collect();
+        assert_eq!(
+            got,
+            vec![
+                (1, Side::Buy, Qty::new(dec!(10))),
+                (3, Side::Sell, Qty::new(dec!(10))),
+            ]
+        );
+        assert!(r.positions[0].is_flat());
+        assert!(r.rejections.is_empty(), "{:?}", r.rejections);
+
+        let provider = TestProvider::new(events(), dec!(0), dec!(0));
+        let (mut s, params) = buy_and_hold("1000");
+        let r = run(&provider, s.as_mut(), params, &config()).await.unwrap();
+        assert_eq!(r.positions[0].qty(), Qty::new(dec!(10)));
+    }
+
+    fn depeg(asset: &str, depegged: bool, ts: i64) -> MarketEvent {
+        MarketEvent::Depeg {
+            asset: bot_core::Asset::new(asset).unwrap(),
+            depegged,
+            price: bot_core::Price::new(dec!(0.95)),
+            ts: Timestamp::from_millis(ts),
+        }
+    }
+
+    /// USDT off its peg from 0: buys of BTCUSDT refused until it holds
+    /// again (at 2h), then the next buy fills. A USDC depeg refuses
+    /// nothing here.
+    #[tokio::test]
+    async fn a_depegged_quote_refuses_buys_until_it_holds() {
+        let mut events = vec![depeg("USDC", true, 0), depeg("USDT", true, 0)];
+        events.extend(flat_bars(0, 2));
+        events.push(depeg("USDT", false, 2 * HOUR));
+        events.extend(flat_bars(2, 5));
+        let provider = TestProvider::new(events, dec!(0), dec!(0));
+        let mut plan = Plan(vec![(0, Side::Buy), (1, Side::Buy), (2, Side::Buy)]);
+        let r = run(&provider, &mut plan, Params::default(), &config())
+            .await
+            .unwrap();
+        let (fills, refused) = outcome(&r);
+        assert_eq!(fills, vec![(3, Side::Buy)]);
+        assert_eq!(refused.len(), 2);
+        assert!(refused[0].contains("peg"), "{refused:?}");
+    }
+
+    /// With `DepegGate::exit` a held BTCUSDT is closed once USDT depegs
+    /// (known at 2h → sold at c3's open), as the bankruptcy exit does.
+    #[tokio::test]
+    async fn the_depeg_exit_closes_positions_in_that_quote() {
+        let mut events = flat_bars(0, 2);
+        events.push(depeg("USDT", true, 2 * HOUR));
+        events.extend(flat_bars(2, 5));
+        let provider = TestProvider::new(events, dec!(0), dec!(0));
+        let (mut s, params) = buy_and_hold("1000");
+        let config = EngineConfig {
+            depeg: DepegGate {
+                refuse: true,
+                exit: true,
+            },
+            ..config()
+        };
+        let r = run(&provider, s.as_mut(), params, &config).await.unwrap();
+        assert_eq!(outcome(&r), (vec![(1, Side::Buy), (3, Side::Sell)], vec![]));
+        assert!(r.positions[0].is_flat());
     }
 
     /// A series value reaches `ctx.indicator` at the event's time (when it

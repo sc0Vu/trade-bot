@@ -12,6 +12,7 @@
 //! spec, so a value that exists has passed validation.
 
 mod error;
+mod filing;
 mod fill;
 mod ids;
 mod indicator;
@@ -24,6 +25,7 @@ mod position;
 mod time;
 
 pub use error::{Error, FilterError};
+pub use filing::{Filing, FilingSpec, ITEM_BANKRUPTCY, ITEM_LISTING_NOTICE};
 pub use fill::{Fee, Fill, FillSpec, Liquidity};
 pub use ids::{Asset, InstrumentId, Symbol, VenueId};
 pub use indicator::{IndicatorSpec, IndicatorValue, SeriesId};

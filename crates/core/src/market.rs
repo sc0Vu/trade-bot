@@ -534,6 +534,26 @@ pub enum MarketEvent {
     /// it in the strategy's `Context::indicator`; strategies that don't ask
     /// for it are unaffected. No broker settles on it.
     Indicator(IndicatorValue),
+    /// A regulatory filing by `instrument`'s issuer (an SEC 8-K), delivered
+    /// at its `known_at`, never at acceptance or before (invariant 2). The
+    /// engine keeps it in `Context::filings`; a bankruptcy (item 1.03) or a
+    /// listing notice (item 3.01) can make the engine refuse orders that
+    /// open or add on the instrument (`EngineConfig::filings`). No broker
+    /// settles on it.
+    Filing(crate::Filing),
+    /// A quote asset's peg to the US dollar broke (`depegged: true`) or
+    /// held again, judged on closed bars of a USD reference market
+    /// (`price` = the close that decided it). `ts` = when it became known:
+    /// that bar's close. While depegged the engine refuses orders that open
+    /// or add on instruments quoted in `asset` (`EngineConfig::depeg`):
+    /// their prices move with the quote coin, not the base. No broker
+    /// settles on it.
+    Depeg {
+        asset: crate::Asset,
+        depegged: bool,
+        price: Price,
+        ts: Timestamp,
+    },
     // Expiry(InstrumentId): deferred with options
 }
 
@@ -550,8 +570,10 @@ impl MarketEvent {
             | Self::Delisting { ts, .. }
             | Self::TradingStatus { ts, .. }
             | Self::MarketSession { ts, .. }
-            | Self::Funding { ts, .. } => *ts,
+            | Self::Funding { ts, .. }
+            | Self::Depeg { ts, .. } => *ts,
             Self::Indicator(v) => v.known_at,
+            Self::Filing(f) => f.known_at,
             Self::CorporateAction(a) => a.ts(),
         }
     }

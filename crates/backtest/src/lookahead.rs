@@ -19,6 +19,11 @@
 //! captures the series itself could still cheat unseen: the builder is
 //! handed the candle feed only.
 //!
+//! Filings (`MarketEvent::Filing`) known after t gain item 1.03
+//! (bankruptcy) or lose it, and depeg events after t flip, so the engine's
+//! filing and depeg gates are held to the same rule: a refusal up to t
+//! that depends on one of them is a peek.
+//!
 //! A pass is meaningful only if the rewrite changed something later
 //! (`future_mattered`): a strategy that never trades passes vacuously.
 //! Runs use the default fill model on a spot paper broker; the cost is one
@@ -260,8 +265,9 @@ fn rewrite_after(instruments: &[Instrument], candles: &[Candle], cut: Timestamp)
         .collect()
 }
 
-/// `events` with every indicator value known after `cut` doubled (0 → 1);
-/// other events unchanged.
+/// `events` with every indicator value known after `cut` doubled (0 → 1),
+/// every filing known after it with item 1.03 toggled, every depeg after
+/// it flipped; other events unchanged.
 fn rewrite_events_after(events: &[MarketEvent], cut: Timestamp) -> Vec<MarketEvent> {
     events
         .iter()
@@ -277,6 +283,28 @@ fn rewrite_events_after(events: &[MarketEvent], cut: Timestamp) -> Vec<MarketEve
                     .map(MarketEvent::Indicator)
                     .unwrap_or_else(|_| e.clone())
             }
+            MarketEvent::Filing(f) if f.known_at > cut => {
+                let mut spec: bot_core::FilingSpec = f.clone().into();
+                if f.has_item(bot_core::ITEM_BANKRUPTCY) {
+                    spec.items.retain(|i| i != bot_core::ITEM_BANKRUPTCY);
+                } else {
+                    spec.items.push(bot_core::ITEM_BANKRUPTCY.to_owned());
+                }
+                bot_core::Filing::new(spec)
+                    .map(MarketEvent::Filing)
+                    .unwrap_or_else(|_| e.clone())
+            }
+            MarketEvent::Depeg {
+                asset,
+                depegged,
+                price,
+                ts,
+            } if *ts > cut => MarketEvent::Depeg {
+                asset: asset.clone(),
+                depegged: !depegged,
+                price: *price,
+                ts: *ts,
+            },
             _ => e.clone(),
         })
         .collect()
@@ -457,6 +485,66 @@ mod tests {
         assert_eq!(
             rewrite_events_after(&events, Timestamp::from_millis(5 * H)),
             events
+        );
+    }
+
+    /// The engine's gates under the check: an 8-K (item 2.02) known at
+    /// 4.5 h and USDT depegged at 2.5 h, back at 3.5 h. The honest buyer
+    /// passes; the rewrite reaches both (a cut before 4.5 h makes the
+    /// filing a bankruptcy, refusing the buys after it), so the pass means
+    /// something.
+    #[tokio::test]
+    async fn filings_and_depegs_are_rewritten_after_the_cut() {
+        const H: i64 = 3_600_000;
+        let filing = |items: &[&str]| {
+            MarketEvent::Filing(
+                bot_core::Filing::new(bot_core::FilingSpec {
+                    instrument: btcusdt().id.clone(),
+                    form: "8-K".into(),
+                    items: items.iter().map(|s| (*s).to_owned()).collect(),
+                    accession: "0000320193-25-000077".into(),
+                    accepted_at: Timestamp::from_millis(4 * H),
+                    known_at: Timestamp::from_millis(4 * H + H / 2),
+                })
+                .unwrap(),
+            )
+        };
+        let depeg = |depegged: bool, at: i64| MarketEvent::Depeg {
+            asset: bot_core::Asset::new("USDT").unwrap(),
+            depegged,
+            price: bot_core::Price::new(dec!(0.97)),
+            ts: Timestamp::from_millis(at),
+        };
+        let events = vec![
+            depeg(true, 2 * H + H / 2),
+            depeg(false, 3 * H + H / 2),
+            filing(&["2.02"]),
+        ];
+        let r = check_lookahead_with_events(
+            &[btcusdt()],
+            &bars(),
+            &events,
+            paper(),
+            &|_| Ok(Box::new(Honest)),
+            &Params::default(),
+            &config(),
+            7,
+        )
+        .await
+        .unwrap();
+        assert!(r.future_mattered);
+        let cut = rewrite_events_after(&events, Timestamp::from_millis(3 * H));
+        assert_eq!(
+            cut,
+            vec![
+                events[0].clone(),
+                depeg(true, 3 * H + H / 2),
+                filing(&["2.02", "1.03"])
+            ]
+        );
+        assert_eq!(
+            rewrite_events_after(&cut, Timestamp::from_millis(3 * H))[2],
+            filing(&["2.02"])
         );
     }
 

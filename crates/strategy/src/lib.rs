@@ -14,7 +14,7 @@ mod registry;
 #[cfg(any(feature = "rhai", feature = "lua"))]
 pub mod script;
 
-pub use context::{Context, driver};
+pub use context::{Context, FILINGS_KEPT, driver};
 pub use error::StrategyError;
 pub use params::{Params, exact_decimal};
 pub use registry::{StrategyRegistration, build, names};

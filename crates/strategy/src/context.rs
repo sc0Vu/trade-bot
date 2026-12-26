@@ -1,6 +1,7 @@
 use crate::Params;
 use bot_core::{
-    Candle, IndicatorValue, Instrument, InstrumentId, Order, Position, SeriesId, Signal, Timestamp,
+    Asset, Candle, Filing, IndicatorValue, Instrument, InstrumentId, Order, Position, SeriesId,
+    Signal, Timestamp,
 };
 use std::collections::{BTreeMap, HashMap, VecDeque};
 
@@ -35,9 +36,24 @@ pub struct Context {
     /// Market-wide series (`MarketEvent::Indicator`), oldest day first.
     /// Shared so a script's per-hook snapshot copies no value.
     indicators: HashMap<SeriesId, VecDeque<std::sync::Arc<IndicatorValue>>>,
+    /// Regulatory filings per instrument (`MarketEvent::Filing`), oldest
+    /// known first, at most [`FILINGS_KEPT`] each.
+    filings: HashMap<InstrumentId, VecDeque<Filing>>,
+    /// Per instrument, per 8-K item: when the newest filing reporting it
+    /// became known. Unbounded by design (a handful of items per issuer):
+    /// a gate must not forget a bankruptcy because later filings pushed it
+    /// out of `filings`.
+    filed_items: HashMap<InstrumentId, HashMap<String, Timestamp>>,
+    /// Quote assets whose USD peg is broken (`MarketEvent::Depeg`).
+    depegged: std::collections::HashSet<Asset>,
     params: Params,
     outbox: Vec<Signal>,
 }
+
+/// Filings kept per instrument in [`Context::filings`]: an issuer files a
+/// few 8-Ks a year, so this spans years; the gates read
+/// [`Context::filed`], which never forgets.
+pub const FILINGS_KEPT: usize = 32;
 
 impl Context {
     /// Time of the current event; `None` before the first one (`on_start`).
@@ -186,6 +202,35 @@ impl Context {
         &self.indicators
     }
 
+    /// Known regulatory filings of `id`'s issuer (SEC 8-Ks:
+    /// `MarketEvent::Filing`), oldest first, at most [`FILINGS_KEPT`]. Each
+    /// arrived at its `known_at`, never at acceptance or before.
+    pub fn filings(
+        &self,
+        id: &InstrumentId,
+    ) -> impl DoubleEndedIterator<Item = &Filing> + ExactSizeIterator {
+        self.filings.get(id).map(VecDeque::iter).unwrap_or_default()
+    }
+
+    /// When the newest known filing of `id`'s issuer reporting 8-K `item`
+    /// (`bot_core::ITEM_BANKRUPTCY`) became known; `None` if none has.
+    /// The engine's filing gates read this.
+    pub fn filed(&self, id: &InstrumentId, item: &str) -> Option<Timestamp> {
+        self.filed_items.get(id)?.get(item).copied()
+    }
+
+    /// Whether `asset`'s USD peg is broken (`MarketEvent::Depeg`): prices
+    /// quoted in it move with it, not with what they price.
+    pub fn depegged(&self, asset: &Asset) -> bool {
+        self.depegged.contains(asset)
+    }
+
+    /// Whether `id`'s quote asset is depegged ([`depegged`](Self::depegged)).
+    pub fn quote_depegged(&self, id: &InstrumentId) -> bool {
+        self.instrument(id)
+            .is_some_and(|i| self.depegged.contains(&i.quote))
+    }
+
     pub fn params(&self) -> &Params {
         &self.params
     }
@@ -217,6 +262,9 @@ pub mod driver {
             halted: std::collections::HashSet::new(),
             closed: std::collections::HashSet::new(),
             indicators: HashMap::new(),
+            filings: HashMap::new(),
+            filed_items: HashMap::new(),
+            depegged: std::collections::HashSet::new(),
             params,
             outbox: Vec::new(),
         }
@@ -268,6 +316,39 @@ pub mod driver {
         }
         while h.len() > len {
             h.pop_front();
+        }
+    }
+
+    /// Records a filing of an instrument in the universe (others are
+    /// ignored); the same accession again (a feed re-sending it) changes
+    /// nothing. The oldest past [`FILINGS_KEPT`] is dropped from the list,
+    /// never from [`Context::filed`].
+    pub fn push_filing(ctx: &mut Context, filing: Filing) {
+        if !ctx.instruments.contains_key(&filing.instrument) {
+            return;
+        }
+        let id = filing.instrument.clone();
+        let list = ctx.filings.entry(id.clone()).or_default();
+        if list.iter().any(|f| f.accession == filing.accession) {
+            return;
+        }
+        let items = ctx.filed_items.entry(id).or_default();
+        for item in &filing.items {
+            let at = items.entry(item.clone()).or_insert(filing.known_at);
+            *at = (*at).max(filing.known_at);
+        }
+        list.push_back(filing);
+        while list.len() > FILINGS_KEPT {
+            list.pop_front();
+        }
+    }
+
+    /// Records whether `asset`'s USD peg is broken.
+    pub fn set_depegged(ctx: &mut Context, asset: Asset, depegged: bool) {
+        if depegged {
+            ctx.depegged.insert(asset);
+        } else {
+            ctx.depegged.remove(&asset);
         }
     }
 
@@ -407,6 +488,60 @@ mod tests {
             .collect();
         assert_eq!(kept, vec![(2, 20), (3, 33), (4, 40)]);
         assert_eq!(ctx.indicator_history(&"sp500".parse().unwrap()).len(), 0);
+    }
+
+    fn filing(n: u32, items: &[&str], known: i64) -> Filing {
+        Filing::new(bot_core::FilingSpec {
+            instrument: btcusdt().id.clone(),
+            form: "8-K".into(),
+            items: items.iter().map(|s| (*s).to_owned()).collect(),
+            accession: format!("0000000001-23-{n:06}"),
+            accepted_at: Timestamp::from_millis(known - 1),
+            known_at: Timestamp::from_millis(known),
+        })
+        .unwrap()
+    }
+
+    /// A bankruptcy filing stays in `filed` after 40 later filings pushed
+    /// it out of the kept list; a re-sent accession is no second filing;
+    /// filings of instruments outside the universe are ignored.
+    #[test]
+    fn filings_are_bounded_but_their_items_are_not_forgotten() {
+        let mut ctx = driver::new(vec![btcusdt()], Params::default(), 5);
+        let id = btcusdt().id.clone();
+        driver::push_filing(&mut ctx, filing(0, &["1.03", "9.01"], 100));
+        driver::push_filing(&mut ctx, filing(0, &["1.03", "9.01"], 100));
+        assert_eq!(ctx.filings(&id).len(), 1);
+        for n in 1..=40 {
+            driver::push_filing(&mut ctx, filing(n, &["8.01"], 100 + i64::from(n)));
+        }
+        assert_eq!(ctx.filings(&id).len(), FILINGS_KEPT);
+        assert_eq!(
+            ctx.filings(&id).next().unwrap().accession,
+            "0000000001-23-000009"
+        );
+        assert_eq!(ctx.filed(&id, "1.03"), Some(Timestamp::from_millis(100)));
+        assert_eq!(ctx.filed(&id, "8.01"), Some(Timestamp::from_millis(140)));
+        assert_eq!(ctx.filed(&id, "3.01"), None);
+
+        let mut other = driver::new(vec![], Params::default(), 5);
+        driver::push_filing(&mut other, filing(1, &["1.03"], 100));
+        assert_eq!(other.filings(&id).len(), 0);
+        assert_eq!(other.filed(&id, "1.03"), None);
+    }
+
+    #[test]
+    fn a_depeg_marks_the_quote_until_it_holds_again() {
+        let mut ctx = driver::new(vec![btcusdt()], Params::default(), 1);
+        let id = btcusdt().id.clone();
+        let usdt = Asset::new("USDT").unwrap();
+        assert!(!ctx.quote_depegged(&id));
+        driver::set_depegged(&mut ctx, Asset::new("USDC").unwrap(), true);
+        assert!(!ctx.quote_depegged(&id), "another coin");
+        driver::set_depegged(&mut ctx, usdt.clone(), true);
+        assert!(ctx.quote_depegged(&id) && ctx.depegged(&usdt));
+        driver::set_depegged(&mut ctx, usdt, false);
+        assert!(!ctx.quote_depegged(&id));
     }
 
     #[test]
