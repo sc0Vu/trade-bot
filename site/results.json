@@ -1,5 +1,5 @@
 {
- "updated": "2026-12-23",
+ "updated": "2026-12-26",
  "about": "Every measured result, kept whether or not it worked. Backtests are a stated fill model's output under the costs shown, never verified against live trading, and not financial advice.",
  "results": [
   {
@@ -1278,6 +1278,182 @@
     "trade-bot fetch-data --venue max --symbol BTCUSDT --interval 1h --from 2024-01-01"
    ],
    "source": "site/results.json"
+  },
+  {
+   "id": "sma-trend-reinvest-etf",
+   "title": "sma_trend reinvesting its realized P&L, SPY and QQQ",
+   "question": "Does sizing each trend entry from what the strategy has made (or lost) instead of a fixed amount close the gap to holding?",
+   "measured": "2026-12-26",
+   "market": "eToro SPY and QQQ (24/5 session), daily bars",
+   "window": [
+    "2019-01-01",
+    "2026-12-01"
+   ],
+   "method": "backtest",
+   "costs": "no order fee (eToro charges ETFs none, read 2026-12-21), slippage 5 bps; dividends replayed (longs 70% after US withholding)",
+   "sizing": "$9,000 per entry out of $10,000; reinvest: $9,000 plus realized P&L",
+   "verdict": "no-edge",
+   "finding": "Reinvesting lifts the trend rule (SPY +88.0% vs +67.5%, QQQ +153.7% vs +103.1%) because gains compound, with a deeper drawdown; both still trail holding by a wide margin (+190.4%, +311.2%), and Sharpe doesn't improve.",
+   "setup": [
+    "trade-bot fetch-data --venue etoro --symbol SPY,QQQ --interval 1d --from 2018-08-01"
+   ],
+   "source": "README.md",
+   "rows": [
+    {
+     "name": "SPY · buy and hold",
+     "role": "benchmark",
+     "final": "29036.85",
+     "start": "10000",
+     "return_pct": "+190.4",
+     "max_drawdown_pct": "30.65",
+     "sharpe": "0.87",
+     "strategy": "buy_and_hold",
+     "params": "coin = \"SPY\"\nquote_amount = \"9000\"\nfee = \"0.0002\"\nslippage_bps = \"5\"\n",
+     "command": "trade-bot backtest --venue etoro --strategy buy_and_hold --symbol SPY --interval 1d --from 2019-01-01 --to 2026-12-01 --initial-cash 10000 --slippage-bps 5 --history-len 300 --params p.toml"
+    },
+    {
+     "name": "SPY · sma_trend 50, fixed entry",
+     "role": "benchmark",
+     "final": "16748.43",
+     "start": "10000",
+     "return_pct": "+67.5",
+     "max_drawdown_pct": "13.92",
+     "sharpe": "0.83",
+     "strategy": "sma_trend",
+     "params": "coin = \"SPY\"\nsma_period = 50\nband_pct = \"0\"\nquote_amount = \"9000\"\nfee = \"0.0002\"\nslippage_bps = \"5\"\n",
+     "command": "trade-bot backtest --venue etoro --strategy sma_trend --symbol SPY --interval 1d --from 2019-01-01 --to 2026-12-01 --initial-cash 10000 --slippage-bps 5 --history-len 300 --params p.toml"
+    },
+    {
+     "name": "SPY · sma_trend 50, reinvest",
+     "role": "strategy",
+     "final": "18796.71",
+     "start": "10000",
+     "return_pct": "+88.0",
+     "max_drawdown_pct": "18.80",
+     "sharpe": "0.81",
+     "strategy": "sma_trend",
+     "params": "coin = \"SPY\"\nsma_period = 50\nband_pct = \"0\"\nquote_amount = \"9000\"\nfee = \"0.0002\"\nslippage_bps = \"5\"\nreinvest = true\n",
+     "command": "trade-bot backtest --venue etoro --strategy sma_trend --symbol SPY --interval 1d --from 2019-01-01 --to 2026-12-01 --initial-cash 10000 --slippage-bps 5 --history-len 300 --params p.toml"
+    },
+    {
+     "name": "QQQ · buy and hold",
+     "role": "benchmark",
+     "final": "41123.71",
+     "start": "10000",
+     "return_pct": "+311.2",
+     "max_drawdown_pct": "33.55",
+     "sharpe": "0.91",
+     "strategy": "buy_and_hold",
+     "params": "coin = \"QQQ\"\nquote_amount = \"9000\"\nfee = \"0.0002\"\nslippage_bps = \"5\"\n",
+     "command": "trade-bot backtest --venue etoro --strategy buy_and_hold --symbol QQQ --interval 1d --from 2019-01-01 --to 2026-12-01 --initial-cash 10000 --slippage-bps 5 --history-len 300 --params p.toml"
+    },
+    {
+     "name": "QQQ · sma_trend 50, fixed entry",
+     "role": "benchmark",
+     "final": "20311.13",
+     "start": "10000",
+     "return_pct": "+103.1",
+     "max_drawdown_pct": "14.29",
+     "sharpe": "0.91",
+     "strategy": "sma_trend",
+     "params": "coin = \"QQQ\"\nsma_period = 50\nband_pct = \"0\"\nquote_amount = \"9000\"\nfee = \"0.0002\"\nslippage_bps = \"5\"\n",
+     "command": "trade-bot backtest --venue etoro --strategy sma_trend --symbol QQQ --interval 1d --from 2019-01-01 --to 2026-12-01 --initial-cash 10000 --slippage-bps 5 --history-len 300 --params p.toml"
+    },
+    {
+     "name": "QQQ · sma_trend 50, reinvest",
+     "role": "strategy",
+     "final": "25371.64",
+     "start": "10000",
+     "return_pct": "+153.7",
+     "max_drawdown_pct": "16.09",
+     "sharpe": "0.90",
+     "strategy": "sma_trend",
+     "params": "coin = \"QQQ\"\nsma_period = 50\nband_pct = \"0\"\nquote_amount = \"9000\"\nfee = \"0.0002\"\nslippage_bps = \"5\"\nreinvest = true\n",
+     "command": "trade-bot backtest --venue etoro --strategy sma_trend --symbol QQQ --interval 1d --from 2019-01-01 --to 2026-12-01 --initial-cash 10000 --slippage-bps 5 --history-len 300 --params p.toml"
+    }
+   ]
+  },
+  {
+   "id": "sma-trend-reinvest-btc",
+   "title": "sma_trend reinvesting its realized P&L, BTC",
+   "question": "On BTC, does a reinvesting trend rule beat holding with the same cash?",
+   "measured": "2026-12-26",
+   "market": "Binance BTCUSDT spot, 4h bars",
+   "window": [
+    "2018-03-01",
+    "2026-12-01"
+   ],
+   "method": "backtest",
+   "costs": "fee 0.1%, slippage 5 bps",
+   "sizing": "$3,000 cash; trend: $1,000 per entry plus realized P&L; hold: $2,990 at once",
+   "verdict": "no-edge",
+   "finding": "The 300-bar rule ends at 23,936 against holding's 17,195 with a 44% drawdown instead of 77%, but the result swings with the period: 60 bars 3,812, 120 bars 15,956, 600 bars 18,321. Median of the four ≈ holding; only the drawdown cut holds across periods. One path, periods tried on this data.",
+   "setup": [
+    "trade-bot fetch-data --symbol BTCUSDT --interval 4h --from 2017-09-07"
+   ],
+   "source": "README.md",
+   "rows": [
+    {
+     "name": "BTC · buy and hold, all in",
+     "role": "benchmark",
+     "final": "17195.32",
+     "start": "3000",
+     "return_pct": "+473.2",
+     "max_drawdown_pct": "77.00",
+     "sharpe": "0.63",
+     "strategy": "buy_and_hold",
+     "params": "coin = \"BTCUSDT\"\nquote_amount = \"2990\"\nfee = \"0.001\"\nslippage_bps = \"5\"\n",
+     "command": "trade-bot backtest --venue binance --strategy buy_and_hold --symbol BTCUSDT --interval 4h --from 2018-03-01 --to 2026-12-01 --initial-cash 3000 --fee 0.001 --slippage-bps 5 --history-len 600 --params p.toml"
+    },
+    {
+     "name": "BTC · sma_trend 60, reinvest",
+     "role": "strategy",
+     "final": "3812.36",
+     "start": "3000",
+     "return_pct": "+27.1",
+     "max_drawdown_pct": "55.33",
+     "sharpe": "0.23",
+     "strategy": "sma_trend",
+     "params": "coin = \"BTCUSDT\"\nsma_period = 60\nband_pct = \"0\"\nquote_amount = \"1000\"\nfee = \"0.001\"\nslippage_bps = \"5\"\nreinvest = true\n",
+     "command": "trade-bot backtest --venue binance --strategy sma_trend --symbol BTCUSDT --interval 4h --from 2018-03-01 --to 2026-12-01 --initial-cash 3000 --fee 0.001 --slippage-bps 5 --history-len 600 --params p.toml"
+    },
+    {
+     "name": "BTC · sma_trend 120, reinvest",
+     "role": "strategy",
+     "final": "15955.63",
+     "start": "3000",
+     "return_pct": "+431.9",
+     "max_drawdown_pct": "49.40",
+     "sharpe": "0.81",
+     "strategy": "sma_trend",
+     "params": "coin = \"BTCUSDT\"\nsma_period = 120\nband_pct = \"0\"\nquote_amount = \"1000\"\nfee = \"0.001\"\nslippage_bps = \"5\"\nreinvest = true\n",
+     "command": "trade-bot backtest --venue binance --strategy sma_trend --symbol BTCUSDT --interval 4h --from 2018-03-01 --to 2026-12-01 --initial-cash 3000 --fee 0.001 --slippage-bps 5 --history-len 600 --params p.toml"
+    },
+    {
+     "name": "BTC · sma_trend 300, reinvest",
+     "role": "strategy",
+     "final": "23935.56",
+     "start": "3000",
+     "return_pct": "+697.9",
+     "max_drawdown_pct": "44.40",
+     "sharpe": "0.96",
+     "strategy": "sma_trend",
+     "params": "coin = \"BTCUSDT\"\nsma_period = 300\nband_pct = \"0\"\nquote_amount = \"1000\"\nfee = \"0.001\"\nslippage_bps = \"5\"\nreinvest = true\n",
+     "command": "trade-bot backtest --venue binance --strategy sma_trend --symbol BTCUSDT --interval 4h --from 2018-03-01 --to 2026-12-01 --initial-cash 3000 --fee 0.001 --slippage-bps 5 --history-len 600 --params p.toml"
+    },
+    {
+     "name": "BTC · sma_trend 600, reinvest",
+     "role": "strategy",
+     "final": "18321.45",
+     "start": "3000",
+     "return_pct": "+510.7",
+     "max_drawdown_pct": "39.33",
+     "sharpe": "0.84",
+     "strategy": "sma_trend",
+     "params": "coin = \"BTCUSDT\"\nsma_period = 600\nband_pct = \"0\"\nquote_amount = \"1000\"\nfee = \"0.001\"\nslippage_bps = \"5\"\nreinvest = true\n",
+     "command": "trade-bot backtest --venue binance --strategy sma_trend --symbol BTCUSDT --interval 4h --from 2018-03-01 --to 2026-12-01 --initial-cash 3000 --fee 0.001 --slippage-bps 5 --history-len 600 --params p.toml"
+    }
+   ]
   }
  ]
 }
