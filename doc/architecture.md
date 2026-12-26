@@ -24,6 +24,7 @@ that pins it is named.
 - [Alpaca](#alpaca)
 - [Books: journal, ledger, holdings](#books-journal-ledger-holdings)
 - [Restarts](#restarts)
+- [Paper books on disk](#paper-books-on-disk)
 - [Reconcile](#reconcile)
 - [Audit](#audit)
 - [Shutdown](#shutdown)
@@ -899,6 +900,79 @@ rest runs after a warm-up against the same broker. The fills together must
 equal the uninterrupted run's. Cuts with an order working are skipped,
 since a live restart's reconcile cancels it.
 
+## Paper books on disk
+
+A local paper run (MAX, Binance.US, OKX, Bybit, Alpaca, Hyperliquid,
+USDⓈ-M and eToro CFD paper: live prices, the local paper broker) keeps its
+books in memory by default, so a restart starts flat with fresh cash.
+`[paper] persist = true` keeps them in a database instead:
+`data/paper-<venue>[-<name>].db` (or `db.url`), stamped network `paper` so
+it is never opened as testnet, demo or live books, locked like any books.
+
+**What has to survive.** Positions come back from the trade log, but the
+log can't give back the rest of the broker's state: the spot cash balance,
+the futures wallet and each isolated position's margin (adding or removing
+margin moves money without a fill; funding on an isolated position goes to
+its margin), the last close or mark per instrument (the balance check
+prices market orders at it, unrealized P&L marks at it), and the margin
+terms an open position was sized under. `PaperBroker::account` /
+`PerpPaperBroker::account` export exactly that (`exchange::paper::
+PaperAccount`, money as strings) and `restore_account` puts it back into a
+fresh broker.
+
+**Not kept: working orders.** A restarted broker has none, as a venue run's
+startup reconcile cancels what was left working. The strategy restores
+against a broker with no orders, as live; its `restore_state` already has
+to cope with that.
+
+**Why the books can't drift.** `exchange::paper_books::WithPaperBooks`
+wraps the provider. After every event its broker writes, synchronously and
+in one transaction (`storage::PaperAccountRepository::record_paper_step`,
+table `paper_account`, migration 9):
+
+- the event's fills, appended to the trade log and folded into the
+  holdings by storage itself (`Position::apply`), as a venue run's are;
+- realized P&L no fill explains (funding, a dividend) as a credit in the
+  `funding` table, and a split in `splits`;
+- the account, with the instruments the fills were booked against.
+
+Before committing, storage compares every holding the step touched with
+the broker's own position; a difference writes nothing and stops the run.
+So the account row, the trade log and the holdings always describe the
+same moment. A failed write stops the run, as a venue run's books failure
+does: a paper run that keeps going without its record would resume wrong.
+
+**At start**, the broker is restored only if the books hold together: the
+trade log, credits and splits replay from flat to the stored holdings
+(`audit::check_books`), the saved positions equal those holdings, and the
+broker's restore checks the money adds up:
+
+- spot: `balance = initial + transferred + Σ (realized − basis)`;
+- margined: `wallet + Σ isolated = initial + transferred + absorbed +
+  Σ realized`, `absorbed` being what the venue took over at forced closes
+  (an isolated liquidation's shortfall, the insurance fund, negative
+  balance protection);
+
+both within 1e-12 (shares of margin and basis are divisions rounded at
+Decimal's 28 digits, added in another order on each side). Settings that
+would change what the books mean are refused: another `initial_cash` or
+quote asset (set it back, or start new books with another `name` or
+`db.url`), an open position outside the whitelist, other leverage or
+margin mode under an open position. Fee and slippage may change: they
+apply to later fills. Terms of a flat symbol may change.
+
+Strategy state is saved and resumed as in a run with orders (params hash,
+fills mark): the broker reports the newest trade id it wrote, so a state
+saved one event behind the books gets the fills it missed through
+`WithFillsMark`.
+
+`crates/backtest/tests/paper_books.rs` pins the property: spot, isolated
+and cross perp runs (funding included) stopped at every idle cut and
+restarted from their database make exactly the fills, and end with exactly
+the account, of a run never stopped, which itself equals a plain backtest.
+`trade-bot audit` reads paper books offline: the replay with the saved
+instruments, the saved positions against the holdings, the money identity.
+
 ## Reconcile
 
 Binance is the source of truth for what happened; the books say which
@@ -1145,7 +1219,8 @@ drops the snapshot sender. A dropped quote sender only stops the quotes.
 
 - Position (qty, cost basis, realized P&L) comes from the snapshot, which
   holds the broker's positions as of the last event. For Binance and
-  eToro runs these are the books. For local paper runs they are in memory.
+  eToro runs these are the books. For local paper runs they are in memory,
+  or the paper books on disk with `[paper] persist`.
 - The mark is the venue's live bid for a long or ask for a short (the side
   the position would close at), when a quote newer than the last closed
   bar is in. Otherwise it is the last bar's close.

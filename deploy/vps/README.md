@@ -109,7 +109,10 @@ ETORO_PUBLIC_KEY=your-public-key
 ETORO_PRIVATE_KEY=your-user-key
 ```
 
-MAX paper runs need no key.
+MAX paper runs need no key. A local paper run (MAX, OKX, Bybit, ...)
+under a service starts flat after every restart unless its config sets
+`[paper] persist = true`, which keeps its books in
+`~/bot/data/paper-<venue>.db`.
 
 Two accounts (say two Binance sub-accounts) on one machine: put both
 key pairs in the file under names of your own (`SUB1_BINANCE_KEY=…`),

@@ -665,7 +665,8 @@ settlements, the local perp broker filling at the next bar's open with
 the `[paper]` costs and the `[perp]` leverage and margin mode. Nothing is
 sent to Binance but data requests; the margin brackets are read from your
 account (`[perp] brackets_from` names the network your key belongs to). The
-wallet lives in memory, so every run starts flat. See
+wallet lives in memory, so every run starts flat, unless `[paper] persist`
+keeps it on disk (see "Paper books on disk"). See
 `config/examples/sma_long_short.toml`. One symbol can trade at other terms
 than the rest: `[perp.symbols.ETHUSDT]` with `leverage` and/or `margin`
 (paper and venue runs; isolated and cross symbols share the wallet, and a
@@ -1413,8 +1414,8 @@ MAX has no testnet, so the bot never sends it orders yet. With
 `exchange.venue = "max"`, `run --paper` trades MAX's live closed bars
 against the local paper broker: the same fill model as `backtest` (next
 bar's open, stated fee and slippage), no API key, nothing sent to MAX.
-Positions are in memory: each run starts flat from `paper.initial_cash`, and
-the read-only API is off.
+Positions are in memory: each run starts flat from `paper.initial_cash`,
+unless `[paper] persist = true` (see "Paper books on disk").
 
 ```toml
 whitelist = ["BTCTWD"]
@@ -1652,6 +1653,39 @@ slippage_bps = "2"
 slippage_extended_bps = "6"
 ```
 
+### Paper books on disk
+
+The local paper runs (MAX, Binance.US, OKX, Bybit, Alpaca, Hyperliquid,
+Binance USDⓈ-M paper, eToro CFD paper) keep their books in memory by
+default: a restart, a reboot or a crash starts the bot flat again from
+`initial_cash`. To keep a paper bot going for weeks, put them on disk:
+
+```toml
+[paper]
+initial_cash = "10000"
+slippage_bps = "5"
+persist = true    # books in data/paper-<venue>[-<name>].db (or db.url)
+```
+
+Every event's fills, funding, dividends, the cash balance or futures
+wallet, each isolated position's margin and the last prices are written
+in one transaction; a failed write stops the run. At the next start the
+bot carries on from them, strategy state included, with the read-only
+API over those books. What does not carry over:
+
+- **Working orders.** A restart starts with none, as a run with real
+  orders cancels its leftovers at start. The strategy places them again.
+- **Another `initial_cash`.** Changing it on existing books is refused;
+  set it back, or start new books with another `name` or `db.url`. The
+  same goes for a position outside the whitelist and for other leverage
+  or margin mode under an open position. Fee and slippage may change: they
+  apply to fills from then on.
+
+The books are checked before they are used: the trade log must replay to
+the stored positions and the saved cash must add up with them, else the
+run refuses to start. The database is stamped `paper`, so it is never
+opened as testnet, demo or live books.
+
 ### Auditing the books
 
 `trade-bot audit` checks a run's books after the fact (or while it runs),
@@ -1669,6 +1703,9 @@ trade-bot audit --config my.toml --env-file ~/.trade-bot.env  # keys from the se
   replayed from flat; the result must equal each stored holding exactly.
   A difference means a holding was written outside the ledger or a row
   was edited.
+- **Paper books** (`[paper] persist`). Offline, no key: the replay above
+  with the instruments the run saved, then the saved cash, wallet and
+  margins must add up with the holdings.
 - **Binance spot.** The holdings of each coin, summed over its pairs, are
   compared with the account's balance (free + locked). The books may hold less, since the account can hold coins the
   bot didn't buy, but never more. Every stored trade must be in Binance's

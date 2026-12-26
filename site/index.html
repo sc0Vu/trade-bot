@@ -381,7 +381,9 @@ footer .wrap { display: flex; justify-content: space-between; gap: 16px; flex-wr
       <div class="card"><h3><span class="ico">⟲</span>Books survive restarts</h3>
         <p>Every order is journaled before it is sent and every fill recorded once by the venue's id. Start and exit
           reconcile with the venue, which is always the source of truth. <code>trade-bot audit</code> replays
-          every stored trade against the holdings and matches them with the account, read-only.</p></div>
+          every stored trade against the holdings and matches them with the account, read-only. Local paper runs
+          can keep theirs on disk too (<code>[paper] persist = true</code>): a restart carries on with the same
+          cash, positions and margins instead of starting flat.</p></div>
       <div class="card"><h3><span class="ico">⏻</span>Exits the engine enforces</h3>
         <p>Whatever the strategy does, the engine closes a coin before its delisting, and an optional kill switch
           closes everything once equity falls a set share from its peak. A tripped switch refuses restarts until
