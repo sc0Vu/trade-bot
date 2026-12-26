@@ -246,6 +246,7 @@ impl MarketData for MarkWatch {
                         })
                         .map_err(|e| ExchangeError::Decode(e.to_string()))?;
                     }
+                    tracing::debug!(instrument = %c.instrument, open_time = c.open_time.as_millis(), mark_low = %m.low.get(), mark_high = %m.high.get(), trade_low = %c.low.get(), trade_high = %c.high.get(), "mark-price bar before its trade bar");
                     self.queue.push_back(event);
                     return Ok(Some(MarketEvent::Mark(m)));
                 }
