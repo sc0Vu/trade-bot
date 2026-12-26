@@ -102,6 +102,9 @@
   #botstable td, #botstable th { white-space: nowrap; }
   #botstable td.err { color: var(--bad); white-space: normal; text-align: left; }
   #botstable tr.total td { font-weight: 600; border-top: 2px solid var(--line); }
+  #svctable td, #svctable th { white-space: nowrap; }
+  #svctable .err { color: var(--bad); white-space: normal; text-align: left; }
+  #svctable button { margin-right: .3em; }
   .pos { color: var(--good); } .neg { color: var(--bad); }
   .botrow { display: grid; grid-template-columns: 1fr 2fr 1.4fr auto; gap: 6px; margin-top: 6px; align-items: end; }
   .botrow label { margin: 0 0 2px; }
@@ -112,7 +115,7 @@
 <body>
 <header>
   <h1>trade-bot console</h1>
-  <span>local only · your bots, market indicators, backtests, script editing and run configs · places no orders · never asks for keys</span>
+  <span>local only · your bots and their services, market indicators, backtests, script editing and run configs · places no orders itself · never asks for keys</span>
 </header>
 <main>
   <section class="wide" id="macro">
@@ -147,6 +150,14 @@
       bot's books know its fills, not its cash): unrealized at the live quote when newer than the last bar,
       else the last close; totals per currency. Bots that aren't running show as unreachable; a tripped kill
       switch on this machine is listed in red.</p>
+    <h3>Services on this machine</h3>
+    <p class="fine" id="svcnote"></p>
+    <table id="svctable"><thead><tr><th>Service</th><th>Bot</th><th>State</th><th>PID · since</th>
+      <th>Last exit</th><th>Kill switch</th><th></th></tr></thead><tbody></tbody></table>
+    <p class="fine">The bots installed with <code>trade-bot service install</code>, as their service manager
+      (systemd / launchd) reports them. Stop goes through the manager: the bot gets SIGTERM and closes out
+      (cancels its open orders; positions stay). Start is refused while its kill switch is set; a service
+      installed live asks you to type its name first.</p>
   </section>
 
   <section>
@@ -802,8 +813,58 @@ function renderBots(o) {
     $("kills").appendChild(li);
   }
 }
+const SVC_STATE = { running: "running", starting: "starting", stopping: "stopping (closing out)",
+  stopped: "stopped", failed: "failed", not_loaded: "stopped (unloaded)", unknown: "unknown" };
+function renderServices(v) {
+  const tb = $("svctable").tBodies[0]; tb.innerHTML = "";
+  $("svcnote").textContent = v.manager === "unsupported"
+    ? "Services are supported on Linux (systemd) and macOS (launchd) only."
+    : v.services.length ? "" : "No service installed (trade-bot service install --config ... --env-file ...).";
+  for (const s of v.services) {
+    const tr = document.createElement("tr"); tr.title = `${s.file}\nconfig ${s.config || "?"}`;
+    cell(tr, s.name + (s.live ? " (LIVE)" : ""), s.live ? "neg" : "");
+    cell(tr, s.bot || "–");
+    const st = s.state;
+    if (!st) { const td = cell(tr, s.state_error || "unknown", "err"); td.colSpan = 3; }
+    else {
+      const td = cell(tr, SVC_STATE[st.state] || st.state, st.state === "failed" ? "neg" : st.state === "running" ? "pos" : "");
+      if (st.detail) td.title = st.detail;
+      cell(tr, st.pid ? `${st.pid} · ${st.since || "?"}` : "–");
+      cell(tr, st.last_exit == null ? "–" : st.last_exit === 3 ? "3 (kill switch)" : String(st.last_exit));
+    }
+    if (s.kill_switch) {
+      const td = cell(tr, "SET: " + s.kill_switch, "err");
+      td.title = `Review it, then run the bot once by hand with --clear-kill-switch, or delete ${s.kill_marker}`;
+    } else cell(tr, s.config_error ? "unknown (config: " + s.config_error + ")" : "clear", s.config_error ? "err" : "");
+    const acts = cell(tr, "");
+    const busy = s.action && s.action.running;
+    for (const a of ["start", "stop", "restart"]) {
+      const b = document.createElement("button"); b.textContent = a[0].toUpperCase() + a.slice(1);
+      b.disabled = busy || (a !== "stop" && !!s.kill_switch);
+      b.addEventListener("click", () => svcAct(s, a));
+      acts.appendChild(b);
+    }
+    if (busy) acts.appendChild(document.createTextNode(` ${s.action.action}…`));
+    else if (s.action && s.action.error) { const e = document.createElement("div"); e.className = "err"; e.textContent = s.action.error; acts.appendChild(e); }
+    tb.appendChild(tr);
+  }
+}
+async function svcAct(s, action) {
+  const body = { action };
+  if (s.live && action !== "stop") {
+    const typed = prompt(`${s.name} trades REAL MONEY. Type its name to ${action} it:`);
+    if (typed === null) return;
+    body.confirm = typed.trim();
+  } else if (action !== "start" && !confirm(`${action} ${s.name}? It closes out: open orders are cancelled, positions stay.`)) return;
+  try {
+    await api("/api/services/" + encodeURIComponent(s.name), { method: "POST", body });
+    setStatus($("botsstatus"), `${action} ${s.name}: asked`, "ok");
+  } catch (e) { setStatus($("botsstatus"), e.message, "err"); }
+  setTimeout(botsLoad, 1500);
+}
 async function botsLoad() {
   try {
+    api("/api/services").then(renderServices).catch((e) => { $("svcnote").textContent = e.message; });
     renderBots(await api("/api/bots"));
     setStatus($("botsstatus"), "updated " + new Date().toLocaleTimeString(), "ok");
   } catch (e) { setStatus($("botsstatus"), e.message, "err"); }

@@ -5,16 +5,20 @@
 //! [`crate::macro_data`] (`/api/macro`, refreshed from their public sources
 //! by `/api/macro/refresh`); thresholds and colours live in the browser.
 //! *My bots* ([`bots`]) reads the user's running bots' own APIs and adds
-//! up their P&L.
+//! up their P&L, and ([`services`]) shows the bots installed with
+//! `trade-bot service` as their service manager sees them, with Start /
+//! Stop / Restart through that manager.
 //!
 //! Self-hosted and single-user: it listens on loopback only (reach it from
-//! elsewhere through an SSH tunnel), reads no secret and places no order.
-//! What it can change is `strategies/*.rhai` and its bot list
-//! (`<data_dir>/bots.json`: which addresses it asks), so it guards against other
-//! web pages in the same browser: a request must name this server as its
-//! `Host` (a DNS-rebinding page can't), an `Origin`, when sent, must be
-//! this server, and every write is `application/json` (a cross-site form
-//! can't send that without a CORS preflight, which is never granted).
+//! elsewhere through an SSH tunnel), reads no secret and places no order
+//! itself. What it can change is `strategies/*.rhai`, its bot list
+//! (`<data_dir>/bots.json`: which addresses it asks) and whether an
+//! installed service runs (a live one only after its name is typed), so it
+//! guards against other web pages in the same browser: a request must
+//! name this server as its `Host` (a DNS-rebinding page can't), an
+//! `Origin`, when sent, must be this server, and every write is
+//! `application/json` (a cross-site form can't send that without a CORS
+//! preflight, which is never granted).
 //!
 //! It installs as an app like the dashboard ([`api::app`]: manifest and
 //! icons; loopback is a secure origin). `--app` opens it in its own window
@@ -47,6 +51,7 @@ use strategy::Params;
 use tokio::sync::{Mutex, watch};
 
 mod bots;
+mod services;
 mod window;
 
 /// The page: one static file, no external scripts.
@@ -105,6 +110,8 @@ pub(crate) struct Console {
     refreshing: Arc<Mutex<()>>,
     /// How many pages hold `/api/alive` now.
     open_pages: Arc<watch::Sender<usize>>,
+    /// The services `trade-bot service` installed, and how to drive them.
+    services: Arc<services::Services>,
 }
 
 /// Serves the console until the process ends (with `--app`: until its
@@ -235,6 +242,7 @@ impl Console {
             macro_sources: Arc::new(crate::macro_data::Sources::default()),
             refreshing: Arc::new(Mutex::new(())),
             open_pages: Arc::new(watch::Sender::new(0)),
+            services: Arc::new(services::Services::system()),
         }
     }
 }
@@ -255,6 +263,8 @@ fn router(console: Console) -> Router {
         .route("/api/alive", get(alive))
         .route("/api/bots", get(bots::overview))
         .route("/api/bots/list", get(bots::get_list).put(bots::put_list))
+        .route("/api/services", get(services::overview))
+        .route("/api/services/{name}", post(services::act))
         .merge(api::app::routes(APP_NAME, "console"))
         .layer(middleware::from_fn_with_state(console.clone(), guard))
         .with_state(console)
