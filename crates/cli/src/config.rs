@@ -474,6 +474,17 @@ pub struct PaperSection {
     /// differs (`"10"`): eToro's 24/5 session. Default: `slippage_bps`.
     #[serde(default, deserialize_with = "opt_exact_decimal")]
     pub slippage_overnight_bps: Option<Decimal>,
+    /// Keep the paper books on disk (`data/paper-<venue>[-<name>].db`, or
+    /// `db.url`, stamped network `paper`) so a restart resumes cash,
+    /// positions, margins, fills and strategy state instead of starting
+    /// flat. Default false: books in memory, every run starts flat.
+    /// Working orders never survive a restart (as a venue run's reconcile
+    /// cancels them). `initial_cash` then only seeds new books: a different
+    /// value on existing books is refused (set it back, or start new books
+    /// with another `name` / `db.url`); fee and slippage may change (they
+    /// apply to fills from then on).
+    #[serde(default)]
+    pub persist: bool,
 }
 
 impl PaperSection {

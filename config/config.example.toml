@@ -202,9 +202,10 @@ limit_timeout = 3
 
 # The local paper broker, for venue = "max", "binance-us", "okx", "bybit", "alpaca",
 # "hyperliquid" and local perp fills (Binance paper runs use its testnet or demo network instead). Same model as `backtest`: an order
-# fills at the next bar's open, taker fills slipped. Positions live in
-# memory, so every run starts flat from initial_cash; saved strategy state
-# is not resumed. Money values are strings.
+# fills at the next bar's open, taker fills slipped. By default positions
+# live in memory, so every run starts flat from initial_cash and saved
+# strategy state is not resumed; persist = true keeps them on disk. Money
+# values are strings.
 # [paper]
 # initial_cash = "30000"   # in the first whitelisted instrument's quote (TWD here)
 # fee = "0.0016"           # optional, one rate both sides; omitted = the venue's
@@ -218,6 +219,17 @@ limit_timeout = 3
 # slippage_overnight_bps = "12"  # optional: 20:00-4:00 New York and weekends
 #                                # (eToro's 24/5 stock session; single stocks
 #                                # measured 3-12 bps, README "eToro")
+# persist = false          # true: books on disk (data/paper-<venue>[-<name>].db,
+#                          # or db.url; stamped network "paper"), written every
+#                          # event; a restart resumes cash/wallet, positions,
+#                          # margins, fills and strategy state. Working orders
+#                          # never survive a restart (cancelled, as a venue
+#                          # run's reconcile does). initial_cash then only
+#                          # seeds new books: changing it on existing books is
+#                          # refused (set it back, or a new name / db.url);
+#                          # fee and slippage may change (later fills). Margin
+#                          # terms ([perp]) may change only for a flat symbol.
+#                          # `trade-bot audit` checks these books offline.
 
 [engine]
 # Candles of history kept per instrument for the strategy. Must exceed

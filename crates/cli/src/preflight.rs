@@ -58,7 +58,8 @@ impl Route {
     /// SQLite file under `data/`, one per network and venue family, with
     /// the bot's `name` in it when set (several bots on one machine).
     /// `None` for the local paper runs, whose books are in memory (every
-    /// run starts flat).
+    /// run starts flat) unless `[paper] persist` ([`paper_books_url`](Self::paper_books_url),
+    /// [`crate::preflight::books_url`]).
     pub fn books_url(self, db: &config::DbSection, name: Option<&str>) -> Option<String> {
         let (network, family) = match self {
             Self::Spot(n) => (n, ""),
@@ -84,6 +85,45 @@ impl Route {
                 "sqlite://data/{}{family}{bot}.db?mode=rwc",
                 config::network_name(network)
             )
+        }))
+    }
+
+    /// True for the local paper runs: a venue's live prices, the local
+    /// paper broker, nothing sent.
+    pub fn is_local_paper(self) -> bool {
+        self.paper_family().is_some()
+    }
+
+    /// The venue part of a local paper run's books file; `None` for runs
+    /// with orders.
+    fn paper_family(self) -> Option<&'static str> {
+        Some(match self {
+            Self::UsdmPaper => "binance-usdm",
+            Self::MaxPaper => "max",
+            Self::BinanceUsPaper => "binance-us",
+            Self::OkxPaper => "okx",
+            Self::AlpacaPaper => "alpaca",
+            Self::BybitPaper => "bybit",
+            Self::HyperliquidPaper => "hyperliquid",
+            Self::EtoroCfdPaper(_) => "etoro-cfd",
+            Self::Spot(_)
+            | Self::BinanceUsOrders
+            | Self::UsdmOrders(_)
+            | Self::Etoro(_)
+            | Self::EtoroCfd(_)
+            | Self::OkxOrders(_) => return None,
+        })
+    }
+
+    /// Where a local paper run keeps its books when `[paper] persist` is
+    /// on: `db.url` if set, else `data/paper-<venue>[-<name>].db` (stamped
+    /// network `paper`, so testnet or live books are never opened as
+    /// paper ones). `None` for runs with orders ([`books_url`](Self::books_url)).
+    pub fn paper_books_url(self, db: &config::DbSection, name: Option<&str>) -> Option<String> {
+        let family = self.paper_family()?;
+        Some(db.url.clone().unwrap_or_else(|| {
+            let bot = name.map(|n| format!("-{n}")).unwrap_or_default();
+            format!("sqlite://data/{PAPER_NETWORK}-{family}{bot}.db?mode=rwc")
         }))
     }
 
@@ -282,11 +322,41 @@ pub fn route(cfg: &Config, live: bool, i_understand: bool) -> anyhow::Result<Rou
     })
 }
 
+/// The network a persisted local paper run's books are stamped with:
+/// never `testnet`, `demo` or `live`, so neither kind of books is ever
+/// opened as the other.
+pub const PAPER_NETWORK: &str = "paper";
+
+/// Where `route`'s books live for `cfg`: a run with orders always keeps
+/// them ([`Route::books_url`]); a local paper run only with `[paper]
+/// persist` ([`Route::paper_books_url`]), else `None` (in memory).
+pub fn books_url(cfg: &Config, route: Route) -> Option<String> {
+    let name = cfg.name.as_deref();
+    route.books_url(&cfg.db, name).or_else(|| {
+        cfg.paper
+            .as_ref()
+            .is_some_and(|p| p.persist)
+            .then(|| route.paper_books_url(&cfg.db, name))
+            .flatten()
+    })
+}
+
 /// The books a config's runs keep, for a read-only check (`audit`): the
 /// configured venue and network, with no gate (nothing is sent; a live
-/// account is only read). Refused for the local paper runs, whose books
-/// are in memory and gone with the process.
+/// account is only read). A local paper run's only with `[paper] persist`:
+/// otherwise its books are in memory and gone with the process.
 pub fn books_route(cfg: &Config) -> anyhow::Result<Route> {
+    let route = venue_books_route(cfg)?;
+    if route.is_local_paper() && !cfg.paper.as_ref().is_some_and(|p| p.persist) {
+        anyhow::bail!(
+            "a local paper run keeps its books in memory unless [paper] persist = true: \
+             nothing on disk to audit"
+        );
+    }
+    Ok(route)
+}
+
+fn venue_books_route(cfg: &Config) -> anyhow::Result<Route> {
     let network = cfg.exchange.network;
     Ok(match cfg.exchange.venue {
         Venue::Binance => Route::Spot(network),
@@ -298,9 +368,7 @@ pub fn books_route(cfg: &Config) -> anyhow::Result<Route> {
         {
             Route::EtoroCfd(network)
         }
-        Venue::Etoro if cfg.etoro.as_ref().is_some_and(|e| e.cfd) => {
-            anyhow::bail!("a local paper run keeps its books in memory: nothing on disk to audit")
-        }
+        Venue::Etoro if cfg.etoro.as_ref().is_some_and(|e| e.cfd) => Route::EtoroCfdPaper(network),
         Venue::Etoro => Route::Etoro(network),
         Venue::BinanceUsdm
             if cfg
@@ -311,22 +379,14 @@ pub fn books_route(cfg: &Config) -> anyhow::Result<Route> {
             Route::UsdmOrders(network)
         }
         Venue::BinanceUs if cfg.mode == config::Mode::Live => Route::BinanceUsOrders,
-        Venue::BinanceUsdm | Venue::Max | Venue::BinanceUs => {
-            anyhow::bail!("a local paper run keeps its books in memory: nothing on disk to audit")
-        }
+        Venue::BinanceUsdm => Route::UsdmPaper,
+        Venue::Max => Route::MaxPaper,
+        Venue::BinanceUs => Route::BinanceUsPaper,
         Venue::RevolutX => anyhow::bail!("Revolut X runs keep no books yet"),
-        Venue::Hyperliquid => {
-            anyhow::bail!("a local paper run keeps its books in memory: nothing on disk to audit")
-        }
-        Venue::Bybit => {
-            anyhow::bail!("a local paper run keeps its books in memory: nothing on disk to audit")
-        }
-        Venue::Alpaca => {
-            anyhow::bail!("a local paper run keeps its books in memory: nothing on disk to audit")
-        }
-        Venue::Okx if cfg.paper.is_some() => {
-            anyhow::bail!("a local paper run keeps its books in memory: nothing on disk to audit")
-        }
+        Venue::Hyperliquid => Route::HyperliquidPaper,
+        Venue::Bybit => Route::BybitPaper,
+        Venue::Alpaca => Route::AlpacaPaper,
+        Venue::Okx if cfg.paper.is_some() => Route::OkxPaper,
         Venue::Okx => Route::OkxOrders(network),
     })
 }
@@ -374,6 +434,39 @@ mod tests {
             initial_cash = "1000"
             fee = "0.001"
             slippage_bps = "5""#;
+
+    /// `[paper] persist`: a local paper run's books go on disk (its own
+    /// file, auditable); without it they stay in memory (nothing to
+    /// audit). A run with orders keeps its books either way.
+    #[test]
+    fn persisted_paper_books_live_on_disk() {
+        let kept = cfg(
+            "name = \"grid\"",
+            "max:BTCUSDT",
+            &format!("[exchange]\nvenue = \"max\"\n{PAPER}\npersist = true"),
+        );
+        let route = route(&kept, false, false).unwrap();
+        assert_eq!(route, Route::MaxPaper);
+        assert!(route.is_local_paper());
+        assert_eq!(
+            books_url(&kept, route).as_deref(),
+            Some("sqlite://data/paper-max-grid.db?mode=rwc")
+        );
+        assert_eq!(books_route(&kept).unwrap(), Route::MaxPaper);
+        let memory = cfg(
+            "",
+            "max:BTCUSDT",
+            &format!("[exchange]\nvenue = \"max\"\n{PAPER}"),
+        );
+        assert_eq!(books_url(&memory, Route::MaxPaper), None);
+        assert!(books_route(&memory).is_err());
+        let spot = cfg("", "binance:BTCUSDT", "[exchange]\nnetwork = \"demo\"");
+        assert!(!Route::Spot(Network::Demo).is_local_paper());
+        assert_eq!(
+            books_url(&spot, Route::Spot(Network::Demo)).as_deref(),
+            Some("sqlite://data/demo.db?mode=rwc")
+        );
+    }
 
     /// Each venue's config picks its run; the network is the configured
     /// one on paper and live only with every lock.
@@ -722,6 +815,34 @@ mod tests {
         );
         assert_eq!(Route::UsdmPaper.books_url(&set, None), None);
         assert_eq!(Route::MaxPaper.books_url(&none, None), None);
+        // Persisted paper books: their own file per venue (and bot),
+        // never a network's; db.url still wins; none for order routes.
+        assert_eq!(
+            Route::MaxPaper.paper_books_url(&none, None).as_deref(),
+            Some("sqlite://data/paper-max.db?mode=rwc")
+        );
+        assert_eq!(
+            Route::UsdmPaper
+                .paper_books_url(&none, Some("a"))
+                .as_deref(),
+            Some("sqlite://data/paper-binance-usdm-a.db?mode=rwc")
+        );
+        assert_eq!(
+            Route::EtoroCfdPaper(Network::Demo)
+                .paper_books_url(&none, None)
+                .as_deref(),
+            Some("sqlite://data/paper-etoro-cfd.db?mode=rwc")
+        );
+        assert_eq!(
+            Route::HyperliquidPaper
+                .paper_books_url(&set, None)
+                .as_deref(),
+            Some("sqlite://x.db")
+        );
+        assert_eq!(
+            Route::Spot(Network::Demo).paper_books_url(&none, None),
+            None
+        );
     }
 
     #[test]

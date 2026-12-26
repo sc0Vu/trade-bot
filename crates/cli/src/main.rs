@@ -136,19 +136,19 @@ struct RunArgs {
     config: Option<PathBuf>,
 }
 
-/// Opens (and migrates) `route`'s database ([`Route::books_url`]) and
-/// checks it belongs to `network`. Takes the books' lock first
-/// ([`books_lock`]): a second run on the same books is refused. Keep the
-/// returned lock for the whole run.
+/// Opens (and migrates) `route`'s database ([`preflight::books_url`])
+/// and checks it belongs to network `stamp` (`testnet`, `demo`, `live`,
+/// or `paper` for a persisted local paper run). Takes the books' lock
+/// first ([`books_lock`]): a second run on the same books is refused.
+/// Keep the returned lock for the whole run.
 async fn open_books(
     cfg: &config::Config,
     route: Route,
-    network: Network,
+    stamp: &str,
 ) -> anyhow::Result<(Arc<SqlStore>, Option<books_lock::BooksLock>)> {
     let db = &cfg.db;
-    let url = route
-        .books_url(db, cfg.name.as_deref())
-        .context("a local paper run keeps no books on disk")?;
+    let url = preflight::books_url(cfg, route)
+        .context("a local paper run keeps no books on disk unless [paper] persist = true")?;
     if db.url.is_none() {
         // The default SQLite file lives under data/ (gitignored).
         std::fs::create_dir_all("data").context("creating data/")?;
@@ -158,7 +158,7 @@ async fn open_books(
         tracing::debug!(lock = %l.path().display(), "books locked for this run");
     }
     let store = SqlStore::open(&url).await.context("opening the database")?;
-    store.bind_network(config::network_name(network)).await?;
+    store.bind_network(stamp).await?;
     Ok((Arc::new(store), lock))
 }
 
@@ -297,7 +297,7 @@ async fn run_spot(cfg: config::Config, route: Route, cancel_orphans: bool) -> an
     };
     // Hard error in every mode: fake-money networks need their own keys too.
     let creds = cfg.exchange.binance_credentials()?;
-    let (books, _books_lock) = open_books(&cfg, route, network).await?;
+    let (books, _books_lock) = open_books(&cfg, route, config::network_name(network)).await?;
     // Fail before connecting: a public API without a token is refused.
     config::api_token(&cfg.api, std::env::var(config::API_TOKEN_VAR).ok())?;
     let provider = BinanceSpotProvider::new(
@@ -322,7 +322,8 @@ async fn run_spot(cfg: config::Config, route: Route, cancel_orphans: bool) -> an
     } else {
         Orphans::Refuse
     });
-    let (mut observer, resume) = observe_run(&cfg, books.clone(), network, None).await?;
+    let (mut observer, resume) =
+        observe_run(&cfg, books.clone(), config::network_name(network), None).await?;
     let indicators = macro_live::Setup::from_config(&cfg)?;
     let fed = macro_live::WithIndicators::new(&provider, indicators);
     // The fills booked after the resumed state reach the strategy.
@@ -394,7 +395,7 @@ async fn run_okx(
     use exchange::okx::signed::Env;
     let creds = cfg.exchange.okx_credentials()?;
     let route = Route::OkxOrders(network);
-    let (books, _books_lock) = open_books(&cfg, route, network).await?;
+    let (books, _books_lock) = open_books(&cfg, route, config::network_name(network)).await?;
     config::api_token(&cfg.api, std::env::var(config::API_TOKEN_VAR).ok())?;
     let env = if network == Network::Live {
         Env::Live
@@ -418,7 +419,8 @@ async fn run_okx(
     } else {
         Orphans::Refuse
     });
-    let (mut observer, resume) = observe_run(&cfg, books.clone(), network, None).await?;
+    let (mut observer, resume) =
+        observe_run(&cfg, books.clone(), config::network_name(network), None).await?;
     let indicators = macro_live::Setup::from_config(&cfg)?;
     let fed = macro_live::WithIndicators::new(&provider, indicators);
     let fed = exchange::fills_mark::WithFillsMark::new(
@@ -469,10 +471,8 @@ async fn run_okx(
 }
 
 /// A paper run on MAX: MAX's live klines, the local paper broker. No key is
-/// read and no order leaves the process; books are in memory, so the run
-/// starts flat and saved strategy state is not resumed (it would describe
-/// positions this broker doesn't have). The API needs the order database
-/// and stays off.
+/// read and no order leaves the process. Books in memory (every run starts
+/// flat, no state resume) unless `[paper] persist` ([`run_local_paper`]).
 async fn run_max_paper(cfg: config::Config) -> anyhow::Result<()> {
     let paper = cfg
         .paper
@@ -510,6 +510,7 @@ async fn run_max_paper(cfg: config::Config) -> anyhow::Result<()> {
     run_local_paper(
         &cfg,
         &provider,
+        Route::MaxPaper,
         "starting: MAX prices, local paper fills, nothing sent to MAX",
     )
     .await
@@ -549,6 +550,7 @@ async fn run_binance_us_paper(cfg: config::Config) -> anyhow::Result<()> {
     run_local_paper(
         &cfg,
         &provider,
+        Route::BinanceUsPaper,
         "starting: Binance.US prices, local paper fills, nothing sent to Binance.US",
     )
     .await
@@ -588,6 +590,7 @@ async fn run_okx_paper(cfg: config::Config) -> anyhow::Result<()> {
     run_local_paper(
         &cfg,
         &provider,
+        Route::OkxPaper,
         "starting: OKX prices, local paper fills, nothing sent to OKX",
     )
     .await
@@ -638,6 +641,7 @@ async fn run_alpaca_paper(cfg: config::Config) -> anyhow::Result<()> {
     run_local_paper(
         &cfg,
         &provider,
+        Route::AlpacaPaper,
         "starting: Alpaca bars, local paper fills, nothing sent to Alpaca",
     )
     .await
@@ -670,6 +674,7 @@ async fn run_bybit_paper(cfg: config::Config) -> anyhow::Result<()> {
     run_local_paper(
         &cfg,
         &provider,
+        Route::BybitPaper,
         "starting: Bybit prices, local paper fills, nothing sent to Bybit",
     )
     .await
@@ -719,8 +724,8 @@ async fn bybit_paper_fees(
 /// perp broker with `[paper]` costs and `[perp]` leverage and margin over
 /// brackets from Hyperliquid's keyless margin tables ([`hyperliquid_terms`]),
 /// clearance `[perp] clearance` else 0 (Hyperliquid charges none). No key,
-/// no wallet, no db, no state resume; nothing sent to Hyperliquid but info
-/// requests.
+/// no wallet; books as [`run_local_paper`]; nothing sent to Hyperliquid but
+/// info requests.
 async fn run_hyperliquid_paper(cfg: config::Config) -> anyhow::Result<()> {
     use exchange::hyperliquid::paper::{HyperliquidPaperConfig, HyperliquidPaperProvider};
     let paper = cfg
@@ -752,6 +757,7 @@ async fn run_hyperliquid_paper(cfg: config::Config) -> anyhow::Result<()> {
     run_local_paper(
         &cfg,
         &provider,
+        Route::HyperliquidPaper,
         "starting: Hyperliquid perp prices and funding, local paper fills and margin, nothing sent to Hyperliquid",
     )
     .await
@@ -818,16 +824,21 @@ fn hyperliquid_paper_fees(paper: &config::PaperSection) -> anyhow::Result<FeeTab
     Ok(FeeTable::new(rule))
 }
 
-/// The engine over a local paper `provider` (live prices, in-memory paper
-/// broker): indicators, observer (API over in-memory books), no state
-/// resume (the broker starts flat), stop on a signal, kill switch.
+/// The engine over a local paper `provider` (live prices, local paper
+/// broker): indicators, observer, stop on a signal, kill switch. Books in
+/// memory (the API reads in-memory books fed from the run; every run
+/// starts flat, no state resume), unless `[paper] persist`: then in
+/// `route`'s paper database ([`preflight::books_url`], stamped `paper`),
+/// written every event and restored at start
+/// ([`exchange::paper_books`]), with strategy state saved and resumed
+/// and the API over those books, as a run with orders.
 async fn run_local_paper<P: exchange::Provider + Sync>(
     cfg: &config::Config,
     provider: &P,
-    start: &'static str,
+    route: Route,
+    start: &str,
 ) -> anyhow::Result<()> {
     let indicators = macro_live::Setup::from_config(cfg)?;
-    let fed = macro_live::WithIndicators::new(provider, indicators);
     let params = Params::new(cfg.strategy.params.clone());
     let mut strategy = strategy::build(&cfg.strategy.name, &params)?;
     let engine_cfg = EngineConfig {
@@ -836,29 +847,61 @@ async fn run_local_paper<P: exchange::Provider + Sync>(
         delist_exit: cfg.engine.delist_exit(),
         kill_switch: cfg.engine.kill_switch(),
     };
-    telemetry::start(&cfg.metrics);
-    let mut observer = paper_observer(cfg).await?;
+    if !cfg.paper.as_ref().is_some_and(|p| p.persist) {
+        let fed = macro_live::WithIndicators::new(provider, indicators);
+        telemetry::start(&cfg.metrics);
+        let mut observer = paper_observer(cfg).await?;
+        tracing::info!(
+            provider = provider.id(),
+            strategy = %cfg.strategy.name,
+            "{start}"
+        );
+        let outcome = tokio::select! {
+            r = engine::run_observed(&fed, strategy.as_mut(), params, &engine_cfg, &mut observer, None) => r.map(Some),
+            s = shutdown::signal() => {
+                eprintln!("{}: stopping", s?);
+                Ok(None)
+            }
+        };
+        let killed = finish_run(outcome?);
+        return tripped(killed);
+    }
+    let (books, _books_lock) = open_books(cfg, route, preflight::PAPER_NETWORK).await?;
+    let (mut observer, resume) =
+        observe_run(cfg, books.clone(), preflight::PAPER_NETWORK, None).await?;
+    let paper =
+        exchange::paper_books::WithPaperBooks::new(provider, books.clone(), cfg.whitelist.clone());
+    // The fills booked after the resumed state reach the strategy.
+    let marked = exchange::fills_mark::WithFillsMark::new(
+        &paper,
+        books.clone(),
+        resume.as_ref().and_then(|r| r.fills_mark),
+        cfg.whitelist.clone(),
+    );
+    let fed = macro_live::WithIndicators::new(&marked, indicators);
+    let resume = resume.map(|r| r.state);
     tracing::info!(
         provider = provider.id(),
         strategy = %cfg.strategy.name,
-        "{start}"
+        books = %preflight::books_url(cfg, route).unwrap_or_default(),
+        "{start}; paper books on disk"
     );
     let outcome = tokio::select! {
-        r = engine::run_observed(&fed, strategy.as_mut(), params, &engine_cfg, &mut observer, None) => r.map(Some),
+        r = engine::run_observed(&fed, strategy.as_mut(), params, &engine_cfg, &mut observer, resume) => r.map(Some),
         s = shutdown::signal() => {
             eprintln!("{}: stopping", s?);
             Ok(None)
         }
     };
+    observer.finish_state().await;
     let killed = finish_run(outcome?);
     tripped(killed)
 }
 
 /// A USDⓈ-M paper run: live futures prices and funding, the local perp
 /// broker with `[paper]` costs and `[perp]` margin; brackets read from
-/// the account (signed, keys from env). Like MAX paper: no db (the API,
-/// if on, reads in-memory books fed from the run), no state resume (the
-/// broker starts flat), nothing sent to Binance but data requests.
+/// the account (signed, keys from env). Books as [`run_local_paper`];
+/// nothing sent to Binance but data requests.
 async fn run_usdm_paper(cfg: config::Config) -> anyhow::Result<()> {
     use exchange::binance::usdm_paper::{UsdmPaperConfig, UsdmPaperProvider};
     let paper = cfg
@@ -901,33 +944,14 @@ async fn run_usdm_paper(cfg: config::Config) -> anyhow::Result<()> {
         },
         cfg.whitelist.clone(),
     );
-    let indicators = macro_live::Setup::from_config(&cfg)?;
-    let fed = macro_live::WithIndicators::new(&provider, indicators);
-    let params = Params::new(cfg.strategy.params.clone());
-    let mut strategy = strategy::build(&cfg.strategy.name, &params)?;
-    let engine_cfg = EngineConfig {
-        whitelist: cfg.whitelist.clone(),
-        history_len: cfg.engine.history_len,
-        delist_exit: cfg.engine.delist_exit(),
-        kill_switch: cfg.engine.kill_switch(),
-    };
-    telemetry::start(&cfg.metrics);
-    let mut observer = paper_observer(&cfg).await?;
-    tracing::info!(
-        provider = provider.id(),
-        strategy = %cfg.strategy.name,
-        leverage = perp.leverage,
-        "starting: Binance futures prices and funding, local paper fills and margin, nothing sent to Binance"
-    );
-    let outcome = tokio::select! {
-        r = engine::run_observed(&fed, strategy.as_mut(), params, &engine_cfg, &mut observer, None) => r.map(Some),
-        s = shutdown::signal() => {
-            eprintln!("{}: stopping", s?);
-            Ok(None)
-        }
-    };
-    let killed = finish_run(outcome?);
-    tripped(killed)
+    tracing::info!(leverage = perp.leverage, "perpetual paper margin");
+    run_local_paper(
+        &cfg,
+        &provider,
+        Route::UsdmPaper,
+        "starting: Binance futures prices and funding, local paper fills and margin, nothing sent to Binance",
+    )
+    .await
 }
 
 /// Serves the read-only API (and its dashboard, if asked) over `books`
@@ -968,9 +992,10 @@ async fn serve_api(
     Some(tx)
 }
 
-/// The observer of a local paper run (no database): metrics, and the API
-/// over in-memory books fed from its snapshots ([`paper_books`]); network
-/// shown as `paper`. No state saved: the broker starts flat every run.
+/// The observer of a local paper run without `[paper] persist` (no
+/// database): metrics, and the API over in-memory books fed from its
+/// snapshots ([`paper_books`]); network shown as `paper`. No state saved:
+/// the broker starts flat every run.
 async fn paper_observer(cfg: &config::Config) -> anyhow::Result<telemetry::RunObserver> {
     let mut observer = telemetry::RunObserver {
         include_money: cfg.metrics.include_money,
@@ -998,7 +1023,7 @@ async fn paper_observer(cfg: &config::Config) -> anyhow::Result<telemetry::RunOb
 async fn observe_run(
     cfg: &config::Config,
     books: Arc<SqlStore>,
-    network: Network,
+    network: &str,
     quotes: Option<tokio::sync::watch::Receiver<Vec<api::LiveQuote>>>,
 ) -> anyhow::Result<(telemetry::RunObserver, Option<state::Resume>)> {
     let api_token = config::api_token(&cfg.api, std::env::var(config::API_TOKEN_VAR).ok())?;
@@ -1015,7 +1040,7 @@ async fn observe_run(
         now,
     );
     telemetry::start(&cfg.metrics);
-    let live = serve_api(cfg, books, config::network_name(network), api_token, quotes).await;
+    let live = serve_api(cfg, books, network, api_token, quotes).await;
     Ok((
         telemetry::RunObserver {
             include_money: cfg.metrics.include_money,
@@ -1044,7 +1069,12 @@ async fn run_usdm_orders(
         .as_ref()
         .context("exchange.venue = \"binance-usdm\" needs a [perp] section")?;
     let creds = cfg.exchange.binance_credentials()?;
-    let (books, _books_lock) = open_books(&cfg, Route::UsdmOrders(network), network).await?;
+    let (books, _books_lock) = open_books(
+        &cfg,
+        Route::UsdmOrders(network),
+        config::network_name(network),
+    )
+    .await?;
     let books_ref = books.clone();
     let provider = UsdmProvider::new(
         UsdmConfig {
@@ -1066,7 +1096,8 @@ async fn run_usdm_orders(
     } else {
         Orphans::Refuse
     });
-    let (mut observer, resume) = observe_run(&cfg, books_ref.clone(), network, None).await?;
+    let (mut observer, resume) =
+        observe_run(&cfg, books_ref.clone(), config::network_name(network), None).await?;
     let indicators = macro_live::Setup::from_config(&cfg)?;
     let fed = macro_live::WithIndicators::new(&provider, indicators);
     // The fills booked after the resumed state reach the strategy.
@@ -1148,7 +1179,7 @@ async fn run_etoro(cfg: config::Config, network: Network, cfd: bool) -> anyhow::
     } else {
         Route::Etoro(network)
     };
-    let (books, _books_lock) = open_books(&cfg, route, network).await?;
+    let (books, _books_lock) = open_books(&cfg, route, config::network_name(network)).await?;
     let provider = EtoroProvider::new(
         client,
         EtoroConfig {
@@ -1164,7 +1195,8 @@ async fn run_etoro(cfg: config::Config, network: Network, cfd: bool) -> anyhow::
         books.clone(),
     );
     let (quote_tx, quote_rx) = quotes::channel(cfg.api.enabled);
-    let (mut observer, resume) = observe_run(&cfg, books.clone(), network, quote_rx).await?;
+    let (mut observer, resume) =
+        observe_run(&cfg, books.clone(), config::network_name(network), quote_rx).await?;
     let indicators = macro_live::Setup::from_config(&cfg)?;
     let fed = macro_live::WithIndicators::new(&provider, indicators);
     // The fills booked after the resumed state reach the strategy.
@@ -1233,8 +1265,8 @@ fn etoro_splits(cfg: &config::Config) -> anyhow::Result<Vec<bot_core::Split>> {
 
 /// An eToro CFD paper run (`[etoro] cfd`): the network's account for
 /// prices only (demo unless `live`), the local CFD broker with `[paper]`
-/// costs. Like the other local paper runs: no db, no state resume (the
-/// broker starts flat), nothing sent to eToro but data requests.
+/// costs. Books as the other local paper runs ([`run_local_paper`]);
+/// nothing sent to eToro but data requests.
 async fn run_etoro_cfd_paper(cfg: config::Config, network: Network) -> anyhow::Result<()> {
     use exchange::etoro::cfd_paper::{CfdPaper, EtoroCfdPaperProvider};
     use exchange::etoro::feed::EtoroConfig;
@@ -1288,36 +1320,17 @@ async fn run_etoro_cfd_paper(cfg: config::Config, network: Network) -> anyhow::R
         },
         cfg.whitelist.clone(),
     );
-    let indicators = macro_live::Setup::from_config(&cfg)?;
-    let fed = macro_live::WithIndicators::new(&provider, indicators);
-    let params = Params::new(cfg.strategy.params.clone());
-    let mut strategy = strategy::build(&cfg.strategy.name, &params)?;
-    let engine_cfg = EngineConfig {
-        whitelist: cfg.whitelist.clone(),
-        history_len: cfg.engine.history_len,
-        delist_exit: cfg.engine.delist_exit(),
-        kill_switch: cfg.engine.kill_switch(),
-    };
-    telemetry::start(&cfg.metrics);
-    let mut observer = paper_observer(&cfg).await?;
     tracing::warn!(
         "CFD paper: dividends are not paid or received, overnight fees not charged (1x)"
     );
-    tracing::info!(
-        provider = provider.id(),
-        account = ?account,
-        strategy = %cfg.strategy.name,
-        "starting: eToro prices, local CFD paper fills, nothing sent to eToro"
-    );
-    let outcome = tokio::select! {
-        r = engine::run_observed(&fed, strategy.as_mut(), params, &engine_cfg, &mut observer, None) => r.map(Some),
-        s = shutdown::signal() => {
-            eprintln!("{}: stopping", s?);
-            Ok(None)
-        }
-    };
-    let killed = finish_run(outcome?);
-    tripped(killed)
+    tracing::info!(account = ?account, "eToro account for prices");
+    run_local_paper(
+        &cfg,
+        &provider,
+        Route::EtoroCfdPaper(network),
+        "starting: eToro prices, local CFD paper fills, nothing sent to eToro",
+    )
+    .await
 }
 
 /// A signed client of `network`'s USDⓈ-M host with `creds`.
@@ -3406,6 +3419,7 @@ mod tests {
             slippage_bps: dec!(5),
             slippage_extended_bps: None,
             slippage_overnight_bps: None,
+            persist: false,
         };
         let stated = (dec!(0.001), dec!(0.002), "stated");
         let ok = || Some(std::future::ready(Ok((dec!(0.0003), dec!(0.0007)))));
@@ -3480,6 +3494,7 @@ mod tests {
             slippage_bps: dec!(5),
             slippage_extended_bps: None,
             slippage_overnight_bps: None,
+            persist: false,
         };
         let insts: Vec<bot_core::Instrument> = {
             let mut v = Vec::new();

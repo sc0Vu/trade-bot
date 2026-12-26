@@ -10,7 +10,11 @@
 //!
 //! Instruments are fetched from the venue (asset-class math lives in
 //! `Instrument`), so even `--books-only` needs the network; eToro also
-//! needs its keys for that.
+//! needs its keys for that. A persisted local paper run's books (`[paper]
+//! persist`, stamped `paper`) are the exception: replayed with the
+//! instruments the run saved, offline, plus the saved paper account
+//! against the holdings and its money against its positions; there is no
+//! venue account to read.
 
 use crate::config::{self, Config};
 use crate::preflight::{self, Route};
@@ -123,13 +127,15 @@ pub async fn run(a: AuditArgs) -> anyhow::Result<()> {
     let cfg = Config::load(a.config.as_deref())?;
     let keys = Keys::load(a.env_file.as_deref())?;
     let route = preflight::books_route(&cfg)?;
-    let network = match route {
+    // The network the books are stamped with; a persisted paper run's are
+    // stamped `paper` and read no venue account.
+    let want = match route {
         Route::Spot(n)
         | Route::UsdmOrders(n)
         | Route::Etoro(n)
         | Route::EtoroCfd(n)
-        | Route::OkxOrders(n) => n,
-        Route::BinanceUsOrders => Network::Live,
+        | Route::OkxOrders(n) => config::network_name(n),
+        Route::BinanceUsOrders => config::network_name(Network::Live),
         Route::UsdmPaper
         | Route::MaxPaper
         | Route::BinanceUsPaper
@@ -137,15 +143,11 @@ pub async fn run(a: AuditArgs) -> anyhow::Result<()> {
         | Route::AlpacaPaper
         | Route::BybitPaper
         | Route::HyperliquidPaper
-        | Route::EtoroCfdPaper(_) => {
-            unreachable!("books_route refuses paper runs")
-        }
+        | Route::EtoroCfdPaper(_) => preflight::PAPER_NETWORK,
     };
     let url = match a.db {
         Some(u) => u,
-        None => route
-            .books_url(&cfg.db, cfg.name.as_deref())
-            .context("no books on disk")?,
+        None => preflight::books_url(&cfg, route).context("no books on disk")?,
     };
     if a.migrate {
         SqlStore::open(&url)
@@ -166,7 +168,6 @@ pub async fn run(a: AuditArgs) -> anyhow::Result<()> {
         pending.join(", ")
     );
     let stamped = store.network().await?;
-    let want = config::network_name(network);
     if let Some(n) = &stamped {
         anyhow::ensure!(
             n == want,
@@ -197,6 +198,10 @@ pub async fn run(a: AuditArgs) -> anyhow::Result<()> {
     let mut findings = Vec::new();
     match route {
         Route::Spot(_) | Route::BinanceUsOrders => {
+            let network = match route {
+                Route::Spot(n) => n,
+                _ => Network::Live,
+            };
             let us = route == Route::BinanceUsOrders;
             let rest = cfg.exchange.rest_url.clone().unwrap_or_else(|| {
                 if us {
@@ -368,7 +373,7 @@ pub async fn run(a: AuditArgs) -> anyhow::Result<()> {
         | Route::BybitPaper
         | Route::HyperliquidPaper
         | Route::EtoroCfdPaper(_) => {
-            unreachable!("books_route refuses paper runs")
+            findings.extend(paper(&store, &trades, &funding, &splits, &holdings, &orders).await?);
         }
     }
 
@@ -381,7 +386,9 @@ pub async fn run(a: AuditArgs) -> anyhow::Result<()> {
     }
     let errors = findings.iter().filter(|f| f.level == Level::Error).count();
     let notes = findings.iter().filter(|f| f.level == Level::Note).count();
-    if a.books_only {
+    if route.is_local_paper() {
+        println!("(paper books: no venue account to read)");
+    } else if a.books_only {
         println!("(books only: the account was not read)");
     }
     anyhow::ensure!(
@@ -390,6 +397,52 @@ pub async fn run(a: AuditArgs) -> anyhow::Result<()> {
     );
     println!("audit: no errors, {notes} note(s)");
     Ok(())
+}
+
+/// A persisted paper run's books (`[paper] persist`): the trade log,
+/// credits and splits replayed with the instruments the run saved (no
+/// venue asked, no key needed), the saved account's positions against
+/// the holdings, and its money against its positions
+/// ([`exchange::paper::PaperAccount::check_money`]).
+async fn paper(
+    store: &SqlStore,
+    trades: &[storage::LoggedTrade],
+    funding: &[storage::FundingEntry],
+    splits: &[bot_core::Split],
+    holdings: &[bot_core::Position],
+    orders: &[storage::JournalOrder],
+) -> anyhow::Result<Vec<Finding>> {
+    use exchange::paper_books::{SavedAccount, check_positions};
+    use storage::PaperAccountRepository;
+    let Some(text) = store.load_paper_account().await? else {
+        let level = if trades.is_empty() && holdings.is_empty() {
+            Finding::note(
+                None,
+                "no paper account saved yet: the run never settled an event",
+            )
+        } else {
+            Finding::error(None, "trades but no paper account: not a paper run's books")
+        };
+        return Ok(vec![level]);
+    };
+    let saved = SavedAccount::decode(&text)?;
+    let mut out = check_books(
+        trades,
+        funding,
+        splits,
+        holdings,
+        orders,
+        &saved.instruments_by_id(),
+    );
+    out.push(match check_positions(&saved.account, holdings) {
+        Ok(()) => Finding::ok(None, "saved paper account: positions = holdings"),
+        Err(e) => Finding::error(None, e),
+    });
+    out.push(match saved.account.check_money() {
+        Ok(()) => Finding::ok(None, "saved paper account: cash adds up with the positions"),
+        Err(e) => Finding::error(None, e),
+    });
+    Ok(out)
 }
 
 fn spot_rest(n: Network) -> &'static str {
@@ -476,6 +529,103 @@ mod tests {
             ("k1".to_owned(), "s1".to_owned())
         );
         assert!(sub.binance(&binance).is_err());
+    }
+
+    async fn paper_errors(store: &SqlStore) -> usize {
+        paper(
+            store,
+            &store.all_trades().await.unwrap(),
+            &store.all_funding().await.unwrap(),
+            &store.all_splits().await.unwrap(),
+            &store.list_holdings().await.unwrap(),
+            &[],
+        )
+        .await
+        .unwrap()
+        .iter()
+        .filter(|f| f.level == Level::Error)
+        .count()
+    }
+
+    /// Paper books: bought 1 @ 100 with a 0.1 quote fee from 1,000 →
+    /// holding basis 100.1, saved cash 899.9 (= 1,000 − 100.1): the replay,
+    /// the positions and the money all check out. A saved cash of 900
+    /// doesn't add up: one error.
+    #[tokio::test]
+    async fn paper_books_are_audited_offline() {
+        use bot_core::{
+            Asset, AssetClass, Fee, Fill, FillSpec, InstrumentSpec, Liquidity, Notional, OrderId,
+            Position, Price, Qty, Side, Timestamp,
+        };
+        use exchange::paper::{PaperAccount, SpotAccount, SpotCash};
+        use exchange::paper_books::{SAVED_VERSION, SavedAccount};
+        use rust_decimal_macros::dec;
+        use storage::{PaperAccountRepository, PaperStep};
+        let btc = Instrument::new(InstrumentSpec {
+            id: "max:BTCUSDT".parse().unwrap(),
+            class: AssetClass::Spot,
+            base: Asset::new("BTC").unwrap(),
+            quote: Asset::new("USDT").unwrap(),
+            tick_size: Price::new(dec!(0.01)),
+            lot_size: Qty::new(dec!(0.0001)),
+            min_qty: Qty::new(dec!(0.0001)),
+            min_notional: Notional::ZERO,
+            max_open_orders: None,
+            max_open_stops: None,
+            price_band: None,
+        })
+        .unwrap();
+        let held = Position::from_parts(
+            btc.id.clone(),
+            Qty::new(dec!(1)),
+            Notional::new(dec!(100.1)),
+            Notional::ZERO,
+        )
+        .unwrap();
+        let saved = |balance| SavedAccount {
+            version: SAVED_VERSION,
+            account: PaperAccount::Spot(SpotAccount {
+                cash: Some(SpotCash {
+                    asset: Asset::new("USDT").unwrap(),
+                    initial: Notional::new(dec!(1000)),
+                    transferred: Notional::ZERO,
+                    balance: Notional::new(balance),
+                }),
+                positions: vec![held.clone()],
+                last_close: Default::default(),
+            }),
+            instruments: vec![btc.clone()],
+        };
+        let fill = Fill::new(FillSpec {
+            order_id: OrderId::new("o-1").unwrap(),
+            instrument: btc.id.clone(),
+            side: Side::Buy,
+            qty: Qty::new(dec!(1)),
+            price: Price::new(dec!(100)),
+            fee: Fee::Quote(Notional::new(dec!(0.1))),
+            liquidity: Liquidity::Taker,
+            ts: Timestamp::from_millis(1),
+        })
+        .unwrap();
+        let store = SqlStore::in_memory().await.unwrap();
+        let step = |fills: Vec<(Fill, Instrument)>, s: SavedAccount| PaperStep {
+            fills,
+            credits: vec![],
+            split: None,
+            expect: vec![held.clone()],
+            account: serde_json::to_string(&s).unwrap(),
+            at: Timestamp::from_millis(1),
+        };
+        store
+            .record_paper_step(&step(vec![(fill, btc.clone())], saved(dec!(899.9))))
+            .await
+            .unwrap();
+        assert_eq!(paper_errors(&store).await, 0);
+        store
+            .record_paper_step(&step(vec![], saved(dec!(900))))
+            .await
+            .unwrap();
+        assert_eq!(paper_errors(&store).await, 1);
     }
 
     #[test]

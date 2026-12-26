@@ -1,5 +1,7 @@
 //! Books for the read-only API on a local paper run (Binance futures
-//! paper, MAX paper). Those runs keep no database: the paper broker in
+//! paper, MAX paper) without `[paper] persist` (with it, the run's own
+//! database serves the API: `exchange::paper_books`). Those runs keep no
+//! database: the paper broker in
 //! memory is the books, and it starts flat every run. So the API reads an
 //! in-memory store ([`storage::SqlStore::in_memory`]) that this recorder
 //! fills from the engine's snapshots: every fill once, and each changed
