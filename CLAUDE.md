@@ -962,11 +962,17 @@ by signed `GET /api/v3/account` + `canTrade`, bad key = error before first candl
    500/page, no price. Limits 1200 weight/min per IP, info 20, 80%; 429 → hold 10 s. Fee default
    0.015% maker / 0.045% taker base tier (unverified). `fetch-data`/`backtest --venue hyperliquid`
    (funding via `backtest::FundingHistory`; `PerpData` liquidation_fee 0 + brackets; no mark history →
-   trade bar + warning; funding valued at bar open). Paper: `Route::HyperliquidPaper` →
-   `HyperliquidPaperProvider` = `FundingWatch`(oracle price at poll) ∘ `StatusWatch`(delisted/unlisted =
+   backtest on trade bar + warning; funding valued at bar open). Paper: `Route::HyperliquidPaper` →
+   `HyperliquidPaperProvider` = `MarkWatch`(`hyperliquid::mark::MarkSampler`) ∘ `FundingWatch`(oracle price at poll) ∘ `StatusWatch`(delisted/unlisted =
    not trading, 60 s) ∘ `HyperliquidFeed` (REST poll 3 s after each boundary, not ws: ws pushes forming
    bars only, last push missed a bar's final trade 2026-12-25; tradeless minutes filled flat at last
    close, volume 0; warm-up ≥ 1000 bars back) + `PerpPaperBroker` (clearance `[perp] clearance` else 0).
+   Mark (docs 2026-12-26: "Liquidations use the mark price", updated ~3 s): `MarkSampler` = one ws
+   `activeAssetCtx` per coin (~1 s apart, changed or not; local arrival time, no REST weight, ping 30 s,
+   silent 90 s → reconnect); `Marks::bar` = step function over [open, close] (open = sample in force,
+   high/low incl. inside, close = last ≤ close), only if watched whole (first sample ≤ open, no gap >
+   `MAX_GAP` 10 s) → `MarketEvent::Mark` before the trade bar; else warning + trade range (first bar
+   always). Bias: sampled range ≤ venue's → paper optimistic on liquidation, never pessimistic.
    Config: `[paper]` + `[perp]` required (fills local only), leverage ≤ coin maxLeverage, cross refused
    on onlyIsolated, no 1s / URL overrides / key vars, live refused; no db/resume. Smoke 2026-12-25: 1m
    sma_long_short BTC, fill at next open, fee 0.045%. No signed client: no order ever sent.
