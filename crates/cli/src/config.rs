@@ -79,6 +79,211 @@ pub struct Config {
     /// (`ctx.indicator`). Default none: the run fetches nothing.
     #[serde(default)]
     pub indicators: IndicatorsSection,
+    /// SEC 8-K filings of whitelisted US stocks (`crate::filings`): the
+    /// engine refuses opening orders after a bankruptcy or listing notice.
+    /// Default none.
+    #[serde(default)]
+    pub filings: FilingsSection,
+    /// Quote stablecoins watched for a broken USD peg (`crate::depeg`):
+    /// the engine refuses opening orders priced in one while it is off.
+    /// Default none.
+    #[serde(default)]
+    pub depeg: DepegSection,
+}
+
+/// One whitelist instrument named by `key`: a full id, or a bare symbol
+/// found on exactly one venue of the whitelist.
+pub(crate) fn whitelisted(
+    key: &str,
+    whitelist: &[InstrumentId],
+    what: &str,
+) -> anyhow::Result<InstrumentId> {
+    let matches: Vec<&InstrumentId> = whitelist
+        .iter()
+        .filter(|i| {
+            if key.contains(':') {
+                i.to_string().eq_ignore_ascii_case(key)
+            } else {
+                i.symbol().as_str().eq_ignore_ascii_case(key)
+            }
+        })
+        .collect();
+    match matches.as_slice() {
+        [one] => Ok((*one).clone()),
+        [] => bail!("{what}: {key:?} is not in the whitelist"),
+        _ => bail!("{what}: {key:?} is on more than one venue here; write the full id"),
+    }
+}
+
+/// `[filings]`: whose SEC 8-Ks a run watches (`crate::filings`) and what
+/// the engine does about them (`engine::FilingGate`).
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FilingsSection {
+    /// Whitelisted US stocks (bare symbol or full id) whose 8-Ks are
+    /// watched; empty = off. Needs env `SEC_USER_AGENT` to download
+    /// (without it the cache alone, one warning).
+    #[serde(default)]
+    pub symbols: Vec<String>,
+    /// Minutes between downloads (default 5, 1 to 10: a filing counts as
+    /// known 15 minutes after acceptance, in backtests too).
+    #[serde(default = "five")]
+    pub poll_minutes: u64,
+    /// Cache root (filings under `<data_dir>/filings/sec/`). Default `data`.
+    #[serde(default = "data_dir")]
+    pub data_dir: std::path::PathBuf,
+    /// Refuse opening orders after an item 3.01 (listing notice) too
+    /// (default true). A voluntary move between exchanges is filed under it
+    /// as well.
+    #[serde(default = "yes")]
+    pub listing_notice: bool,
+    /// Close the position at market after an item 1.03 (bankruptcy), as the
+    /// delisting exit does (default false: only new buys refused).
+    #[serde(default)]
+    pub exit_on_bankruptcy: bool,
+    /// Days the gate holds after the filing became known (default 365).
+    #[serde(default = "a_year")]
+    pub window_days: u64,
+}
+
+fn five() -> u64 {
+    5
+}
+
+fn a_year() -> u64 {
+    365
+}
+
+impl Default for FilingsSection {
+    fn default() -> Self {
+        Self {
+            symbols: Vec::new(),
+            poll_minutes: five(),
+            data_dir: data_dir(),
+            listing_notice: yes(),
+            exit_on_bankruptcy: false,
+            window_days: a_year(),
+        }
+    }
+}
+
+impl FilingsSection {
+    /// The watched instruments, checked against `whitelist`, and the poll.
+    pub(crate) fn checked(&self, whitelist: &[InstrumentId]) -> anyhow::Result<Vec<InstrumentId>> {
+        if !(1..=crate::filings::MAX_POLL_MINUTES).contains(&self.poll_minutes) {
+            bail!(
+                "filings.poll_minutes must be 1 to {} (a filing counts as known 15 minutes after acceptance)",
+                crate::filings::MAX_POLL_MINUTES
+            );
+        }
+        if self.window_days == 0 {
+            bail!("filings.window_days must be >= 1");
+        }
+        let mut out = Vec::new();
+        for key in &self.symbols {
+            let id = whitelisted(key, whitelist, "filings.symbols")?;
+            if out.contains(&id) {
+                bail!("filings.symbols lists {id} twice");
+            }
+            out.push(id);
+        }
+        Ok(out)
+    }
+
+    /// The engine's response.
+    pub(crate) fn gate(&self) -> engine::FilingGate {
+        engine::FilingGate {
+            bankruptcy: true,
+            listing_notice: self.listing_notice,
+            exit_on_bankruptcy: self.exit_on_bankruptcy,
+            window: std::time::Duration::from_secs(self.window_days.saturating_mul(86_400)),
+        }
+    }
+}
+
+/// `[depeg]`: which quote stablecoins a run watches (`crate::depeg`) and
+/// what the engine does while one is off its peg (`engine::DepegGate`).
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DepegSection {
+    /// Coins watched (`USDT`, `USDC`); empty = off.
+    #[serde(default)]
+    pub assets: Vec<String>,
+    /// Largest distance from $1 still counted as pegged (default `"0.02"`).
+    #[serde(default = "two_percent", deserialize_with = "exact_decimal")]
+    pub threshold: Decimal,
+    /// Consecutive hourly closes needed to change state (default 2).
+    #[serde(default = "two")]
+    pub bars: usize,
+    /// Minutes between downloads (default 5, 1 to 8: a bar counts as known
+    /// 10 minutes after its close, in backtests too).
+    #[serde(default = "five")]
+    pub poll_minutes: u64,
+    /// Cache root (bars under `<data_dir>/depeg/`). Default `data`.
+    #[serde(default = "data_dir")]
+    pub data_dir: std::path::PathBuf,
+    /// Close positions quoted in a depegged coin at market (default
+    /// false). A spot sell is paid in that coin: this cuts price exposure,
+    /// it doesn't get out of the coin.
+    #[serde(default)]
+    pub exit: bool,
+}
+
+fn two_percent() -> Decimal {
+    Decimal::new(2, 2)
+}
+
+fn two() -> usize {
+    2
+}
+
+impl Default for DepegSection {
+    fn default() -> Self {
+        Self {
+            assets: Vec::new(),
+            threshold: two_percent(),
+            bars: two(),
+            poll_minutes: five(),
+            data_dir: data_dir(),
+            exit: false,
+        }
+    }
+}
+
+impl DepegSection {
+    /// The watched coins (each with a USD reference), the rule, checked.
+    pub(crate) fn checked(&self) -> anyhow::Result<(Vec<bot_core::Asset>, crate::depeg::Rule)> {
+        if !(1..=crate::depeg::MAX_POLL_MINUTES).contains(&self.poll_minutes) {
+            bail!(
+                "depeg.poll_minutes must be 1 to {} (a bar counts as known 10 minutes after its close)",
+                crate::depeg::MAX_POLL_MINUTES
+            );
+        }
+        let rule = crate::depeg::Rule {
+            threshold: self.threshold,
+            bars: self.bars,
+        }
+        .checked()?;
+        let mut out = Vec::new();
+        for a in &self.assets {
+            let asset =
+                bot_core::Asset::new(a.as_str()).with_context(|| format!("depeg.assets: {a:?}"))?;
+            crate::depeg::pair_of(&asset).context("depeg.assets")?;
+            if out.contains(&asset) {
+                bail!("depeg.assets lists {asset} twice");
+            }
+            out.push(asset);
+        }
+        Ok((out, rule))
+    }
+
+    /// The engine's response.
+    pub(crate) fn gate(&self) -> engine::DepegGate {
+        engine::DepegGate {
+            refuse: true,
+            exit: self.exit,
+        }
+    }
 }
 
 /// `[indicators]`: which market-wide series a run fetches and hands the
@@ -1061,6 +1266,8 @@ impl Config {
         if let Some(perp) = cfg.perp.as_mut() {
             perp.resolve(&cfg.whitelist)?;
         }
+        cfg.filings.checked(&cfg.whitelist)?;
+        cfg.depeg.checked()?;
         cfg.validate()?;
         Ok(cfg)
     }
@@ -1790,6 +1997,71 @@ mod tests {
             let off_okx = MIN.replace("[exchange]", "[exchange]\npassphrase_env = \"P\"");
             assert!(parse(&off_okx).is_err());
             assert_eq!(parse(MIN).unwrap().exchange.passphrase_var(), None);
+            Ok(())
+        });
+    }
+
+    /// `[filings]` names whitelisted stocks (bare or full id) and becomes
+    /// the engine's gate; `[depeg]` names coins with a USD reference.
+    /// Off by default; bad entries refused at load.
+    #[test]
+    fn filings_and_depeg_sections_are_checked_at_load() {
+        const BASE: &str = r#"
+            whitelist = ["AAPL", "MSFT"]
+            [exchange]
+            venue = "alpaca"
+            interval = "1d"
+            [paper]
+            initial_cash = "1000"
+            slippage_bps = "1"
+            [strategy]
+            name = "buy_and_hold"
+            params = { coin = "AAPL", quote_amount = "100", fee = "0", slippage_bps = "1" }
+        "#;
+        Jail::expect_with(|_| {
+            let c = parse(BASE).unwrap();
+            assert!(c.filings.checked(&c.whitelist).unwrap().is_empty());
+            assert_eq!(c.filings.gate(), engine::FilingGate::default());
+            assert_eq!(c.depeg.gate(), engine::DepegGate::default());
+            let on = format!(
+                "{BASE}\n[filings]\nsymbols = [\"aapl\", \"alpaca:MSFT\"]\nexit_on_bankruptcy = true\n\
+                 listing_notice = false\nwindow_days = 30\n[depeg]\nassets = [\"USDT\"]\n\
+                 threshold = \"0.03\"\nbars = 3\nexit = true\n"
+            );
+            let c = parse(&on).unwrap();
+            let ids: Vec<String> = c
+                .filings
+                .checked(&c.whitelist)
+                .unwrap()
+                .iter()
+                .map(ToString::to_string)
+                .collect();
+            assert_eq!(ids, ["alpaca:AAPL", "alpaca:MSFT"]);
+            assert_eq!(
+                c.filings.gate(),
+                engine::FilingGate {
+                    bankruptcy: true,
+                    listing_notice: false,
+                    exit_on_bankruptcy: true,
+                    window: std::time::Duration::from_secs(30 * 86_400),
+                }
+            );
+            let (assets, rule) = c.depeg.checked().unwrap();
+            assert_eq!(assets[0].as_str(), "USDT");
+            assert_eq!((rule.threshold, rule.bars), (Decimal::new(3, 2), 3));
+            assert!(c.depeg.gate().exit);
+            for bad in [
+                "[filings]\nsymbols = [\"TSLA\"]",
+                "[filings]\nsymbols = [\"AAPL\", \"aapl\"]",
+                "[filings]\npoll_minutes = 11",
+                "[filings]\nwindow_days = 0",
+                "[depeg]\nassets = [\"FDUSD\"]",
+                "[depeg]\nthreshold = 0.02",
+                "[depeg]\nbars = 0",
+                "[depeg]\npoll_minutes = 9",
+            ] {
+                assert!(parse(&format!("{BASE}\n{bad}\n")).is_err(), "{bad}");
+            }
             Ok(())
         });
     }

@@ -9,9 +9,12 @@ mod config;
 mod configure;
 mod console;
 mod date;
+mod depeg;
 mod dividends;
 mod dsr;
+mod filings;
 mod gate;
+mod guard_live;
 mod logging;
 mod macro_data;
 mod macro_live;
@@ -326,6 +329,7 @@ async fn run_spot(cfg: config::Config, route: Route, cancel_orphans: bool) -> an
         observe_run(&cfg, books.clone(), config::network_name(network), None).await?;
     let indicators = macro_live::Setup::from_config(&cfg)?;
     let fed = macro_live::WithIndicators::new(&provider, indicators);
+    let fed = guard_live::WithGuards::new(&fed, guard_live::sources(&cfg)?);
     // The fills booked after the resumed state reach the strategy.
     let fed = exchange::fills_mark::WithFillsMark::new(
         &fed,
@@ -341,7 +345,8 @@ async fn run_spot(cfg: config::Config, route: Route, cancel_orphans: bool) -> an
         history_len: cfg.engine.history_len,
         delist_exit: cfg.engine.delist_exit(),
         kill_switch: cfg.engine.kill_switch(),
-        ..Default::default()
+        filings: cfg.filings.gate(),
+        depeg: cfg.depeg.gate(),
     };
     match (exchange, network) {
         (SpotExchange::BinanceUs, _) => eprintln!(
@@ -424,6 +429,7 @@ async fn run_okx(
         observe_run(&cfg, books.clone(), config::network_name(network), None).await?;
     let indicators = macro_live::Setup::from_config(&cfg)?;
     let fed = macro_live::WithIndicators::new(&provider, indicators);
+    let fed = guard_live::WithGuards::new(&fed, guard_live::sources(&cfg)?);
     let fed = exchange::fills_mark::WithFillsMark::new(
         &fed,
         books.clone(),
@@ -438,7 +444,8 @@ async fn run_okx(
         history_len: cfg.engine.history_len,
         delist_exit: cfg.engine.delist_exit(),
         kill_switch: cfg.engine.kill_switch(),
-        ..Default::default()
+        filings: cfg.filings.gate(),
+        depeg: cfg.depeg.gate(),
     };
     if env == Env::Live {
         eprintln!("LIVE: sending real orders to OKX");
@@ -848,10 +855,12 @@ async fn run_local_paper<P: exchange::Provider + Sync>(
         history_len: cfg.engine.history_len,
         delist_exit: cfg.engine.delist_exit(),
         kill_switch: cfg.engine.kill_switch(),
-        ..Default::default()
+        filings: cfg.filings.gate(),
+        depeg: cfg.depeg.gate(),
     };
     if !cfg.paper.as_ref().is_some_and(|p| p.persist) {
         let fed = macro_live::WithIndicators::new(provider, indicators);
+        let fed = guard_live::WithGuards::new(&fed, guard_live::sources(cfg)?);
         telemetry::start(&cfg.metrics);
         let mut observer = paper_observer(cfg).await?;
         tracing::info!(
@@ -882,6 +891,7 @@ async fn run_local_paper<P: exchange::Provider + Sync>(
         cfg.whitelist.clone(),
     );
     let fed = macro_live::WithIndicators::new(&marked, indicators);
+    let fed = guard_live::WithGuards::new(&fed, guard_live::sources(cfg)?);
     let resume = resume.map(|r| r.state);
     tracing::info!(
         provider = provider.id(),
@@ -1103,6 +1113,7 @@ async fn run_usdm_orders(
         observe_run(&cfg, books_ref.clone(), config::network_name(network), None).await?;
     let indicators = macro_live::Setup::from_config(&cfg)?;
     let fed = macro_live::WithIndicators::new(&provider, indicators);
+    let fed = guard_live::WithGuards::new(&fed, guard_live::sources(&cfg)?);
     // The fills booked after the resumed state reach the strategy.
     let fed = exchange::fills_mark::WithFillsMark::new(
         &fed,
@@ -1118,7 +1129,8 @@ async fn run_usdm_orders(
         history_len: cfg.engine.history_len,
         delist_exit: cfg.engine.delist_exit(),
         kill_switch: cfg.engine.kill_switch(),
-        ..Default::default()
+        filings: cfg.filings.gate(),
+        depeg: cfg.depeg.gate(),
     };
     if network == Network::Live {
         eprintln!("LIVE: sending real orders to Binance USDⓈ-M futures");
@@ -1203,6 +1215,7 @@ async fn run_etoro(cfg: config::Config, network: Network, cfd: bool) -> anyhow::
         observe_run(&cfg, books.clone(), config::network_name(network), quote_rx).await?;
     let indicators = macro_live::Setup::from_config(&cfg)?;
     let fed = macro_live::WithIndicators::new(&provider, indicators);
+    let fed = guard_live::WithGuards::new(&fed, guard_live::sources(&cfg)?);
     // The fills booked after the resumed state reach the strategy.
     let fed = exchange::fills_mark::WithFillsMark::new(
         &fed,
@@ -1218,7 +1231,8 @@ async fn run_etoro(cfg: config::Config, network: Network, cfd: bool) -> anyhow::
         history_len: cfg.engine.history_len,
         delist_exit: cfg.engine.delist_exit(),
         kill_switch: cfg.engine.kill_switch(),
-        ..Default::default()
+        filings: cfg.filings.gate(),
+        depeg: cfg.depeg.gate(),
     };
     let quote_source = quotes::EtoroQuotes(&provider);
     if account == Account::Real {
@@ -1620,6 +1634,87 @@ struct BacktestArgs {
     /// cached `liquidationFee` of the symbols.
     #[arg(long, value_parser = parse_decimal)]
     clearance: Option<Decimal>,
+    #[command(flatten)]
+    guards: GuardArgs,
+}
+
+/// The backtest's filing and depeg gates (`[filings]` / `[depeg]` of a
+/// run). Off by default.
+#[derive(Args, Clone, Debug, Default)]
+struct GuardArgs {
+    /// Whitelisted US stocks whose SEC 8-K filings to replay, each known
+    /// 15 minutes after EDGAR accepted it: after a bankruptcy (item 1.03)
+    /// or listing notice (3.01) opening orders are refused. A symbol not
+    /// cached, or cached before `--to`, is downloaded first (needs env
+    /// `SEC_USER_AGENT`: a name and contact email, as SEC asks).
+    #[arg(long, value_delimiter = ',')]
+    filings: Vec<String>,
+    /// Days the filing gate holds after the filing (default 365).
+    #[arg(long)]
+    filing_window_days: Option<u64>,
+    /// Don't refuse opening orders after an item 3.01 (a voluntary move
+    /// between exchanges is filed under it too).
+    #[arg(long)]
+    no_listing_gate: bool,
+    /// Close the position at market after an item 1.03.
+    #[arg(long)]
+    exit_on_bankruptcy: bool,
+    /// Quote stablecoins to watch (`USDT`, `USDC`) against Bitstamp's
+    /// hourly USD prices (keyless, downloaded up to `--to` when the cache
+    /// ends before): while one is off its peg, opening orders priced in it
+    /// are refused.
+    #[arg(long, value_delimiter = ',')]
+    depeg: Vec<String>,
+    /// Largest distance from $1 still counted as pegged (default 0.02).
+    #[arg(long, value_parser = parse_decimal)]
+    depeg_threshold: Option<Decimal>,
+    /// Consecutive hourly closes that change the peg state (default 2).
+    #[arg(long)]
+    depeg_bars: Option<usize>,
+    /// Close positions priced in a depegged coin at market (paid in that
+    /// coin).
+    #[arg(long)]
+    depeg_exit: bool,
+}
+
+impl GuardArgs {
+    fn filing_gate(&self) -> engine::FilingGate {
+        engine::FilingGate {
+            bankruptcy: true,
+            listing_notice: !self.no_listing_gate,
+            exit_on_bankruptcy: self.exit_on_bankruptcy,
+            window: self
+                .filing_window_days
+                .map_or(engine::DEFAULT_FILING_WINDOW, |d| {
+                    Duration::from_secs(d.saturating_mul(86_400))
+                }),
+        }
+    }
+
+    fn depeg_gate(&self) -> engine::DepegGate {
+        engine::DepegGate {
+            refuse: true,
+            exit: self.depeg_exit,
+        }
+    }
+
+    /// The watched coins and the rule, checked.
+    fn depeg_rule(&self) -> anyhow::Result<(Vec<bot_core::Asset>, depeg::Rule)> {
+        let d = depeg::Rule::default();
+        let rule = depeg::Rule {
+            threshold: self.depeg_threshold.unwrap_or(d.threshold),
+            bars: self.depeg_bars.unwrap_or(d.bars),
+        }
+        .checked()?;
+        let mut assets = Vec::new();
+        for a in &self.depeg {
+            let asset =
+                bot_core::Asset::new(a.as_str()).with_context(|| format!("--depeg {a:?}"))?;
+            depeg::pair_of(&asset)?;
+            assets.push(asset);
+        }
+        Ok((assets, rule))
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
@@ -1903,6 +1998,31 @@ async fn backtest_report(
         provider = provider.with_events(events);
         notes.extend(n);
     }
+    if !a.guards.filings.is_empty() {
+        anyhow::ensure!(
+            a.guards.filing_window_days != Some(0),
+            "--filing-window-days must be >= 1"
+        );
+        let watched = a
+            .guards
+            .filings
+            .iter()
+            .map(|k| config::whitelisted(k, &ids, "--filings"))
+            .collect::<anyhow::Result<Vec<_>>>()?;
+        notes.extend(
+            filings::fetch_missing(&filings::Hosts::default(), &a.data_dir, &watched, a.to).await?,
+        );
+        let (events, n) = filings::events(&a.data_dir, &watched)?;
+        provider = provider.with_events(events);
+        notes.extend(n);
+    }
+    if !a.guards.depeg.is_empty() {
+        let (assets, rule) = a.guards.depeg_rule()?;
+        notes.extend(depeg::fetch_missing(depeg::BITSTAMP, &a.data_dir, &assets, a.to).await?);
+        let (events, n) = depeg::events(&a.data_dir, &assets, rule)?;
+        provider = provider.with_events(events);
+        notes.extend(n);
+    }
     for e in provider.events() {
         if let MarketEvent::Delisting {
             instrument,
@@ -1947,7 +2067,8 @@ async fn backtest_report(
             capital: Notional::new(a.initial_cash),
             max_drawdown: d,
         }),
-        ..Default::default()
+        filings: a.guards.filing_gate(),
+        depeg: a.guards.depeg_gate(),
     };
     let mut report = run_backtest(&provider, strategy.as_mut(), params, &config).await?;
     if let Some(key) = &a.risk_free {
@@ -2666,6 +2787,161 @@ fn init_logging(filter: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `backtest --filings` / `--depeg` end to end, through the function the
+    /// CLI and console share, on cached data only (no download: both caches
+    /// reach past `--to`). dca buys every hour from flat 100 bars. Without
+    /// flags the first buy fills at 1h, so equity first moves at the bar
+    /// closing 2h − 1 ms. USDT off its peg from the cache's start (0.95 at
+    /// −3h, −2h: known −50 min), back at the 3h and 4h closes (1.0: known
+    /// 5h10): the buys decided at bars closing 1h − 1 … 5h − 1 are refused,
+    /// the one at 6h − 1 fills at 6h, equity moves at 7h − 1. An 8-K with
+    /// item 1.03 accepted at 0 (known 0:15) refuses every buy for its year;
+    /// with `--no-listing-gate` alone it still does (1.03, not 3.01).
+    #[tokio::test]
+    async fn backtests_gate_on_cached_filings_and_depegs() {
+        use bot_core::{
+            Asset, AssetClass, Candle, CandleSpec, Instrument, InstrumentSpec, Price, Qty,
+        };
+        use rust_decimal_macros::dec;
+        const HOUR: i64 = 3_600_000;
+        let dir = std::env::temp_dir().join(format!("bt-guards-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let data = DataDir::new(dir.clone());
+        let id: InstrumentId = "binance:BTCUSDT".parse().unwrap();
+        data.write_instrument(
+            &Instrument::new(InstrumentSpec {
+                id: id.clone(),
+                class: AssetClass::Spot,
+                base: Asset::new("BTC").unwrap(),
+                quote: Asset::new("USDT").unwrap(),
+                tick_size: Price::new(dec!(0.01)),
+                lot_size: Qty::new(dec!(0.00001)),
+                min_qty: Qty::new(dec!(0.00001)),
+                min_notional: Notional::new(dec!(5)),
+                max_open_orders: None,
+                max_open_stops: None,
+                price_band: None,
+            })
+            .unwrap(),
+        )
+        .unwrap();
+        let bars: Vec<Candle> = (0..49)
+            .map(|i: i64| {
+                Candle::new(CandleSpec {
+                    instrument: id.clone(),
+                    interval: Interval::H1,
+                    open_time: Timestamp::from_millis(i * HOUR),
+                    close_time: Timestamp::from_millis(i * HOUR + HOUR - 1),
+                    open: Price::new(dec!(100)),
+                    high: Price::new(dec!(100)),
+                    low: Price::new(dec!(100)),
+                    close: Price::new(dec!(100)),
+                    volume: Qty::new(dec!(1)),
+                    quote_volume: Notional::new(dec!(100)),
+                })
+                .unwrap()
+            })
+            .collect();
+        data.write_klines(&id, Interval::H1, &bars).unwrap();
+        let params = dir.join("p.toml");
+        std::fs::write(
+            &params,
+            "coin = \"BTCUSDT\"\nquote_amount = \"10\"\nevery = \"hour\"\nfee = \"0.001\"\nslippage_bps = \"0\"\n",
+        )
+        .unwrap();
+        let args = |extra: &[&str]| {
+            let mut v: Vec<String> = [
+                "cli",
+                "backtest",
+                "--strategy",
+                "dca",
+                "--symbol",
+                "BTCUSDT",
+                "--interval",
+                "1h",
+                "--from",
+                "1970-01-01",
+                "--to",
+                "1970-01-03",
+                "--initial-cash",
+                "1000",
+                "--fee",
+                "0.001",
+                "--slippage-bps",
+                "0",
+                "--history-len",
+                "1",
+            ]
+            .map(String::from)
+            .to_vec();
+            v.extend([
+                "--params".into(),
+                params.display().to_string(),
+                "--data-dir".into(),
+                dir.display().to_string(),
+            ]);
+            v.extend(extra.iter().map(|s| (*s).to_owned()));
+            let Command::Backtest(a) = Cli::parse_from(v).command else {
+                panic!("not backtest");
+            };
+            a
+        };
+        let p = || Params::from_toml(&std::fs::read_to_string(&params).unwrap()).unwrap();
+        let first_move = |r: &backtest::Report| {
+            r.equity_curve
+                .iter()
+                .find(|(_, e)| e.get() != dec!(1000))
+                .map(|(t, _)| t.as_millis())
+        };
+
+        let (plain, _) = backtest_report(&args(&[]), p()).await.unwrap();
+        assert_eq!(first_move(&plain), Some(2 * HOUR - 1));
+
+        let mut csv = String::from("open_ms,close\n");
+        for h in -3..60i64 {
+            let c = if h < 3 { "0.95" } else { "1.0" };
+            csv.push_str(&format!("{},{c}\n", h * HOUR));
+        }
+        let p_dir = dir.join("depeg").join("bitstamp");
+        std::fs::create_dir_all(&p_dir).unwrap();
+        std::fs::write(p_dir.join("USDTUSD-1h.csv"), csv).unwrap();
+        let (r, notes) = backtest_report(&args(&["--depeg", "USDT"]), p())
+            .await
+            .unwrap();
+        assert_eq!(first_move(&r), Some(7 * HOUR - 1), "{notes:?}");
+        assert!(
+            notes.iter().any(|n| n.contains("1 depeg episode")),
+            "{notes:?}"
+        );
+
+        let f_dir = dir.join("filings").join("sec");
+        std::fs::create_dir_all(&f_dir).unwrap();
+        std::fs::write(
+            f_dir.join("BTCUSDT.json"),
+            r#"{"ticker":"BTCUSDT","cik":1,"filings":[{"accession":"0000000001-70-000001","form":"8-K","items":["1.03"],"accepted_at":0}]}"#,
+        )
+        .unwrap();
+        for extra in [
+            &["--filings", "BTCUSDT"][..],
+            &["--filings", "btcusdt", "--no-listing-gate"],
+        ] {
+            let (r, notes) = backtest_report(&args(extra), p()).await.unwrap();
+            assert_eq!(r.fills, 0, "{notes:?}");
+            assert!(
+                notes.iter().any(|n| n.contains("1 SEC 8-Ks replayed")),
+                "{notes:?}"
+            );
+        }
+        let err = backtest_report(&args(&["--filings", "ETHUSDT"]), p())
+            .await
+            .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("not in the whitelist"),
+            "{err:#}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     /// `backtest --indicators` end to end, through the same function as the
     /// CLI and the console: `strategies/regime_trend.rhai` on a triangle

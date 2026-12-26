@@ -774,6 +774,7 @@ mod tests {
                 margin: MarginArg::Isolated,
                 cfd: false,
                 clearance: None,
+                guards: Default::default(),
             },
             train_days: 3,
             test_days: 2,

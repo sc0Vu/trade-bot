@@ -695,6 +695,7 @@ async fn run_backtest(
             margin: MarginArg::Isolated,
             cfd: false,
             clearance: None,
+            guards: Default::default(),
             indicators: r.indicators.clone(),
             risk_free: r.risk_free.clone().filter(|k| !k.trim().is_empty()),
             cash_interest: r.cash_interest.clone().filter(|k| !k.trim().is_empty()),
