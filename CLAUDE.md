@@ -1992,7 +1992,7 @@ site/          static project page (index.html, no build; install.sh,
                measurement = add an entry there, not only prose
 research/      scripts behind published results no example covers (term_hold.rhai,
                fng.rhai, vix_term_nasdaq.py, macro_gates.rhai: curve / real-yield / Baa
-               gates on sma_trend, no edge 2026-12-20); not strategies to run
+               gates on sma_trend, no edge 2026-12-20; dex_cex/: DEX↔CEX arbitrage measured 2026-12-25, not viable for a retail bot, Hyperliquid–Binance funding carry 2.1–3.3% APR < T-bills); not strategies to run
 Dockerfile     debian + rustup (toolchain pin), system libssl, `--features rhai`
                (+ `strategies/` at /app/strategies); `run --paper` default,
                books in volume /app/data; live only via typed command (invariant 7)
