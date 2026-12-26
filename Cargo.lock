@@ -498,6 +498,7 @@ dependencies = [
  "rust_decimal_macros",
  "serde",
  "serde_json",
+ "storage",
  "strategy",
  "thiserror",
  "tokio",

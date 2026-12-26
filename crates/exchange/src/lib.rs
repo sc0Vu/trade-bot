@@ -21,6 +21,7 @@ pub mod max;
 pub mod metrics;
 pub mod okx;
 pub mod paper;
+pub mod paper_books;
 pub mod rate_limit;
 pub mod revolut_x;
 pub mod split_watch;
