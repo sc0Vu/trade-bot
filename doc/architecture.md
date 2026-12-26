@@ -772,6 +772,30 @@ known, newest bar per coin as `Candle`, older ones `Backfill`; wrapped in
 `StatusWatch` (delisted coin = halted) and `FundingWatch`, fills by the
 local `PerpPaperBroker`. No signed client: no order reaches Hyperliquid.
 
+Mark price. Hyperliquid liquidates on its mark price (docs, "Liquidations":
+"Liquidations use the mark price"), a median of three oracle-, book- and
+CEX-based prices updated with the oracle about every 3 s, and serves no
+mark history. Backtests therefore check the trade bar's range. Paper runs
+sample it: `hyperliquid::mark::MarkSampler` keeps one WebSocket subscribed
+to `activeAssetCtx` per coin (pushed ~1 s apart whether or not anything
+changed: gaps 0.36 / 1.03 / 1.31 s min / median / max, mark changed on ~1
+push in 4, measured 2026-12-26) in a background task, recording each
+`markPx` with its local arrival time (pure state: `Marks`). The shared
+`usdm_paper::MarkWatch`, outermost on the feed, asks it for each closed
+bar's mark bar: the mark as a step function over [open, close] (open = the
+sample in force at the open, high / low over it and the samples inside,
+close = the last at or before the close), delivered as `MarketEvent::Mark`
+just before the trade bar. A bar not watched whole (first sample of the
+connection after the open, or a gap over `MAX_GAP` 10 s up to the first
+sample after the close) gets none: warning, trade-range fallback, because
+a partial mark bar would replace the trade range with fewer prices. Bias:
+the sampled range is never wider than the venue's; a mark value shorter
+than a push gap is missed, so paper can only be optimistic about a
+liquidation. Cost: no REST weight; one connection, one subscription per
+coin, a ping every 30 s; silent 90 s → reconnect (1 s doubling to 60 s).
+Smoke 2026-12-26 (1m sma_long_short BTC): first bar on its trade range,
+the next three each preceded by their mark bar.
+
 ## Alpaca
 
 `exchange::alpaca` (venue `alpaca`, `alpaca:AAPL`, class `UsEquity`)

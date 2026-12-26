@@ -747,9 +747,9 @@ against an account:
   the liquidation price is the same root as Binance's formula. No
   clearance fee: what is left of the margin stays with you.
 - Hyperliquid liquidates on its mark price but publishes no mark history:
-  backtests check the trade bar's range (a warning says so), and funding
-  records carry no price, so the bar's open values each payment (in paper,
-  the oracle price at the poll).
+  backtests check the trade bar's range (a warning says so); paper runs
+  sample the live mark (see below). Funding records carry no price, so the
+  bar's open values each payment (in paper, the oracle price at the poll).
 
 Not modelled: partial liquidation of positions above $100,000 (20% at a
 time), the backstop liquidation, and a liquidation filled worse than its
@@ -1591,7 +1591,21 @@ bar, and its last push before the close can miss the final trade); a
 minute without a trade is filled flat at the last close with no volume,
 as Hyperliquid's own history does. Funding is polled every 5 minutes and
 valued at the oracle price then. A coin Hyperliquid delists is halted for
-the strategy. No 1s bars. Checked on 2026-12-25: a 1m sma_long_short on
+the strategy. No 1s bars.
+
+Liquidation is checked on the mark price, as Hyperliquid does it, but
+Hyperliquid publishes no mark bars, so the bot samples the live mark over
+the WebSocket (`activeAssetCtx`, pushed about once a second; the mark
+itself changes about every 3 to 4 seconds) and builds each bar's mark
+open/high/low/close from the samples, delivered just before the trade bar.
+A bar not watched from its open to its close (the run's first bar, a
+reconnect, more than 10 s without a push) is checked on its trade range
+instead, with a warning. The sampled range can only be narrower than the
+venue's: a mark value that lasted less than a push gap is missed, so paper
+can miss a liquidation Hyperliquid would make, never the reverse. Samples
+are stamped by your clock on arrival: keep it synced. Checked on
+2026-12-26 (1m sma_long_short on BTC): the first bar fell back to its
+trade range, each later bar's mark bar arrived just before it. Checked on 2026-12-25: a 1m sma_long_short on
 BTC bought on a live bar and filled at the next open, fee 0.045%.
 
 ```toml
