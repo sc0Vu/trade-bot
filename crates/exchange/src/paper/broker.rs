@@ -1,3 +1,4 @@
+use super::account::{self, PaperAccount, SpotAccount, SpotCash};
 use super::slippage::next_open;
 use super::{Decision, Execution, FeeModel, FillModel, OrderState, SlippageModel};
 use crate::{Broker, ExchangeError};
@@ -50,6 +51,10 @@ enum Outcome {
 struct Cash {
     asset: Asset,
     balance: Notional,
+    /// The balance it started with.
+    initial: Notional,
+    /// Net transfers in (positive) and out since.
+    transferred: Notional,
     /// Share of the balance kept in an earn product (Binance Simple Earn),
     /// out of what orders may spend; see [`PaperBroker::with_earn_ratio`].
     earn_ratio: Decimal,
@@ -181,6 +186,8 @@ impl PaperBroker {
         self.cash = Some(Cash {
             asset,
             balance,
+            initial: balance,
+            transferred: Notional::ZERO,
             earn_ratio: Decimal::ZERO,
         });
         self
@@ -221,6 +228,7 @@ impl PaperBroker {
         }
         if let Some(c) = &mut self.cash {
             c.balance -= amount;
+            c.transferred -= amount;
         }
         Ok(())
     }
@@ -235,6 +243,90 @@ impl PaperBroker {
             return Err(ExchangeError::Rejected("this broker keeps no cash balance"));
         };
         c.balance += amount;
+        c.transferred += amount;
+        Ok(())
+    }
+
+    /// The durable state ([`PaperAccount`]): cash, positions, last closes.
+    /// Working orders are not part of it: a restart starts with none.
+    pub fn account(&self) -> SpotAccount {
+        SpotAccount {
+            cash: self.cash.as_ref().map(|c| SpotCash {
+                asset: c.asset.clone(),
+                initial: c.initial,
+                transferred: c.transferred,
+                balance: c.balance,
+            }),
+            positions: account::sorted(self.positions.values().cloned().collect()),
+            last_close: self
+                .last_close
+                .iter()
+                .map(|(id, p)| (id.clone(), *p))
+                .collect(),
+        }
+    }
+
+    /// Restores `saved` into this broker, fresh from its constructor (no
+    /// position, no order). Refused when the balance setting differs
+    /// (none vs one, another quote asset or starting balance: the books'
+    /// cash would no longer mean what the config says), an open position
+    /// is outside the universe or breaks its class's sign rule, or the
+    /// balance doesn't add up with the positions (`initial + transferred
+    /// + Σ (realized − basis)`, within [`super::TOLERANCE`]).
+    pub fn restore_account(&mut self, saved: SpotAccount) -> Result<(), ExchangeError> {
+        let refuse = |m: String| Err(ExchangeError::PaperBooks(m));
+        if !self.positions.is_empty() || self.all_open().next().is_some() {
+            return refuse("an account is restored only into a fresh broker".into());
+        }
+        match (&self.cash, &saved.cash) {
+            (None, None) => {}
+            (Some(now), Some(was)) => {
+                if now.asset != was.asset {
+                    return refuse(format!(
+                        "these books hold {} cash; the universe is quoted in {}: \
+                         keep the quote, or start new books",
+                        was.asset, now.asset
+                    ));
+                }
+                if now.initial != was.initial {
+                    return refuse(
+                        "[paper] initial_cash differs from the one these books started \
+                         with: set it back, or start new books (another db / name)"
+                            .into(),
+                    );
+                }
+            }
+            _ => return refuse("the saved account and this broker differ on keeping cash".into()),
+        }
+        for p in &saved.positions {
+            if p.is_flat() {
+                continue;
+            }
+            let Some(i) = self.instruments.get(p.instrument()) else {
+                return refuse(format!(
+                    "these books hold {}, which is not in the whitelist: add it back \
+                     (sell it), or start new books",
+                    p.instrument()
+                ));
+            };
+            p.check_against(i)
+                .map_err(|e| ExchangeError::PaperBooks(format!("{}: {e}", p.instrument())))?;
+        }
+        saved.check_money().map_err(ExchangeError::PaperBooks)?;
+        if let (Some(now), Some(was)) = (&mut self.cash, saved.cash) {
+            now.balance = was.balance;
+            now.transferred = was.transferred;
+        }
+        self.positions = saved
+            .positions
+            .into_iter()
+            .map(|p| (p.instrument().clone(), p))
+            .collect();
+        self.last_close = saved
+            .last_close
+            .into_iter()
+            .filter(|(id, _)| self.instruments.contains_key(id))
+            .collect();
         Ok(())
     }
 
@@ -747,6 +839,19 @@ impl Broker for PaperBroker {
     fn open_orders(&self) -> Vec<Order> {
         self.all_open().cloned().collect()
     }
+
+    fn paper_account(&self) -> Option<PaperAccount> {
+        Some(PaperAccount::Spot(self.account()))
+    }
+
+    fn restore_paper_account(&mut self, account: PaperAccount) -> Result<(), ExchangeError> {
+        match account {
+            PaperAccount::Spot(a) => self.restore_account(a),
+            PaperAccount::Margin(_) => Err(ExchangeError::PaperBooks(
+                "these books are a margin account; this run trades spot".into(),
+            )),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1179,6 +1284,137 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(b.cash(), Some(Notional::new(dec!(1499.49))));
+    }
+
+    /// Bought 10 @ 101 with a base fee of 0.01 from 2,000: cash 990,
+    /// holding 9.99 at basis 1,010, last close 101; that is the account
+    /// (2,000 + 0 − 1,010 = 990 adds up). A fresh broker restored from it
+    /// shows the same account, accepts a market buy by quantity before
+    /// any bar (priced at the restored close: a broker that never saw a
+    /// close refuses it), and trades on like the original: selling 5 @ 102
+    /// (fee 0.51) leaves 1,499.49 in both.
+    #[tokio::test]
+    async fn a_restored_spot_account_trades_on_like_the_original() {
+        let mut a = cashed(dec!(2000), dec!(0));
+        a.settle(&ev(0, ["100", "100", "100", "100"]))
+            .await
+            .unwrap();
+        a.submit(market("o-1", Side::Buy, dec!(10), 0))
+            .await
+            .unwrap();
+        a.settle(&ev(1, ["101", "101", "101", "101"]))
+            .await
+            .unwrap();
+        let saved = a.account();
+        let id = btcusdt().id.clone();
+        assert_eq!(
+            saved,
+            SpotAccount {
+                cash: Some(SpotCash {
+                    asset: btcusdt().quote.clone(),
+                    initial: Notional::new(dec!(2000)),
+                    transferred: Notional::ZERO,
+                    balance: Notional::new(dec!(990)),
+                }),
+                positions: vec![
+                    Position::from_parts(
+                        id.clone(),
+                        Qty::new(dec!(9.99)),
+                        Notional::new(dec!(1010)),
+                        Notional::ZERO,
+                    )
+                    .unwrap()
+                ],
+                last_close: [(id.clone(), Price::new(dec!(101)))].into(),
+            }
+        );
+        let mut b = cashed(dec!(2000), dec!(0));
+        assert!(
+            cashed(dec!(2000), dec!(0))
+                .submit(market("x", Side::Buy, dec!(1), 1))
+                .await
+                .is_err(),
+            "no close seen: refused"
+        );
+        b.restore_paper_account(PaperAccount::Spot(saved.clone()))
+            .unwrap();
+        assert_eq!(b.account(), saved);
+        b.submit(market("x", Side::Buy, dec!(1), 1)).await.unwrap();
+        b.cancel(OrderId::new("x").unwrap()).await.unwrap();
+        for broker in [&mut a, &mut b] {
+            broker
+                .submit(market("o-2", Side::Sell, dec!(5), 1))
+                .await
+                .unwrap();
+            broker
+                .settle(&ev(2, ["102", "102", "102", "102"]))
+                .await
+                .unwrap();
+            assert_eq!(broker.cash(), Some(Notional::new(dec!(1499.49))));
+        }
+        assert_eq!(a.account(), b.account());
+    }
+
+    /// What a spot restore refuses: another starting balance or quote
+    /// asset (the books' cash would no longer mean what the config says),
+    /// a held coin outside the universe, a balance that doesn't add up
+    /// (one more than 2,000 − 1,010), a margin account, a broker that
+    /// already traded.
+    #[tokio::test]
+    async fn a_spot_restore_refuses_what_would_not_add_up() {
+        let mut a = cashed(dec!(2000), dec!(0));
+        a.settle(&ev(0, ["100", "100", "100", "100"]))
+            .await
+            .unwrap();
+        a.submit(market("o-1", Side::Buy, dec!(10), 0))
+            .await
+            .unwrap();
+        a.settle(&ev(1, ["101", "101", "101", "101"]))
+            .await
+            .unwrap();
+        let saved = a.account();
+        let refused = |r: Result<(), ExchangeError>| {
+            assert!(matches!(r, Err(ExchangeError::PaperBooks(_))), "{r:?}")
+        };
+        refused(cashed(dec!(3000), dec!(0)).restore_account(saved.clone()));
+        refused(
+            broker(dec!(0))
+                .with_cash(Asset::new("USDC").unwrap(), Notional::new(dec!(2000)))
+                .restore_account(saved.clone()),
+        );
+        refused(broker(dec!(0)).restore_account(saved.clone()));
+        let eth = Position::from_parts(
+            "binance:ETHUSDT".parse().unwrap(),
+            Qty::new(dec!(1)),
+            Notional::ZERO,
+            Notional::ZERO,
+        )
+        .unwrap();
+        let mut outside = saved.clone();
+        outside.positions.push(eth);
+        refused(cashed(dec!(2000), dec!(0)).restore_account(outside));
+        let mut off = saved.clone();
+        if let Some(c) = &mut off.cash {
+            c.balance = Notional::new(dec!(991));
+        }
+        refused(cashed(dec!(2000), dec!(0)).restore_account(off));
+        refused(a.restore_account(saved.clone()));
+        refused(
+            cashed(dec!(2000), dec!(0)).restore_paper_account(PaperAccount::Margin(
+                crate::paper::MarginAccount {
+                    initial: Notional::new(dec!(2000)),
+                    transferred: Notional::ZERO,
+                    absorbed: Notional::ZERO,
+                    wallet: Notional::new(dec!(2000)),
+                    isolated: Default::default(),
+                    positions: vec![],
+                    marks: Default::default(),
+                    terms: Default::default(),
+                    next_liq: 1,
+                },
+            )),
+        );
+        cashed(dec!(2000), dec!(0)).restore_account(saved).unwrap();
     }
 
     /// Holding 9.99 BTC (bought 10 @ 101, base fee) with cash 990, last

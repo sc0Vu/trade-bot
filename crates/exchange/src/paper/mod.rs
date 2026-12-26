@@ -7,12 +7,14 @@
 //! the engine or strategies. Defaults: [`NextOpenFillModel`],
 //! [`BpsSlippage`], [`RateFee`].
 
+mod account;
 mod broker;
 mod fee;
 mod fill_model;
 mod perp;
 mod slippage;
 
+pub use account::{MarginAccount, PaperAccount, SavedTerms, SpotAccount, SpotCash, TOLERANCE};
 pub use broker::{OrderGate, PaperBroker};
 pub use fee::{FeeAsset, FeeModel, FeeRule, FeeTable, FlatFee, RateFee};
 pub use fill_model::{

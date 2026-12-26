@@ -58,6 +58,7 @@
 //! carries order id
 //! `liq-N`.
 
+use super::account::{self, MarginAccount, PaperAccount, SavedTerms};
 use super::broker::cap_at_limit;
 use super::{Decision, FeeModel, FillModel, OrderState, SlippageModel};
 use crate::{Broker, ExchangeError, Forgiven};
@@ -129,6 +130,13 @@ pub struct PerpPaperBroker {
     fees: Box<dyn FeeModel>,
     clearance: Decimal,
     wallet: Notional,
+    /// The wallet it started with.
+    initial: Notional,
+    /// Net transfers in (positive) and out since.
+    transferred: Notional,
+    /// Losses the venue took over at forced closes (isolated shortfall,
+    /// insurance, negative balance protection), in total.
+    absorbed: Notional,
     isolated: HashMap<InstrumentId, Notional>,
     positions: HashMap<InstrumentId, Position>,
     pending: Vec<Pending>,
@@ -193,6 +201,9 @@ impl PerpPaperBroker {
             fees,
             clearance,
             wallet,
+            initial: wallet,
+            transferred: Notional::ZERO,
+            absorbed: Notional::ZERO,
             isolated: HashMap::new(),
             positions: HashMap::new(),
             pending: Vec::new(),
@@ -242,6 +253,7 @@ impl PerpPaperBroker {
             ));
         }
         self.wallet -= amount;
+        self.transferred -= amount;
         Ok(())
     }
 
@@ -253,12 +265,129 @@ impl PerpPaperBroker {
             return Err(ExchangeError::Rejected("transfer amount must be positive"));
         }
         self.wallet += amount;
+        self.transferred += amount;
         Ok(())
     }
 
     /// Margin held by an isolated position.
     pub fn isolated_margin(&self, id: &InstrumentId) -> Notional {
         self.isolated.get(id).copied().unwrap_or(Notional::ZERO)
+    }
+
+    /// The durable state ([`PaperAccount`]): wallet, isolated margins,
+    /// positions, marks, terms. Working orders are not part of it: a
+    /// restart starts with none.
+    pub fn account(&self) -> MarginAccount {
+        MarginAccount {
+            initial: self.initial,
+            transferred: self.transferred,
+            absorbed: self.absorbed,
+            wallet: self.wallet,
+            isolated: self
+                .isolated
+                .iter()
+                .filter(|(_, m)| !m.is_zero())
+                .map(|(id, m)| (id.clone(), *m))
+                .collect(),
+            positions: account::sorted(self.positions.values().cloned().collect()),
+            marks: self.marks.iter().map(|(id, p)| (id.clone(), *p)).collect(),
+            terms: self
+                .terms
+                .iter()
+                .map(|(id, t)| {
+                    (
+                        id.clone(),
+                        SavedTerms {
+                            leverage: t.leverage,
+                            mode: t.mode,
+                        },
+                    )
+                })
+                .collect(),
+            next_liq: self.next_liq,
+        }
+    }
+
+    /// Restores `saved` into this broker, fresh from its constructor (no
+    /// position, no order). Refused when the starting wallet differs (the
+    /// books' wallet would no longer mean what the config says), an open
+    /// position is outside the universe or was opened under other
+    /// leverage or margin mode than its terms now say (its margin was
+    /// sized under those: close it first, or set them back), isolated
+    /// margin sits where no isolated position is open, or the money
+    /// doesn't add up (`wallet + Σ isolated = initial + transferred +
+    /// absorbed + Σ realized`, within [`super::TOLERANCE`]). Terms of a
+    /// flat symbol may change freely.
+    pub fn restore_account(&mut self, saved: MarginAccount) -> Result<(), ExchangeError> {
+        let refuse = |m: String| Err(ExchangeError::PaperBooks(m));
+        if !self.positions.is_empty() || !self.pending.is_empty() {
+            return refuse("an account is restored only into a fresh broker".into());
+        }
+        if saved.initial != self.initial {
+            return refuse(
+                "[paper] initial_cash differs from the one these books started with: set \
+                 it back, or start new books (another db / name)"
+                    .into(),
+            );
+        }
+        for p in &saved.positions {
+            let id = p.instrument();
+            if p.is_flat() {
+                continue;
+            }
+            let (Some(inst), Some(now)) = (self.instruments.get(id), self.terms.get(id)) else {
+                return refuse(format!(
+                    "these books hold a position on {id}, which is not in the whitelist: add \
+                     it back (close it), or start new books"
+                ));
+            };
+            p.check_against(inst)
+                .map_err(|e| ExchangeError::PaperBooks(format!("{id}: {e}")))?;
+            let was = saved.terms.get(id);
+            if was
+                != Some(&SavedTerms {
+                    leverage: now.leverage,
+                    mode: now.mode,
+                })
+            {
+                return refuse(format!(
+                    "{id}: the open position was opened under other leverage or margin \
+                     mode than [perp] now sets: set them back until it is closed"
+                ));
+            }
+        }
+        for (id, m) in &saved.isolated {
+            let open = saved
+                .positions
+                .iter()
+                .any(|p| p.instrument() == id && !p.is_flat());
+            let isolated = saved
+                .terms
+                .get(id)
+                .is_some_and(|t| t.mode == MarginMode::Isolated);
+            if !m.is_zero() && !(open && isolated) {
+                return refuse(format!(
+                    "{id}: isolated margin saved without an open isolated position"
+                ));
+            }
+        }
+        saved.check_money().map_err(ExchangeError::PaperBooks)?;
+        self.wallet = saved.wallet;
+        self.transferred = saved.transferred;
+        self.absorbed = saved.absorbed;
+        self.isolated = saved.isolated.into_iter().collect();
+        self.positions = saved
+            .positions
+            .into_iter()
+            .map(|p| (p.instrument().clone(), p))
+            .collect();
+        self.marks = saved
+            .marks
+            .into_iter()
+            .filter(|(id, _)| self.instruments.contains_key(id))
+            .collect();
+        self.next_liq = saved.next_liq.max(1);
+        Ok(())
     }
 
     fn pos(&self, id: &InstrumentId) -> Position {
@@ -407,8 +536,9 @@ impl PerpPaperBroker {
         liquidation: bool,
     ) -> Result<(), ExchangeError> {
         let id = fill.instrument.clone();
-        let (after, iso, wallet_delta) = self.flow(fill, inst, liquidation)?;
+        let (after, iso, wallet_delta, absorbed) = self.flow(fill, inst, liquidation)?;
         self.wallet += wallet_delta;
+        self.absorbed += absorbed;
         if self.mode(&id) == MarginMode::Isolated {
             self.isolated.insert(id.clone(), iso);
         }
@@ -417,17 +547,18 @@ impl PerpPaperBroker {
     }
 
     /// What `fill` would do: the position after it, the isolated margin
-    /// after it, and the change to the wallet. Isolated: the closed share
-    /// of the margin (all of it on a flip or close) plus realized P&L and
-    /// fee come back, margin for what opened (units × fill price /
-    /// leverage) goes out; `liquidation`: what comes back is never below
-    /// zero. Cross: realized P&L and fee.
+    /// after it, the change to the wallet, and the loss the venue takes
+    /// over. Isolated: the closed share of the margin (all of it on a flip
+    /// or close) plus realized P&L and fee come back, margin for what
+    /// opened (units × fill price / leverage) goes out; `liquidation`:
+    /// what comes back is never below zero (the shortfall is the venue's).
+    /// Cross: realized P&L and fee.
     fn flow(
         &self,
         fill: &Fill,
         inst: &Instrument,
         liquidation: bool,
-    ) -> Result<(Position, Notional, Notional), ExchangeError> {
+    ) -> Result<(Position, Notional, Notional, Notional), ExchangeError> {
         let id = &fill.instrument;
         let before = self.pos(id);
         let mut after = before.clone();
@@ -436,7 +567,7 @@ impl PerpPaperBroker {
             .map_err(|_| ExchangeError::Rejected("fill does not fit the position"))?;
         let realized = after.realized_pnl() - before.realized_pnl();
         if self.mode(id) != MarginMode::Isolated {
-            return Ok((after, Notional::ZERO, realized));
+            return Ok((after, Notional::ZERO, realized, Notional::ZERO));
         }
         let (old, new) = (before.qty().get().abs(), after.qty().get().abs());
         let flipped = !before.is_flat()
@@ -454,7 +585,9 @@ impl PerpPaperBroker {
             iso * (closed / old)
         };
         let mut back = release + realized;
+        let mut absorbed = Notional::ZERO;
         if liquidation && back.is_negative() {
+            absorbed = -back;
             back = Notional::ZERO;
         }
         let opened = if flipped {
@@ -469,7 +602,7 @@ impl PerpPaperBroker {
         } else {
             iso - release + alloc
         };
-        Ok((after, iso, back - alloc))
+        Ok((after, iso, back - alloc, absorbed))
     }
 
     /// Free quote an order of `qty` at `price` (fee `fee`) would take if
@@ -497,7 +630,7 @@ impl PerpPaperBroker {
             ts: bot_core::Timestamp::from_millis(0),
         })
         .map_err(|_| ExchangeError::Rejected("invalid order size or price"))?;
-        let (after, _, wallet_delta) = self.flow(&probe, inst, false)?;
+        let (after, _, wallet_delta, _) = self.flow(&probe, inst, false)?;
         if self.mode(&inst.id) == MarginMode::Isolated {
             return Ok(-wallet_delta);
         }
@@ -664,6 +797,7 @@ impl PerpPaperBroker {
         let amount = floor - self.wallet;
         if amount.is_positive() {
             self.wallet = floor;
+            self.absorbed += amount;
             self.forgiven.push(Forgiven {
                 at: fill.ts,
                 instrument: fill.instrument.clone(),
@@ -1106,6 +1240,19 @@ impl Broker for PerpPaperBroker {
     fn forgiven(&self) -> Vec<Forgiven> {
         self.forgiven.clone()
     }
+
+    fn paper_account(&self) -> Option<PaperAccount> {
+        Some(PaperAccount::Margin(self.account()))
+    }
+
+    fn restore_paper_account(&mut self, account: PaperAccount) -> Result<(), ExchangeError> {
+        match account {
+            PaperAccount::Margin(a) => self.restore_account(a),
+            PaperAccount::Spot(_) => Err(ExchangeError::PaperBooks(
+                "these books are a spot account; this run trades on margin".into(),
+            )),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1455,6 +1602,152 @@ mod tests {
         assert_eq!(f[0].fee, Fee::Quote(Notional::new(dec!(100.4))));
         assert_eq!(b.wallet(), Notional::ZERO);
         assert!(b.position(&perp().id).is_flat());
+    }
+
+    /// Isolated 10x, wallet 10,000, long 1 @ 30,000 (fee 15): the account
+    /// is wallet 6,985, margin 3,000, the position (basis 30,000, realized
+    /// −15), mark 31,000 (6,985 + 3,000 = 10,000 − 15 adds up). A fresh
+    /// broker restored from it shows the same, prices liquidation the
+    /// same (27,108.43…) and trades on alike: selling 1 @ 31,000 (fee
+    /// 15.5) leaves 10,969.5 in both.
+    #[tokio::test]
+    async fn a_restored_isolated_account_trades_on_like_the_original() {
+        let mut a = broker(dec!(10000), 10, MarginMode::Isolated);
+        bar(&mut a, 0, ["30000", "30000", "30000", "30000"]).await;
+        a.submit(market(1, Side::Buy, dec!(1), 0)).await.unwrap();
+        bar(&mut a, 1, ["30000", "31000", "29900", "31000"]).await;
+        let saved = a.account();
+        let id = perp().id.clone();
+        assert_eq!(
+            saved,
+            MarginAccount {
+                initial: Notional::new(dec!(10000)),
+                transferred: Notional::ZERO,
+                absorbed: Notional::ZERO,
+                wallet: Notional::new(dec!(6985)),
+                isolated: [(id.clone(), Notional::new(dec!(3000)))].into(),
+                positions: vec![
+                    Position::from_parts(
+                        id.clone(),
+                        Qty::new(dec!(1)),
+                        Notional::new(dec!(30000)),
+                        Notional::new(dec!(-15)),
+                    )
+                    .unwrap()
+                ],
+                marks: [(id.clone(), Price::new(dec!(31000)))].into(),
+                terms: [(
+                    id.clone(),
+                    SavedTerms {
+                        leverage: 10,
+                        mode: MarginMode::Isolated
+                    }
+                )]
+                .into(),
+                next_liq: 1,
+            }
+        );
+        let mut b = broker(dec!(10000), 10, MarginMode::Isolated);
+        b.restore_paper_account(PaperAccount::Margin(saved.clone()))
+            .unwrap();
+        assert_eq!(b.account(), saved);
+        assert_eq!(b.liquidation_price(&id), a.liquidation_price(&id));
+        for x in [&mut a, &mut b] {
+            x.submit(market(2, Side::Sell, dec!(1), 1)).await.unwrap();
+            bar(x, 2, ["31000", "31000", "31000", "31000"]).await;
+            assert_eq!(x.wallet(), Notional::new(dec!(10969.5)));
+        }
+        assert_eq!(a.account(), b.account());
+    }
+
+    /// Cross 10x, wallet 5,000, long 1 @ 30,000: wallet 4,985 restored,
+    /// liquidation still at 25,115.46… and taken alike at 25,115.4 (wallet
+    /// 0 in both).
+    #[tokio::test]
+    async fn a_restored_cross_account_is_liquidated_alike() {
+        let mut a = broker(dec!(5000), 10, MarginMode::Cross);
+        bar(&mut a, 0, ["30000", "30000", "30000", "30000"]).await;
+        a.submit(market(1, Side::Buy, dec!(1), 0)).await.unwrap();
+        bar(&mut a, 1, ["30000", "30000", "29000", "29000"]).await;
+        let mut b = broker(dec!(5000), 10, MarginMode::Cross);
+        b.restore_account(a.account()).unwrap();
+        assert_eq!(b.wallet(), Notional::new(dec!(4985)));
+        let id = perp().id.clone();
+        assert_eq!(
+            b.liquidation_price(&id).unwrap().get().round_dp(2),
+            dec!(25115.46)
+        );
+        for x in [&mut a, &mut b] {
+            let f = bar(x, 2, ["25300", "25300", "25000", "25100"]).await;
+            assert_eq!(f[0].price, Price::new(dec!(25115.4)));
+            assert_eq!(x.wallet(), Notional::ZERO);
+        }
+        assert_eq!(a.account(), b.account());
+    }
+
+    /// The CFD gap (short 10 @ 100 at 5x from 300, closed out at 200):
+    /// the account pays 1,004.50 and the wallet floors at 0, so 704.50 is
+    /// absorbed: 0 + 0 = 300 + 704.50 − 1,004.50 adds up, and the account
+    /// restores.
+    #[tokio::test]
+    async fn what_the_venue_absorbed_is_saved_and_adds_up() {
+        let mut a = cfd_broker(dec!(300), 5);
+        bar(&mut a, 0, ["100", "100", "100", "100"]).await;
+        a.submit(market(1, Side::Sell, dec!(10), 0)).await.unwrap();
+        bar(&mut a, 1, ["100", "100", "100", "100"]).await;
+        bar(&mut a, 2, ["200", "200", "200", "200"]).await;
+        let saved = a.account();
+        assert_eq!(saved.absorbed, Notional::new(dec!(704.50)));
+        assert_eq!(saved.wallet, Notional::ZERO);
+        assert_eq!(saved.next_liq, 2);
+        assert_eq!(
+            saved.positions[0].realized_pnl(),
+            Notional::new(dec!(-1004.50))
+        );
+        cfd_broker(dec!(300), 5).restore_account(saved).unwrap();
+    }
+
+    /// What a margin restore refuses: another starting wallet; an open
+    /// position under other leverage or margin mode (its margin was sized
+    /// under the saved terms); a wallet that doesn't add up (6,986 instead
+    /// of 6,985); isolated margin with no open isolated position; a spot
+    /// account; a broker that already traded. Once flat, the terms may
+    /// change.
+    #[tokio::test]
+    async fn a_margin_restore_refuses_what_would_not_add_up() {
+        let mut a = broker(dec!(10000), 10, MarginMode::Isolated);
+        bar(&mut a, 0, ["30000", "30000", "30000", "30000"]).await;
+        a.submit(market(1, Side::Buy, dec!(1), 0)).await.unwrap();
+        bar(&mut a, 1, ["30000", "31000", "29900", "31000"]).await;
+        let saved = a.account();
+        let refused = |r: Result<(), ExchangeError>| {
+            assert!(matches!(r, Err(ExchangeError::PaperBooks(_))), "{r:?}")
+        };
+        refused(broker(dec!(20000), 10, MarginMode::Isolated).restore_account(saved.clone()));
+        refused(broker(dec!(10000), 5, MarginMode::Isolated).restore_account(saved.clone()));
+        refused(broker(dec!(10000), 10, MarginMode::Cross).restore_account(saved.clone()));
+        let mut off = saved.clone();
+        off.wallet = Notional::new(dec!(6986));
+        refused(broker(dec!(10000), 10, MarginMode::Isolated).restore_account(off));
+        let mut stray = saved.clone();
+        stray.positions.clear();
+        stray.wallet = Notional::new(dec!(10000));
+        refused(broker(dec!(10000), 10, MarginMode::Isolated).restore_account(stray));
+        refused(a.restore_account(saved.clone()));
+        refused(
+            broker(dec!(10000), 10, MarginMode::Isolated).restore_paper_account(
+                PaperAccount::Spot(crate::paper::SpotAccount {
+                    cash: None,
+                    positions: vec![],
+                    last_close: Default::default(),
+                }),
+            ),
+        );
+        a.submit(market(2, Side::Sell, dec!(1), 1)).await.unwrap();
+        bar(&mut a, 2, ["31000", "31000", "31000", "31000"]).await;
+        broker(dec!(10000), 5, MarginMode::Cross)
+            .restore_account(a.account())
+            .unwrap();
     }
 
     /// Isolated 10x, wallet 10,000, long 1 @ 30,000 (fee 15): margin

@@ -151,6 +151,31 @@ pub trait Broker: Send {
             "this broker can't move funds between wallets",
         ))
     }
+
+    /// A paper broker's durable state ([`crate::paper::PaperAccount`]):
+    /// what a persisted local paper run (`[paper] persist`) writes after
+    /// every event and restores at its next start. Default: none (a venue
+    /// broker's books are the venue's account).
+    fn paper_account(&self) -> Option<crate::paper::PaperAccount> {
+        None
+    }
+
+    /// Puts a fresh paper broker (no position, no order yet) in the state
+    /// `account` describes. Refused ([`ExchangeError::PaperBooks`]) when
+    /// its settings contradict the saved ones where it matters (another
+    /// starting balance or quote asset, other margin terms under an open
+    /// position, an open position outside the universe) or its money
+    /// doesn't add up with its positions. Default: refused (not a paper
+    /// broker).
+    fn restore_paper_account(
+        &mut self,
+        account: crate::paper::PaperAccount,
+    ) -> Result<(), ExchangeError> {
+        let _ = account;
+        Err(ExchangeError::PaperBooks(
+            "this broker keeps no paper account".into(),
+        ))
+    }
 }
 
 /// A loss the venue absorbed at a forced close: `amount` (positive) of

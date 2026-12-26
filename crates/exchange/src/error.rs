@@ -40,6 +40,12 @@ pub enum ExchangeError {
     /// of fills would lose them, so the run stops.
     #[error(transparent)]
     Storage(#[from] storage::StorageError),
+    /// A persisted paper account can't be restored or kept (`[paper]
+    /// persist`): its settings changed under open positions, or the saved
+    /// state and the trade log disagree. The run doesn't start (or stops)
+    /// rather than trade on books that tell two stories.
+    #[error("paper books: {0}")]
+    PaperBooks(String),
 }
 
 /// Binance codes that refuse one order and say nothing about the account:
@@ -98,7 +104,8 @@ impl ExchangeError {
             | Self::Credentials(_)
             | Self::Decode(_)
             | Self::RateLimited(_)
-            | Self::Storage(_) => false,
+            | Self::Storage(_)
+            | Self::PaperBooks(_) => false,
         }
     }
 }
