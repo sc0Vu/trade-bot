@@ -165,6 +165,29 @@ before the first event; of one release only the newest `history_len` days
 per series go out (the context would drop the rest). A test runs one cache
 both ways and compares what the strategy saw at every bar.
 
+`Filing` carries an SEC 8-K of a whitelisted US stock's issuer: form,
+items (`1.03` bankruptcy, `3.01` listing notice, …), accession number,
+EDGAR's acceptance time and `known_at` (the event's time, never before
+acceptance). `Depeg { asset, depegged, price, ts }` says a quote
+stablecoin left or regained its US dollar peg. Both come from keyless
+sources with a cache, `cli::filings` (SEC EDGAR, with the `User-Agent` SEC
+asks for in env `SEC_USER_AGENT`) and `cli::depeg` (Bitstamp's hourly
+USDT/USD and USDC/USD), and both are stamped by a fixed rule so a backtest
+and a run agree: a filing is known 15 minutes after acceptance (a run polls
+at least every 10), a reference bar 10 minutes after its close (a run polls
+at least every 8). Depegged = `bars` consecutive closes more than
+`threshold` from $1 (default 2 closes, 2%; on 2021–2026 history that trips
+only for USDC in March 2023), pegged again after `bars` within it.
+`backtest --filings AAPL,… --depeg USDT` replays the caches (downloading a
+missing or stale one first); a run with `[filings]` / `[depeg]` gets them
+through `cli::guard_live`, a feed wrapper with the indicator wrapper's rule
+(cache queued before the first event, each event just before the first
+market event at or after its time, late ones stamped with the previous
+event's time, re-reads deduplicated by key). A test runs the same caches
+both ways and compares what the strategy saw and what the engine refused
+at every bar; `check_lookahead_with_events` toggles item 1.03 on filings
+and flips depegs after each cut.
+
 **Signals.** `Submit` (market, limit, stop, stop-limit; sized in base or
 by a quote budget), `Cancel` by order id, and `Reduce`: reduce-only, sent
 to the venue as such (`reduceOnly`), refused by every broker if it exceeds
@@ -219,6 +242,24 @@ waiting for a coin's candle once it is delisted (waiting would halt them
 for good), target it at 0 and choose among the rest; `ratio_hop` rotates
 out of it even below its ratchet; `grid` winds down. A backtest replays the same event, so the
 exit is part of every backtest too.
+
+**Filings and depegs.** The engine gates on them as on a delisting
+announcement, whatever the strategy does (`EngineConfig::filings`,
+`EngineConfig::depeg`). For a window after an 8-K reporting item 1.03
+(bankruptcy or receivership; default 365 days, about a Chapter 11 case;
+the confirmation of a plan is filed under 1.03 too and restarts it) risk
+refuses orders that would open or add on the stock: equity in a bankrupt
+issuer is usually cancelled or close to it. Item 3.01 (a delisting notice,
+or a failure to meet a listing rule) does the same unless switched off; it
+is also filed for a voluntary move between exchanges, a false alarm that
+costs the window's entries. While a quote coin is depegged, orders that
+open or add on instruments priced in it are refused: their price moves
+with the coin, so a trend rule would read the quote's fall as the base's
+rise. Orders that reduce always go through. Optional exits close the
+position like the delisting exit (`exit_on_bankruptcy`, `[depeg] exit`);
+a spot sell in a depegged coin is paid in that coin, so the depeg exit
+cuts price exposure, not exposure to the coin. Strategies see both
+(`Context::filings`, `filed`, `depegged`, `quote_depegged`).
 
 **Kill switch.** An optional drawdown limit for the whole run
 (`[engine] kill_drawdown` and `kill_capital`). The engine knows positions

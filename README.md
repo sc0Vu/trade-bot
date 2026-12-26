@@ -34,6 +34,7 @@ only once you upload your config as a Secret File (see
 - [Strategies](#strategies)
 - [Backtesting](#backtesting)
 - [Console (web)](#console-web)
+- [Filings and depegs](#filings-and-depegs)
 - [Market indicators](#market-indicators)
 - [Research notes](#research-notes)
 - [Paper and live trading](#paper-and-live-trading)
@@ -76,6 +77,14 @@ These rules are invariants in the code, not just conventions:
   kill_drawdown` set, the engine closes every position and stops the run
   once equity falls that far from its peak, and refuses to start again
   until someone runs it with `--clear-kill-switch`.
+- **Bankruptcy filings and broken stablecoin pegs gate new positions.**
+  With `[filings]` (US stocks) the engine refuses orders that open or add
+  on a stock for a year after its issuer files an SEC 8-K with item 1.03
+  (bankruptcy), or 3.01 (listing notice); with `[depeg]` it refuses them on
+  every instrument quoted in USDT or USDC while that coin trades more than
+  2% from $1. Sells always go through; optional exits close the position.
+  Backtests replay both (`--filings`, `--depeg`) by the same timing rule
+  ([Filings and depegs](#filings-and-depegs)).
 - **Books checked against the account while running.** A run that sends
   orders stops when its books and the account disagree: eToro at each bar,
   Binance futures at each bar, Binance spot once a minute while idle (the
@@ -209,6 +218,8 @@ are errors, so a typo fails loudly instead of falling back to a default.
 | `[engine]` | `history_len` | Candles of history kept per instrument (default 500) |
 | `[engine]` | `delist_exit_hours` | Hours before a scheduled delisting when the engine closes the position (default 24) |
 | `[engine]` | `kill_drawdown`, `kill_capital` | Kill switch, off unless both are set: once equity (`kill_capital` plus the run's P&L) falls `kill_drawdown` below its peak, the engine closes everything and stops; the next start is refused until `run --clear-kill-switch`. Backtests: `--kill-drawdown` |
+| `[filings]` | `symbols`, `poll_minutes`, `listing_notice`, `exit_on_bankruptcy`, `window_days`, `data_dir` | Whitelisted US stocks whose SEC 8-Ks gate opening orders (item 1.03 bankruptcy; 3.01 listing notice unless `listing_notice = false`) for `window_days` (default 365); needs env `SEC_USER_AGENT` to download ([Filings and depegs](#filings-and-depegs)) |
+| `[depeg]` | `assets`, `threshold`, `bars`, `exit`, `poll_minutes`, `data_dir` | Quote stablecoins (`USDT`, `USDC`) whose broken USD peg (default 2 hourly closes more than `"0.02"` from $1) refuses opening orders on what they quote |
 | `[db]` | `url` | Where a run keeps its books; default `data/<network>.db` |
 | `[metrics]` | `enabled`, `listen`, `include_money`, `allow_public` | Prometheus `/metrics` during `run`; off, loopback-only and money-free by default |
 | `[api]` | `enabled`, `listen`, `allow_public` | Read-only JSON API during `run` (default `127.0.0.1:9185`); a public address needs a token in `TRADEBOT_API_TOKEN` |
@@ -965,6 +976,48 @@ installer's copy isn't quarantined).
   backtest runs at a time.
 
 Not yet: starting and watching paper runs from the page.
+
+## Filings and depegs
+
+Two keyless warnings the engine acts on, whatever the strategy does, in
+backtests and runs alike:
+
+- **SEC 8-K filings** of whitelisted US stocks (eToro, Alpaca), from SEC
+  EDGAR. Set env `SEC_USER_AGENT` to a name and contact email (SEC asks
+  every automated client for one; the bot stays under 5 requests a second,
+  half SEC's limit; the value is never stored or logged). A filing counts
+  as known 15 minutes after EDGAR accepted it: a run polls every 5 minutes
+  (at most 10), so a backtest never acts sooner than a run could. For
+  `window_days` (365) after an 8-K with item 1.03 (bankruptcy or
+  receivership) orders that open or add on the stock are refused; item 3.01
+  (delisting notice, failure to meet a listing rule) too, unless
+  `listing_notice = false`: 3.01 also covers a voluntary move between
+  exchanges (Walmart filed one for its 2025 move to Nasdaq), which then
+  costs a year of entries. `exit_on_bankruptcy = true` also closes the
+  position. Strategies read them as `ctx.filings(id)`.
+- **Stablecoin depegs**: Bitstamp's hourly USDT/USD and USDC/USD closes
+  (keyless). Depegged once 2 consecutive closes are more than 2% from $1,
+  pegged again after 2 within it; a bar counts as known 10 minutes after its
+  close. While depegged, orders that open or add on instruments quoted in
+  the coin are refused: their price moves with the quote, so a trend rule
+  would buy the quote's fall. On 2021–2026 history this trips only for USDC
+  in March 2023 (from 07:00 UTC on the 11th, 20 hours, and again 16 hours
+  on the 12th); USDT's 0.97 print in May 2022 lasted one hour. `[depeg]
+  exit = true` also closes those positions, but a spot sell is paid in the
+  depegged coin: it ends price exposure, not exposure to the coin.
+
+```
+SEC_USER_AGENT="Jane Doe jane@example.com" trade-bot backtest --venue etoro \
+  --strategy sma_trend --symbol AAPL --interval 1d --from 2022-01-01 \
+  --slippage-bps 5 --filings AAPL
+trade-bot backtest --strategy dca --symbol BTCUSDC --interval 1h \
+  --from 2023-03-09 --to 2023-03-15 --slippage-bps 5 --depeg USDC
+```
+
+A filings cache missing or written before `--to` is downloaded first (with
+the agent set; else the cache alone, with a warning); a depeg cache ending
+before `--to` is extended. Runs keep both caches current. The ticker map is
+today's: a company no longer listed can't be looked up by ticker.
 
 ## Market indicators
 

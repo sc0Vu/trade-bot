@@ -387,7 +387,9 @@ footer .wrap { display: flex; justify-content: space-between; gap: 16px; flex-wr
       <div class="card"><h3><span class="ico">⏻</span>Exits the engine enforces</h3>
         <p>Whatever the strategy does, the engine closes a coin before its delisting, and an optional kill switch
           closes everything once equity falls a set share from its peak. A tripped switch refuses restarts until
-          cleared.</p></div>
+          cleared. Optional keyless guards refuse new positions in a US stock after its issuer files for
+          bankruptcy (SEC 8-K item 1.03) and in anything quoted in USDT or USDC while that coin is off its
+          dollar peg; backtests replay both by the same timing rule.</p></div>
       <div class="card"><h3><span class="ico">?</span>Data checked, not trusted</h3>
         <p>Backtests warn about bars that jump over 30% (unadjusted splits, bad prints). Live runs compare their
           books with the account (eToro and Binance futures every bar, Binance spot once a minute while idle) and stop
