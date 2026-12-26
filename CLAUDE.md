@@ -1538,7 +1538,7 @@ tsmom_long_short,
 long_short_momentum,
 risk_parity) only
 version;
-buy_and_hold `decided`; dca `last_period` + `buys`; funding_carry `rates`; momentum_rotation
+buy_and_hold `decided`; dca `last_period` + `buys`; funding_carry `rates`; funding_spread `rates` (per coin); momentum_rotation
 `last_eval`; top_k_momentum `rebalanced_at` (null = never: old state rebalances
 at once); trailing_stop `started` + track (side, extreme, last close time); grid stage, gaps,
 dust. Checked by `backtest::check_restart` (any strategy; console *Check
@@ -1801,6 +1801,20 @@ within 1% of T; 8 dp toward zero); state `moved` (net to futures, refusal taken 
 on_rejected; no entry this decision → not sent, not counted; old state = 0). Measured same window: 1677.04 (notional 950), 1688.38
 (uncapped) vs 1601.37 without, T-bills 1817.73: still no edge.
 
+`funding_spread` — cross-sectional funding carry, market-neutral, ≥ 2 perps (one quote), 1 ≤ `k`,
+2k ≤ coins. Each `MarketEvent::Funding` of a listed coin kept `window_hours` (1–8760; state `rates`
+per coin [[ms, "rate"]], trimmed, unlisted dropped on restore). On `long_short_momentum::on_schedule`
+bars (`rebalance_bars`), `completes`, `portfolio::idle`: rank tradable, non-delisting coins with ≥ 1
+settlement in (now − window, now] by Σ rates (sum over time: 4 h / 8 h schedules compare; stable,
+lowest first); short highest k, long lowest k, each lot(`capital`/(2k) / close); others 0 (delisting
+reduce-only, halted skipped); orders via `builtin::signed`, reductions first. No funding replayed
+before `--from` / live start → first decisions rank a shorter span. Restart harness has no funding →
+unit test save/restore; lookahead with funding events. Measured 2026-12-26 (`funding-spread-perps`):
+24 Binance perps 4h 2x cross walk-forward 2023–Sep 2026 picks +146% / median +80% vs hold +57%
+(DSR > 0.95 in 2/15); 22 Hyperliquid perps Sep 2025–Dec 2026 picks −36%; funding collected in every
+run, price leg (short crowded winners; Binance gain mostly VET/FIL/ALGO shorts) decides the sign:
+inconclusive, not robust.
+
 `dual_ma_cross` — `sma_trend` skeleton, two averages: flat and SMA(fast) >
 SMA(slow) → buy; long and fast < slow → sell; equal → nothing. Level rule, not
 cross event: first bar with `slow_period` closes buys at once if fast on top.
@@ -1865,7 +1879,7 @@ crates/
   core/        (package `bot-core`: `core` clashes with Rust built-in) Price/Qty/Notional, ids, Instrument, Candle, MarketEvent, Signal, Order, Fill, Position
   strategy/    Strategy trait, Context, inventory registry, `script` (features `rhai`,
                `lua`: script strategies), built-ins (atr_breakout, avwap, bollinger_reversion,
-               buy_and_hold, dca, donchian_breakout, dual_ma_cross, funding_carry, grid, ichimoku, long_short_momentum, macd_cross,
+               buy_and_hold, dca, donchian_breakout, dual_ma_cross, funding_carry, funding_spread, grid, ichimoku, long_short_momentum, macd_cross,
                momentum_rotation, pair_reversion, ratio_hop, rebalance, risk_parity, rsi_reversion,
                sma_long_short, sma_trend, stochastic, supertrend, top_k_momentum, trailing_stop, tsmom, tsmom_long_short, turn_of_month, vol_target,
                volatility_breakout)
