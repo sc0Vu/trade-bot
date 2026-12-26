@@ -162,7 +162,7 @@ touch fills on eToro; asset classes [Cfd]); report treats `is_margined()`
 like perps (cash by realized). Paper run: `[etoro] cfd = true` + `[paper]` → `Route::EtoroCfdPaper`
 (`etoro::cfd_paper::EtoroCfdPaperProvider`: eToro feed via shared
 `feed::market_feed`, `cfd_broker` = PerpPaperBroker 1x cfd terms +
-TouchFillModel; in-memory books, no resume; live mode refused; demo
+TouchFillModel; books per Paper books (1p); live mode refused; demo
 smoke 2026-12-07). CLI `backtest --venue etoro --cfd` (1x only:
 leveraged CFDs pay overnight fees, unmodelled; note printed; dividends
 replayed: see Dividends). Pinned: runner test 889.175. Measured: long_short_momentum on
@@ -266,9 +266,9 @@ every `FUNDING_POLL` (5 min), delivers before the next event stamped with
 its ts; no mark → skipped + warn; failure = warning. Config `[perp]
 { leverage, margin, brackets_from (default demo), clearance }` + `[paper]`
 required, no 1s, no URL overrides; brackets signed via env key at start;
-no db / resume (flat broker), like MAX paper; `[api]` over in-memory books
+books per Paper books (1p; default in memory: `[api]` over in-memory books
 (`cli::paper_books`: `SqlStore::in_memory`, fed from `Snapshot.new_fills` +
-changed positions by a background task; network shown `paper`; `/orders` empty).
+changed positions by a background task; network shown `paper`; `/orders` empty)).
 `[perp.symbols.<SYM>] { leverage, margin }` (bare or full id, whitelisted,
 resolved at load: `PerpSection::margin_for`) = per-symbol terms for paper
 (`PerpTerms`) and venue (`UsdmConfig.per_symbol`, `prepare` per symbol);
@@ -431,6 +431,8 @@ each value (and warm-up releases) at debug. Parity test: same cache, backtest vs
     fn open_orders(&self) -> Vec<Order>;  // snapshot → ctx after each settle
     fn cancelling_orders(&self) -> Vec<Order> { vec![] } // cancelled, may still fill → ctx
                                           // (Binance: until closed + all trades in)
+    fn paper_account(&self) -> Option<PaperAccount> { None } // local paper: durable state
+    fn restore_paper_account(&mut self, a: PaperAccount) -> Result<()>; // default refused
 }
 ```
 
@@ -795,8 +797,24 @@ by signed `GET /api/v3/account` + `canTrade`, bad key = error before first candl
    VIP 0 read at start, else 2026-12-21 rates; binance-us 0/0.02%; eToro CFD 0.15%;
    USDⓈ-M `usdm::commission` signed per symbol → `FeeTable`; OKX Regular tier; Alpaca 0; Bybit per pair class; Hyperliquid base tier), logged at start} required, no 1s, no rest/ws_url, `mode = "live"` /
    `--live` refused (`gate::decide_max`); `exchange.network` ignored.
-   `cli::run_max_paper`: no creds, no db, API over in-memory books (as perp paper), no state resume
-   (would contradict a flat broker), no close-out (nothing on MAX).
+   `cli::run_max_paper`: no creds, no close-out (nothing on MAX); books as every local paper run
+   (Paper books below).
+1p. **Paper books** (`[paper] persist`, default false = in memory, flat each run): every local paper
+   route (`Route::is_local_paper`: MAX, Binance.US, OKX, Bybit, Hyperliquid, Alpaca, USDⓈ-M, eToro CFD;
+   all via `cli::run_local_paper`) keeps books in `Route::paper_books_url` = `db.url` else
+   `sqlite://data/paper-<venue>[-<name>].db`, stamped `paper` (`PAPER_NETWORK`), `books_lock`ed.
+   `exchange::paper_books::WithPaperBooks` (inside `WithFillsMark`, `WithIndicators`): after each event
+   fills + credits (Δrealized of Funding / Dividend → `funding` rows `funding-<ts>` / `dividend-<at>`)
+   + split + `SavedAccount` (v1: `PaperAccount` + instruments) in one txn
+   (`PaperAccountRepository::record_paper_step`, migration 9 `paper_account`; storage refolds touched
+   holdings, ≠ broker position → `StorageError::Diverged`, nothing written); failed write stops the
+   run. Start: `check_books` replay = holdings = saved positions, `Broker::restore_paper_account`
+   (fresh broker, same initial cash + quote, open positions whitelisted + same leverage/mode, money
+   identity within 1e-12: spot balance = initial + transferred + Σ(realized − basis); margin wallet +
+   Σ isolated = initial + transferred + absorbed + Σ realized), else refused; no row but trades →
+   refused. Working orders not kept (as reconcile). Fee/slippage may change. Strategy state + `[api]`
+   as order runs (`observe_run`); `fills_mark` = last written trade. `audit` on paper books: offline.
+   Pinned `backtest/tests/paper_books.rs` (spot, isolated, cross: every idle cut = uninterrupted run).
 1d. **Binance.US** — venue `binance-us` (`exchange::binance::{US_VENUE,
    US_REST_URL, US_WS_URL}`; `PublicClient::binance_us`): same spot API,
    own host/books/accounts, no testnet (`testnet.binance.us` 404, 2026-12-21).
@@ -1212,6 +1230,7 @@ by signed `GET /api/v3/account` + `canTrade`, bad key = error before first candl
    fill recorded → crash leaves row to check. `SqlStore::open` applies pending
    migrations; `bind_network` stamps db with network (testnet/demo/live),
    mismatch = `WrongNetwork` error: one db per network.
+   `PaperAccountRepository` (migration 9 `paper_account`, one row): persisted paper runs (1p).
    `StrategyStateRepository` (`strategy_state`, migration 4): one row per
    strategy name = last `save_state` JSON + params hash + time + fills
    mark (migration 7; `AuditLog::trades_after` / `last_trade_id`). `cli::state`:
