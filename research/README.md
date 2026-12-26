@@ -13,6 +13,7 @@ every one of them measured no edge.
 | `vix_term_nasdaq.py` | `vix-term-nasdaq`: the same term rule on the Nasdaq since 2009, outside the engine |
 | `macro_gates.rhai` | `macro-gates`: sma_trend gated by the yield curve, the real yield's rise or the Baa spread (SPY, BTC) |
 | `tsmom_perps.sh` | `tsmom-long-short-ten-perps`: tsmom_long_short against holding on ten USDⓈ-M perpetuals |
+| `hour_of_day.py` | `hour-of-day-btc`: BTC's hourly and weekday mean returns against the cost of trading in and out daily, outside the engine |
 
 The `.rhai` files need a build with the `rhai` feature. Each result's
 params and commands are in `site/results.json`; a test builds every

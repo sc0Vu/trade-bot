@@ -1520,6 +1520,47 @@
     "trade-bot fetch-data --symbol BTCUSDT,ETHUSDT --interval 1d --from 2017-09-07"
    ],
    "source": "config/examples/pair_reversion.toml"
+  },
+  {
+   "id": "hour-of-day-btc",
+   "title": "Hour of the day and day of the week on BTC",
+   "question": "Does any hour or weekday earn enough to pay for trading in and out of it every day?",
+   "measured": "2026-12-26",
+   "market": "Binance BTCUSDT spot, 1h bars",
+   "window": [
+    "2024-01-01",
+    "2026-11-16"
+   ],
+   "method": "outside-engine",
+   "costs": "fee 0.1% and slippage 5 bps a side (Binance spot); 0.05% and 2 bps (USDⓈ-M taker) shown in the note",
+   "sizing": "all in during the chosen hours, out otherwise; open to close of each hourly bar, no fill model",
+   "rows": [
+    {
+     "name": "buy and hold",
+     "role": "benchmark",
+     "return_pct": "+54.5"
+    },
+    {
+     "name": "best 10-hour block (02:00–12:00 UTC), before costs",
+     "role": "strategy",
+     "return_pct": "+105.0",
+     "note": "picked in sample out of every block of 1 to 12 hours: an upper bound, not a forecast"
+    },
+    {
+     "name": "same block, one round trip a day at spot costs",
+     "role": "strategy",
+     "return_pct": "-91.2",
+     "note": "at futures taker costs -52.9%"
+    }
+   ],
+   "verdict": "no-edge",
+   "finding": "No hour stands out from noise: the largest hourly means are about 3 bps with t-statistics near 2, which 24 tries produce by chance; weekdays swing ±40 bps a day at t near 2 too. Even the best block picked in hindsight earns about 7 bps a day, while a daily round trip costs 30 bps at spot rates (14 at futures taker rates).",
+   "how": "research/hour_of_day.py over the cached 1h bars (hourly means and t-statistics, weekday means, the best block before and after costs).",
+   "setup": [
+    "trade-bot fetch-data --symbol BTCUSDT --interval 1h --from 2024-01-01",
+    "python3 research/hour_of_day.py data 0.001 5"
+   ],
+   "source": "research/hour_of_day.py"
   }
  ]
 }
