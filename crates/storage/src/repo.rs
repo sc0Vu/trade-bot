@@ -282,3 +282,59 @@ pub trait OrderJournal: Send + Sync {
     /// display: a status page or API.
     async fn recent_orders(&self, limit: u64) -> Result<Vec<JournalOrder>, StorageError>;
 }
+
+/// A credit to a holding's realized P&L that no fill explains (a perp
+/// funding payment, a dividend), booked by a paper step into the
+/// `funding` table under `venue_id` (unique per instrument) so a replay
+/// of the books (`audit`) finds it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PaperCredit {
+    pub instrument: InstrumentId,
+    pub venue_id: String,
+    /// Positive: received.
+    pub amount: Notional,
+    pub ts: Timestamp,
+}
+
+/// Everything one event did to a persisted paper account, written as one
+/// transaction by [`PaperAccountRepository::record_paper_step`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PaperStep {
+    /// Fills in the order the broker made them, each with the instrument
+    /// it is booked against (asset-class math, invariant 4).
+    pub fills: Vec<(Fill, Instrument)>,
+    pub credits: Vec<PaperCredit>,
+    /// A split the broker applied (units × ratio).
+    pub split: Option<Split>,
+    /// The broker's positions after the event, every instrument it holds a
+    /// row for (flat ones with realized P&L included): each holding the
+    /// step touches must come out of storage's own fold equal to its entry
+    /// (missing = flat), or nothing is written.
+    pub expect: Vec<Position>,
+    /// The broker's account (JSON) after the event.
+    pub account: String,
+    /// The event's time, stored with the account.
+    pub at: Timestamp,
+}
+
+/// The durable state of a persisted local paper run (`[paper] persist`):
+/// the fills go to the trade log and fold into the holdings exactly as a
+/// venue run's do, and the broker state the log can't give back (cash or
+/// wallet, isolated margins, last prices) is kept beside them, in the
+/// same transaction.
+#[async_trait]
+pub trait PaperAccountRepository: Send + Sync {
+    /// The account JSON last written, if any.
+    async fn load_paper_account(&self) -> Result<Option<String>, StorageError>;
+
+    /// Writes `step` in one transaction: fills appended and folded into
+    /// their holdings (`Position::apply`, as [`Ledger::record_fill`]),
+    /// credits booked (as [`Ledger::record_funding`]; one already recorded
+    /// under its id is an error here: the broker counted it), the split
+    /// applied (as [`Ledger::record_split`]), every touched holding
+    /// compared with [`PaperStep::expect`], then the account replaced.
+    /// Any refusal or mismatch ([`StorageError::Diverged`]) writes
+    /// nothing. Returns the id of the last trade appended (`None`: no
+    /// fill).
+    async fn record_paper_step(&self, step: &PaperStep) -> Result<Option<TradeId>, StorageError>;
+}

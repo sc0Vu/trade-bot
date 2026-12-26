@@ -24,6 +24,15 @@ pub enum StorageError {
     /// holdings.
     #[error("database tracks network {found}, not {wanted}; use a separate db.url per network")]
     WrongNetwork { wanted: String, found: String },
+    /// A paper step's fold of a holding came out different from the
+    /// paper broker's own position: the books and the broker would tell
+    /// two stories, so nothing was written.
+    #[error("paper books diverge from the broker on {instrument}: books {books}, broker {broker}")]
+    Diverged {
+        instrument: String,
+        books: String,
+        broker: String,
+    },
 }
 
 impl StorageError {

@@ -1,8 +1,8 @@
 //! Persistence: repository traits and their SeaORM implementation.
 //!
 //! Call sites depend only on [`TradeRepository`], [`HoldingRepository`],
-//! [`Ledger`] (atomic fill recording) and [`OrderJournal`] (orders sent to
-//! a venue), which speak core types (`Fill`, `Position`). SeaORM entities are private
+//! [`Ledger`] (atomic fill recording), [`OrderJournal`] (orders sent to
+//! a venue) and [`PaperAccountRepository`] (a persisted paper run's books), which speak core types (`Fill`, `Position`). SeaORM entities are private
 //! to this crate, so no caller can couple to a table layout or backend, and
 //! switching `db.url` from `sqlite://` to `mysql://` needs no model changes.
 //!
@@ -21,6 +21,7 @@ mod sql;
 pub use error::StorageError;
 pub use repo::{
     AuditLog, FundingEntry, HoldingRepository, JournalOrder, Ledger, LoggedTrade, OrderJournal,
-    OrderStatus, SavedState, StoredTrade, StrategyStateRepository, TradeId, TradeRepository,
+    OrderStatus, PaperAccountRepository, PaperCredit, PaperStep, SavedState, StoredTrade,
+    StrategyStateRepository, TradeId, TradeRepository,
 };
 pub use sql::SqlStore;

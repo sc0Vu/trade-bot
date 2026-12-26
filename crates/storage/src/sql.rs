@@ -1,9 +1,9 @@
 use crate::decimal::DbDecimal;
-use crate::entity::{funding, holding, meta, order, split, strategy_state, trade};
+use crate::entity::{funding, holding, meta, order, paper_account, split, strategy_state, trade};
 use crate::{
     AuditLog, FundingEntry, HoldingRepository, JournalOrder, Ledger, LoggedTrade, OrderJournal,
-    OrderStatus, SavedState, StorageError, StoredTrade, StrategyStateRepository, TradeId,
-    TradeRepository,
+    OrderStatus, PaperAccountRepository, PaperStep, SavedState, StorageError, StoredTrade,
+    StrategyStateRepository, TradeId, TradeRepository,
 };
 use async_trait::async_trait;
 use bot_core::{
@@ -618,6 +618,108 @@ fn from_order_row(m: order::Model) -> Result<JournalOrder, StorageError> {
         venue_order_id: m.venue_order_id,
         created_at: Timestamp::from_millis(m.created_at),
     })
+}
+
+const PAPER_ACCOUNT_ID: &str = "account";
+
+#[async_trait]
+impl PaperAccountRepository for SqlStore {
+    async fn load_paper_account(&self) -> Result<Option<String>, StorageError> {
+        Ok(
+            paper_account::Entity::find_by_id(PAPER_ACCOUNT_ID.to_owned())
+                .one(&self.db)
+                .await
+                .map_err(StorageError::backend)?
+                .map(|m| m.state),
+        )
+    }
+
+    async fn record_paper_step(&self, step: &PaperStep) -> Result<Option<TradeId>, StorageError> {
+        // Every early return drops `txn`, which rolls it back.
+        let txn = self.db.begin().await.map_err(StorageError::backend)?;
+        let mut touched: Vec<InstrumentId> = Vec::new();
+        let mut touch = |id: &InstrumentId| {
+            if !touched.contains(id) {
+                touched.push(id.clone());
+            }
+        };
+        let mut last = None;
+        for (fill, instrument) in &step.fills {
+            let (id, _) = record_on(&txn, fill, instrument, None)
+                .await?
+                .unwrap_or_else(|| unreachable!("only venue fills can be duplicates"));
+            last = Some(id);
+            touch(&fill.instrument);
+        }
+        for c in &step.credits {
+            if funding_on(&txn, &c.instrument, &c.venue_id, c.amount, c.ts)
+                .await?
+                .is_none()
+            {
+                return Err(StorageError::Diverged {
+                    instrument: c.instrument.to_string(),
+                    books: format!("credit {} already booked", c.venue_id),
+                    broker: format!("credited {} again", c.amount),
+                });
+            }
+            touch(&c.instrument);
+        }
+        if let Some(s) = &step.split {
+            split_on(&txn, s).await?;
+            touch(&s.instrument);
+        }
+        for id in &touched {
+            let books = match holding::Entity::find_by_id(id.to_string())
+                .one(&txn)
+                .await
+                .map_err(StorageError::backend)?
+            {
+                Some(row) => from_holding_row(row)?,
+                None => Position::flat(id.clone()),
+            };
+            let broker = step
+                .expect
+                .iter()
+                .find(|p| p.instrument() == id)
+                .cloned()
+                .unwrap_or_else(|| Position::flat(id.clone()));
+            if books != broker {
+                return Err(StorageError::Diverged {
+                    instrument: id.to_string(),
+                    books: describe(&books),
+                    broker: describe(&broker),
+                });
+            }
+        }
+        paper_account::Entity::insert(paper_account::ActiveModel {
+            id: Set(PAPER_ACCOUNT_ID.to_owned()),
+            state: Set(step.account.clone()),
+            updated_at: Set(step.at.as_millis()),
+        })
+        .on_conflict(
+            OnConflict::column(paper_account::Column::Id)
+                .update_columns([
+                    paper_account::Column::State,
+                    paper_account::Column::UpdatedAt,
+                ])
+                .to_owned(),
+        )
+        .exec_without_returning(&txn)
+        .await
+        .map_err(StorageError::backend)?;
+        txn.commit().await.map_err(StorageError::backend)?;
+        Ok(last)
+    }
+}
+
+/// A position for an error message: units, basis, realized.
+fn describe(p: &Position) -> String {
+    format!(
+        "qty {} basis {} realized {}",
+        p.qty(),
+        p.cost_basis(),
+        p.realized_pnl()
+    )
 }
 
 #[async_trait]
@@ -1828,6 +1930,155 @@ mod tests {
             .unwrap();
         assert!(p.is_flat());
         assert_eq!(p.realized_pnl(), Notional::new(dec!(-0.5)));
+    }
+
+    fn btc_at(
+        qty: rust_decimal::Decimal,
+        basis: rust_decimal::Decimal,
+        realized: rust_decimal::Decimal,
+    ) -> Position {
+        Position::from_parts(
+            btc(),
+            Qty::new(qty),
+            Notional::new(basis),
+            Notional::new(realized),
+        )
+        .unwrap()
+    }
+
+    fn step(fills: Vec<Fill>, expect: Vec<Position>, account: &str, at: i64) -> PaperStep {
+        PaperStep {
+            fills: fills.into_iter().map(|f| (f, btcusdt())).collect(),
+            credits: Vec::new(),
+            split: None,
+            expect,
+            account: account.to_owned(),
+            at: Timestamp::from_millis(at),
+        }
+    }
+
+    /// A paper step lands whole: buy 1 @ 100, fee 0.1 quote → holding
+    /// qty 1, basis 100.1, the trade appended, the account replaced and
+    /// its id returned. A second step whose broker position disagrees
+    /// with storage's fold (basis 100 instead of 200.3 after another buy
+    /// at 200, fee 0.2) writes nothing: same trade count, account and
+    /// holding as before.
+    #[tokio::test]
+    async fn a_paper_step_lands_whole_or_not_at_all() {
+        let s = store().await;
+        assert_eq!(s.load_paper_account().await.unwrap(), None);
+        let buy = |px, fee, ts| {
+            fill(
+                Side::Buy,
+                Qty::new(dec!(1)),
+                Price::new(px),
+                quote_fee(fee),
+                ts,
+            )
+        };
+        let id = s
+            .record_paper_step(&step(
+                vec![buy(dec!(100), dec!(0.1), 1)],
+                vec![btc_at(dec!(1), dec!(100.1), dec!(0))],
+                "{\"a\":1}",
+                1,
+            ))
+            .await
+            .unwrap();
+        assert!(id.is_some());
+        assert_eq!(s.last_trade_id().await.unwrap(), id);
+        assert_eq!(
+            s.load_paper_account().await.unwrap().as_deref(),
+            Some("{\"a\":1}")
+        );
+        let wrong = s
+            .record_paper_step(&step(
+                vec![buy(dec!(200), dec!(0.2), 2)],
+                vec![btc_at(dec!(2), dec!(100), dec!(0))],
+                "{\"a\":2}",
+                2,
+            ))
+            .await;
+        assert!(
+            matches!(wrong, Err(StorageError::Diverged { .. })),
+            "{wrong:?}"
+        );
+        assert_eq!(trade_count(&s).await, 1);
+        assert_eq!(
+            s.load_paper_account().await.unwrap().as_deref(),
+            Some("{\"a\":1}")
+        );
+        assert_eq!(
+            s.get_holding(&btc()).await.unwrap(),
+            Some(btc_at(dec!(1), dec!(100.1), dec!(0)))
+        );
+        // No fill: only the account moves; no trade id.
+        let none = s
+            .record_paper_step(&step(
+                vec![],
+                vec![btc_at(dec!(1), dec!(100.1), dec!(0))],
+                "{\"a\":3}",
+                3,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(none, None);
+        assert_eq!(
+            s.load_paper_account().await.unwrap().as_deref(),
+            Some("{\"a\":3}")
+        );
+    }
+
+    /// A credit (funding, dividend) lands in `funding` and in realized
+    /// P&L: holding qty 1 basis 100.1, credit +2.5 → realized 2.5, and the
+    /// audit log lists it. The same id again means the broker counted it
+    /// twice: refused, nothing written.
+    #[tokio::test]
+    async fn a_paper_credit_is_booked_once() {
+        let s = store().await;
+        s.record_paper_step(&step(
+            vec![fill(
+                Side::Buy,
+                Qty::new(dec!(1)),
+                Price::new(dec!(100)),
+                quote_fee(dec!(0.1)),
+                1,
+            )],
+            vec![btc_at(dec!(1), dec!(100.1), dec!(0))],
+            "{}",
+            1,
+        ))
+        .await
+        .unwrap();
+        let credit = PaperStep {
+            credits: vec![crate::PaperCredit {
+                instrument: btc(),
+                venue_id: "dividend-5".into(),
+                amount: Notional::new(dec!(2.5)),
+                ts: Timestamp::from_millis(5),
+            }],
+            ..step(
+                vec![],
+                vec![btc_at(dec!(1), dec!(100.1), dec!(2.5))],
+                "{}",
+                5,
+            )
+        };
+        s.record_paper_step(&credit).await.unwrap();
+        assert_eq!(
+            s.get_holding(&btc()).await.unwrap(),
+            Some(btc_at(dec!(1), dec!(100.1), dec!(2.5)))
+        );
+        assert_eq!(s.all_funding().await.unwrap().len(), 1);
+        let again = PaperStep {
+            expect: vec![btc_at(dec!(1), dec!(100.1), dec!(5))],
+            ..credit
+        };
+        assert!(matches!(
+            s.record_paper_step(&again).await,
+            Err(StorageError::Diverged { .. })
+        ));
+        assert_eq!(s.all_funding().await.unwrap().len(), 1);
     }
 
     /// The audit log reads back exactly what was written: trades in insert

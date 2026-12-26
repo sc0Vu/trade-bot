@@ -18,6 +18,7 @@ mod m20261026_000005_add_trade_client_order_id;
 mod m20261118_000006_create_funding;
 mod m20261214_000007_add_strategy_state_fills_mark;
 mod m20261216_000008_create_splits;
+mod m20261226_000009_create_paper_account;
 
 /// Ordered list of every migration. Append only; never edit or reorder one
 /// that has shipped.
@@ -35,6 +36,7 @@ impl MigratorTrait for Migrator {
             Box::new(m20261118_000006_create_funding::Migration),
             Box::new(m20261214_000007_add_strategy_state_fills_mark::Migration),
             Box::new(m20261216_000008_create_splits::Migration),
+            Box::new(m20261226_000009_create_paper_account::Migration),
         ]
     }
 }
@@ -91,6 +93,9 @@ mod tests {
                 .await
                 .unwrap()
         );
+        assert!(schema.has_table("paper_account").await.unwrap());
+        Migrator::down(&db, Some(1)).await.unwrap();
+        assert!(!schema.has_table("paper_account").await.unwrap());
         Migrator::down(&db, Some(1)).await.unwrap();
         assert!(!schema.has_table("splits").await.unwrap());
         Migrator::down(&db, Some(1)).await.unwrap();
