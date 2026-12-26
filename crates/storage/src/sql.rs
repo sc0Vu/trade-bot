@@ -259,6 +259,160 @@ async fn upsert_holding_on<C: ConnectionTrait>(
     Ok(())
 }
 
+/// Within `conn` (an open transaction): skip if the venue trade id is
+/// already recorded, else append the trade and fold it into the holding.
+async fn record_on<C: ConnectionTrait>(
+    conn: &C,
+    fill: &Fill,
+    instrument: &Instrument,
+    venue: VenueRef<'_>,
+) -> Result<Option<(TradeId, Position)>, StorageError> {
+    if fill.instrument != instrument.id {
+        return Err(StorageError::Rejected(bot_core::Error::PositionUpdate(
+            "fill is for a different instrument",
+        )));
+    }
+    if let Some((vid, _)) = venue {
+        let seen = trade::Entity::find()
+            .filter(trade::Column::Instrument.eq(fill.instrument.to_string()))
+            .filter(trade::Column::VenueTradeId.eq(vid))
+            .one(conn)
+            .await
+            .map_err(StorageError::backend)?;
+        if seen.is_some() {
+            return Ok(None);
+        }
+    }
+    // FOR UPDATE on MySQL so a concurrent writer can't fold into the same
+    // stale holding. SQLite omits the clause; it allows one writer at a
+    // time per database, so the race can't happen there.
+    let current = holding::Entity::find_by_id(fill.instrument.to_string())
+        .lock_exclusive()
+        .one(conn)
+        .await
+        .map_err(StorageError::backend)?;
+    let mut position = match current {
+        Some(row) => from_holding_row(row)?,
+        None => Position::flat(fill.instrument.clone()),
+    };
+    // A stored holding that breaks the asset-class policy (a negative spot
+    // holding) is corruption, not a bad fill: refuse to trade on it.
+    position
+        .check_against(instrument)
+        .map_err(|e| StorageError::corrupt(HOLDINGS, e))?;
+    position
+        .apply(fill, instrument)
+        .map_err(StorageError::Rejected)?;
+    // The unique (instrument, venue_trade_id) index backs the check
+    // above: a concurrent duplicate fails here and rolls back.
+    let id = insert_trade_on(conn, fill, venue).await?;
+    upsert_holding_on(conn, &position).await?;
+    Ok(Some((id, position)))
+}
+
+/// Within `conn`: books a funding payment and credits the holding;
+/// `None` (nothing written) when already recorded under `venue_id`.
+async fn funding_on<C: ConnectionTrait>(
+    conn: &C,
+    instrument: &InstrumentId,
+    venue_id: &str,
+    amount: Notional,
+    ts: Timestamp,
+) -> Result<Option<Position>, StorageError> {
+    let seen = funding::Entity::find()
+        .filter(funding::Column::Instrument.eq(instrument.to_string()))
+        .filter(funding::Column::VenueId.eq(venue_id))
+        .one(conn)
+        .await
+        .map_err(StorageError::backend)?;
+    if seen.is_some() {
+        return Ok(None);
+    }
+    let current = holding::Entity::find_by_id(instrument.to_string())
+        .lock_exclusive()
+        .one(conn)
+        .await
+        .map_err(StorageError::backend)?;
+    let mut position = match current {
+        Some(row) => from_holding_row(row)?,
+        None => Position::flat(instrument.clone()),
+    };
+    position.credit(amount);
+    funding::Entity::insert(funding::ActiveModel {
+        instrument: Set(instrument.to_string()),
+        venue_id: Set(venue_id.to_owned()),
+        amount: Set(DbDecimal(amount.get())),
+        ts: Set(ts.as_millis()),
+        ..Default::default()
+    })
+    .exec(conn)
+    .await
+    .map_err(StorageError::backend)?;
+    upsert_holding_on(conn, &position).await?;
+    Ok(Some(position))
+}
+
+/// Within `conn`: applies and records a split (see
+/// [`Ledger::record_split`]); `None` when already recorded or before the
+/// books' first trade.
+async fn split_on<C: ConnectionTrait>(
+    conn: &C,
+    s: &Split,
+) -> Result<Option<Position>, StorageError> {
+    let id = s.instrument.to_string();
+    let seen = split::Entity::find()
+        .filter(split::Column::Instrument.eq(id.clone()))
+        .filter(split::Column::At.eq(s.at.as_millis()))
+        .one(conn)
+        .await
+        .map_err(StorageError::backend)?;
+    if seen.is_some() {
+        return Ok(None);
+    }
+    let earlier = trade::Entity::find()
+        .filter(trade::Column::Instrument.eq(id.clone()))
+        .filter(trade::Column::Ts.lt(s.at.as_millis()))
+        .one(conn)
+        .await
+        .map_err(StorageError::backend)?;
+    if earlier.is_none() {
+        return Ok(None); // before the books' first trade: nothing to split
+    }
+    let later = trade::Entity::find()
+        .filter(trade::Column::Instrument.eq(id.clone()))
+        .filter(trade::Column::Ts.gte(s.at.as_millis()))
+        .one(conn)
+        .await
+        .map_err(StorageError::backend)?;
+    if later.is_some() {
+        return Err(StorageError::Rejected(bot_core::Error::PositionUpdate(
+            "a trade at or after the split is already booked (its units are on the \
+             new scale); sort the books by hand",
+        )));
+    }
+    let current = holding::Entity::find_by_id(id.clone())
+        .lock_exclusive()
+        .one(conn)
+        .await
+        .map_err(StorageError::backend)?;
+    let mut position = match current {
+        Some(row) => from_holding_row(row)?,
+        None => Position::flat(s.instrument.clone()),
+    };
+    position.apply_split(s.ratio);
+    split::Entity::insert(split::ActiveModel {
+        instrument: Set(id),
+        ratio: Set(DbDecimal(s.ratio)),
+        at: Set(s.at.as_millis()),
+        ..Default::default()
+    })
+    .exec(conn)
+    .await
+    .map_err(StorageError::backend)?;
+    upsert_holding_on(conn, &position).await?;
+    Ok(Some(position))
+}
+
 #[async_trait]
 impl TradeRepository for SqlStore {
     async fn insert_trade(&self, fill: &Fill) -> Result<TradeId, StorageError> {
@@ -376,95 +530,20 @@ impl Ledger for SqlStore {
         ts: Timestamp,
     ) -> Result<Option<Position>, StorageError> {
         let txn = self.db.begin().await.map_err(StorageError::backend)?;
-        let seen = funding::Entity::find()
-            .filter(funding::Column::Instrument.eq(instrument.to_string()))
-            .filter(funding::Column::VenueId.eq(venue_id))
-            .one(&txn)
-            .await
-            .map_err(StorageError::backend)?;
-        if seen.is_some() {
-            return Ok(None);
+        let position = funding_on(&txn, instrument, venue_id, amount, ts).await?;
+        if position.is_some() {
+            txn.commit().await.map_err(StorageError::backend)?;
         }
-        let current = holding::Entity::find_by_id(instrument.to_string())
-            .lock_exclusive()
-            .one(&txn)
-            .await
-            .map_err(StorageError::backend)?;
-        let mut position = match current {
-            Some(row) => from_holding_row(row)?,
-            None => Position::flat(instrument.clone()),
-        };
-        position.credit(amount);
-        funding::Entity::insert(funding::ActiveModel {
-            instrument: Set(instrument.to_string()),
-            venue_id: Set(venue_id.to_owned()),
-            amount: Set(DbDecimal(amount.get())),
-            ts: Set(ts.as_millis()),
-            ..Default::default()
-        })
-        .exec(&txn)
-        .await
-        .map_err(StorageError::backend)?;
-        upsert_holding_on(&txn, &position).await?;
-        txn.commit().await.map_err(StorageError::backend)?;
-        Ok(Some(position))
+        Ok(position)
     }
 
     async fn record_split(&self, s: &Split) -> Result<Option<Position>, StorageError> {
         let txn = self.db.begin().await.map_err(StorageError::backend)?;
-        let id = s.instrument.to_string();
-        let seen = split::Entity::find()
-            .filter(split::Column::Instrument.eq(id.clone()))
-            .filter(split::Column::At.eq(s.at.as_millis()))
-            .one(&txn)
-            .await
-            .map_err(StorageError::backend)?;
-        if seen.is_some() {
-            return Ok(None);
+        let position = split_on(&txn, s).await?;
+        if position.is_some() {
+            txn.commit().await.map_err(StorageError::backend)?;
         }
-        let earlier = trade::Entity::find()
-            .filter(trade::Column::Instrument.eq(id.clone()))
-            .filter(trade::Column::Ts.lt(s.at.as_millis()))
-            .one(&txn)
-            .await
-            .map_err(StorageError::backend)?;
-        if earlier.is_none() {
-            return Ok(None); // before the books' first trade: nothing to split
-        }
-        let later = trade::Entity::find()
-            .filter(trade::Column::Instrument.eq(id.clone()))
-            .filter(trade::Column::Ts.gte(s.at.as_millis()))
-            .one(&txn)
-            .await
-            .map_err(StorageError::backend)?;
-        if later.is_some() {
-            return Err(StorageError::Rejected(bot_core::Error::PositionUpdate(
-                "a trade at or after the split is already booked (its units are on the \
-                 new scale); sort the books by hand",
-            )));
-        }
-        let current = holding::Entity::find_by_id(id.clone())
-            .lock_exclusive()
-            .one(&txn)
-            .await
-            .map_err(StorageError::backend)?;
-        let mut position = match current {
-            Some(row) => from_holding_row(row)?,
-            None => Position::flat(s.instrument.clone()),
-        };
-        position.apply_split(s.ratio);
-        split::Entity::insert(split::ActiveModel {
-            instrument: Set(id),
-            ratio: Set(DbDecimal(s.ratio)),
-            at: Set(s.at.as_millis()),
-            ..Default::default()
-        })
-        .exec(&txn)
-        .await
-        .map_err(StorageError::backend)?;
-        upsert_holding_on(&txn, &position).await?;
-        txn.commit().await.map_err(StorageError::backend)?;
-        Ok(Some(position))
+        Ok(position)
     }
 }
 
@@ -477,50 +556,13 @@ impl SqlStore {
         instrument: &Instrument,
         venue: VenueRef<'_>,
     ) -> Result<Option<(TradeId, Position)>, StorageError> {
-        if fill.instrument != instrument.id {
-            return Err(StorageError::Rejected(bot_core::Error::PositionUpdate(
-                "fill is for a different instrument",
-            )));
-        }
         // Every early return drops `txn`, which rolls it back.
         let txn = self.db.begin().await.map_err(StorageError::backend)?;
-        if let Some((vid, _)) = venue {
-            let seen = trade::Entity::find()
-                .filter(trade::Column::Instrument.eq(fill.instrument.to_string()))
-                .filter(trade::Column::VenueTradeId.eq(vid))
-                .one(&txn)
-                .await
-                .map_err(StorageError::backend)?;
-            if seen.is_some() {
-                return Ok(None);
-            }
+        let recorded = record_on(&txn, fill, instrument, venue).await?;
+        if recorded.is_some() {
+            txn.commit().await.map_err(StorageError::backend)?;
         }
-        // FOR UPDATE on MySQL so a concurrent writer can't fold into the same
-        // stale holding. SQLite omits the clause; it allows one writer at a
-        // time per database, so the race can't happen there.
-        let current = holding::Entity::find_by_id(fill.instrument.to_string())
-            .lock_exclusive()
-            .one(&txn)
-            .await
-            .map_err(StorageError::backend)?;
-        let mut position = match current {
-            Some(row) => from_holding_row(row)?,
-            None => Position::flat(fill.instrument.clone()),
-        };
-        // A stored holding that breaks the asset-class policy (a negative spot
-        // holding) is corruption, not a bad fill: refuse to trade on it.
-        position
-            .check_against(instrument)
-            .map_err(|e| StorageError::corrupt(HOLDINGS, e))?;
-        position
-            .apply(fill, instrument)
-            .map_err(StorageError::Rejected)?;
-        // The unique (instrument, venue_trade_id) index backs the check
-        // above: a concurrent duplicate fails here and rolls back.
-        let id = insert_trade_on(&txn, fill, venue).await?;
-        upsert_holding_on(&txn, &position).await?;
-        txn.commit().await.map_err(StorageError::backend)?;
-        Ok(Some((id, position)))
+        Ok(recorded)
     }
 
     async fn set_order(
