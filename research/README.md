@@ -4,7 +4,7 @@ The scripts behind results on the project page's
 [Results](https://sc0vu.github.io/trade-bot/results.html) tab
 (`site/results.json`) that no built-in strategy or example covers. They
 are kept so those numbers can be reproduced, not as strategies to run:
-every one of them measured no edge.
+every one of them measured no edge (`funding-spread-perps`: inconclusive, not robust).
 
 | File | Result |
 |---|---|
@@ -14,6 +14,8 @@ every one of them measured no edge.
 | `macro_gates.rhai` | `macro-gates`: sma_trend gated by the yield curve, the real yield's rise or the Baa spread (SPY, BTC) |
 | `tsmom_perps.sh` | `tsmom-long-short-ten-perps`: tsmom_long_short against holding on ten USDⓈ-M perpetuals |
 | `hour_of_day.py` | `hour-of-day-btc`: BTC's hourly and weekday mean returns against the cost of trading in and out daily, outside the engine |
+| `funding_spread_hold.sh` | `funding-spread-perps`: holding the same perpetuals equally (one backtest per coin, or the sweep's test windows chained) |
+| `funding_spread_pit.py` | `funding-spread-perps`: the rule on a point-in-time universe (the 40 most traded Binance perps of December 2021, delisted ones included), outside the engine |
 
 The `.rhai` files need a build with the `rhai` feature. Each result's
 params and commands are in `site/results.json`; a test builds every

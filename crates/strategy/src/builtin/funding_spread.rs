@@ -32,8 +32,17 @@
 //! squeeze takes the short leg's price loss past a week's funding), the
 //! spread between big coins is small (most sit at the 0.01% default rate),
 //! and each rotation is four taker fills with slippage: deciding often
-//! hands the carry to fees. Edge unverified: judge it with `trade-bot
-//! sweep` against holding the same coins.
+//! hands the carry to fees.
+//!
+//! Measured 2026-12-26 (results `funding-spread-perps`; 4h, 2x cross,
+//! capital = wallet 1000): every run collected funding, but price decides
+//! the sign. 24 Binance perps, walk-forward 2023–Sep 2026 (window_hours
+//! {72, 168, 504} × k {2, 3, 5} × rebalance_bars {6, 42}): picks +146%,
+//! median +80%, holding the 24 +57%. 22 Hyperliquid perps, Sep 2025–Dec
+//! 2026: picks −36%; Sep 2024–Dec 2026, 15 of 18 settings lost money.
+//! Ranking by funding is ranking by crowding: the book is short recent
+//! winners, and a coin rising 6x in a week (ONE, 2026) takes most of a
+//! k = 3 book. Not robust: edge unverified.
 
 use super::long_short_momentum::on_schedule;
 use super::portfolio;

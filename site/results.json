@@ -1561,6 +1561,122 @@
     "python3 research/hour_of_day.py data 0.001 5"
    ],
    "source": "research/hour_of_day.py"
+  },
+  {
+   "id": "funding-spread-perps",
+   "title": "Cross-sectional funding carry on perpetuals",
+   "question": "Does shorting the perpetuals whose longs pay the most funding and buying those paying the least, market-neutral, earn after costs, and does it hold on another venue?",
+   "measured": "2026-12-26",
+   "market": "Binance USDⓈ-M: 24 perpetuals listed since 2021 and still trading (BTC, ETH, SOL, BNB, XRP, DOGE, ADA, AVAX, LINK, LTC, DOT, ATOM, FIL, TRX, ETC, BCH, NEAR, UNI, AAVE, XLM, SAND, AXS, ALGO, VET); Hyperliquid: 22 (BTC, ETH, SOL, XRP, DOGE, ADA, AVAX, LINK, LTC, DOT, ATOM, BCH, NEAR, UNI, AAVE, SUI, APT, ARB, OP, INJ, TIA, WIF); 4h bars, funding paid and received",
+   "window": [
+    "2022-01-01",
+    "2026-12-25"
+   ],
+   "method": "walk-forward",
+   "costs": "Binance fee 0.05% (taker), Hyperliquid 0.045%, slippage 2 bps",
+   "sizing": "capital $1,000 gross (k long, k short, $1,000/2k each) on a $1,000 wallet, 2x cross margin; hold = $1,000 split equally across the coins at 1x, never rebalanced; walk-forward 365 days' training, 90 days' test, best Sharpe picked, each window from flat",
+   "rows": [
+    {
+     "name": "Binance: hold the 24 equally, 2022 – Nov 2026",
+     "role": "benchmark",
+     "final": "419.32",
+     "start": "1000",
+     "return_pct": "-58.1",
+     "note": "research/funding_spread_hold.sh; ADA, AVAX, FIL, NEAR, SAND, ALGO, VET lost 99%"
+    },
+    {
+     "name": "Binance: funding_spread, week of funding, k 2, weekly, 2022 – Nov 2026",
+     "role": "strategy",
+     "final": "2086.49",
+     "start": "1000",
+     "return_pct": "+108.6",
+     "max_drawdown_pct": "50.47",
+     "sharpe": "0.65",
+     "note": "funding received +905.70, fees 141.35; of the 18 settings below, 17 beat holding",
+     "strategy": "funding_spread",
+     "params": "coins = [\"BTCUSDT\", \"ETHUSDT\", \"SOLUSDT\", \"BNBUSDT\", \"XRPUSDT\", \"DOGEUSDT\", \"ADAUSDT\", \"AVAXUSDT\", \"LINKUSDT\", \"LTCUSDT\", \"DOTUSDT\", \"ATOMUSDT\", \"FILUSDT\", \"TRXUSDT\", \"ETCUSDT\", \"BCHUSDT\", \"NEARUSDT\", \"UNIUSDT\", \"AAVEUSDT\", \"XLMUSDT\", \"SANDUSDT\", \"AXSUSDT\", \"ALGOUSDT\", \"VETUSDT\"]\ncapital = \"1000\"\nband = \"0.2\"\nfee = \"0.0005\"\nslippage_bps = \"2\"\nwindow_hours = 168\nk = 2\nrebalance_bars = 42\n",
+     "command": "trade-bot backtest --venue binance-usdm --strategy funding_spread --symbol BTCUSDT,ETHUSDT,SOLUSDT,BNBUSDT,XRPUSDT,DOGEUSDT,ADAUSDT,AVAXUSDT,LINKUSDT,LTCUSDT,DOTUSDT,ATOMUSDT,FILUSDT,TRXUSDT,ETCUSDT,BCHUSDT,NEARUSDT,UNIUSDT,AAVEUSDT,XLMUSDT,SANDUSDT,AXSUSDT,ALGOUSDT,VETUSDT --interval 4h --from 2022-01-01 --to 2026-11-20 --initial-cash 1000 --fee 0.0005 --slippage-bps 2 --leverage 2 --margin cross --history-len 50 --params p.toml"
+    },
+    {
+     "name": "Binance: hold the 24 equally, 2023 – Nov 2026",
+     "role": "benchmark",
+     "final": "1088.79",
+     "start": "1000",
+     "return_pct": "+8.9"
+    },
+    {
+     "name": "Binance: same settings, 2023 – Nov 2026",
+     "role": "strategy",
+     "final": "2241.46",
+     "start": "1000",
+     "return_pct": "+124.1",
+     "max_drawdown_pct": "30.58",
+     "sharpe": "1.06",
+     "note": "15 of 18 settings beat holding; all 9 weekly ones did",
+     "strategy": "funding_spread",
+     "params": "coins = [\"BTCUSDT\", \"ETHUSDT\", \"SOLUSDT\", \"BNBUSDT\", \"XRPUSDT\", \"DOGEUSDT\", \"ADAUSDT\", \"AVAXUSDT\", \"LINKUSDT\", \"LTCUSDT\", \"DOTUSDT\", \"ATOMUSDT\", \"FILUSDT\", \"TRXUSDT\", \"ETCUSDT\", \"BCHUSDT\", \"NEARUSDT\", \"UNIUSDT\", \"AAVEUSDT\", \"XLMUSDT\", \"SANDUSDT\", \"AXSUSDT\", \"ALGOUSDT\", \"VETUSDT\"]\ncapital = \"1000\"\nband = \"0.2\"\nfee = \"0.0005\"\nslippage_bps = \"2\"\nwindow_hours = 168\nk = 2\nrebalance_bars = 42\n",
+     "command": "trade-bot backtest --venue binance-usdm --strategy funding_spread --symbol BTCUSDT,ETHUSDT,SOLUSDT,BNBUSDT,XRPUSDT,DOGEUSDT,ADAUSDT,AVAXUSDT,LINKUSDT,LTCUSDT,DOTUSDT,ATOMUSDT,FILUSDT,TRXUSDT,ETCUSDT,BCHUSDT,NEARUSDT,UNIUSDT,AAVEUSDT,XLMUSDT,SANDUSDT,AXSUSDT,ALGOUSDT,VETUSDT --interval 4h --from 2023-01-01 --to 2026-11-20 --initial-cash 1000 --fee 0.0005 --slippage-bps 2 --leverage 2 --margin cross --history-len 50 --params p.toml"
+    },
+    {
+     "name": "Binance: hold the 24, test windows chained (2023 – Sep 2026)",
+     "role": "benchmark",
+     "return_pct": "+56.60",
+     "note": "bash research/funding_spread_hold.sh 2022-01-01 2026-11-20 walk"
+    },
+    {
+     "name": "Binance: funding_spread, picks chained (2023 – Sep 2026)",
+     "role": "strategy",
+     "return_pct": "+146.27",
+     "note": "grid window_hours {72, 168, 504} × k {2, 3, 5} × rebalance_bars {6, 42}; median combination +80.01%; pick beat the median in 11 of 15 windows; deflated Sharpe > 0.95 in 2 of 15",
+     "strategy": "funding_spread",
+     "params": "coins = [\"BTCUSDT\", \"ETHUSDT\", \"SOLUSDT\", \"BNBUSDT\", \"XRPUSDT\", \"DOGEUSDT\", \"ADAUSDT\", \"AVAXUSDT\", \"LINKUSDT\", \"LTCUSDT\", \"DOTUSDT\", \"ATOMUSDT\", \"FILUSDT\", \"TRXUSDT\", \"ETCUSDT\", \"BCHUSDT\", \"NEARUSDT\", \"UNIUSDT\", \"AAVEUSDT\", \"XLMUSDT\", \"SANDUSDT\", \"AXSUSDT\", \"ALGOUSDT\", \"VETUSDT\"]\ncapital = \"1000\"\nband = \"0.2\"\nfee = \"0.0005\"\nslippage_bps = \"2\"\n[sweep]\nwindow_hours = [72, 168, 504]\nk = [2, 3, 5]\nrebalance_bars = [6, 42]\n",
+     "command": "trade-bot sweep --venue binance-usdm --strategy funding_spread --params grid.toml --symbol BTCUSDT,ETHUSDT,SOLUSDT,BNBUSDT,XRPUSDT,DOGEUSDT,ADAUSDT,AVAXUSDT,LINKUSDT,LTCUSDT,DOTUSDT,ATOMUSDT,FILUSDT,TRXUSDT,ETCUSDT,BCHUSDT,NEARUSDT,UNIUSDT,AAVEUSDT,XLMUSDT,SANDUSDT,AXSUSDT,ALGOUSDT,VETUSDT --interval 4h --from 2022-01-01 --to 2026-11-20 --initial-cash 1000 --fee 0.0005 --slippage-bps 2 --leverage 2 --margin cross --history-len 50 --train-days 365 --test-days 90 --objective sharpe"
+    },
+    {
+     "name": "Hyperliquid: hold the 22 equally, Sep 2024 – Dec 2026",
+     "role": "benchmark",
+     "final": "200.93",
+     "start": "1000",
+     "return_pct": "-79.9"
+    },
+    {
+     "name": "Hyperliquid: same settings, Sep 2024 – Dec 2026",
+     "role": "strategy",
+     "final": "948.51",
+     "start": "1000",
+     "return_pct": "-5.1",
+     "max_drawdown_pct": "46.41",
+     "sharpe": "0.10",
+     "note": "funding received +219.20; 15 of 18 settings lost money (funding +155 to +278 in every one)",
+     "strategy": "funding_spread",
+     "params": "coins = [\"BTC\", \"ETH\", \"SOL\", \"XRP\", \"DOGE\", \"ADA\", \"AVAX\", \"LINK\", \"LTC\", \"DOT\", \"ATOM\", \"BCH\", \"NEAR\", \"UNI\", \"AAVE\", \"SUI\", \"APT\", \"ARB\", \"OP\", \"INJ\", \"TIA\", \"WIF\"]\ncapital = \"1000\"\nband = \"0.2\"\nfee = \"0.00045\"\nslippage_bps = \"2\"\nwindow_hours = 168\nk = 2\nrebalance_bars = 42\n",
+     "command": "trade-bot backtest --venue hyperliquid --strategy funding_spread --symbol BTC,ETH,SOL,XRP,DOGE,ADA,AVAX,LINK,LTC,DOT,ATOM,BCH,NEAR,UNI,AAVE,SUI,APT,ARB,OP,INJ,TIA,WIF --interval 4h --from 2024-09-16 --to 2026-12-25 --initial-cash 1000 --fee 0.00045 --slippage-bps 2 --leverage 2 --margin cross --history-len 50 --params p.toml"
+    },
+    {
+     "name": "Hyperliquid: hold the 22, test windows chained (Sep 2025 – Dec 2026)",
+     "role": "benchmark",
+     "return_pct": "-74.54"
+    },
+    {
+     "name": "Hyperliquid: funding_spread, picks chained (Sep 2025 – Dec 2026)",
+     "role": "strategy",
+     "return_pct": "-35.63",
+     "note": "same grid; median combination -20.57%; pick beat the median in 1 of 5; deflated Sharpe > 0.95 in 0 of 5",
+     "strategy": "funding_spread",
+     "params": "coins = [\"BTC\", \"ETH\", \"SOL\", \"XRP\", \"DOGE\", \"ADA\", \"AVAX\", \"LINK\", \"LTC\", \"DOT\", \"ATOM\", \"BCH\", \"NEAR\", \"UNI\", \"AAVE\", \"SUI\", \"APT\", \"ARB\", \"OP\", \"INJ\", \"TIA\", \"WIF\"]\ncapital = \"1000\"\nband = \"0.2\"\nfee = \"0.00045\"\nslippage_bps = \"2\"\n[sweep]\nwindow_hours = [72, 168, 504]\nk = [2, 3, 5]\nrebalance_bars = [6, 42]\n",
+     "command": "trade-bot sweep --venue hyperliquid --strategy funding_spread --params grid.toml --symbol BTC,ETH,SOL,XRP,DOGE,ADA,AVAX,LINK,LTC,DOT,ATOM,BCH,NEAR,UNI,AAVE,SUI,APT,ARB,OP,INJ,TIA,WIF --interval 4h --from 2024-09-16 --to 2026-12-25 --initial-cash 1000 --fee 0.00045 --slippage-bps 2 --leverage 2 --margin cross --history-len 50 --train-days 365 --test-days 90 --objective sharpe"
+    }
+   ],
+   "verdict": "inconclusive",
+   "finding": "The funding itself is real: every run on both venues collected it (Binance about 8–20% of capital a year depending on k, Hyperliquid 7–12%), and on Binance the picks beat holding and the median setting out of sample. But funding decides little of the total. The rest is price, and ranking by funding is ranking by crowding, so the book is short recent winners and long recent losers: on Binance most of its price gain came from shorting a few coins that went on to lose about 99% (VET, FIL, ALGO in a prototype's attribution), all among the nine coins only the Binance list holds; on the 15 coins both venues list, four settings tried on Binance over the Hyperliquid span (Sep 2024 – Nov 2026) ended between $742 and $1,352, against $1,527 to $1,905 on all 24; on Hyperliquid over the same months 15 of 18 settings lost money and the picks lost 36%. A point-in-time universe (the 40 most traded Binance perps of December 2021, delisted ones included; outside the engine, no margin) was positive in all 18 settings, but one weekly setting fell 94% from its peak when ONE rose 6.6x in a week: a margined account would have been liquidated. Beating a holding that fell 58–80% is not the test for a market-neutral book; not robust enough to trade as is.",
+   "how": "Binance and Hyperliquid rows: the commands shown (built-in funding_spread, PerpPaperBroker with funding and margin) and research/funding_spread_hold.sh for holding. The survivorship check is research/funding_spread_pit.py (keyless download, then a simplified rule outside the engine).",
+   "setup": [
+    "trade-bot fetch-data --venue binance-usdm --symbol BTCUSDT,ETHUSDT,SOLUSDT,BNBUSDT,XRPUSDT,DOGEUSDT,ADAUSDT,AVAXUSDT,LINKUSDT,LTCUSDT,DOTUSDT,ATOMUSDT,FILUSDT,TRXUSDT,ETCUSDT,BCHUSDT,NEARUSDT,UNIUSDT,AAVEUSDT,XLMUSDT,SANDUSDT,AXSUSDT,ALGOUSDT,VETUSDT --interval 4h --from 2021-06-01",
+    "trade-bot fetch-data --venue hyperliquid --symbol BTC,ETH,SOL,XRP,DOGE,ADA,AVAX,LINK,LTC,DOT,ATOM,BCH,NEAR,UNI,AAVE,SUI,APT,ARB,OP,INJ,TIA,WIF --interval 4h --from 2024-01-01",
+    "bash research/funding_spread_hold.sh 2022-01-01 2026-11-20",
+    "python3 research/funding_spread_pit.py fetch pit"
+   ],
+   "source": "research/funding_spread_hold.sh"
   }
  ]
 }
