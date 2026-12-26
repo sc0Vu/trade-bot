@@ -250,9 +250,9 @@ announcement, whatever the strategy does (`EngineConfig::filings`,
 the confirmation of a plan is filed under 1.03 too and restarts it) risk
 refuses orders that would open or add on the stock: equity in a bankrupt
 issuer is usually cancelled or close to it. Item 3.01 (a delisting notice,
-or a failure to meet a listing rule) does the same unless switched off; it
-is also filed for a voluntary move between exchanges, a false alarm that
-costs the window's entries. While a quote coin is depegged, orders that
+or a failure to meet a listing rule) does the same only when switched on
+(`listing_notice`, off by default): it is also filed for a voluntary move
+between exchanges, a false alarm that would cost the window's entries. While a quote coin is depegged, orders that
 open or add on instruments priced in it are refused: their price moves
 with the coin, so a trend rule would read the quote's fall as the base's
 rise. Orders that reduce always go through. Optional exits close the

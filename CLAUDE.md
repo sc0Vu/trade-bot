@@ -421,6 +421,20 @@ printed, cached ones never refreshed → reruns offline/repeatable;
 // unchanged re-download dropped. Log: one info line per live batch,
 each value (and warm-up releases) at debug. Parity test: same cache, backtest vs wrapper →
 // same ctx view at every bar. `Snapshot.indicators` → `[api] dashboard` panel.
+// Filing(Filing { instrument, form, items N.NN, accession, accepted_at, known_at ≥ accepted }; ts =
+// known_at) + Depeg { asset, depegged, price, ts }: ctx.filings(id) (≤ 32), filed(id, item),
+// depegged(asset), quote_depegged(id). Engine gates (`EngineConfig::filings: FilingGate { bankruptcy
+// true, listing_notice false (3.01 also filed for voluntary exchange moves: WMT 2025-11-20),
+// exit_on_bankruptcy false, window 365 d }`, `depeg: DepegGate { refuse true, exit false }`): a Submit
+// that opens() refused while 1.03 (or 3.01 if on) known within window, or quote depegged; Reduce/sells
+// pass; exits via close_instrument. Sources (cli): `filings` = SEC EDGAR submissions JSON (env
+// SEC_USER_AGENT, never stored; ≤ 5 req/s; 8-K/8-K/A; known_at = acceptance (UTC) + 15 min; today's
+// ticker→CIK map: delisted issuers unfindable); `depeg` = Bitstamp hourly usdtusd/usdcusd (USDT, USDC
+// only), Rule { 0.02, 2 bars } (2021–26: trips only USDC 2023-03-11/12), ts = close + 10 min. Backtest
+// `--filings SYM,.. [--filing-window-days] [--listing-gate] [--exit-on-bankruptcy] --depeg USDT,USDC
+// [--depeg-threshold] [--depeg-bars] [--depeg-exit]`; live `[filings]` / `[depeg]` →
+// `cli::guard_live::WithGuards` (release rule = WithIndicators; parity test). Depeg exit sells into the
+// depegged coin (price exposure only). Not in scripts/console yet.
 
 #[async_trait] trait MarketData { async fn next(&mut self) -> Result<Option<MarketEvent>>; } // feed error stops run
 #[async_trait] trait Broker {

@@ -218,7 +218,7 @@ are errors, so a typo fails loudly instead of falling back to a default.
 | `[engine]` | `history_len` | Candles of history kept per instrument (default 500) |
 | `[engine]` | `delist_exit_hours` | Hours before a scheduled delisting when the engine closes the position (default 24) |
 | `[engine]` | `kill_drawdown`, `kill_capital` | Kill switch, off unless both are set: once equity (`kill_capital` plus the run's P&L) falls `kill_drawdown` below its peak, the engine closes everything and stops; the next start is refused until `run --clear-kill-switch`. Backtests: `--kill-drawdown` |
-| `[filings]` | `symbols`, `poll_minutes`, `listing_notice`, `exit_on_bankruptcy`, `window_days`, `data_dir` | Whitelisted US stocks whose SEC 8-Ks gate opening orders (item 1.03 bankruptcy; 3.01 listing notice unless `listing_notice = false`) for `window_days` (default 365); needs env `SEC_USER_AGENT` to download ([Filings and depegs](#filings-and-depegs)) |
+| `[filings]` | `symbols`, `poll_minutes`, `listing_notice`, `exit_on_bankruptcy`, `window_days`, `data_dir` | Whitelisted US stocks whose SEC 8-Ks gate opening orders (item 1.03 bankruptcy; 3.01 listing notice only with `listing_notice = true`) for `window_days` (default 365); needs env `SEC_USER_AGENT` to download ([Filings and depegs](#filings-and-depegs)) |
 | `[depeg]` | `assets`, `threshold`, `bars`, `exit`, `poll_minutes`, `data_dir` | Quote stablecoins (`USDT`, `USDC`) whose broken USD peg (default 2 hourly closes more than `"0.02"` from $1) refuses opening orders on what they quote |
 | `[db]` | `url` | Where a run keeps its books; default `data/<network>.db` |
 | `[metrics]` | `enabled`, `listen`, `include_money`, `allow_public` | Prometheus `/metrics` during `run`; off, loopback-only and money-free by default |
@@ -990,10 +990,11 @@ backtests and runs alike:
   (at most 10), so a backtest never acts sooner than a run could. For
   `window_days` (365) after an 8-K with item 1.03 (bankruptcy or
   receivership) orders that open or add on the stock are refused; item 3.01
-  (delisting notice, failure to meet a listing rule) too, unless
-  `listing_notice = false`: 3.01 also covers a voluntary move between
-  exchanges (Walmart filed one for its 2025 move to Nasdaq), which then
-  costs a year of entries. `exit_on_bankruptcy = true` also closes the
+  (delisting notice, failure to meet a listing rule) too only with
+  `listing_notice = true` (backtest `--listing-gate`): off by default
+  because 3.01 also covers a voluntary move between exchanges (Walmart
+  filed one for its 2025 move to Nasdaq), which would cost a year of
+  entries on a healthy stock. `exit_on_bankruptcy = true` also closes the
   position. Strategies read them as `ctx.filings(id)`.
 - **Stablecoin depegs**: Bitstamp's hourly USDT/USD and USDC/USD closes
   (keyless). Depegged once 2 consecutive closes are more than 2% from $1,

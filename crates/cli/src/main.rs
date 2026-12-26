@@ -1652,10 +1652,10 @@ struct GuardArgs {
     /// Days the filing gate holds after the filing (default 365).
     #[arg(long)]
     filing_window_days: Option<u64>,
-    /// Don't refuse opening orders after an item 3.01 (a voluntary move
-    /// between exchanges is filed under it too).
+    /// Also refuse opening orders after an item 3.01 (listing notice; off
+    /// by default: a voluntary move between exchanges is filed under it too).
     #[arg(long)]
-    no_listing_gate: bool,
+    listing_gate: bool,
     /// Close the position at market after an item 1.03.
     #[arg(long)]
     exit_on_bankruptcy: bool,
@@ -1681,7 +1681,7 @@ impl GuardArgs {
     fn filing_gate(&self) -> engine::FilingGate {
         engine::FilingGate {
             bankruptcy: true,
-            listing_notice: !self.no_listing_gate,
+            listing_notice: self.listing_gate,
             exit_on_bankruptcy: self.exit_on_bankruptcy,
             window: self
                 .filing_window_days
@@ -2797,7 +2797,7 @@ mod tests {
     /// 5h10): the buys decided at bars closing 1h − 1 … 5h − 1 are refused,
     /// the one at 6h − 1 fills at 6h, equity moves at 7h − 1. An 8-K with
     /// item 1.03 accepted at 0 (known 0:15) refuses every buy for its year;
-    /// with `--no-listing-gate` alone it still does (1.03, not 3.01).
+    /// with `--listing-gate` too it still does (1.03 gates either way).
     #[tokio::test]
     async fn backtests_gate_on_cached_filings_and_depegs() {
         use bot_core::{
@@ -2924,7 +2924,7 @@ mod tests {
         .unwrap();
         for extra in [
             &["--filings", "BTCUSDT"][..],
-            &["--filings", "btcusdt", "--no-listing-gate"],
+            &["--filings", "btcusdt", "--listing-gate"],
         ] {
             let (r, notes) = backtest_report(&args(extra), p()).await.unwrap();
             assert_eq!(r.fills, 0, "{notes:?}");

@@ -279,13 +279,13 @@ delist_exit_hours = 24
 # counts as known 15 minutes after EDGAR accepted it, in backtests too. For
 # window_days after one reporting item 1.03 (bankruptcy) the engine refuses
 # orders that open or add on the stock (sells always go through); item 3.01
-# (listing notice) too unless listing_notice = false. 3.01 also covers a
+# (listing notice) too only with listing_notice = true: 3.01 also covers a
 # voluntary move between exchanges (Walmart's to Nasdaq, 2025-11-20).
 # Strategies read them through ctx.filings(id).
 [filings]
 # symbols = ["AAPL", "MSFT"]  # whitelisted stocks to watch; empty = off
 # poll_minutes = 5            # time between downloads (1 to 10)
-# listing_notice = true       # item 3.01 refuses opening orders too
+# listing_notice = false      # true: item 3.01 refuses opening orders too
 # exit_on_bankruptcy = false  # also close the position after item 1.03
 # window_days = 365           # how long the gate holds after the filing
 # data_dir = "data"           # cache root (filings under data/filings/sec/)

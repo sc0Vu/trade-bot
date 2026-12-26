@@ -133,9 +133,9 @@ pub struct FilingsSection {
     #[serde(default = "data_dir")]
     pub data_dir: std::path::PathBuf,
     /// Refuse opening orders after an item 3.01 (listing notice) too
-    /// (default true). A voluntary move between exchanges is filed under it
-    /// as well.
-    #[serde(default = "yes")]
+    /// (default false: a voluntary move between exchanges is filed under it
+    /// as well, e.g. Walmart to Nasdaq 2025-11-20).
+    #[serde(default)]
     pub listing_notice: bool,
     /// Close the position at market after an item 1.03 (bankruptcy), as the
     /// delisting exit does (default false: only new buys refused).
@@ -160,7 +160,7 @@ impl Default for FilingsSection {
             symbols: Vec::new(),
             poll_minutes: five(),
             data_dir: data_dir(),
-            listing_notice: yes(),
+            listing_notice: false,
             exit_on_bankruptcy: false,
             window_days: a_year(),
         }

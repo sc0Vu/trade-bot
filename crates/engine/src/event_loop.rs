@@ -47,9 +47,10 @@ pub struct EngineConfig {
 pub struct FilingGate {
     /// Refuse opening orders after an item 1.03.
     pub bankruptcy: bool,
-    /// Refuse opening orders after an item 3.01. Also reported for a
-    /// voluntary move between exchanges: a false alarm costs the window's
-    /// new entries on that stock.
+    /// Refuse opening orders after an item 3.01. Off by default: 3.01 is
+    /// also filed for a voluntary move between exchanges (Walmart to
+    /// Nasdaq, 2025-11-20), where it would cost the window's new entries
+    /// on a healthy stock.
     pub listing_notice: bool,
     /// After an item 1.03 (within `window`) the engine also closes the
     /// position at market, as the delisting exit does.
@@ -67,7 +68,7 @@ impl Default for FilingGate {
     fn default() -> Self {
         Self {
             bankruptcy: true,
-            listing_notice: true,
+            listing_notice: false,
             exit_on_bankruptcy: false,
             window: DEFAULT_FILING_WINDOW,
         }
@@ -2259,7 +2260,14 @@ mod tests {
         events.extend(flat_bars(0, 3));
         let provider = TestProvider::new(events.clone(), dec!(0), dec!(0));
         let (mut s, params) = buy_and_hold("1000");
-        let r = run(&provider, s.as_mut(), params, &config()).await.unwrap();
+        let on = EngineConfig {
+            filings: FilingGate {
+                listing_notice: true,
+                ..FilingGate::default()
+            },
+            ..config()
+        };
+        let r = run(&provider, s.as_mut(), params, &on).await.unwrap();
         assert!(r.fills.is_empty());
         assert!(
             r.rejections[0].reason.contains("3.01"),
