@@ -349,6 +349,26 @@ async fn long_short_momentum_never_lets_the_future_change_the_past() {
     .await;
 }
 
+/// Reversal: the long leg is the worst coin; same reading of history.
+#[tokio::test]
+async fn long_short_reversal_never_lets_the_future_change_the_past() {
+    property(
+        "top_k_momentum",
+        BTC_ETH_SOL,
+        12,
+        "long_short_momentum",
+        r#"coins = ["binance:BTCUSDT", "binance:ETHUSDT", "binance:SOLUSDT"]
+           k = 1
+           lookback = 2
+           direction = "reversal"
+           capital = "6000"
+           band = "0.05"
+           fee = "0.001"
+           slippage_bps = "10""#,
+    )
+    .await;
+}
+
 /// Spot fixture with hourly funding settlements: the lowest-funding coin
 /// (BTC, ETH, SOL in turn, three hours each) is held, the short leg flat.
 /// The funding stays as it is; the candles after each cut are rewritten.

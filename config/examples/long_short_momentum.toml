@@ -43,6 +43,7 @@ coins = ["BTCUSDT", "ETHUSDT", "SOLUSDT", "BNBUSDT", "XRPUSDT", "DOGEUSDT"]
 k = 2                   # 2 long, 2 short, 2 flat
 lookback = 84           # 4h bars: 14 days
 rebalance_bars = 6      # rank once a day (00:00 UTC): every bar churns the rank edge
+direction = "momentum"  # or "reversal": long the k worst, short the k best
 capital = "1000"        # gross notional: 250 per position
 band = "0.2"            # resize only when 20% off target
 fee = "0.0005"

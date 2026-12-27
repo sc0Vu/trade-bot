@@ -23,6 +23,11 @@
 //! windows); deciding every bar (2x isolated), picks −57%. The 10 coins are today's
 //! survivors (chosen in 2026): that flatters a winners-minus-losers bet.
 //!
+//! `direction = "reversal"` turns the ranking over: long the `k` worst,
+//! short the `k` best (short-term reversal: the side that pays whoever
+//! absorbs an overreaction). Ties still go in listed order (a tie at the
+//! top is longed first). Default `"momentum"`.
+//!
 //! Orders: `builtin::signed` (shared with `tsmom_long_short`): a flip
 //! closes reduce-only first and opens the other side at the next decision,
 //! exits and cuts are reduce-only, a same-side resize only beyond `band`.
@@ -65,6 +70,10 @@ struct LongShortMomentumParams {
     /// the start, so it needs no state and a restart keeps the schedule.
     #[serde(default = "every_bar")]
     rebalance_bars: i64,
+    /// `"momentum"` (default): long the best, short the worst;
+    /// `"reversal"`: long the worst, short the best.
+    #[serde(default)]
+    direction: Direction,
     /// Gross notional across both sides (`"2000"`): each position gets
     /// capital / (2k). Notional, not margin.
     capital: Notional,
@@ -82,6 +91,17 @@ struct LongShortMomentumParams {
 
 fn every_bar() -> i64 {
     1
+}
+
+/// Which end of the ranking is bought.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum Direction {
+    /// Winners keep winning: long the best `k`, short the worst `k`.
+    #[default]
+    Momentum,
+    /// Recent moves revert: long the worst `k`, short the best `k`.
+    Reversal,
 }
 
 /// See the module docs.
@@ -146,10 +166,16 @@ impl LongShortMomentum {
         let mut ranked = Vec::new();
         for id in &self.p.coins {
             if ctx.tradable(id) && ctx.delisting(id).is_none() {
-                ranked.push((id, self.momentum(ctx, id)?));
+                let r = self.momentum(ctx, id)?;
+                // Reversal ranks the negated return: the worst comes first.
+                let score = match self.p.direction {
+                    Direction::Momentum => r,
+                    Direction::Reversal => -r,
+                };
+                ranked.push((id, score));
             }
         }
-        // Stable: equal returns keep listed order.
+        // Stable: equal scores keep listed order.
         ranked.sort_by_key(|a| std::cmp::Reverse(a.1));
         let pairs = self.p.k.min(ranked.len() / 2);
         let each = self.p.capital.get() / Decimal::from(2 * self.p.k);
@@ -441,6 +467,25 @@ mod tests {
         );
         hold(&mut c, "AAA", dec!(4.54545), dec!(110));
         assert!(bars(s.as_mut(), &mut c, 2, ["111", "105", "100", "90"]).is_empty());
+    }
+
+    /// Reversal on the bar 0 → 1 returns of the first test (AAA +10%,
+    /// BBB +5%, CCC 0, DDD −10%): long DDD 500 / 90 = 5.55555, short AAA
+    /// 500 / 110 = 4.54545 (lot 1e-5, toward zero); BBB, CCC flat.
+    #[test]
+    fn reversal_longs_the_worst_and_shorts_the_best() {
+        let mut s = build(NAME, &params(r#"direction = "reversal""#)).unwrap();
+        let mut c = ctx(true);
+        s.on_start(&mut c);
+        assert!(bars(s.as_mut(), &mut c, 0, ["100", "100", "100", "100"]).is_empty());
+        assert_eq!(
+            bars(s.as_mut(), &mut c, 1, ["110", "105", "100", "90"]),
+            [
+                submit("AAA", Side::Sell, dec!(4.54545)),
+                submit("DDD", Side::Buy, dec!(5.55555)),
+            ]
+        );
+        assert!(build(NAME, &params(r#"direction = "sideways""#)).is_err());
     }
 
     /// No decision while any order of ours works on any coin.
