@@ -506,6 +506,22 @@ basis); peak from capital; equity ≤ peak·(1 − dd) → tripped: strategy mut
 `data/kill-switch/<venue>-<network>-<name or strategy>.txt` (config `name`); marker present →
 start refused unless `--clear-kill-switch` (supervisor can't resume).
 `EngineConfig { .. }` literals end `..Default::default()` (new fields break no caller).
+`[limits] max_exposure` (`EngineConfig::max_exposure: Option<Notional>`, backtest `--max-exposure`):
+`engine::risk::check_exposure` after `to_order`, non-reduce-only Submits: bot exposure
+(`exchange::exposure`: Σ whitelist |notional(qty, last close)| (no close → |basis|) + what each
+working/cancelling order could add, counted whole; order at last close else own price, quote-budget
+buy = budget, perps by |notional|, flip = growth of |qty|; unvaluable → budget full) + order's
+addition ≤ limit (exactly at = allowed); adds nothing (sale, cover, reduce-only) → passes; refused
+not clipped (`RiskRejection::OverExposure`, metric code `exposure`). Same in backtest.
+`[limits] account_max` (`exchange::account_cap::AccountCap`): order routes only
+(`Route::checks_account_max`; local paper refused at preflight); broker `submit`, orders that
+`exposure::opens`: account holdings + own working + order ≤ cap, else `Rejected(OVER_CAP)`. Read
+when older than `ACCOUNT_CAP_MAX_AGE` 5 s (Binance spot's idle check feeds it). Fail closed
+(`READ_FAILED`, FailureStreak); whitelisted coin without a close → refused (`NO_PRICE`);
+unpriceable asset → 0 + warn once; one quote across the whitelist (else `ExchangeError::Config`).
+Reads: Binance spot/US `/api/v3/account`; OKX `/account/balance`; USDⓈ-M `/fapi/v3/positionRisk`
+(no symbol; others' symbols at venue `notional` if `marginAsset` = quote); eToro pnl (universe
+units, signed). Two bots on one account can overshoot by ≤ one order each.
 `Signal::Reduce { instrument, side, qty, kind }` = reduce-only (venue
 `reduceOnly`): risk as Submit + `Order::with_reduce_only` (base size only;
 `Order.reduce_only()`, serde field only when true), never refused as opening
@@ -1970,7 +1986,9 @@ crates/
                (PUT checked; only listed bots asked, GET /status /positions /quotes server side,
                3 s timeout, token from the named env var, never stored) → per bot P&L (qty·mark −
                basis; mark = quote if newer than last bar, else close), totals per quote currency
-               (venue/suffix, no FX), tripped kill markers; page refreshes every 15 s;
+               (venue/suffix, no FX), tripped kill markers; per venue (`venue_shares`: value per (venue,
+               currency) over answering bots, share of the currency total, 4 dp; `missing` = unanswered
+               bots, never counted; warn threshold localStorage `bots:venue_warn` 50%, colour only); page refreshes every 15 s;
                services (`console::services`): `GET /api/services` = what `service install` wrote
                (`service::installed`: template shape + `run` argv; nothing else nameable) + state
                (`service::query`: `systemctl --user show` / `launchctl print` + `ps -o etime=`), kill
@@ -2100,6 +2118,8 @@ Layered; each source overrides one above:
   → `rate_limit::set_headroom` before any client: process-wide share of
   every venue's limits (Binance per IP, eToro per key, MAX); runs sharing
   an IP split it.
+- `[limits] max_exposure`, `account_max` (positive strings; see engine risk); `[exchange]
+  cancel_after_secs` (see Cancel-after).
 - Money fields TOML strings (`fee = "0.001"`); bare number errors
   (invariant 1). Env same: `BOT_X='"0.001"'` until loader coerces.
 - Validate on load, fail fast: whitelist non-empty, fee/slippage ≥ 0, live mode
