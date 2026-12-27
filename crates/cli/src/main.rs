@@ -415,6 +415,7 @@ async fn run_okx(
             warmup: cfg.engine.history_len,
             max_outage: std::time::Duration::from_secs(cfg.exchange.max_outage_secs),
             http_timeout: std::time::Duration::from_secs(cfg.exchange.http_timeout_secs),
+            cancel_after: None,
         },
         creds,
         cfg.whitelist.clone(),

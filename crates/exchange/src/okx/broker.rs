@@ -47,6 +47,11 @@
 //! nothing for an untriggered stop (paper reserves a stop buy's cost; a
 //! stop sell is held back from later sells here as in paper).
 //!
+//! Cancel-after ([`OkxCountdown`], `exchange.cancel_after_secs`): a run
+//! with the switch on tags each regular order with its run tag (`tag`)
+//! and keeps a tag-level timer on it; stops carry no tag, so the timer
+//! never touches them, nor the order a triggered stop places.
+//!
 //! Fees (fills: `fee` negative = charged, in `feeCcy`): the base on a buy,
 //! the quote on a sell (OKX's default `feeType` 0, the received
 //! currency), or the quote always (`feeType` 1); both map exactly. A
@@ -188,6 +193,8 @@ pub struct OkxBroker {
     /// Ids of the stops submitted this run: their client id is
     /// [`stop_client_id`].
     stop_ids: HashSet<OrderId>,
+    /// The tag-level cancel-after timer on this run's regular orders.
+    heartbeat: Option<crate::cancel_after::Heartbeat>,
 }
 
 impl OkxBroker {
@@ -216,7 +223,22 @@ impl OkxBroker {
             recovered: Vec::new(),
             account_check: None,
             stop_ids: HashSet::new(),
+            heartbeat: None,
         })
+    }
+
+    /// Tags regular orders with the run tag (the [`OkxCountdown`]'s) and
+    /// keeps `heartbeat` (already armed) alive with the broker: each
+    /// submit and settle tells it the engine is making progress.
+    pub fn with_heartbeat(mut self, heartbeat: crate::cancel_after::Heartbeat) -> Self {
+        self.heartbeat = Some(heartbeat);
+        self
+    }
+
+    fn beat(&self) {
+        if let Some(h) = &self.heartbeat {
+            h.beat();
+        }
     }
 
     /// Fills a startup reconcile recovered, handed to the strategy once
@@ -715,9 +737,67 @@ pub(super) fn algo_body(
     Ok(b)
 }
 
+/// OKX's dead-man's switch ([`crate::cancel_after`]): `POST
+/// /api/v5/trade/cancel-all-after` with `timeOut` in seconds (0 or 10–120;
+/// 0 turns it off) and `tag` (docs, Trade, "Cancel All After", read
+/// 2026-12-27; 1 request per second per user ID + tag; the reply's
+/// `triggerTime` is 0 when off).
+///
+/// Tag level, never account level: without `tag` the timer would cancel
+/// every pending order of the (sub-)account, other bots' and the owner's
+/// included, and one timer per account would let a second bot keep a dead
+/// one's orders alive (or turn its timer off). With `tag` only orders
+/// placed with that tag are cancelled; OKX runs at most 20 live tag
+/// timers per sub-account (51071 past that; fired or turned-off ones
+/// don't count). The docs don't say whether the account-level timer
+/// cancels algo orders; ours carry no tag, so this one can't reach them.
+/// Not checked against OKX (no usable demo account): canned replies only.
+pub struct OkxCountdown {
+    client: OkxSignedClient,
+    tag: String,
+}
+
+impl OkxCountdown {
+    /// The timer on orders tagged `tag` (the run tag: lowercase letters
+    /// and digits, ≤ 16 as OKX's tag allows).
+    pub fn new(client: OkxSignedClient, tag: String) -> Self {
+        Self { client, tag }
+    }
+
+    async fn set(&self, secs: u64) -> Result<(), ExchangeError> {
+        let reply = self
+            .client
+            .post_one(
+                "/api/v5/trade/cancel-all-after",
+                &json!({ "timeOut": secs.to_string(), "tag": self.tag }),
+            )
+            .await?;
+        let armed = reply["triggerTime"].as_str().is_some_and(|t| t != "0");
+        if armed == (secs > 0) && reply["tag"].as_str() == Some(self.tag.as_str()) {
+            Ok(())
+        } else {
+            Err(ExchangeError::Decode(format!(
+                "cancel-all-after answered {reply}"
+            )))
+        }
+    }
+}
+
+#[async_trait]
+impl crate::cancel_after::Countdown for OkxCountdown {
+    async fn arm(&self, timeout: Duration) -> Result<(), ExchangeError> {
+        self.set(timeout.as_secs()).await
+    }
+
+    async fn disarm(&self) -> Result<(), ExchangeError> {
+        self.set(0).await
+    }
+}
+
 #[async_trait]
 impl Broker for OkxBroker {
     async fn submit(&mut self, order: Order) -> Result<OrderId, ExchangeError> {
+        self.beat();
         let inst = self
             .instruments
             .get(&order.instrument)
@@ -755,10 +835,12 @@ impl Broker for OkxBroker {
                 algo_body(&order, &inst, &client_id)?,
             )
         } else {
-            (
-                "/api/v5/trade/order",
-                order_body(&order, &inst, &client_id)?,
-            )
+            let mut body = order_body(&order, &inst, &client_id)?;
+            // Covered by this run's cancel-after timer; stops never are.
+            if self.heartbeat.is_some() {
+                body["tag"] = json!(self.run_tag);
+            }
+            ("/api/v5/trade/order", body)
         };
         // Journal first: if the request reaches OKX and the reply is lost,
         // the pending row is how a restart finds the order.
@@ -843,6 +925,7 @@ impl Broker for OkxBroker {
     }
 
     async fn settle(&mut self, event: &MarketEvent) -> Result<Vec<Fill>, ExchangeError> {
+        self.beat();
         let mut fills = Vec::new();
         let mut idx = 0;
         while idx < self.open.len() {
@@ -1557,5 +1640,124 @@ pub(crate) mod tests {
         t.ok("[]");
         b.settle(&any_event()).await.unwrap();
         assert!(t.paths()[2].starts_with("/api/v5/trade/fills-history?instType=SPOT"));
+    }
+
+    /// Arm: `{"timeOut":"60","tag":"tbrun"}`, OKX answers a trigger time;
+    /// disarm: `"0"`, trigger time 0. A reply saying the opposite of what
+    /// was asked, or another tag, is an error; 51071 (20 tag timers live)
+    /// is OKX's refusal, passed on.
+    #[tokio::test]
+    async fn countdown_arms_a_tag_level_timer() {
+        use crate::cancel_after::Countdown;
+        let t = FakeOkx::default();
+        let c = OkxCountdown::new(client(&t), "tbrun".into());
+        t.ok(r#"[{"triggerTime":"1607418597","tag":"tbrun","ts":"1607418537"}]"#);
+        c.arm(Duration::from_secs(60)).await.unwrap();
+        t.ok(r#"[{"triggerTime":"0","tag":"tbrun","ts":"1607418540"}]"#);
+        c.disarm().await.unwrap();
+        let sent = t.sent();
+        assert!(
+            sent.iter()
+                .all(|r| r.method == crate::binance::signed::Method::Post
+                    && r.path == "/api/v5/trade/cancel-all-after")
+        );
+        assert_eq!(body(&t, 0), json!({"timeOut": "60", "tag": "tbrun"}));
+        assert_eq!(body(&t, 1), json!({"timeOut": "0", "tag": "tbrun"}));
+
+        t.ok(r#"[{"triggerTime":"0","tag":"tbrun","ts":"1607418540"}]"#);
+        assert!(matches!(
+            c.arm(Duration::from_secs(60)).await,
+            Err(ExchangeError::Decode(_))
+        ));
+        t.ok(r#"[{"triggerTime":"1607418597","tag":"","ts":"1607418537"}]"#);
+        assert!(matches!(
+            c.arm(Duration::from_secs(60)).await,
+            Err(ExchangeError::Decode(_))
+        ));
+        t.reply(
+            200,
+            r#"{"code":"51071","msg":"The maximum limit of tag-level cancel all after timers has been reached.","data":[]}"#,
+        );
+        assert!(matches!(
+            c.arm(Duration::from_secs(60)).await,
+            Err(ExchangeError::Venue { code: 51071, .. })
+        ));
+    }
+
+    /// With the switch on, regular orders carry the run tag (the timer's)
+    /// and stops don't, so OKX's timer can't cancel a stop; without it,
+    /// no tag at all.
+    #[tokio::test]
+    async fn only_regular_orders_are_tagged_for_the_timer() {
+        let (b, t, _db) = broker().await;
+        let rec = Arc::new(crate::cancel_after::tests::Recorder::default());
+        let hb = crate::cancel_after::Heartbeat::start(
+            rec,
+            crate::cancel_after::Switch {
+                timeout: Duration::from_secs(60),
+                quiet_limit: Duration::from_secs(600),
+            },
+        )
+        .await
+        .unwrap();
+        let mut b = b.with_heartbeat(hb);
+        t.ok(r#"[{"ordId":"5","sCode":"0"}]"#);
+        let limit = OrderKind::Limit {
+            price: Price::new(dec!(100)),
+            tif: TimeInForce::Gtc,
+        };
+        b.submit(order(
+            "o-1",
+            Side::Buy,
+            Size::Base(Qty::new(dec!(1))),
+            limit,
+        ))
+        .await
+        .unwrap();
+        t.ok(r#"[{"algoId":"9","sCode":"0"}]"#);
+        b.submit(stop_market("o-2", Side::Buy, dec!(0.5), dec!(101)))
+            .await
+            .unwrap();
+        assert_eq!(body(&t, 0)["tag"], "tbrun");
+        assert_eq!(t.sent()[1].path, "/api/v5/trade/order-algo");
+        assert!(body(&t, 1).get("tag").is_none());
+
+        let (mut plain, t, _db) = broker().await;
+        t.ok(r#"[{"ordId":"5","sCode":"0"}]"#);
+        plain
+            .submit(order(
+                "o-1",
+                Side::Buy,
+                Size::Base(Qty::new(dec!(1))),
+                limit,
+            ))
+            .await
+            .unwrap();
+        assert!(body(&t, 0).get("tag").is_none());
+    }
+
+    /// An order OKX cancelled on its own (the cancel-after timer) ends as
+    /// an expiry: no fill, out of `open_orders`, journal row closed.
+    #[tokio::test]
+    async fn an_order_okx_cancelled_ends_like_an_expiry() {
+        let (mut b, t, db) = broker().await;
+        t.ok(r#"[{"ordId":"5","sCode":"0"}]"#);
+        let limit = OrderKind::Limit {
+            price: Price::new(dec!(100)),
+            tif: TimeInForce::Gtc,
+        };
+        b.submit(order(
+            "o-1",
+            Side::Buy,
+            Size::Base(Qty::new(dec!(1))),
+            limit,
+        ))
+        .await
+        .unwrap();
+        t.ok(&order_row("5", "canceled", "0"));
+        t.ok("[]");
+        assert!(b.settle(&any_event()).await.unwrap().is_empty());
+        assert!(b.open_orders().is_empty() && b.cancelling_orders().is_empty());
+        assert!(db.store.unfinished_orders().await.unwrap().is_empty());
     }
 }

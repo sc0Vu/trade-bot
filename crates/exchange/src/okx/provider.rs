@@ -11,7 +11,7 @@
 //! Whether this may reach production is decided before it is built (the
 //! CLI's live gate, invariant 7).
 
-use super::broker::{ACCOUNT_CHECK_EVERY, OkxBroker};
+use super::broker::{ACCOUNT_CHECK_EVERY, OkxBroker, OkxCountdown};
 use super::reconcile::reconcile;
 use super::signed::{Env, OkxCredentials, OkxSignedClient, ReqwestOkx, private_limits};
 use super::status::{OkxStatus, STATUS_POLL};
@@ -41,6 +41,11 @@ pub struct OkxConfig {
     pub max_outage: Duration,
     /// Longest one REST request may take.
     pub http_timeout: Duration,
+    /// The venue's dead-man's switch ([`super::broker::OkxCountdown`]):
+    /// `Some(timeout)` tags this run's regular orders, arms a tag-level
+    /// timer at start and renews it while the engine runs. Stops are
+    /// never covered.
+    pub cancel_after: Option<Duration>,
 }
 
 /// See the module docs.
@@ -102,10 +107,21 @@ impl OkxProvider {
 
     /// Cancels every order the books still have open on OKX and records
     /// their last fills ([`Phase::Exit`]). Call it however a run ends.
+    /// With the cancel-after switch on, its timer is then turned off
+    /// (frees one of OKX's 20 tag timers; failure = warning: it runs out
+    /// on nothing). If close-out fails it is left running: OKX then
+    /// cancels what close-out couldn't.
     pub async fn close_out(&self) -> Result<Reconciled, ExchangeError> {
         let client = self.client().await?;
         let instruments = self.books_instruments().await?;
-        reconcile(&client, &instruments, &*self.books, Phase::Exit).await
+        let r = reconcile(&client, &instruments, &*self.books, Phase::Exit).await?;
+        if self.config.cancel_after.is_some() {
+            let countdown = OkxCountdown::new(client, self.run_tag.clone());
+            if let Err(e) = crate::cancel_after::Countdown::disarm(&countdown).await {
+                tracing::warn!(error = %e, "could not turn off OKX cancel-all-after; it runs out by itself");
+            }
+        }
+        Ok(r)
     }
 
     async fn client(&self) -> Result<OkxSignedClient, ExchangeError> {
@@ -208,17 +224,33 @@ impl Provider for OkxProvider {
             .into_iter()
             .filter(|i| self.universe.contains(&i.id))
             .collect();
-        Ok(Box::new(
-            OkxBroker::open(
-                client,
-                instruments,
-                self.run_tag.clone(),
-                self.books.clone(),
-            )
-            .await?
-            .with_recovered(r.fills)
-            .with_account_check(ACCOUNT_CHECK_EVERY),
-        ))
+        let mut broker = OkxBroker::open(
+            client,
+            instruments,
+            self.run_tag.clone(),
+            self.books.clone(),
+        )
+        .await?
+        .with_recovered(r.fills)
+        .with_account_check(ACCOUNT_CHECK_EVERY);
+        if let Some(timeout) = self.config.cancel_after {
+            let countdown = OkxCountdown::new(self.client().await?, self.run_tag.clone());
+            let switch = crate::cancel_after::Switch::for_feed(
+                timeout,
+                self.config.interval,
+                self.config.max_outage,
+            );
+            broker = broker.with_heartbeat(
+                crate::cancel_after::Heartbeat::start(Arc::new(countdown), switch).await?,
+            );
+            tracing::info!(
+                timeout_secs = timeout.as_secs(),
+                tag = %self.run_tag,
+                "OKX cancel-all-after on: this run's orders (not its stops) are cancelled \
+                 if the bot stops renewing it"
+            );
+        }
+        Ok(Box::new(broker))
     }
 
     /// Each id's OKX filters (demo's on a demo run). Another venue's id or
@@ -252,6 +284,7 @@ mod tests {
             warmup: 5,
             max_outage: Duration::from_secs(60),
             http_timeout: Duration::from_secs(10),
+            cancel_after: None,
         }
     }
 
