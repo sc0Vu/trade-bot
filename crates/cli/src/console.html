@@ -110,12 +110,16 @@
   .botrow label { margin: 0 0 2px; }
   ul.kills { margin: 10px 0 0; padding-left: 18px; color: var(--bad); font-size: 12.5px; }
   label code { overflow-wrap: anywhere; }
+  #cpanel { height: 620px; margin-top: 12px; }
+  #cinfo { min-height: 3.2em; font-variant-numeric: tabular-nums; }
+  #cinfo b { color: var(--ink); font-weight: 600; }
+  .legend .swatch { display: inline-block; width: 14px; height: 3px; vertical-align: middle; margin-right: 5px; }
 </style>
 </head>
 <body>
 <header>
   <h1>trade-bot console</h1>
-  <span>local only · your bots and their services, market indicators, backtests, script editing and run configs · places no orders itself · never asks for keys</span>
+  <span>local only · your bots and their services, market indicators, charts, backtests, script editing and run configs · places no orders itself · never asks for keys</span>
 </header>
 <main>
   <section class="wide" id="macro">
@@ -257,6 +261,32 @@
     </div>
   </section>
 
+  <section class="wide" id="chartsec">
+    <h2>Chart</h2>
+    <div class="row">
+      <div><label for="cvenue">Venue</label><select id="cvenue"></select></div>
+      <div><label for="civ">Interval</label><select id="civ"></select></div>
+      <div><label for="csym">Symbol</label><select id="csym"></select></div>
+      <div><label for="cfrom">From</label><input id="cfrom" type="date" title="Blank: the newest 5000 bars"></div>
+      <div><label for="cto">To (exclusive)</label><input id="cto" type="date" title="Blank: up to the newest bar"></div>
+    </div>
+    <div class="bar"><button id="cload" class="primary">Load</button>
+      <button id="cclear" title="Remove the backtest's fills, lines and equity from the chart">Clear backtest</button>
+      <span id="cstatus" class="status"></span></div>
+    <div id="cpanel"></div>
+    <div class="legend" id="clegend"></div>
+    <div class="fine" id="cinfo">Hover or click a bar for its prices, the strategy's lines and any fills on it.</div>
+    <p class="fine">Bars from the <code>fetch-data</code> cache (UTC). After a backtest the chart shows its
+      range: fills as markers (buy below the bar, sell above; <b>STOP</b>, <b>EXIT</b> = the engine's own close:
+      delisting, kill switch, a guard; <b>LIQ</b> = the venue's forced close), the lines the strategy decides by
+      (computed by its own code, each bar from bars up to it), and below the price its equity, the buy-and-hold
+      benchmark and the drawdown. A multi-symbol backtest: pick the symbol; its fills and lines are shown,
+      equity is the whole account. Read only: model output, nothing here places an order.
+      Charts by <a href="https://www.tradingview.com/" rel="noopener">TradingView</a> Lightweight Charts™,
+      Copyright (с) 2025 TradingView, Inc. (Apache-2.0; <a href="/vendor/lightweight-charts/NOTICE">NOTICE</a>,
+      <a href="/vendor/lightweight-charts/LICENSE">LICENSE</a>).</p>
+  </section>
+
   <section class="wide" id="cfg">
     <h2>Run config</h2>
     <p class="fine" style="margin-top:0">The questions of <code>trade-bot config init</code>, one at a
@@ -289,6 +319,7 @@
     </div>
   </section>
 </main>
+<script src="/vendor/lightweight-charts-5.4.0.js"></script>
 <script>
 "use strict";
 const $ = (id) => document.getElementById(id);
@@ -367,6 +398,7 @@ async function loadCatalog(select) {
   pick.value = select || (catalog.scripts.length ? "script:" + catalog.scripts[0] : catalog.strategies[0]);
   await onPick();
   fillData();
+  chartFillSelects();
 }
 
 async function onPick() {
@@ -473,6 +505,7 @@ async function run() {
   try {
     const r = await api("/api/backtest", { method: "POST", body });
     show(r);
+    chartFromBacktest(body, r);
     setStatus($("runstatus"), `done in ${((performance.now() - t0) / 1000).toFixed(1)} s`, "ok");
   } catch (e) { setStatus($("runstatus"), e.message, "err"); }
   finally { $("run").disabled = false; }
@@ -559,6 +592,248 @@ function show(r) {
   for (const n of notes) { const li = document.createElement("li"); li.textContent = n; $("notes").appendChild(li); }
   chart(s.curve, b ? b.curve : []);
   $("results").classList.remove("hidden");
+}
+
+// --- Chart: cached bars (TradingView Lightweight Charts, served by this console) with the
+// last backtest's fills, strategy lines and equity. Prices arrive as decimal strings and
+// become numbers here for drawing only.
+const IV_MS = { "1s": 1e3, "1m": 6e4, "5m": 3e5, "15m": 9e5, "1h": 36e5, "4h": 144e5, "1d": 864e5 };
+const MAX_PAGES = 40; // 40 × 5000 bars
+const LINE_COLORS = ["#f59e0b", "#a855f7", "#14b8a6", "#ec4899", "#84cc16", "#64748b"];
+let cchart = null, cseries = { lines: [], pane: [] }, cmarkers = null;
+let cbars = [], cbarTimes = [], cfillsAt = new Map(), clinesAt = new Map();
+let lastBt = null; // { body, reply } of the last backtest
+
+const cssVar = (name) => getComputedStyle(document.documentElement).getPropertyValue(name).trim();
+const sec = (ms) => Math.floor(ms / 1000);
+const dayMs = (v) => v ? Date.parse(v + "T00:00:00Z") : null;
+
+function chartInit() {
+  if (cchart || typeof LightweightCharts === "undefined") return;
+  const L = LightweightCharts;
+  cchart = L.createChart($("cpanel"), {
+    autoSize: true,
+    layout: { background: { type: "solid", color: cssVar("--panel") }, textColor: cssVar("--muted"),
+              attributionLogo: true, panes: { separatorColor: cssVar("--line") } },
+    grid: { vertLines: { color: cssVar("--line") }, horzLines: { color: cssVar("--line") } },
+    rightPriceScale: { borderColor: cssVar("--line") },
+    timeScale: { borderColor: cssVar("--line"), timeVisible: true, secondsVisible: false },
+    crosshair: { mode: L.CrosshairMode.Normal },
+  });
+  cseries.candles = cchart.addSeries(L.CandlestickSeries, {
+    upColor: cssVar("--good"), downColor: cssVar("--bad"), borderVisible: false,
+    wickUpColor: cssVar("--good"), wickDownColor: cssVar("--bad"),
+  });
+  cseries.candles.priceScale().applyOptions({ scaleMargins: { top: 0.06, bottom: 0.22 } });
+  // Volume on its own overlay scale along the bottom fifth.
+  cseries.volume = cchart.addSeries(L.HistogramSeries, {
+    priceScaleId: "", priceFormat: { type: "volume" }, lastValueVisible: false, priceLineVisible: false,
+  });
+  cseries.volume.priceScale().applyOptions({ scaleMargins: { top: 0.82, bottom: 0 } });
+  cmarkers = L.createSeriesMarkers(cseries.candles, []);
+  cchart.subscribeCrosshairMove(chartHover);
+  cchart.subscribeClick(chartHover);
+}
+
+function chartFillSelects() {
+  if (!catalog) return;
+  const venues = [...new Set(catalog.data.map((d) => d.venue))];
+  const keep = $("cvenue").value;
+  $("cvenue").innerHTML = "";
+  for (const v of venues) option($("cvenue"), v);
+  if (venues.includes(keep)) $("cvenue").value = keep;
+  chartFillIntervals();
+}
+
+function chartFillIntervals() {
+  const venue = $("cvenue").value;
+  const ivs = [...new Set(catalog.data.filter((d) => d.venue === venue).map((d) => d.interval))];
+  const keep = $("civ").value;
+  $("civ").innerHTML = "";
+  for (const i of ivs) option($("civ"), i);
+  if (ivs.includes(keep)) $("civ").value = keep;
+  chartFillSymbols();
+}
+
+function chartFillSymbols() {
+  const venue = $("cvenue").value, iv = $("civ").value;
+  const syms = catalog.data.filter((d) => d.venue === venue && d.interval === iv).map((d) => d.symbol);
+  const keep = $("csym").value;
+  $("csym").innerHTML = "";
+  // A backtest's symbols first, so a multi-symbol run's are easy to switch between.
+  const first = lastBt && lastBt.body.venue === venue && lastBt.body.interval === iv ? lastBt.body.symbols : [];
+  for (const s of [...first, ...syms.filter((s) => !first.includes(s))]) option($("csym"), s);
+  if ([...$("csym").options].some((o) => o.value === keep)) $("csym").value = keep;
+}
+
+async function fetchBars(venue, symbol, interval, from, to) {
+  const q = (extra) => "/api/bars?" + new URLSearchParams(Object.assign({ venue, symbol, interval }, extra));
+  if (from === null) {
+    // No start: the newest 5000 bars.
+    const head = await api(q({ limit: 1 }));
+    if (head.last === null) return { bars: [], truncated: false };
+    from = Math.max(head.first, head.last - 4999 * IV_MS[interval]);
+  }
+  let bars = [], next = from, pages = 0;
+  while (next !== null && next !== undefined && pages < MAX_PAGES) {
+    const extra = { from: next };
+    if (to !== null) extra.to = to;
+    const r = await api(q(extra));
+    bars = bars.concat(r.bars);
+    next = r.next; pages++;
+  }
+  return { bars, truncated: next !== null && next !== undefined };
+}
+
+/// Decimals to show: the most any of the first closes carries (≤ 8).
+function precisionOf(bars) {
+  let p = 2;
+  for (const b of bars.slice(-200)) {
+    const i = b[4].indexOf(".");
+    if (i >= 0) p = Math.max(p, b[4].length - i - 1);
+  }
+  return Math.min(p, 8);
+}
+
+/// Index of the last bar opening at or before `s` (seconds), or -1.
+function barAt(s) {
+  let lo = 0, hi = cbarTimes.length - 1, best = -1;
+  while (lo <= hi) {
+    const mid = (lo + hi) >> 1;
+    if (cbarTimes[mid] <= s) { best = mid; lo = mid + 1; } else hi = mid - 1;
+  }
+  return best;
+}
+
+function chartClearOverlays() {
+  for (const s of [...cseries.lines, ...cseries.pane]) cchart.removeSeries(s);
+  cseries.lines = []; cseries.pane = [];
+  while (cchart.panes().length > 1) cchart.removePane(cchart.panes().length - 1);
+  cmarkers.setMarkers([]);
+  cfillsAt = new Map(); clinesAt = new Map();
+  $("clegend").innerHTML = "";
+}
+
+function legendItem(color, text) {
+  const span = document.createElement("span");
+  const i = document.createElement("i"); i.className = "swatch"; i.style.background = color;
+  span.append(i, document.createTextNode(text));
+  $("clegend").appendChild(span);
+}
+
+async function chartLoad() {
+  chartInit();
+  if (!cchart) { setStatus($("cstatus"), "chart library not loaded", "err"); return; }
+  const venue = $("cvenue").value, interval = $("civ").value, symbol = $("csym").value;
+  if (!venue || !symbol) { setStatus($("cstatus"), "No cached data: run trade-bot fetch-data first.", "err"); return; }
+  setStatus($("cstatus"), "loading…");
+  try {
+    const r = await fetchBars(venue, symbol, interval, dayMs($("cfrom").value), dayMs($("cto").value));
+    cbars = r.bars;
+    cbarTimes = cbars.map((b) => sec(b[0]));
+    const p = precisionOf(cbars);
+    cseries.candles.applyOptions({ priceFormat: { type: "price", precision: p, minMove: Math.pow(10, -p) } });
+    cseries.candles.setData(cbars.map((b) => ({ time: sec(b[0]), open: +b[1], high: +b[2], low: +b[3], close: +b[4] })));
+    const up = cssVar("--good"), down = cssVar("--bad");
+    cseries.volume.setData(cbars.map((b) => ({ time: sec(b[0]), value: +b[5],
+      color: (+b[4] >= +b[1] ? up : down) + "55" })));
+    chartClearOverlays();
+    chartBacktestLayer(venue, interval, symbol);
+    cchart.timeScale().fitContent();
+    setStatus($("cstatus"), `${cbars.length} bars${r.truncated ? " (more in range: narrow the dates)" : ""}`, r.truncated ? "" : "ok");
+  } catch (e) { setStatus($("cstatus"), e.message, "err"); }
+}
+
+/// Draws the last backtest over the loaded bars when it ran on this venue and interval.
+function chartBacktestLayer(venue, interval, symbol) {
+  if (!lastBt || lastBt.body.venue !== venue || lastBt.body.interval !== interval || !cbars.length) return;
+  const L = LightweightCharts, r = lastBt.reply, id = venue + ":" + symbol.toUpperCase();
+  const iv = IV_MS[interval];
+  // Fills on this symbol, each on the bar it happened in.
+  const markers = [];
+  for (const f of r.strategy.trades) {
+    if (f.instrument.toUpperCase() !== id.toUpperCase()) continue;
+    const i = barAt(sec(f.t));
+    if (i < 0) continue;
+    const t = cbarTimes[i], buy = f.side === "buy";
+    if (!cfillsAt.has(t)) cfillsAt.set(t, []);
+    cfillsAt.get(t).push(f);
+    const special = { liquidation: "LIQ", exit: "EXIT", stop: "STOP", stop_limit: "STOP" }[f.kind];
+    markers.push({
+      time: t, position: buy ? "belowBar" : "aboveBar",
+      shape: f.kind === "liquidation" ? "circle" : (buy ? "arrowUp" : "arrowDown"),
+      color: f.kind === "liquidation" || f.kind === "exit" ? cssVar("--warn") : (buy ? cssVar("--good") : cssVar("--bad")),
+      text: special || "",
+    });
+  }
+  markers.sort((a, b) => a.time - b.time);
+  cmarkers.setMarkers(markers);
+  // The strategy's own lines on this symbol.
+  let k = 0;
+  for (const line of r.overlays || []) {
+    if (line.instrument.toUpperCase() !== id.toUpperCase()) continue;
+    const color = LINE_COLORS[k++ % LINE_COLORS.length];
+    const s = cchart.addSeries(L.LineSeries, { color, lineWidth: 1.5, priceLineVisible: false,
+      lastValueVisible: false, crosshairMarkerVisible: false, title: line.name });
+    s.setData(line.points.map(([t, v]) => ({ time: sec(t), value: +v })));
+    cseries.lines.push(s);
+    for (const [t, v] of line.points) {
+      if (!clinesAt.has(sec(t))) clinesAt.set(sec(t), []);
+      clinesAt.get(sec(t)).push([line.name, v]);
+    }
+    legendItem(color, line.name);
+  }
+  // Equity, benchmark and drawdown under the price: points at close times, drawn on the
+  // bar they close (open = close + 1 ms − interval), so they line up with the candles.
+  const atBar = (pts, f) => pts.map(([t, v]) => ({ time: sec(t + 1 - iv), value: f(+v) }));
+  const eq = cchart.addSeries(L.LineSeries, { color: cssVar("--series-a"), lineWidth: 1.5, priceLineVisible: false, title: "equity" }, 1);
+  eq.setData(atBar(r.strategy.curve, (v) => v));
+  cseries.pane.push(eq);
+  legendItem(cssVar("--series-a"), "equity");
+  if (r.benchmark) {
+    const b = cchart.addSeries(L.LineSeries, { color: cssVar("--series-b"), lineWidth: 1.5, priceLineVisible: false, title: "buy & hold" }, 1);
+    b.setData(atBar(r.benchmark.curve, (v) => v));
+    cseries.pane.push(b);
+    legendItem(cssVar("--series-b"), "buy & hold " + (lastBt.body.benchmark || ""));
+  }
+  const dd = cchart.addSeries(L.AreaSeries, { lineColor: cssVar("--bad"), topColor: cssVar("--bad") + "11",
+    bottomColor: cssVar("--bad") + "55", lineWidth: 1, priceLineVisible: false, title: "drawdown %",
+    invertFilledArea: true }, 2);
+  dd.setData(atBar(r.strategy.drawdown, (v) => -v));
+  cseries.pane.push(dd);
+  legendItem(cssVar("--bad"), "drawdown");
+  const panes = cchart.panes();
+  panes[0].setStretchFactor(0.62);
+  if (panes[1]) panes[1].setStretchFactor(0.24);
+  if (panes[2]) panes[2].setStretchFactor(0.14);
+}
+
+function chartHover(param) {
+  if (!param || param.time === undefined) return;
+  const i = barAt(param.time);
+  if (i < 0 || cbarTimes[i] !== param.time) return;
+  const b = cbars[i];
+  const info = $("cinfo"); info.innerHTML = "";
+  const line = (text, bold) => { const d = document.createElement("div"); if (bold) { const e = document.createElement("b"); e.textContent = bold; d.appendChild(e); } d.appendChild(document.createTextNode(text)); info.appendChild(d); };
+  line(` O ${b[1]}  H ${b[2]}  L ${b[3]}  C ${b[4]}  V ${b[5]}`, new Date(b[0]).toISOString().replace("T", " ").slice(0, 16) + " UTC");
+  const lines = clinesAt.get(param.time);
+  if (lines) line(lines.map(([n, v]) => `${n} ${v}`).join("  "), "lines: ");
+  for (const f of cfillsAt.get(param.time) || []) {
+    const fee = f.fee_asset === "quote" || f.fee_asset === "base" ? `${f.fee} (${f.fee_asset})` : `${f.fee} ${f.fee_asset}`;
+    line(` ${f.side} ${f.qty} @ ${f.price}, fee ${fee}` + (f.realized !== null ? `, realized ${f.realized}` : "")
+      + ` · ${f.kind}${f.reason ? " (" + f.reason + ")" : ""}${f.reduce_only ? " · reduce-only" : ""}`
+      + ` · ${new Date(f.t).toISOString().replace("T", " ").slice(0, 19)} · ${f.order}`, "fill: ");
+  }
+}
+
+/// After a backtest: the chart switches to its venue, interval, range and first symbol.
+function chartFromBacktest(body, reply) {
+  lastBt = { body, reply };
+  $("cvenue").value = body.venue; chartFillIntervals();
+  $("civ").value = body.interval; chartFillSymbols();
+  if (body.symbols.length) $("csym").value = body.symbols[0];
+  $("cfrom").value = body.from; $("cto").value = body.to;
+  chartLoad();
 }
 
 function chart(a, b) {
@@ -1002,6 +1277,11 @@ $("script").addEventListener("keydown", (e) => {
   if (e.key === "Tab") { e.preventDefault(); document.execCommand("insertText", false, "    "); }
   if ((e.metaKey || e.ctrlKey) && e.key === "s") { e.preventDefault(); save(); }
 });
+$("cvenue").addEventListener("change", chartFillIntervals);
+$("civ").addEventListener("change", chartFillSymbols);
+$("csym").addEventListener("change", chartLoad);
+$("cload").addEventListener("click", chartLoad);
+$("cclear").addEventListener("click", () => { lastBt = null; chartFillSymbols(); if (cchart) chartLoad(); });
 loadCatalog().catch((e) => setStatus($("runstatus"), e.message, "err"));
 </script>
 </body>

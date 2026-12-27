@@ -58,7 +58,8 @@ mod chart;
 mod services;
 mod window;
 
-/// The page: one static file, no external scripts.
+/// The page: one static file; its only other script is the chart library,
+/// served from here too ([`api::vendor`]), never a CDN.
 const PAGE: &str = include_str!("console.html");
 /// Largest script the console saves.
 const MAX_SCRIPT: usize = 256 * 1024;

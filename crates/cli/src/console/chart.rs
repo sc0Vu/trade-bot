@@ -62,7 +62,7 @@ pub(super) struct BarsQuery {
 }
 
 /// One bar for the page: `[open ms, open, high, low, close, volume]`, the
-/// money as decimal text. The chart places a bar at its open time.
+/// money as decimal text without trailing zeros. The chart places a bar at its open time.
 pub(super) type Bar = (i64, String, String, String, String, String);
 
 #[derive(Serialize)]
@@ -159,11 +159,11 @@ fn page(all: &[Candle], from: Option<i64>, to: Option<i64>, limit: Option<usize>
 fn bar(c: &Candle) -> Bar {
     (
         c.open_time.as_millis(),
-        c.open.get().to_string(),
-        c.high.get().to_string(),
-        c.low.get().to_string(),
-        c.close.get().to_string(),
-        c.volume.get().to_string(),
+        c.open.get().normalize().to_string(),
+        c.high.get().normalize().to_string(),
+        c.low.get().normalize().to_string(),
+        c.close.get().normalize().to_string(),
+        c.volume.get().normalize().to_string(),
     )
 }
 
@@ -616,5 +616,26 @@ pub(super) mod tests {
             Some(vec![])
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The page loads the library from this server at the vendored
+    /// version's path, asks the chart's route, and shows TradingView's
+    /// attribution notice with its link (the library's license).
+    #[test]
+    fn the_page_loads_the_vendored_chart_and_credits_it() {
+        let page = crate::console::PAGE;
+        assert!(page.contains(&format!(
+            "<script src=\"{}\"></script>",
+            api::vendor::SCRIPT_PATH
+        )));
+        assert!(
+            !page.contains("<script src=\"http"),
+            "no third-party script"
+        );
+        assert!(page.contains("/api/bars?"));
+        assert!(page.contains("attributionLogo: true"));
+        assert!(page.contains("Copyright (с) 2025 TradingView, Inc."));
+        assert!(page.contains("https://www.tradingview.com/"));
+        assert!(api::vendor::NOTICE.contains("Copyright (с) 2025 TradingView, Inc."));
     }
 }

@@ -1521,6 +1521,45 @@ adds beta and correlation of its per-step returns against the benchmark's
 (`Report::versus`, over the close times both curves share). Beta near 1
 with correlation near 1 means the strategy is the benchmark with costs.
 
+Its chart (`console::chart`) is TradingView Lightweight Charts 5.4.0
+(Apache-2.0), vendored unmodified in `crates/api/src/vendor/` with its
+license, TradingView's NOTICE and a record of the npm tarball's
+`dist.integrity` and the file's SHA-256 (pinned by a test), embedded and
+served by `api::vendor` at a versioned path, so neither page reaches a
+CDN. Both pages keep the chart's attribution logo and print the notice, as
+the license asks.
+- **Bars:** `GET /api/bars?venue&symbol&interval&from&to&limit` reads the
+  `fetch-data` cache: bars opening in `[from, to)` (UTC ms), at most 5000
+  per answer plus `next` (the next page's `from`) and the series' first and
+  last open times. The page loads up to 40 pages. The last series read is
+  kept while its file's size and mtime are unchanged (a range arrives in
+  several requests). Prices and volumes stay decimal text; the page turns
+  them into numbers for drawing only.
+- **Fills:** the backtest answer lists every fill as the report booked it
+  (`Report.trades`: the fill, what a closing fill realized, the order
+  behind it). The engine records every accepted order in `RunReport.placed`
+  (kind, reduce-only, and for its own closes the reason), so the page can
+  tell a stop's fill from a market one and the engine's exit from the
+  strategy's; a fill under an id the run never placed is the venue's forced
+  close (paper liquidation, CFD close-out). At most 20,000 are listed (a
+  note says when more filled).
+- **Curves:** equity (thinned to about 2000 points, as before) and the
+  drawdown below the running peak at the same points, the peak taken over
+  every point so a thinned-out high still counts; the benchmark's curve
+  comes with its own outcome. The page draws them on the bar they close
+  (close + 1 ms − interval), in panes of the same chart, so they share the
+  price chart's time axis.
+- **Strategy lines:** `Strategy::overlay(instrument, bars)` (default
+  none) values the lines a decision compares with at the newest of `bars`,
+  through the same window function the decision calls (`indicator::sma`,
+  `indicator::donchian`, the strategies' band and level helpers,
+  `indicator::supertrend`, `indicator::ichimoku`). The console calls it for
+  each bar of each symbol in the range with at most `history_len` bars up
+  to it (earlier cached bars as warm-up), so a value never sees a later
+  bar. The engine never calls it. Raw cached bars: a split inside the range
+  isn't rescaled as the engine's history is. Over 100,000 bars per symbol,
+  no lines (note).
+
 Its *My bots* view (`console::bots`, `GET /api/bots`) reads every bot in
 `<data_dir>/bots.json` (written only through `PUT /api/bots/list`, checked
 first). For each bot the console asks `/status`, `/positions` and

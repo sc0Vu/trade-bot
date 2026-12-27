@@ -973,6 +973,23 @@ installer's copy isn't quarantined).
   starting cash; results beside buy-and-hold of a symbol you
   pick on the same dates and costs, with both equity curves. It runs the
   same code as `trade-bot backtest`, so the numbers match it exactly.
+- **Chart**: candlesticks and volume of any cached series (zoom, pan,
+  crosshair; pick venue, symbol, interval and dates, blank = the newest
+  5000 bars), drawn with TradingView Lightweight Charts served by the
+  console itself (no CDN, works offline). After a backtest it switches to
+  the run's range and shows every fill as a marker (buy below the bar, sell
+  above; *STOP* for a stop order, *EXIT* for the engine's own close at a
+  delisting, kill switch or guard, *LIQ* for a venue liquidation or CFD
+  close-out), the lines the strategy decides by (SMA and band for
+  sma_trend / sma_long_short, both averages for dual_ma_cross, mean and
+  lower band for bollinger_reversion, the channel for donchian_breakout,
+  entry and stop levels for atr_breakout, supertrend, ichimoku: computed by
+  the strategy's own code, each bar from bars up to it), and in panes
+  below, time-synced, its equity, the buy-and-hold benchmark and the
+  drawdown. Hover or click a bar for its prices, line values and fills
+  (quantity, price, fee, realized P&L of a closing fill, order kind). A
+  multi-symbol run: pick the symbol; equity is the whole account. Read
+  only: nothing on the chart places or changes an order.
 - **Check lookahead**: reruns the strategy with every candle after a cut
   point rewritten, at 10 cut points, and fails if any decision or fill up
   to the cut changed (the strategy read ahead). It says so when a pass is
