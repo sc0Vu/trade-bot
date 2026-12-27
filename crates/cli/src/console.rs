@@ -266,6 +266,7 @@ fn router(console: Console) -> Router {
         .route("/api/services", get(services::overview))
         .route("/api/services/{name}", post(services::act))
         .merge(api::app::routes(APP_NAME, "console"))
+        .merge(api::vendor::routes())
         .layer(middleware::from_fn_with_state(console.clone(), guard))
         .with_state(console)
 }

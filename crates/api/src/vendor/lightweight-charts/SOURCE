@@ -1,0 +1,22 @@
+TradingView Lightweight Charts(TM), vendored unmodified for the dashboard
+and `trade-bot console` (served from our own origin: no CDN, works offline).
+
+package:    lightweight-charts 5.4.0 (npm), Apache-2.0
+tarball:    https://registry.npmjs.org/lightweight-charts/-/lightweight-charts-5.4.0.tgz
+integrity:  sha512-DElrN5H4pUYve0///f+BlhfIZpR9jrBuFp/ti+sawcJZld/0Jy3ydlBg2iDExfYUKP7qyeAkrQtlDuhlMd8LKw==
+            (npm dist.integrity; checked against the downloaded tarball 2026-12-28)
+file:       package/dist/lightweight-charts.standalone.production.js
+sha256:     c46c8cf0ece6dbb2c827220ac3c4f530b839766b3f87ec604c6e4a4587f48cbd
+            (pinned by the `api::vendor` test)
+LICENSE:    package/LICENSE (Apache License 2.0)
+NOTICE:     https://raw.githubusercontent.com/tradingview/lightweight-charts/v5.4.0/NOTICE
+            (not in the npm tarball; the license asks pages to show it)
+
+Attribution (package README, "License"): pages using it show the NOTICE's
+attribution and a link to https://www.tradingview.com/. Both pages keep the
+chart's default `attributionLogo` (a link to tradingview.com on the chart)
+and print the NOTICE text with that link under the chart.
+
+To upgrade: download the new tarball into an empty directory, check its
+SHA-512 against `npm view lightweight-charts@<v> dist.integrity`, copy the
+file, LICENSE and the tag's NOTICE here, update this file and the test's hash.

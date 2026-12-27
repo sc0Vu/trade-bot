@@ -2082,3 +2082,20 @@ publishing.
 ## License
 
 MIT. See [LICENSE](LICENSE).
+
+### Third-party notices
+
+The dashboard and the console draw their charts with
+[TradingView Lightweight Charts™](https://www.tradingview.com/lightweight-charts/)
+5.4.0 (Apache License 2.0), vendored unmodified in
+`crates/api/src/vendor/lightweight-charts/` with its `LICENSE`, TradingView's
+`NOTICE` and a `SOURCE` file (npm tarball, its `dist.integrity`, the file's
+SHA-256, pinned by a test). It is embedded in the binary and served from the
+bot's own address: no CDN, works offline.
+
+> TradingView Lightweight Charts™
+> Copyright (с) 2025 TradingView, Inc. <https://www.tradingview.com/>
+
+Both pages keep the chart's TradingView attribution logo (a link to
+tradingview.com) and print this notice under the chart, as the library's
+license asks.

@@ -52,6 +52,7 @@ use storage::{HoldingRepository, JournalOrder, OrderJournal, OrderStatus, TradeR
 use tokio::sync::watch;
 
 pub mod app;
+pub mod vendor;
 
 /// Most rows one `/orders` or `/trades` request may ask for.
 pub const MAX_LIMIT: u64 = 500;
@@ -133,6 +134,7 @@ fn router(state: ApiState) -> Router {
         Router::new()
             .route("/", get(|| async { Html(DASHBOARD) }))
             .merge(app::routes("trade-bot dashboard", "dashboard"))
+            .merge(vendor::routes())
     } else {
         Router::new()
     };
