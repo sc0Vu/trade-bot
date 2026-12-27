@@ -448,7 +448,12 @@ each value (and warm-up releases) at debug. Parity test: same cache, backtest vs
 // `--filings SYM,.. [--filing-window-days] [--listing-gate] [--exit-on-bankruptcy] --depeg USDT,USDC
 // [--depeg-threshold] [--depeg-bars] [--depeg-exit]`; live `[filings]` / `[depeg]` →
 // `cli::guard_live::WithGuards` (release rule = WithIndicators; parity test). Depeg exit sells into the
-// depegged coin (price exposure only). Not in scripts/console yet.
+// depegged coin (price exposure only). Scripts: Rhai `ctx.filings(id)` / `filed(id, item)` (ms or `()`) /
+// `depegged(asset)` / `quote_depegged(id)`, Lua same via `ctx:` (`nil`); Filing fields `instrument form items
+// accession accepted_at known_at`, `has_item(item)`; Context keeps them behind `Arc` (copy on write) → shared
+// by the script `View`. Console backtest form: filings, filing_window_days, listing_gate, exit_on_bankruptcy,
+// depeg, depeg_threshold, depeg_bars, depeg_exit → `GuardArgs` (shared with `backtest_report`); benchmark
+// keeps only its symbol's filings; console lookahead replays guard events + gates.
 
 #[async_trait] trait MarketData { async fn next(&mut self) -> Result<Option<MarketEvent>>; } // feed error stops run
 #[async_trait] trait Broker {
