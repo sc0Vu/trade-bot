@@ -1780,6 +1780,65 @@
     "trade-bot fetch-data --venue binance-usdm --symbol BTCUSDT,ETHUSDT,SOLUSDT,BNBUSDT,XRPUSDT,DOGEUSDT,ADAUSDT,AVAXUSDT,LINKUSDT,LTCUSDT,DOTUSDT,ATOMUSDT,FILUSDT,TRXUSDT,ETCUSDT,BCHUSDT,NEARUSDT,UNIUSDT,AAVEUSDT,XLMUSDT,SANDUSDT,AXSUSDT,ALGOUSDT,VETUSDT --interval 4h --from 2021-06-01"
    ],
    "source": "crates/strategy/src/builtin/long_short_momentum.rs"
+  },
+  {
+   "id": "oi-positioning-perps",
+   "title": "Open interest and long/short positioning on perpetuals",
+   "question": "Do Binance's open interest, top-trader and account long/short ratios, or taker buy/sell ratio predict the next day's or week's return well enough to trade after costs?",
+   "measured": "2026-12-28",
+   "market": "Binance USDⓈ-M BTC, ETH, SOL, BNB, XRP, DOGE: 5-minute positioning metrics (data.binance.vision) and 4h closes",
+   "window": [
+    "2022-01-01",
+    "2026-11-30"
+   ],
+   "method": "outside-engine",
+   "costs": "0.05% fee + 5 bps slippage a side on every position change; funding left out",
+   "sizing": "per coin long or short 1x on the sign of the feature's z-score (the side the in-sample correlation favours), rebalanced daily or weekly, equal weight across the six; in sample 2022–2024, out of sample 2025 – Nov 2026; returns a year (geometric mean of the coins)",
+   "rows": [
+    {
+     "name": "hold the six, in sample, a year",
+     "role": "benchmark",
+     "return_pct": "+16.0"
+    },
+    {
+     "name": "hold the six, out of sample, a year",
+     "role": "benchmark",
+     "return_pct": "-34.4"
+    },
+    {
+     "name": "taker buy/sell ratio, daily: in sample, net",
+     "role": "strategy",
+     "return_pct": "-3.4",
+     "note": "the strongest in-sample signal (cross-sectional rank correlation +0.032, t 2.26; gross +22.8% a year, 120 flips a year per coin)"
+    },
+    {
+     "name": "same rule out of sample, net",
+     "role": "strategy",
+     "return_pct": "-40.2",
+     "note": "the correlation turned -0.027 (t -1.54); gross -20.3%, t of the net book -1.70"
+    },
+    {
+     "name": "all accounts' long/short ratio (fade the crowd), daily, out of sample, net",
+     "role": "strategy",
+     "return_pct": "+9.6",
+     "note": "the best net rule out of sample (in sample +11.2%); t of the net book 0.33 (in sample 0.39), mean position -0.04: indistinguishable from zero"
+    },
+    {
+     "name": "1-day change in open interest, daily, out of sample, net",
+     "role": "strategy",
+     "return_pct": "-45.6",
+     "note": "in sample correlation -0.034 (t -1.13), out of sample +0.009: no sign; 192 flips a year eat 26 points"
+    }
+   ],
+   "verdict": "no-edge",
+   "finding": "The a-priori case: crowded positioning should mean-revert (when most accounts are long, the marginal buyer is spent and longs pay to stay in), and rising open interest with price marks new money chasing a move. Of 14 feature × horizon tests (7 features, 1 and 7 days) none has an in-sample per-coin correlation with |t| above 1.4; the only cross-sectional one above 2 (taker ratio, daily, t 2.26) flipped sign out of sample. Fading the account long/short ratio kept its (negative) sign in both halves, cross-sectionally, daily and weekly, but at |t| 0.8–1.5, and its daily rule earned +9.6% a year net out of sample at t 0.33. Daily rules flip 36–192 times a year per coin, 7–38 points a year at these costs, far more than any correlation here can pay. Files on data.binance.vision were last modified in 2026 for days back to 2020 (regenerated, possibly revised): point in time is the rows' stamps plus 10 minutes, not proven first-published values.",
+   "how": "research/oi_positioning/fetch.py downloads the daily metrics zips (keyless, four at a time); research/oi_positioning/analyze.py builds each feature from rows stamped up to 10 minutes before the 00:00 UTC decision, computes per-coin and cross-sectional Spearman correlations with the next 1 and 7 days' returns (t counting overlapping windows once) and the sign rule's returns before and after costs.",
+   "setup": [
+    "python3 research/oi_positioning/fetch.py research/oi_positioning/data 2021-12-01 2026-12-26 BTCUSDT ETHUSDT SOLUSDT BNBUSDT XRPUSDT DOGEUSDT",
+    "trade-bot fetch-data --venue binance-usdm --symbol BTCUSDT,ETHUSDT,SOLUSDT,BNBUSDT,XRPUSDT,DOGEUSDT --interval 4h --from 2021-06-01",
+    "python3 research/oi_positioning/analyze.py research/oi_positioning/data data 0.0005 5"
+   ],
+   "source": "research/oi_positioning/analyze.py"
   }
  ]
 }
