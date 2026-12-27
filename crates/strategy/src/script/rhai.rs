@@ -50,13 +50,21 @@
 //! `ctx.indicator(series)` (the newest known value of a market-wide
 //! series such as `"vix"`, `()` before the first) and
 //! `ctx.indicator_history(series, n)` (its newest `n` known values, oldest
-//! day first). Ids are strings
+//! day first), `ctx.filings(id)` (the issuer's known SEC 8-Ks, oldest
+//! first, at most 32), `ctx.filed(id, item)` (ms when the newest filing
+//! reporting 8-K `item` such as `"1.03"` became known, `()` if none; never
+//! forgets, unlike the bounded list), `ctx.depegged(asset)` (`"USDT"`'s
+//! USD peg broken) and `ctx.quote_depegged(id)` (the id's quote asset is).
+//! Ids are strings
 //! (`"binance:BTCUSDT"`), sides `"buy"` / `"sell"`, times ms integers.
 //!
 //! - Indicator: `series day value known_at` (`day` = 00:00 UTC of the day
 //!   it describes; `known_at` = when it became public, at or after the end
 //!   of that day). A value is visible only from `known_at` on: no lookahead.
 //!   Check `ctx.now - v.day`: a source that stopped leaves an old value.
+//! - Filing: `instrument form items` (array of strings, `"1.03"`)
+//!   `accession accepted_at known_at`; `has_item(item)`. Visible from
+//!   `known_at` on (acceptance plus a margin), never before.
 //!
 //! - Candle: `instrument open_time close_time open high low close volume
 //!   quote_volume`.
@@ -101,9 +109,9 @@
 use super::{Mirror, Source, View, load, split_params, unwrap_state, wrap_state};
 use crate::{Context, Params, Strategy, StrategyError, StrategyRegistration};
 use bot_core::{
-    Candle, Decimal, Fee, Fill, IndicatorValue, Instrument, InstrumentId, Liquidity, Notional,
-    Order, OrderId, OrderKind, Position, Price, Qty, SeriesId, Side, Signal, Size, TimeInForce,
-    Timestamp,
+    Candle, Decimal, Fee, Filing, Fill, IndicatorValue, Instrument, InstrumentId, Liquidity,
+    Notional, Order, OrderId, OrderKind, Position, Price, Qty, SeriesId, Side, Signal, Size,
+    TimeInForce, Timestamp,
 };
 use rhai::module_resolvers::DummyModuleResolver;
 use rhai::{
@@ -563,6 +571,36 @@ fn register_context(e: &mut Engine) {
                         .collect()
                 }))
             },
+        )
+        .register_fn(
+            "filings",
+            |c: &mut ScriptContext, id: &str| -> RhaiResult<Array> {
+                let id = instrument_id(id)?;
+                Ok(c.view.filings.get(&id).map_or_else(Array::new, |h| {
+                    h.iter().cloned().map(Dynamic::from).collect()
+                }))
+            },
+        )
+        .register_fn(
+            "filed",
+            |c: &mut ScriptContext, id: &str, item: &str| -> RhaiResult<Dynamic> {
+                let id = instrument_id(id)?;
+                Ok(c.view
+                    .filed(&id, item)
+                    .map_or(Dynamic::UNIT, |t| Dynamic::from_int(ms(t))))
+            },
+        )
+        .register_fn(
+            "depegged",
+            |c: &mut ScriptContext, a: &str| -> RhaiResult<bool> {
+                Ok(c.view.depegged.contains(&super::asset(a)?))
+            },
+        )
+        .register_fn(
+            "quote_depegged",
+            |c: &mut ScriptContext, id: &str| -> RhaiResult<bool> {
+                Ok(c.view.quote_depegged(&instrument_id(id)?))
+            },
         );
 }
 
@@ -590,6 +628,19 @@ fn register_values(e: &mut Engine) {
         .register_get("day", |v: &mut Arc<IndicatorValue>| ms(v.day))
         .register_get("value", |v: &mut Arc<IndicatorValue>| v.value)
         .register_get("known_at", |v: &mut Arc<IndicatorValue>| ms(v.known_at));
+
+    e.register_type_with_name::<Arc<Filing>>("Filing")
+        .register_get("instrument", |f: &mut Arc<Filing>| f.instrument.to_string())
+        .register_get("form", |f: &mut Arc<Filing>| f.form.clone())
+        .register_get("items", |f: &mut Arc<Filing>| -> Array {
+            f.items.iter().map(|i| Dynamic::from(i.clone())).collect()
+        })
+        .register_get("accession", |f: &mut Arc<Filing>| f.accession.clone())
+        .register_get("accepted_at", |f: &mut Arc<Filing>| ms(f.accepted_at))
+        .register_get("known_at", |f: &mut Arc<Filing>| ms(f.known_at))
+        .register_fn("has_item", |f: &mut Arc<Filing>, item: &str| {
+            f.has_item(item)
+        });
 
     e.register_type_with_name::<Position>("Position")
         .register_get("instrument", |p: &mut Position| p.instrument().to_string())
@@ -1221,6 +1272,62 @@ mod tests {
         let mut bad = make(r#"fn on_candle(ctx, c) { ctx.indicator("VIX"); }"#);
         bar(bad.as_mut(), &mut ctx, 2, "100");
         assert!(bad.fault().unwrap().contains("series"));
+    }
+
+    /// Filings, filed items and depegs reach a script: `()` / empty /
+    /// false before any, then the filing's fields, `filed` in ms, and the
+    /// depeg flag for the asset and for an instrument quoted in it.
+    #[test]
+    fn the_script_sees_filings_and_depegs() {
+        let mut s = make(
+            r#"fn on_candle(ctx, c) {
+                   let id = "binance:btcusdt";
+                   let fs = ctx.filings(id);
+                   this.seen = #{
+                       n: fs.len(),
+                       bankrupt: ctx.filed(id, "1.03"),
+                       usdt: ctx.depegged("usdt"),
+                       usdc: ctx.depegged("USDC"),
+                       quote: ctx.quote_depegged(id),
+                   };
+                   if fs.len() > 0 {
+                       let f = fs[fs.len() - 1];
+                       this.last = #{ form: f.form, items: f.items, accession: f.accession,
+                                     accepted_at: f.accepted_at, known_at: f.known_at,
+                                     instrument: f.instrument, bk: f.has_item("1.03"),
+                                     other: f.has_item("2.02") };
+                   }
+               }"#,
+        );
+        let mut ctx = ctx();
+        bar(s.as_mut(), &mut ctx, 0, "100");
+        assert_eq!(s.fault(), None);
+        assert_eq!(
+            state(s.as_ref())["seen"],
+            json!({"n": 0, "bankrupt": null, "usdt": false, "usdc": false, "quote": false})
+        );
+        driver::push_filing(&mut ctx, super::super::test_filing(1, &["8.01"], 1_000_000));
+        driver::push_filing(
+            &mut ctx,
+            super::super::test_filing(2, &["1.03", "9.01"], 2_000_000),
+        );
+        driver::set_depegged(&mut ctx, bot_core::Asset::new("USDT").unwrap(), true);
+        bar(s.as_mut(), &mut ctx, 1, "100");
+        assert_eq!(s.fault(), None);
+        let st = state(s.as_ref());
+        assert_eq!(
+            st["seen"],
+            json!({"n": 2, "bankrupt": 2_000_000, "usdt": true, "usdc": false, "quote": true})
+        );
+        assert_eq!(
+            st["last"],
+            json!({"form": "8-K", "items": ["1.03", "9.01"], "accession": "0000000001-23-000002",
+                   "accepted_at": 1_100_000, "known_at": 2_000_000,
+                   "instrument": "binance:BTCUSDT", "bk": true, "other": false})
+        );
+        let mut bad = make(r#"fn on_candle(ctx, c) { ctx.depegged("us dt"); }"#);
+        bar(bad.as_mut(), &mut ctx, 2, "100");
+        assert!(bad.fault().unwrap().contains("asset"));
     }
 
     /// `market_reduce` builds a reduce-only market order; its `action`

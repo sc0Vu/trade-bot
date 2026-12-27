@@ -29,8 +29,8 @@ pub mod rhai;
 
 use crate::{Context, StrategyError};
 use bot_core::{
-    Candle, IndicatorValue, Instrument, InstrumentId, Order, OrderKind, Position, SeriesId, Side,
-    TimeInForce, Timestamp,
+    Asset, Candle, Filing, IndicatorValue, Instrument, InstrumentId, Order, OrderKind, Position,
+    SeriesId, Side, TimeInForce, Timestamp,
 };
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -174,8 +174,8 @@ impl Mirror {
 
 /// What a script sees of [`Context`], built before each hook call: a
 /// script holds no reference into the engine, and nothing it does to this
-/// reaches the books. Candles and indicator values are shared (`Arc`), not
-/// copied.
+/// reaches the books. Candles, indicator values, filings, filed items and
+/// depegged assets are shared (`Arc`), not copied.
 pub(crate) struct View {
     pub(crate) now: Option<Timestamp>,
     pub(crate) instruments: Vec<Instrument>,
@@ -185,6 +185,13 @@ pub(crate) struct View {
     pub(crate) history: HashMap<InstrumentId, Vec<Arc<Candle>>>,
     /// Market-wide series, oldest day first (shared with the context).
     pub(crate) indicators: HashMap<SeriesId, Vec<Arc<IndicatorValue>>>,
+    /// Known filings per instrument, oldest first (shared with the context).
+    pub(crate) filings: HashMap<InstrumentId, Vec<Arc<Filing>>>,
+    /// Per instrument, per 8-K item: when the newest filing reporting it
+    /// became known (`Context::filed`).
+    pub(crate) filed: HashMap<InstrumentId, Arc<HashMap<String, Timestamp>>>,
+    /// Assets whose USD peg is broken (`Context::depegged`).
+    pub(crate) depegged: Arc<std::collections::HashSet<Asset>>,
 }
 
 impl View {
@@ -201,6 +208,13 @@ impl View {
                 .iter()
                 .map(|(k, v)| (k.clone(), v.iter().cloned().collect()))
                 .collect(),
+            filings: ctx
+                .filings_shared()
+                .iter()
+                .map(|(k, v)| (k.clone(), v.iter().cloned().collect()))
+                .collect(),
+            filed: ctx.filed_shared().clone(),
+            depegged: ctx.depegged_shared().clone(),
             instruments: Vec::new(),
         };
         for i in &instruments {
@@ -224,6 +238,27 @@ impl View {
 pub(crate) fn instrument_id(s: &str) -> Result<InstrumentId, String> {
     s.parse()
         .map_err(|e| format!("bad instrument id {s:?}: {e}"))
+}
+
+/// An asset code as a script writes it (`"usdt"` reads as `USDT`).
+pub(crate) fn asset(s: &str) -> Result<Asset, String> {
+    Asset::new(s).map_err(|e| format!("bad asset {s:?}: {e}"))
+}
+
+impl View {
+    /// `Context::filed`: when the newest known filing of `id` reporting
+    /// `item` became known.
+    pub(crate) fn filed(&self, id: &InstrumentId, item: &str) -> Option<Timestamp> {
+        self.filed.get(id)?.get(item).copied()
+    }
+
+    /// `Context::quote_depegged`: whether `id`'s quote asset is depegged.
+    pub(crate) fn quote_depegged(&self, id: &InstrumentId) -> bool {
+        self.instruments
+            .iter()
+            .find(|i| i.id == *id)
+            .is_some_and(|i| self.depegged.contains(&i.quote))
+    }
 }
 
 /// `"buy"` / `"sell"`.
@@ -274,6 +309,21 @@ pub(crate) fn orders_on<'a>(
     id: &'a InstrumentId,
 ) -> impl Iterator<Item = Order> + 'a {
     orders.iter().filter(move |o| o.instrument == *id).cloned()
+}
+
+/// A filing of `binance:BTCUSDT` for the runtimes' tests: accession number
+/// `n`, `items`, accepted at `known - 15 min`, known at `known` ms.
+#[cfg(all(test, any(feature = "rhai", feature = "lua")))]
+pub(crate) fn test_filing(n: u32, items: &[&str], known: i64) -> Filing {
+    Filing::new(bot_core::FilingSpec {
+        instrument: crate::builtin::test_support::btcusdt().id.clone(),
+        form: "8-K".to_owned(),
+        items: items.iter().map(|i| (*i).to_owned()).collect(),
+        accession: format!("0000000001-23-{n:06}"),
+        accepted_at: Timestamp::from_millis(known - 900_000),
+        known_at: Timestamp::from_millis(known),
+    })
+    .expect("valid test filing")
 }
 
 #[cfg(test)]

@@ -53,7 +53,10 @@
 //! `open_orders(id)`, `cancelling_orders(id)`, `history(id)` and
 //! `history(id, n)` (closed candles, oldest first, ending at the current
 //! one; prefer the newest `n`), `last_candle(id)`, `indicator(series)`,
-//! `indicator_history(series, n)`. Lists are Lua sequences (from 1). The
+//! `indicator_history(series, n)`, `filings(id)` (SEC 8-Ks: fields
+//! `instrument form items accession accepted_at known_at`, method
+//! `has_item(item)`), `filed(id, item)` (ms or `nil`), `depegged(asset)`,
+//! `quote_depegged(id)`. Lists are Lua sequences (from 1). The
 //! values' fields and the instrument's methods (`round_qty`,
 //! `round_price`, `market_price`, `notional`, `qty_for`, `order_ok`,
 //! `market_ok`) are Rhai's, called with `:` (`inst:round_qty(q)`).
@@ -79,8 +82,8 @@
 use super::{Mirror, Source, View, load, split_params, unwrap_state, wrap_state};
 use crate::{Context, Params, Strategy, StrategyError, StrategyRegistration};
 use bot_core::{
-    Candle, Decimal, Fee, Fill, IndicatorValue, Instrument, Liquidity, Notional, Order, OrderId,
-    OrderKind, Position, Price, Qty, Side, Signal, Size, TimeInForce, Timestamp,
+    Candle, Decimal, Fee, Filing, Fill, IndicatorValue, Instrument, Liquidity, Notional, Order,
+    OrderId, OrderKind, Position, Price, Qty, Side, Signal, Size, TimeInForce, Timestamp,
 };
 use mlua::{
     AnyUserData, Function, HookTriggers, Lua, LuaOptions, MetaMethod, MultiValue, StdLib, Table,
@@ -765,6 +768,25 @@ impl UserData for LuaIndicator {
     }
 }
 
+struct LuaFiling(Arc<Filing>);
+
+impl UserData for LuaFiling {
+    fn add_fields<F: UserDataFields<Self>>(f: &mut F) {
+        f.add_field_method_get("instrument", |_, v| Ok(v.0.instrument.to_string()));
+        f.add_field_method_get("form", |_, v| Ok(v.0.form.clone()));
+        f.add_field_method_get("items", |lua, v| {
+            lua.create_sequence_from(v.0.items.iter().cloned())
+        });
+        f.add_field_method_get("accession", |_, v| Ok(v.0.accession.clone()));
+        f.add_field_method_get("accepted_at", |_, v| Ok(ms(v.0.accepted_at)));
+        f.add_field_method_get("known_at", |_, v| Ok(ms(v.0.known_at)));
+    }
+
+    fn add_methods<M: UserDataMethods<Self>>(m: &mut M) {
+        m.add_method("has_item", |_, v, item: String| Ok(v.0.has_item(&item)));
+    }
+}
+
 struct LuaPosition(Position);
 
 impl UserData for LuaPosition {
@@ -1060,6 +1082,20 @@ impl UserData for LuaContext {
                     .cloned()
                     .map(LuaIndicator),
             )
+        });
+        m.add_method("filings", |lua, c, id: String| {
+            let id = id_of(&id)?;
+            let h = c.view.filings.get(&id).map(Vec::as_slice).unwrap_or(&[]);
+            list(lua, h.iter().cloned().map(LuaFiling))
+        });
+        m.add_method("filed", |_, c, (id, item): (String, String)| {
+            Ok(c.view.filed(&id_of(&id)?, &item).map(ms))
+        });
+        m.add_method("depegged", |_, c, a: String| {
+            Ok(c.view.depegged.contains(&super::asset(&a).map_err(err)?))
+        });
+        m.add_method("quote_depegged", |_, c, id: String| {
+            Ok(c.view.quote_depegged(&id_of(&id)?))
         });
     }
 }
@@ -1590,6 +1626,63 @@ mod tests {
         assert_eq!(st["day"], json!(86_400_000));
         assert_eq!(st["hist"], json!(2));
         let mut bad = make(r#"function on_candle(ctx, c) ctx:indicator("VIX") end"#);
+        bar(bad.as_mut(), &mut ctx, 2, "100");
+        assert!(bad.fault().is_some());
+    }
+
+    /// Filings, filed items and depegs reach a Lua script, nil / empty /
+    /// false before any.
+    #[test]
+    fn the_script_sees_filings_and_depegs() {
+        let mut s = make(
+            r#"function on_candle(ctx, c)
+                 local id = "binance:btcusdt"
+                 local fs = ctx:filings(id)
+                 state.n = #fs
+                 state.bankrupt = ctx:filed(id, "1.03")
+                 state.usdt = ctx:depegged("usdt")
+                 state.quote = ctx:quote_depegged(id)
+                 if #fs > 0 then
+                   local f = fs[#fs]
+                   state.last = { form = f.form, items = f.items, accession = f.accession,
+                                  accepted_at = f.accepted_at, known_at = f.known_at,
+                                  instrument = f.instrument, bk = f:has_item("1.03"),
+                                  other = f:has_item("2.02") }
+                 end
+               end"#,
+        );
+        let mut ctx = ctx();
+        bar(s.as_mut(), &mut ctx, 0, "100");
+        assert_eq!(s.fault(), None);
+        let st = state(s.as_ref());
+        assert_eq!(st["n"], json!(0));
+        assert_eq!(st["bankrupt"], Json::Null);
+        assert_eq!(
+            (st["usdt"].clone(), st["quote"].clone()),
+            (json!(false), json!(false))
+        );
+        driver::push_filing(&mut ctx, super::super::test_filing(1, &["8.01"], 1_000_000));
+        driver::push_filing(
+            &mut ctx,
+            super::super::test_filing(2, &["1.03", "9.01"], 2_000_000),
+        );
+        driver::set_depegged(&mut ctx, bot_core::Asset::new("USDT").unwrap(), true);
+        bar(s.as_mut(), &mut ctx, 1, "100");
+        assert_eq!(s.fault(), None);
+        let st = state(s.as_ref());
+        assert_eq!(st["n"], json!(2));
+        assert_eq!(st["bankrupt"], json!(2_000_000));
+        assert_eq!(
+            (st["usdt"].clone(), st["quote"].clone()),
+            (json!(true), json!(true))
+        );
+        assert_eq!(
+            st["last"],
+            json!({"form": "8-K", "items": ["1.03", "9.01"], "accession": "0000000001-23-000002",
+                   "accepted_at": 1_100_000, "known_at": 2_000_000,
+                   "instrument": "binance:BTCUSDT", "bk": true, "other": false})
+        );
+        let mut bad = make(r#"function on_candle(ctx, c) ctx:depegged("us dt") end"#);
         bar(bad.as_mut(), &mut ctx, 2, "100");
         assert!(bad.fault().is_some());
     }

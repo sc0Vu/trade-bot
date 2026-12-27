@@ -186,8 +186,11 @@ market event at or after its time, late ones stamped with the previous
 event's time, re-reads deduplicated by key). A test runs the same caches
 both ways and compares what the strategy saw and what the engine refused
 at every bar; `check_lookahead_with_events` toggles item 1.03 on filings
-and flips depegs after each cut. The console's backtest form has the
-flags' fields (its lookahead check replays them too).
+and flips depegs after each cut. Scripts read the same view as built-ins
+(`ctx.filings(id)`, `filed(id, item)`, `depegged(asset)`,
+`quote_depegged(id)`: Rhai and Lua, shared through the script `View`),
+and the console's backtest form has the flags' fields (its lookahead check
+replays them too).
 
 **Signals.** `Submit` (market, limit, stop, stop-limit; sized in base or
 by a quote budget), `Cancel` by order id, and `Reduce`: reduce-only, sent

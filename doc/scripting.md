@@ -97,6 +97,10 @@ A read-only snapshot, fresh for each hook call.
 | `ctx.last_candle(id)` | The latest candle, or `()` |
 | `ctx.indicator(series)` | The newest known value of a market-wide series (`"vix"`, `"sp500"`, `"hy_oas"`), or `()` |
 | `ctx.indicator_history(series, n)` | Its newest `n` known values, oldest day first |
+| `ctx.filings(id)` | The issuer's known SEC 8-K filings, oldest first, at most 32 |
+| `ctx.filed(id, item)` | When the newest known filing reporting 8-K `item` (`"1.03"`) became known, ms, or `()`; never forgets |
+| `ctx.depegged(asset)` | Whether `asset`'s USD peg is broken (`"USDT"`, `"USDC"`) |
+| `ctx.quote_depegged(id)` | Whether `id`'s quote asset is depegged |
 
 Ids are strings (`"binance:BTCUSDT"`); `instrument_id(s)` normalizes one
 for comparing with `candle.instrument`. Sides are `"buy"` / `"sell"`;
@@ -126,6 +130,11 @@ times are ms integers.
   day the value describes; `known_at` is when it became public, at or
   after that day's end. The script sees a value only from `known_at` on,
   so it can't read ahead.
+- **Filing**: `instrument form items accession accepted_at known_at`, and
+  `has_item(item)`. `items` is an array of 8-K item numbers (`"1.03"`
+  bankruptcy, `"3.01"` listing notice, `"2.02"` results); `known_at` is
+  EDGAR's acceptance plus 15 minutes, and the script sees the filing only
+  from then on.
 
 ## Market-wide series
 
@@ -166,6 +175,28 @@ against +49.1% for `sma_trend` ungated and +114.3% for holding, with a
 drawdown of 20.1% against 24.7% and 55.3%. No edge on these params, and
 none tuned: a walk-forward sweep (picked on 365 days, scored on the next
 90) chained +83.0% for the gate against +109.9% for the ungated rule.
+
+## Filings and depegs
+
+`ctx.filings`, `ctx.filed`, `ctx.depegged` and `ctx.quote_depegged` read
+the same events the engine's gates read: SEC 8-K filings of a stock's
+issuer (`backtest --filings AAPL,..`, a run's `[filings]`) and stablecoin
+depegs (`backtest --depeg USDT,USDC`, a run's `[depeg]`); the console's
+backtest form has the same fields. Without them the lists stay empty and
+the flags false, so a script must not read "no filing" as "safe" unless
+the source is configured. The gates already refuse opening orders after a
+bankruptcy filing (and, if asked, a listing notice) or while the quote is
+depegged; a script reads these to act earlier or differently (exit, size
+down). `filed` keeps every item ever seen, while `filings` keeps only the
+newest 32 per issuer.
+
+```rhai
+fn on_candle(ctx, c) {
+    let bk = ctx.filed(c.instrument, "1.03");
+    if type_of(bk) != "()" && ctx.now - bk < 365 * 86400000 { return; } // no buys a year after
+    if ctx.quote_depegged(c.instrument) { return; }
+}
+```
 
 ## Signals
 

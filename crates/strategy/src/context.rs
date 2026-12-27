@@ -37,15 +37,17 @@ pub struct Context {
     /// Shared so a script's per-hook snapshot copies no value.
     indicators: HashMap<SeriesId, VecDeque<std::sync::Arc<IndicatorValue>>>,
     /// Regulatory filings per instrument (`MarketEvent::Filing`), oldest
-    /// known first, at most [`FILINGS_KEPT`] each.
-    filings: HashMap<InstrumentId, VecDeque<Filing>>,
+    /// known first, at most [`FILINGS_KEPT`] each. Shared so a script's
+    /// per-hook snapshot copies no filing.
+    filings: HashMap<InstrumentId, VecDeque<std::sync::Arc<Filing>>>,
     /// Per instrument, per 8-K item: when the newest filing reporting it
     /// became known. Unbounded by design (a handful of items per issuer):
     /// a gate must not forget a bankruptcy because later filings pushed it
-    /// out of `filings`.
-    filed_items: HashMap<InstrumentId, HashMap<String, Timestamp>>,
+    /// out of `filings`. Shared (copy on write) with script snapshots.
+    filed_items: HashMap<InstrumentId, std::sync::Arc<HashMap<String, Timestamp>>>,
     /// Quote assets whose USD peg is broken (`MarketEvent::Depeg`).
-    depegged: std::collections::HashSet<Asset>,
+    /// Shared (copy on write) with script snapshots.
+    depegged: std::sync::Arc<std::collections::HashSet<Asset>>,
     params: Params,
     outbox: Vec<Signal>,
 }
@@ -209,7 +211,33 @@ impl Context {
         &self,
         id: &InstrumentId,
     ) -> impl DoubleEndedIterator<Item = &Filing> + ExactSizeIterator {
-        self.filings.get(id).map(VecDeque::iter).unwrap_or_default()
+        self.filings
+            .get(id)
+            .map(VecDeque::iter)
+            .unwrap_or_default()
+            .map(|f| &**f)
+    }
+
+    /// Every instrument's filings, shared (the script snapshot).
+    #[cfg_attr(not(any(feature = "rhai", feature = "lua")), allow(dead_code))]
+    pub(crate) fn filings_shared(
+        &self,
+    ) -> &HashMap<InstrumentId, VecDeque<std::sync::Arc<Filing>>> {
+        &self.filings
+    }
+
+    /// Every instrument's filed items, shared (the script snapshot).
+    #[cfg_attr(not(any(feature = "rhai", feature = "lua")), allow(dead_code))]
+    pub(crate) fn filed_shared(
+        &self,
+    ) -> &HashMap<InstrumentId, std::sync::Arc<HashMap<String, Timestamp>>> {
+        &self.filed_items
+    }
+
+    /// The depegged assets, shared (the script snapshot).
+    #[cfg_attr(not(any(feature = "rhai", feature = "lua")), allow(dead_code))]
+    pub(crate) fn depegged_shared(&self) -> &std::sync::Arc<std::collections::HashSet<Asset>> {
+        &self.depegged
     }
 
     /// When the newest known filing of `id`'s issuer reporting 8-K `item`
@@ -264,7 +292,7 @@ pub mod driver {
             indicators: HashMap::new(),
             filings: HashMap::new(),
             filed_items: HashMap::new(),
-            depegged: std::collections::HashSet::new(),
+            depegged: std::sync::Arc::default(),
             params,
             outbox: Vec::new(),
         }
@@ -332,12 +360,12 @@ pub mod driver {
         if list.iter().any(|f| f.accession == filing.accession) {
             return;
         }
-        let items = ctx.filed_items.entry(id).or_default();
+        let items = std::sync::Arc::make_mut(ctx.filed_items.entry(id).or_default());
         for item in &filing.items {
             let at = items.entry(item.clone()).or_insert(filing.known_at);
             *at = (*at).max(filing.known_at);
         }
-        list.push_back(filing);
+        list.push_back(std::sync::Arc::new(filing));
         while list.len() > FILINGS_KEPT {
             list.pop_front();
         }
@@ -345,10 +373,14 @@ pub mod driver {
 
     /// Records whether `asset`'s USD peg is broken.
     pub fn set_depegged(ctx: &mut Context, asset: Asset, depegged: bool) {
+        if ctx.depegged.contains(&asset) == depegged {
+            return;
+        }
+        let set = std::sync::Arc::make_mut(&mut ctx.depegged);
         if depegged {
-            ctx.depegged.insert(asset);
+            set.insert(asset);
         } else {
-            ctx.depegged.remove(&asset);
+            set.remove(&asset);
         }
     }
 
