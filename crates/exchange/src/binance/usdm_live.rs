@@ -443,6 +443,8 @@ pub struct UsdmBroker {
     since: Timestamp,
     /// Where the next funding read starts, per instrument.
     funding_from: HashMap<InstrumentId, Timestamp>,
+    /// The venue's cancel-after timer, renewed while the engine settles.
+    heartbeat: Option<crate::cancel_after::Heartbeat>,
 }
 
 impl UsdmBroker {
@@ -482,7 +484,21 @@ impl UsdmBroker {
             last_close: HashMap::new(),
             since,
             funding_from,
+            heartbeat: None,
         })
+    }
+
+    /// Keeps `heartbeat` (already armed) alive with the broker: each
+    /// submit and settle tells it the engine is making progress.
+    pub fn with_heartbeat(mut self, heartbeat: crate::cancel_after::Heartbeat) -> Self {
+        self.heartbeat = Some(heartbeat);
+        self
+    }
+
+    fn beat(&self) {
+        if let Some(h) = &self.heartbeat {
+            h.beat();
+        }
     }
 
     /// Books the venue's funding payments on `id` since the last read
@@ -764,6 +780,7 @@ fn order_params(
 #[async_trait]
 impl Broker for UsdmBroker {
     async fn submit(&mut self, order: Order) -> Result<OrderId, ExchangeError> {
+        self.beat();
         let inst = self.inst(&order.instrument)?.clone();
         if self.open.iter().any(|o| o.order.id == order.id) {
             return Err(ExchangeError::DuplicateOrder(order.id.clone()));
@@ -939,6 +956,7 @@ impl Broker for UsdmBroker {
     }
 
     async fn settle(&mut self, event: &MarketEvent) -> Result<Vec<Fill>, ExchangeError> {
+        self.beat();
         let mut fills = Vec::new();
         let mut idx = 0;
         while idx < self.open.len() {
@@ -1385,6 +1403,85 @@ fn now_millis() -> i64 {
         .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
 }
 
+/// Binance USDⓈ-M's dead-man's switch ([`crate::cancel_after`]):
+/// `POST /fapi/v1/countdownCancelAll` per symbol (`countdownTime` in ms,
+/// each call replaces the symbol's timer, `0` turns it off; IP weight 10;
+/// docs "Auto-Cancel All Open Orders", read 2026-12-27; no minimum
+/// published, 500 ms accepted on demo).
+///
+/// **It cancels stops too.** The docs say "all open orders of the
+/// specified symbol" and are silent on algo orders; on demo (DOGEUSDT,
+/// 2026-12-27) a 10 s countdown cancelled a resting LIMIT and, at the same
+/// millisecond, every `CONDITIONAL` algo order beside it (a STOP_MARKET,
+/// a reduce-only STOP_MARKET and a TAKE_PROFIT_MARKET). Our stops are such
+/// algo orders, so a run with the switch on loses its venue-side stops
+/// when the bot dies: off unless configured (`exchange.cancel_after_secs`).
+/// It also cancels orders on the symbol that aren't the bot's (the bot
+/// needs its symbols to itself in one-way mode anyway).
+pub struct UsdmCountdown {
+    client: SignedClient,
+    symbols: Vec<String>,
+}
+
+impl UsdmCountdown {
+    /// The timer of each of `instruments`' symbols.
+    pub fn new(client: SignedClient, instruments: &[InstrumentId]) -> Self {
+        Self {
+            client,
+            symbols: instruments.iter().map(|i| i.symbol().to_string()).collect(),
+        }
+    }
+
+    /// Sets every symbol's countdown to `ms`; each is tried even when an
+    /// earlier one failed (the first failure is returned).
+    async fn set(&self, ms: u128) -> Result<(), ExchangeError> {
+        let mut first_err = None;
+        for symbol in &self.symbols {
+            let r = self
+                .client
+                .signed(
+                    Method::Post,
+                    "/fapi/v1/countdownCancelAll",
+                    &[
+                        ("symbol", symbol.clone()),
+                        ("countdownTime", ms.to_string()),
+                    ],
+                )
+                .await
+                .and_then(|reply| {
+                    // Echoed as a string ("10000" on demo); a number is
+                    // read the same.
+                    let echoed = match &reply["countdownTime"] {
+                        Value::String(s) => s.clone(),
+                        v => v.to_string(),
+                    };
+                    if echoed == ms.to_string() {
+                        Ok(())
+                    } else {
+                        Err(ExchangeError::Decode(format!(
+                            "{symbol}: countdownCancelAll answered {reply}"
+                        )))
+                    }
+                });
+            if let Err(e) = r {
+                first_err.get_or_insert(e);
+            }
+        }
+        first_err.map_or(Ok(()), Err)
+    }
+}
+
+#[async_trait]
+impl crate::cancel_after::Countdown for UsdmCountdown {
+    async fn arm(&self, timeout: Duration) -> Result<(), ExchangeError> {
+        self.set(timeout.as_millis()).await
+    }
+
+    async fn disarm(&self) -> Result<(), ExchangeError> {
+        self.set(0).await
+    }
+}
+
 /// How a USDⓈ-M order run connects and margins.
 #[derive(Clone, Debug)]
 pub struct UsdmConfig {
@@ -1399,6 +1496,10 @@ pub struct UsdmConfig {
     pub mode: MarginMode,
     /// Symbols whose leverage or margin mode differs from the defaults.
     pub per_symbol: HashMap<InstrumentId, SymbolMargin>,
+    /// The venue's dead-man's switch ([`UsdmCountdown`]): `Some(timeout)`
+    /// arms it at start and renews it while the engine runs. Cancels the
+    /// run's stops too when it fires.
+    pub cancel_after: Option<Duration>,
 }
 
 impl UsdmConfig {
@@ -1479,18 +1580,30 @@ impl UsdmProvider {
     }
 
     /// Cancels every working order of ours and records its last fills;
-    /// positions stay open. Call it however a run ends.
+    /// positions stay open. Call it however a run ends. With the
+    /// cancel-after switch on, its timers are turned off once nothing of
+    /// ours is left working, so they can't cancel orders placed by hand
+    /// after the bot stopped (failure = warning: they run out on their
+    /// own). If close-out fails they are left running: the venue then
+    /// cancels what close-out couldn't.
     pub async fn close_out(&self) -> Result<Reconciled, ExchangeError> {
         let client = self.client().await?;
         let instruments = self.instruments().await?;
-        reconcile(
+        let r = reconcile(
             &client,
             &instruments,
             &*self.books,
             Phase::Exit,
             Duration::from_millis(500),
         )
-        .await
+        .await?;
+        if self.config.cancel_after.is_some() {
+            let countdown = UsdmCountdown::new(client, &self.universe);
+            if let Err(e) = crate::cancel_after::Countdown::disarm(&countdown).await {
+                tracing::warn!(error = %e, "could not turn off countdownCancelAll; it runs out by itself");
+            }
+        }
+        Ok(r)
     }
 }
 
@@ -1548,17 +1661,32 @@ impl Provider for UsdmProvider {
             "reconciled with Binance futures"
         );
         let since = Timestamp::from_millis(now_millis());
-        Ok(Box::new(
-            UsdmBroker::open(
-                client,
-                instruments,
-                self.run_tag.clone(),
-                self.books.clone(),
-                since,
-            )
-            .await?
-            .with_recovered(r.fills),
-        ))
+        let mut broker = UsdmBroker::open(
+            client,
+            instruments,
+            self.run_tag.clone(),
+            self.books.clone(),
+            since,
+        )
+        .await?
+        .with_recovered(r.fills);
+        if let Some(timeout) = self.config.cancel_after {
+            let countdown = UsdmCountdown::new(self.client().await?, &self.universe);
+            let switch = crate::cancel_after::Switch::for_feed(
+                timeout,
+                self.config.interval,
+                self.config.max_outage,
+            );
+            broker = broker.with_heartbeat(
+                crate::cancel_after::Heartbeat::start(Arc::new(countdown), switch).await?,
+            );
+            tracing::info!(
+                timeout_secs = timeout.as_secs(),
+                "countdownCancelAll on: Binance cancels every open order on these symbols, \
+                 stops included, if the bot stops renewing it"
+            );
+        }
+        Ok(Box::new(broker))
     }
 
     async fn resolve(&self, query: &InstrumentQuery) -> Result<Vec<Instrument>, ExchangeError> {
@@ -2065,6 +2193,7 @@ mod tests {
             http_timeout: Duration::from_secs(1),
             leverage: 3,
             mode: MarginMode::Isolated,
+            cancel_after: None,
             per_symbol: HashMap::from([(
                 eth.id.clone(),
                 SymbolMargin {
@@ -2470,5 +2599,220 @@ mod tests {
         .unwrap();
         assert!(b.submit(buy).await.is_err());
         assert!(t.sent().is_empty());
+    }
+
+    /// Arm = one `countdownCancelAll` per symbol in ms (60 s → "60000"),
+    /// disarm = "0". A symbol Binance refuses doesn't stop the next one
+    /// being armed; the refusal is returned. An echo that isn't what was
+    /// asked is an error, not a silent success.
+    #[tokio::test]
+    async fn countdown_sets_each_symbols_timer() {
+        use crate::cancel_after::Countdown;
+        let t = FakeTransport::default();
+        let ids: Vec<InstrumentId> = vec![
+            "binance-usdm:BTCUSDT".parse().unwrap(),
+            "binance-usdm:ETHUSDT".parse().unwrap(),
+        ];
+        let c = UsdmCountdown::new(client(&t), &ids);
+        t.reply(200, r#"{"symbol":"BTCUSDT","countdownTime":"60000"}"#);
+        t.reply(200, r#"{"symbol":"ETHUSDT","countdownTime":"60000"}"#);
+        c.arm(Duration::from_secs(60)).await.unwrap();
+        t.reply(200, r#"{"symbol":"BTCUSDT","countdownTime":"0"}"#);
+        t.reply(200, r#"{"symbol":"ETHUSDT","countdownTime":"0"}"#);
+        c.disarm().await.unwrap();
+        let sent = t.sent();
+        let got: Vec<(Method, &str, Option<&str>, Option<&str>)> = sent
+            .iter()
+            .map(|r| {
+                (
+                    r.method,
+                    r.path.as_str(),
+                    param(&r.query, "symbol"),
+                    param(&r.query, "countdownTime"),
+                )
+            })
+            .collect();
+        let p = "/fapi/v1/countdownCancelAll";
+        assert_eq!(
+            got,
+            [
+                (Method::Post, p, Some("BTCUSDT"), Some("60000")),
+                (Method::Post, p, Some("ETHUSDT"), Some("60000")),
+                (Method::Post, p, Some("BTCUSDT"), Some("0")),
+                (Method::Post, p, Some("ETHUSDT"), Some("0")),
+            ]
+        );
+        assert!(sent.iter().all(|r| param(&r.query, "signature").is_some()));
+
+        t.reply(400, r#"{"code":-1121,"msg":"Invalid symbol."}"#);
+        t.reply(200, r#"{"symbol":"ETHUSDT","countdownTime":"60000"}"#);
+        let e = c.arm(Duration::from_secs(60)).await.unwrap_err();
+        assert!(matches!(e, ExchangeError::Venue { code: -1121, .. }), "{e}");
+        assert_eq!(t.sent().len(), 6, "ETHUSDT still armed");
+
+        t.reply(200, r#"{"symbol":"BTCUSDT","countdownTime":"120000"}"#);
+        t.reply(200, r#"{"symbol":"ETHUSDT","countdownTime":"60000"}"#);
+        assert!(matches!(
+            c.arm(Duration::from_secs(60)).await,
+            Err(ExchangeError::Decode(_))
+        ));
+    }
+
+    /// An order the venue cancelled (the cancel-after timer, or anything
+    /// else not asked by us) settles as an ordinary end: no fill, gone
+    /// from `open_orders`, journal row closed. Partly filled first, its
+    /// fill is kept.
+    #[tokio::test]
+    async fn an_order_the_venue_cancelled_ends_like_an_expiry() {
+        use storage::OrderJournal;
+        let (t, db) = (FakeTransport::default(), TempDb::new().await);
+        let mut b = broker(&t, &db).await;
+        let limit = OrderKind::Limit {
+            price: Price::new(dec!(29000)),
+            tif: TimeInForce::Gtc,
+        };
+        t.reply(200, r#"{"orderId":77}"#);
+        b.submit(order(
+            "o-1",
+            Side::Buy,
+            Size::Base(Qty::new(dec!(2))),
+            limit,
+        ))
+        .await
+        .unwrap();
+        assert_eq!(b.open_orders().len(), 1);
+        // Bought 0.5 of 2 at 29,000 (fee 2.9), then cancelled by Binance.
+        t.reply(
+            200,
+            r#"{"orderId":77,"status":"CANCELED","executedQty":"0.5"}"#,
+        );
+        t.reply(
+            200,
+            &format!("[{}]", trade(3, 77, "BUY", "29000", "0.5", "2.9")),
+        );
+        let fills = b
+            .settle(&MarketEvent::Backfill(match candle("29100") {
+                MarketEvent::Candle(c) => c,
+                _ => unreachable!(),
+            }))
+            .await
+            .unwrap();
+        assert_eq!(fills.len(), 1);
+        assert_eq!(fills[0].qty.get(), dec!(0.5));
+        assert!(b.open_orders().is_empty() && b.cancelling_orders().is_empty());
+        assert_eq!(b.position(&btc().id).qty().get(), dec!(0.5));
+        assert!(db.store.unfinished_orders().await.unwrap().is_empty());
+    }
+
+    /// On Binance's demo futures host with the env keys
+    /// (`BINANCE_API_KEY` / `_SECRET`, demo keys): a resting DOGEUSDT buy
+    /// 4% under the mark and a sell stop 10% under it, a 10 s
+    /// [`UsdmCountdown`], no renewal → both cancelled (the stop too: why
+    /// the switch is off by default here). Places and cleans up its own
+    /// orders only. `cargo test -p exchange live_countdown -- --ignored`
+    #[tokio::test]
+    #[ignore = "network: Binance demo futures, needs demo keys"]
+    async fn live_countdown_cancels_orders_and_stops_on_demo() {
+        use crate::cancel_after::Countdown;
+        let mut c = SignedClient::new(
+            DEMO_URL,
+            Box::new(ReqwestTransport::new(Duration::from_secs(10)).unwrap()),
+            Credentials::from_env().unwrap(),
+            Box::new(SystemClock),
+        );
+        c.sync_time_at("/fapi/v1/time").await.unwrap();
+        let mark: Decimal = c
+            .public(
+                Method::Get,
+                "/fapi/v1/premiumIndex",
+                &[("symbol", "DOGEUSDT".into())],
+            )
+            .await
+            .unwrap()["markPrice"]
+            .as_str()
+            .unwrap()
+            .parse()
+            .unwrap();
+        let px = |f: Decimal| (mark * f).round_dp(5).to_string();
+        let order = c
+            .signed(
+                Method::Post,
+                "/fapi/v1/order",
+                &[
+                    ("symbol", "DOGEUSDT".into()),
+                    ("side", "BUY".into()),
+                    ("type", "LIMIT".into()),
+                    ("timeInForce", "GTC".into()),
+                    ("quantity", "200".into()),
+                    ("price", px(dec!(0.96))),
+                ],
+            )
+            .await
+            .unwrap()["orderId"]
+            .as_i64()
+            .unwrap();
+        let algo = c
+            .signed(
+                Method::Post,
+                "/fapi/v1/algoOrder",
+                &[
+                    ("algoType", "CONDITIONAL".into()),
+                    ("symbol", "DOGEUSDT".into()),
+                    ("side", "SELL".into()),
+                    ("type", "STOP_MARKET".into()),
+                    ("quantity", "200".into()),
+                    ("triggerPrice", px(dec!(0.9))),
+                    ("workingType", "CONTRACT_PRICE".into()),
+                ],
+            )
+            .await
+            .unwrap()["algoId"]
+            .as_i64()
+            .unwrap();
+        let ids: Vec<InstrumentId> = vec!["binance-usdm:DOGEUSDT".parse().unwrap()];
+        let countdown = UsdmCountdown::new(c, &ids);
+        countdown.arm(Duration::from_secs(10)).await.unwrap();
+        tokio::time::sleep(Duration::from_secs(16)).await;
+        let c = &countdown.client;
+        let o = c
+            .signed(
+                Method::Get,
+                "/fapi/v1/order",
+                &[
+                    ("symbol", "DOGEUSDT".into()),
+                    ("orderId", order.to_string()),
+                ],
+            )
+            .await
+            .unwrap();
+        let a = c
+            .signed(
+                Method::Get,
+                "/fapi/v1/algoOrder",
+                &[("algoId", algo.to_string())],
+            )
+            .await
+            .unwrap();
+        // Clean up whatever is left before asserting.
+        let _ = c
+            .signed(
+                Method::Delete,
+                "/fapi/v1/order",
+                &[
+                    ("symbol", "DOGEUSDT".into()),
+                    ("orderId", order.to_string()),
+                ],
+            )
+            .await;
+        let _ = c
+            .signed(
+                Method::Delete,
+                "/fapi/v1/algoOrder",
+                &[("algoId", algo.to_string())],
+            )
+            .await;
+        countdown.disarm().await.unwrap();
+        assert_eq!(o["status"], "CANCELED", "{o}");
+        assert_eq!(a["algoStatus"], "CANCELED", "{a}");
     }
 }

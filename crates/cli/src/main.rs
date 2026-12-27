@@ -1099,6 +1099,7 @@ async fn run_usdm_orders(
             leverage: perp.leverage,
             mode: perp.margin,
             per_symbol: perp.overrides().clone(),
+            cancel_after: None,
         },
         creds,
         cfg.whitelist.clone(),

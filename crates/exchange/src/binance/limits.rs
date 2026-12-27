@@ -11,7 +11,8 @@
 //! USDⓈ-M futures (`/fapi`) share these tables: their own `exchangeInfo`
 //! `rateLimits` replace the defaults on every instrument lookup. Listed
 //! futures weights are Binance's documented ones (exchangeInfo,
-//! leverageBracket and positionMargin 1, income 30); the rest cost 20.
+//! leverageBracket and positionMargin 1, countdownCancelAll 10, income 30);
+//! the rest cost 20.
 
 use super::signed::Method;
 use crate::rate_limit::{Kind, Limit};
@@ -46,6 +47,8 @@ pub fn weight(method: Method, path: &str, query: &str) -> u64 {
         // positionMargin weight 1, income 30.
         (_, "/fapi/v1/exchangeInfo" | "/fapi/v1/leverageBracket") => 1,
         (Method::Post, "/fapi/v1/positionMargin") => 1,
+        // "Auto-Cancel All Open Orders" (read 2026-12-27): 10.
+        (Method::Post, "/fapi/v1/countdownCancelAll") => 10,
         (_, "/fapi/v1/income") => 30,
         _ => 20,
     }
@@ -175,6 +178,7 @@ mod tests {
         assert_eq!(weight(g, "/fapi/v1/exchangeInfo", ""), 1);
         assert_eq!(weight(g, "/fapi/v1/leverageBracket", "symbol=BTCUSDT"), 1);
         assert_eq!(weight(Method::Post, "/fapi/v1/positionMargin", ""), 1);
+        assert_eq!(weight(Method::Post, "/fapi/v1/countdownCancelAll", ""), 10);
         assert_eq!(weight(g, "/fapi/v1/income", "incomeType=FUNDING_FEE"), 30);
         assert_eq!(weight(g, "/fapi/v3/positionRisk", ""), 20);
         assert_eq!(weight(Method::Post, "/fapi/v1/order", ""), 20);
