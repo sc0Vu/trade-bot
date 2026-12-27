@@ -982,11 +982,13 @@ async fn serve_api(
     network: &str,
     token: Option<String>,
     quotes: Option<tokio::sync::watch::Receiver<Vec<api::LiveQuote>>>,
-) -> Option<tokio::sync::watch::Sender<Option<engine::Snapshot>>> {
+) -> Option<api::LiveFeed> {
     if !cfg.api.enabled {
         return None;
     }
     let (tx, rx) = tokio::sync::watch::channel(None);
+    // The dashboard's chart: as many bars per instrument as the strategy sees.
+    let candles = api::CandleHistory::new(cfg.engine.history_len);
     let state = api::ApiState {
         info: api::RunInfo {
             network: network.to_owned(),
@@ -998,6 +1000,7 @@ async fn serve_api(
         token,
         dashboard: cfg.api.dashboard,
         quotes,
+        candles: candles.clone(),
     };
     match api::serve(cfg.api.listen, state).await {
         Ok(addr) if cfg.api.dashboard => {
@@ -1008,7 +1011,10 @@ async fn serve_api(
             tracing::warn!(error = %e, listen = %cfg.api.listen, "API not started; trading continues");
         }
     }
-    Some(tx)
+    Some(api::LiveFeed {
+        snapshot: tx,
+        candles,
+    })
 }
 
 /// The observer of a local paper run without `[paper] persist` (no

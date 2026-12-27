@@ -70,6 +70,11 @@
                  background: var(--accent); color: #fff; cursor: pointer; }
   .two { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 16px; }
   @media (max-width: 900px) { .two { grid-template-columns: minmax(0, 1fr); } }
+  #chart { height: 440px; margin-top: 8px; }
+  .chartbar { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
+  .chartbar select { font: inherit; padding: 4px 8px; border: 1px solid var(--line); border-radius: 6px;
+                     background: var(--bg); color: var(--ink); }
+  #chart-info { min-height: 1.4em; font-variant-numeric: tabular-nums; }
 </style>
 <script>
   // Theme before first paint: saved choice, else the system's.
@@ -116,6 +121,20 @@
       is a perpetual.</p>
   </section>
 
+  <section id="chart-section">
+    <h2>Chart</h2>
+    <div class="chartbar"><select id="chart-inst" aria-label="Instrument"></select>
+      <span class="fine" id="chart-state"></span></div>
+    <div id="chart"></div>
+    <div class="fine" id="chart-info"></div>
+    <p class="fine">The run's recent closed bars (as many as the strategy keeps, UTC), new ones added as the bot
+      handles them; fills from the books as markers (buy below the bar, sell above); dashed lines = working
+      orders (limit, stop) and the position's average entry. Display only. Charts by
+      <a href="https://www.tradingview.com/" rel="noopener">TradingView</a> Lightweight Charts™, Copyright (с) 2025
+      TradingView, Inc. (Apache-2.0; <a href="/vendor/lightweight-charts/NOTICE">NOTICE</a>,
+      <a href="/vendor/lightweight-charts/LICENSE">LICENSE</a>).</p>
+  </section>
+
   <div class="two">
     <section>
       <h2>Open orders</h2>
@@ -160,6 +179,7 @@
   </section>
   <p class="fine">Read-only: nothing on this page can place, cancel or change an order. Updates as the bot handles each event, and as quotes arrive.</p>
 </main>
+<script src="/vendor/lightweight-charts-5.4.0.js"></script>
 <script>
 "use strict";
 const $ = (id) => document.getElementById(id);
@@ -326,6 +346,7 @@ function render(status) {
   $("ind-section").hidden = !inds.length;
   rows($("indicators"), inds, (v) => [series(v.series), utc(v.day).slice(0, 10), raw(v.value), utc(v.known_at),
     since(v.day)], "No value yet.");
+  chartStatus(live);
   const key = live ? `${live.fills}|${live.rejections}|${live.open_orders.map((o) => o.id).join(",")}` : "";
   if (key !== booksKey) {
     booksKey = key;
@@ -335,14 +356,162 @@ function render(status) {
 
 async function books() {
   try {
-    const [trades, orders] = await Promise.all([get("/trades?limit=50"), get("/orders?limit=50")]);
-    rows($("trades"), trades, (t) => [utc(t.ts), left(t.instrument), left(t.side), raw(t.qty), raw(t.price),
+    // 500 for the chart's markers; the table shows the newest 50.
+    const [trades, orders] = await Promise.all([get("/trades?limit=500"), get("/orders?limit=50")]);
+    chartTrades = trades;
+    chartMarkers();
+    rows($("trades"), trades.slice(0, 50), (t) => [utc(t.ts), left(t.instrument), left(t.side), raw(t.qty), raw(t.price),
       fee(t.fee), left(t.liquidity), left(t.client_order_id ?? t.order_id)], "No trades in the books yet.");
     rows($("orders"), orders, (o) => [utc(o.created_at), left(o.client_order_id), left(o.instrument), left(o.side),
       left(o.status), raw(o.venue_order_id)], "No orders in the journal yet.");
   } catch (e) {
     booksKey = null; // try again with the next message
   }
+}
+
+// --- Chart: the run's bars (from /candles once, then each status's latest bars), fills from
+// /trades as markers, working orders and the average entry as price lines. Decimal strings
+// become numbers here for drawing only.
+let chart = null, candleSeries = null, volumeSeries = null, chartMarkerApi = null;
+let chartInst = null, chartTimes = [], chartTrades = [], chartLines = [], chartLoading = false;
+const cssVar = (n) => getComputedStyle(document.documentElement).getPropertyValue(n).trim();
+const sec = (ms) => Math.floor(ms / 1000);
+
+function chartTheme() {
+  if (!chart) return;
+  chart.applyOptions({
+    layout: { background: { type: "solid", color: cssVar("--panel") }, textColor: cssVar("--muted") },
+    grid: { vertLines: { color: cssVar("--line") }, horzLines: { color: cssVar("--line") } },
+  });
+  candleSeries.applyOptions({ upColor: cssVar("--good"), downColor: cssVar("--bad"),
+    wickUpColor: cssVar("--good"), wickDownColor: cssVar("--bad") });
+}
+
+function chartInit() {
+  if (chart || typeof LightweightCharts === "undefined") return;
+  const L = LightweightCharts;
+  chart = L.createChart($("chart"), {
+    autoSize: true,
+    layout: { attributionLogo: true },
+    timeScale: { timeVisible: true, secondsVisible: false },
+    crosshair: { mode: L.CrosshairMode.Normal },
+  });
+  candleSeries = chart.addSeries(L.CandlestickSeries, { borderVisible: false });
+  candleSeries.priceScale().applyOptions({ scaleMargins: { top: 0.08, bottom: 0.22 } });
+  volumeSeries = chart.addSeries(L.HistogramSeries, { priceScaleId: "", priceFormat: { type: "volume" },
+    lastValueVisible: false, priceLineVisible: false });
+  volumeSeries.priceScale().applyOptions({ scaleMargins: { top: 0.82, bottom: 0 } });
+  chartMarkerApi = L.createSeriesMarkers(candleSeries, []);
+  chartTheme();
+  new MutationObserver(chartTheme).observe(document.documentElement, { attributes: true, attributeFilter: ["data-theme"] });
+  matchMedia("(prefers-color-scheme: dark)").addEventListener("change", chartTheme);
+  chart.subscribeCrosshairMove(chartHover);
+  $("chart-inst").addEventListener("change", () => { chartInst = $("chart-inst").value; chartReload(); });
+}
+
+const barPoint = (c) => ({ time: sec(c.open_time), open: num(c.open), high: num(c.high), low: num(c.low), close: num(c.close) });
+const volPoint = (c) => ({ time: sec(c.open_time), value: num(c.volume),
+  color: (num(c.close) >= num(c.open) ? cssVar("--good") : cssVar("--bad")) + "55" });
+
+async function chartReload() {
+  if (!chart || !chartInst || chartLoading) return;
+  chartLoading = true;
+  try {
+    const all = await get("/candles");
+    const mine = (all.find((x) => x.instrument === chartInst) || { candles: [] }).candles;
+    let p = 2;
+    for (const c of mine.slice(-100)) { const i = String(c.close).indexOf("."); if (i >= 0) p = Math.max(p, String(c.close).length - i - 1); }
+    p = Math.min(p, 8);
+    candleSeries.applyOptions({ priceFormat: { type: "price", precision: p, minMove: Math.pow(10, -p) } });
+    candleSeries.setData(mine.map(barPoint));
+    volumeSeries.setData(mine.map(volPoint));
+    chartTimes = mine.map((c) => sec(c.open_time));
+    chartMarkers();
+    if (lastStatus) chartPriceLines(lastStatus.live);
+    chart.timeScale().fitContent();
+    $("chart-state").textContent = mine.length ? `${mine.length} bars` : "no bar yet";
+  } catch (e) {
+    $("chart-state").textContent = e.message;
+  } finally { chartLoading = false; }
+}
+
+/// Index of the last bar opening at or before `s` (seconds), or -1.
+function chartBarAt(s) {
+  let lo = 0, hi = chartTimes.length - 1, best = -1;
+  while (lo <= hi) { const m = (lo + hi) >> 1; if (chartTimes[m] <= s) { best = m; lo = m + 1; } else hi = m - 1; }
+  return best;
+}
+
+function chartMarkers() {
+  if (!chartMarkerApi) return;
+  const m = [];
+  for (const t of chartTrades) {
+    if (t.instrument !== chartInst) continue;
+    const i = chartBarAt(sec(t.ts));
+    if (i < 0) continue;
+    const buy = t.side === "buy";
+    m.push({ time: chartTimes[i], position: buy ? "belowBar" : "aboveBar", shape: buy ? "arrowUp" : "arrowDown",
+      color: buy ? cssVar("--good") : cssVar("--bad"), text: "" });
+  }
+  m.sort((a, b) => a.time - b.time);
+  chartMarkerApi.setMarkers(m);
+}
+
+function chartPriceLines(live) {
+  if (!candleSeries) return;
+  for (const l of chartLines) candleSeries.removePriceLine(l);
+  chartLines = [];
+  if (!live) return;
+  const L = LightweightCharts, line = (price, color, title) => {
+    if (!Number.isFinite(price)) return;
+    chartLines.push(candleSeries.createPriceLine({ price, color, lineWidth: 1, lineStyle: L.LineStyle.Dashed,
+      axisLabelVisible: true, title }));
+  };
+  for (const o of live.open_orders) {
+    if (o.instrument !== chartInst || typeof o.kind === "string") continue;
+    const [name, v] = Object.entries(o.kind)[0];
+    const color = o.side === "buy" ? cssVar("--good") : cssVar("--bad");
+    if (v.price !== undefined) line(num(v.price), color, `${o.side} ${name}`);
+    if (v.stop !== undefined) line(num(v.stop), color, `${o.side} stop`);
+    if (v.limit !== undefined) line(num(v.limit), color, `${o.side} stop limit`);
+  }
+  const p = live.positions.find((x) => x.instrument === chartInst);
+  if (p && num(p.qty) !== 0) line(num(p.cost_basis) / num(p.qty), cssVar("--accent"), num(p.qty) > 0 ? "avg entry (long)" : "avg entry (short)");
+}
+
+/// Each status: keep the instrument list, append the selected one's newest bar, redraw lines.
+function chartStatus(live) {
+  chartInit();
+  if (!chart || !live) return;
+  const ids = [...new Set([...live.last_candles.map((c) => c.instrument), ...live.positions.map((p) => p.instrument)])].sort();
+  const sel = $("chart-inst");
+  if (sel.options.length !== ids.length || ids.some((id, i) => sel.options[i].value !== id)) {
+    sel.innerHTML = "";
+    for (const id of ids) { const o = document.createElement("option"); o.value = o.textContent = id; sel.appendChild(o); }
+    if (chartInst && ids.includes(chartInst)) sel.value = chartInst;
+  }
+  if (!chartInst || !ids.includes(chartInst)) {
+    chartInst = sel.value || null;
+    chartReload();
+    return;
+  }
+  const c = live.last_candles.find((x) => x.instrument === chartInst);
+  if (c && !chartLoading && (!chartTimes.length || sec(c.open_time) > chartTimes[chartTimes.length - 1])) {
+    candleSeries.update(barPoint(c));
+    volumeSeries.update(volPoint(c));
+    chartTimes.push(sec(c.open_time));
+    $("chart-state").textContent = `${chartTimes.length} bars`;
+  }
+  chartPriceLines(live);
+}
+
+function chartHover(param) {
+  if (!param || param.time === undefined || !param.seriesData) return;
+  const b = param.seriesData.get(candleSeries);
+  if (!b) return;
+  const fills = chartTrades.filter((t) => t.instrument === chartInst && chartTimes[chartBarAt(sec(t.ts))] === param.time);
+  $("chart-info").textContent = `${utc(param.time * 1000)}  O ${fmt(b.open)}  H ${fmt(b.high)}  L ${fmt(b.low)}  C ${fmt(b.close)}`
+    + fills.map((t) => ` · ${t.side} ${raw(t.qty)} @ ${raw(t.price)} (fee ${fee(t.fee)})`).join("");
 }
 
 function state(text, bad) {

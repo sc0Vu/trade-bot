@@ -54,9 +54,9 @@ pub fn start(cfg: &MetricsSection) {
 /// snapshot.
 pub struct RunObserver {
     pub include_money: bool,
-    /// The API's live view, when the API is on. `send_replace` never waits
-    /// for a reader.
-    pub live: Option<tokio::sync::watch::Sender<Option<Snapshot>>>,
+    /// The API's live view and the dashboard chart's bars, when the API is
+    /// on. Publishing never waits for a reader.
+    pub live: Option<api::LiveFeed>,
     /// Saves the strategy's state when it changes.
     pub state: Option<crate::state::Saver>,
     /// A local paper run's API books, fed from each snapshot.
@@ -84,8 +84,8 @@ impl RunObserver {
 
 impl Observer for RunObserver {
     fn on_snapshot(&mut self, s: &Snapshot) {
-        if let Some(tx) = &self.live {
-            tx.send_replace(Some(s.clone()));
+        if let Some(feed) = &self.live {
+            feed.publish(s);
         }
         if let Some(saver) = &self.state {
             saver.publish(&s.strategy_state, s.fills_mark);
@@ -151,14 +151,39 @@ mod tests {
     #[test]
     fn snapshots_reach_the_api_view() {
         let (tx, rx) = tokio::sync::watch::channel(None);
+        let candles = api::CandleHistory::new(10);
         let mut o = RunObserver {
             include_money: false,
-            live: Some(tx),
+            live: Some(api::LiveFeed {
+                snapshot: tx,
+                candles: candles.clone(),
+            }),
             state: None,
             paper: None,
         };
-        o.on_snapshot(&snapshot());
-        assert_eq!(*rx.borrow(), Some(snapshot()));
+        let p = bot_core::Price::new(dec!(60000));
+        let bar = bot_core::Candle::new(bot_core::CandleSpec {
+            instrument: "binance:BTCUSDT".parse().unwrap(),
+            interval: bot_core::Interval::H1,
+            open_time: bot_core::Timestamp::from_millis(0),
+            close_time: bot_core::Timestamp::from_millis(3_599_999),
+            open: p,
+            high: p,
+            low: p,
+            close: p,
+            volume: Qty::new(dec!(1)),
+            quote_volume: Notional::new(dec!(60000)),
+        })
+        .unwrap();
+        let snap = Snapshot {
+            last_candles: vec![bar.clone()],
+            ..snapshot()
+        };
+        o.on_snapshot(&snap);
+        assert_eq!(*rx.borrow(), Some(snap));
+        // Its bars reach the chart's history.
+        let kept: Vec<_> = candles.all().into_iter().flat_map(|b| b.candles).collect();
+        assert_eq!(kept, vec![bar]);
     }
 
     #[test]

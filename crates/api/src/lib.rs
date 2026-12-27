@@ -9,12 +9,16 @@
 //! | `/open-orders` | the broker's working orders, as of the latest snapshot |
 //! | `/orders?limit=N` | the latest journaled orders, newest first |
 //! | `/trades?limit=N` | the latest fills, newest first |
+//! | `/candles` | the run's recent closed bars per instrument ([`CandleHistory`]: up to `history_len` each, oldest first) |
 //! | `/quotes` | the venue's latest bid and ask per instrument ([`LiveQuote`]; empty when the run has no quote poller) |
 //! | `/events` | server-sent events: the `/status` body now, then again after every engine snapshot (event `status`); the quotes now and after each change (event `quotes`, only when the run polls quotes); a slow reader skips to the latest; ends with the run |
 //!
 //! With [`ApiState::dashboard`], `/` serves a page (the run, positions with
-//! value and P&L, open orders, latest bars, the newest market indicators
-//! the strategy has, recent trades and orders). The page itself holds no
+//! value and P&L, open orders, latest bars, a candlestick chart of the
+//! run's bars with its fills, working orders and average entry, the newest
+//! market indicators the strategy has, recent trades and orders). The
+//! chart starts from `/candles` and then appends each snapshot's latest
+//! bars from `/events`; its library is [`vendor`]'s, served here. The page itself holds no
 //! data, so it loads without the token; it asks for the token when the API
 //! answers 401 and keeps it for that browser tab only. The page follows
 //! `/events` (read with `fetch`, so the token travels in the header, never
@@ -46,8 +50,9 @@ use axum::{Json, Router};
 use bot_core::{Fill, InstrumentId, Price, Side, Timestamp};
 use engine::Snapshot;
 use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, VecDeque};
 use std::net::SocketAddr;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use storage::{HoldingRepository, JournalOrder, OrderJournal, OrderStatus, TradeRepository};
 use tokio::sync::watch;
 
@@ -87,6 +92,93 @@ pub struct ApiState {
     /// when the run has none (`/quotes` empty, no `quotes` events). A
     /// dropped sender just stops the updates.
     pub quotes: Option<watch::Receiver<Vec<LiveQuote>>>,
+    /// The run's recent bars, for the dashboard's chart (`/candles`).
+    pub candles: CandleHistory,
+}
+
+/// The last closed bars of each instrument a run has seen, up to `cap`
+/// each, oldest first: what the dashboard's chart starts from. Fed from
+/// every engine snapshot's `last_candles` (warm-up and gap backfills
+/// included: each event's snapshot carries the bar it added), so it needs
+/// no read of the books or the venue. Display only. A split rewrites the
+/// engine's history but not the bars kept here: the chart shows the old
+/// scale before it until the run restarts.
+#[derive(Clone, Debug)]
+pub struct CandleHistory {
+    cap: usize,
+    bars: Arc<Mutex<HashMap<InstrumentId, VecDeque<bot_core::Candle>>>>,
+}
+
+impl CandleHistory {
+    /// Keeps up to `cap` bars per instrument (at least 1).
+    pub fn new(cap: usize) -> Self {
+        Self {
+            cap: cap.max(1),
+            bars: Arc::default(),
+        }
+    }
+
+    /// Takes in the snapshot's latest bars: each one newer than the last
+    /// kept for its instrument is appended (the oldest dropped past the
+    /// cap); one already kept is ignored.
+    pub fn record(&self, s: &Snapshot) {
+        let mut bars = self
+            .bars
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for c in &s.last_candles {
+            let kept = bars.entry(c.instrument.clone()).or_default();
+            if kept
+                .back()
+                .is_some_and(|last| last.open_time >= c.open_time)
+            {
+                continue;
+            }
+            kept.push_back(c.clone());
+            while kept.len() > self.cap {
+                kept.pop_front();
+            }
+        }
+    }
+
+    /// Every instrument's kept bars, by instrument id.
+    pub fn all(&self) -> Vec<InstrumentBars> {
+        let bars = self
+            .bars
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut out: Vec<InstrumentBars> = bars
+            .iter()
+            .map(|(id, v)| InstrumentBars {
+                instrument: id.clone(),
+                candles: v.iter().cloned().collect(),
+            })
+            .collect();
+        out.sort_by(|a, b| a.instrument.cmp(&b.instrument));
+        out
+    }
+}
+
+/// One instrument's bars in `/candles`.
+#[derive(Clone, Debug, Serialize)]
+pub struct InstrumentBars {
+    pub instrument: InstrumentId,
+    pub candles: Vec<bot_core::Candle>,
+}
+
+/// What a run publishes to the API after each event: the live snapshot
+/// (`/status`, `/events`) and the bars it adds to [`CandleHistory`].
+pub struct LiveFeed {
+    pub snapshot: watch::Sender<Option<Snapshot>>,
+    pub candles: CandleHistory,
+}
+
+impl LiveFeed {
+    /// Records the snapshot's bars, then makes it the live view.
+    pub fn publish(&self, s: &Snapshot) {
+        self.candles.record(s);
+        self.snapshot.send_replace(Some(s.clone()));
+    }
 }
 
 /// The venue's bid and ask for one instrument, for display only (valuing
@@ -101,7 +193,8 @@ pub struct LiveQuote {
     pub at: Timestamp,
 }
 
-/// The dashboard page: one static file, no external scripts.
+/// The dashboard page: one static file; its only other script is the chart
+/// library, served from here too ([`vendor`]), never a CDN.
 const DASHBOARD: &str = include_str!("dashboard.html");
 
 /// Binds `listen` and serves the API in the background. Returns the bound
@@ -126,6 +219,7 @@ fn router(state: ApiState) -> Router {
         .route("/orders", get(orders))
         .route("/trades", get(trades))
         .route("/quotes", get(quotes))
+        .route("/candles", get(candles))
         .route("/events", get(events))
         .layer(middleware::from_fn_with_state(state.clone(), require_token));
     // The page carries no data (it fetches the routes above, with the
@@ -272,6 +366,10 @@ async fn quotes_changed(quotes: &mut Option<watch::Receiver<Vec<LiveQuote>>>) {
         return;
     }
     std::future::pending::<()>().await
+}
+
+async fn candles(State(s): State<ApiState>) -> Json<Vec<InstrumentBars>> {
+    Json(s.candles.all())
 }
 
 async fn quotes(State(s): State<ApiState>) -> Json<Vec<LiveQuote>> {
@@ -454,6 +552,7 @@ mod tests {
             token: token.map(str::to_owned),
             dashboard: true,
             quotes,
+            candles: CandleHistory::new(3),
         };
         let addr = serve("127.0.0.1:0".parse().unwrap(), state).await.unwrap();
         (format!("http://{addr}"), tx)
@@ -635,6 +734,20 @@ mod tests {
         );
         let html = page.text().await.unwrap();
         assert!(html.contains("/events") && html.contains("/trades?limit="));
+        // The chart: its library from this server, its bars from /candles,
+        // TradingView's notice with its link (the library's license).
+        assert!(html.contains(&format!(
+            "<script src=\"{}\"></script>",
+            vendor::SCRIPT_PATH
+        )));
+        assert!(
+            !html.contains("<script src=\"http"),
+            "no third-party script"
+        );
+        assert!(html.contains("get(\"/candles\")") && html.contains("attributionLogo: true"));
+        assert!(
+            html.contains("Copyright (с) 2025") && html.contains("https://www.tradingview.com/")
+        );
         let data = reqwest::get(format!("{base}/status")).await.unwrap();
         assert_eq!(data.status().as_u16(), 401);
         assert!(html.contains(r#"<link rel="manifest" href="/app.webmanifest">"#));
@@ -663,6 +776,7 @@ mod tests {
             token: None,
             dashboard: false,
             quotes: None,
+            candles: CandleHistory::new(3),
         };
         let addr = serve("127.0.0.1:0".parse().unwrap(), state).await.unwrap();
         let r = reqwest::get(format!("http://{addr}/")).await.unwrap();
@@ -815,5 +929,106 @@ mod tests {
         tx.send_replace(Some(Snapshot::default()));
         let (name, _) = next_named(&mut r, &mut buf).await.unwrap();
         assert_eq!(name, "status", "no quotes event in between");
+    }
+
+    /// The 1h BTCUSDT bar `i`, flat at `px`.
+    fn bar(i: i64, px: &str) -> bot_core::Candle {
+        let p: Price = px.parse().unwrap();
+        bot_core::Candle::new(bot_core::CandleSpec {
+            instrument: "binance:BTCUSDT".parse().unwrap(),
+            interval: bot_core::Interval::H1,
+            open_time: Timestamp::from_millis(i * 3_600_000),
+            close_time: Timestamp::from_millis(i * 3_600_000 + 3_599_999),
+            open: p,
+            high: p,
+            low: p,
+            close: p,
+            volume: Qty::new(dec!(1)),
+            quote_volume: Notional::new(p.get()),
+        })
+        .unwrap()
+    }
+
+    fn with_bars(bars: &[bot_core::Candle]) -> Snapshot {
+        Snapshot {
+            last_candles: bars.to_vec(),
+            ..Snapshot::default()
+        }
+    }
+
+    /// Each snapshot's newest bar is kept once, in order, up to the cap
+    /// (3): bars 0..4 seen (bar 2 twice, then an older one) → 2, 3, 4.
+    #[test]
+    fn candle_history_keeps_the_newest_bars_once() {
+        let h = CandleHistory::new(3);
+        for i in [0, 1, 2, 2, 1, 3, 4] {
+            h.record(&with_bars(&[bar(i, "100")]));
+        }
+        let all = h.all();
+        assert_eq!(all.len(), 1);
+        let opens: Vec<i64> = all[0]
+            .candles
+            .iter()
+            .map(|c| c.open_time.as_millis() / 3_600_000)
+            .collect();
+        assert_eq!(opens, vec![2, 3, 4]);
+        // A live feed records before it publishes.
+        let (tx, rx) = watch::channel(None);
+        let feed = LiveFeed {
+            snapshot: tx,
+            candles: CandleHistory::new(10),
+        };
+        feed.publish(&with_bars(&[bar(7, "101")]));
+        assert_eq!(feed.candles.all()[0].candles.len(), 1);
+        assert_eq!(
+            rx.borrow().as_ref().unwrap().last_candles[0]
+                .open_time
+                .as_millis(),
+            7 * 3_600_000
+        );
+    }
+
+    /// `/candles` serves the kept bars (prices as decimal strings) behind
+    /// the token, like every data route.
+    #[tokio::test]
+    async fn candles_route_serves_the_kept_bars_behind_the_token() {
+        let db = db().await;
+        let (_tx, rx) = watch::channel(None);
+        let candles = CandleHistory::new(5);
+        candles.record(&with_bars(&[bar(0, "100.5")]));
+        candles.record(&with_bars(&[bar(1, "101")]));
+        let state = ApiState {
+            info: RunInfo {
+                network: "demo".into(),
+                strategy: "sma_trend".into(),
+                started_at: Timestamp::from_millis(1_000),
+            },
+            live: rx,
+            books: db.store.clone(),
+            token: Some("t0k".into()),
+            dashboard: true,
+            quotes: None,
+            candles,
+        };
+        let addr = serve("127.0.0.1:0".parse().unwrap(), state).await.unwrap();
+        let url = format!("http://{addr}/candles");
+        assert_eq!(reqwest::get(&url).await.unwrap().status().as_u16(), 401);
+        let body: Value = reqwest::Client::new()
+            .get(&url)
+            .bearer_auth("t0k")
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(body[0]["instrument"], "binance:BTCUSDT");
+        assert_eq!(body[0]["candles"][0]["close"], "100.5");
+        assert_eq!(body[0]["candles"][1]["open_time"], 3_600_000);
+        // The chart library is served beside the page, without the token.
+        let lib = reqwest::get(format!("http://{addr}{}", vendor::SCRIPT_PATH))
+            .await
+            .unwrap();
+        assert_eq!(lib.status().as_u16(), 200);
     }
 }

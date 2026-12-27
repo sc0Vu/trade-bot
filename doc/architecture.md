@@ -1269,6 +1269,7 @@ browser and the bot.
 
 ```
  engine loop ──Snapshot (after every event)──> RunObserver ──watch──┐
+                                (bars ──> api::CandleHistory ──> /candles)
                                                                     │
  quote poller (every 10 s, venue REST) ──Vec<LiveQuote>──watch──────┤
                                                                     ▼
@@ -1342,6 +1343,22 @@ drops the snapshot sender. A dropped quote sender only stops the quotes.
   diff), so nothing is lost.
 - On 401 it asks for the token and keeps it in `sessionStorage`, for this
   tab only.
+
+**The chart** (TradingView Lightweight Charts, served by `api::vendor`,
+see Console): `api::CandleHistory` keeps the last `engine.history_len`
+closed bars per instrument, fed by the run's observer from every
+snapshot's `last_candles` (`api::LiveFeed::publish`: record, then
+`send_replace`; warm-up and gap backfills each come with a snapshot, so
+nothing is missed; a bar already kept is ignored). The page reads
+`/candles` once (and when another instrument is picked), then appends the
+selected instrument's newest bar from each `status` event: the history is
+sent once, then incrementally, never per event. Fills are the books'
+latest 500 (`/trades?limit=500`, already re-read only when the fill count
+changes), each placed on the bar it happened in; working orders (limit,
+stop, stop-limit prices from the snapshot) and the position's average
+entry (cost basis / qty) are dashed price lines, redrawn each status. A
+split rewrites the engine's history but not the bars kept here (old
+scale before it until restart). Display only, like everything on the page.
 
 **How a position is valued** (in the browser, display only):
 
