@@ -302,6 +302,20 @@ rejections `-2019 -2027 -2028 -4164` = order rejections. Books: same schema
 positions stay open. Strategy state + `[api]` as spot (`cli::observe_run`, shared). Checked on demo 2026-11-17
 (sma_long_short 1m, 2x isolated): short, flip, stop → books = Binance
 (position 0.0031, 3 trades, realized −0.59727811), no orders left.
+Cancel-after (`exchange::cancel_after`, `[exchange] cancel_after_secs`, `preflight::cancel_after`):
+venue dead-man's switch. `Countdown { arm(timeout), disarm }`; `Heartbeat::start` arms once (refusal =
+start refused), renews every timeout/3 from its own task while the broker's `beat` (each submit +
+settle) is within `quiet_limit` = `ws::stale_after(interval)` + max_outage (longer quiet = engine stuck
+→ left to run out); dropped with the broker; close-out disarms after reconcile (failure = warn;
+close-out failed → left running). 10–120 s, ≥ 3 × http_timeout_secs, 0 = off; refused off OKX /
+USDⓈ-M orders and on local paper. OKX (`okx::broker::OkxCountdown`, docs 2026-12-27): `POST
+/api/v5/trade/cancel-all-after` {timeOut, tag = run tag} at TAG level (account level hits other bots /
+manual orders; ≤ 20 live tag timers, 51071); regular orders sent with `tag`, stops (algo) without →
+never cancelled; default max(60, 3 × http timeout); canned only. Binance USDⓈ-M
+(`usdm_live::UsdmCountdown`): `POST /fapi/v1/countdownCancelAll` per symbol (ms, weight 10); CANCELS
+ALGO ORDERS TOO (demo DOGEUSDT 2026-12-27: STOP_MARKET, reduce-only STOP_MARKET, TAKE_PROFIT_MARKET
+cancelled with the LIMIT) → default off (owner keeps stops), on only when set; ignored test
+`live_countdown`. Venue cancel = ordinary end (settle/reconcile: fills kept, row closed).
 Spot positions non-negative owned inventory. Quantity sign = value
 concern, not compile-time invariant — v2 signed (short/perp) position
 must reuse type, not force rewrite. Don't encode `quantity ≥ 0` as
