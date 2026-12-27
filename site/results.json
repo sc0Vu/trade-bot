@@ -1,5 +1,5 @@
 {
- "updated": "2026-12-26",
+ "updated": "2026-12-28",
  "about": "Every measured result, kept whether or not it worked. Backtests are a stated fill model's output under the costs shown, never verified against live trading, and not financial advice.",
  "results": [
   {
@@ -1677,6 +1677,109 @@
     "python3 research/funding_spread_pit.py fetch pit"
    ],
    "source": "research/funding_spread_hold.sh"
+  },
+  {
+   "id": "short-term-reversal-perps",
+   "title": "Short-term cross-sectional reversal on perpetuals",
+   "question": "Does buying the perpetuals that fell most over the last day to week and shorting those that rose most, market-neutral, earn after costs?",
+   "measured": "2026-12-28",
+   "market": "Binance USDⓈ-M: the 24 perpetuals of funding-spread-perps (listed since 2021, still trading: BTC, ETH, SOL, BNB, XRP, DOGE, ADA, AVAX, LINK, LTC, DOT, ATOM, FIL, TRX, ETC, BCH, NEAR, UNI, AAVE, XLM, SAND, AXS, ALGO, VET); 4h bars, funding paid and received",
+   "window": [
+    "2022-01-01",
+    "2026-11-20"
+   ],
+   "method": "walk-forward",
+   "costs": "fee 0.05% (taker; 0.04% shown in a row), slippage 5 bps; gross rows at fee 0 and slippage 0",
+   "sizing": "capital $1,000 gross (k long, k short, $1,000/2k each) on a $1,000 wallet, 2x cross margin; walk-forward 365 days' training, 90 days' test, best Sharpe picked, each window from flat; hold = $1,000 split equally across the 24 at 1x",
+   "rows": [
+    {
+     "name": "hold the 24 equally, 2022 – Nov 2026",
+     "role": "benchmark",
+     "final": "419.32",
+     "start": "1000",
+     "return_pct": "-58.1",
+     "note": "from funding-spread-perps (research/funding_spread_hold.sh, slippage 2 bps on its one entry per coin)"
+    },
+    {
+     "name": "reversal, 1-day lookback, k 5, weekly, net",
+     "role": "strategy",
+     "final": "593.51",
+     "start": "1000",
+     "return_pct": "-40.6",
+     "max_drawdown_pct": "60.50",
+     "sharpe": "-0.16",
+     "note": "fees 156.29, funding +20.15, 3,251 fills; at fee 0.04% 630.69 (-36.9%)",
+     "strategy": "long_short_momentum",
+     "params": "coins = [\"BTCUSDT\", \"ETHUSDT\", \"SOLUSDT\", \"BNBUSDT\", \"XRPUSDT\", \"DOGEUSDT\", \"ADAUSDT\", \"AVAXUSDT\", \"LINKUSDT\", \"LTCUSDT\", \"DOTUSDT\", \"ATOMUSDT\", \"FILUSDT\", \"TRXUSDT\", \"ETCUSDT\", \"BCHUSDT\", \"NEARUSDT\", \"UNIUSDT\", \"AAVEUSDT\", \"XLMUSDT\", \"SANDUSDT\", \"AXSUSDT\", \"ALGOUSDT\", \"VETUSDT\"]\ncapital = \"1000\"\nband = \"0.2\"\nfee = \"0.0005\"\nslippage_bps = \"5\"\ndirection = \"reversal\"\nlookback = 6\nk = 5\nrebalance_bars = 42\n",
+     "command": "trade-bot backtest --venue binance-usdm --strategy long_short_momentum --symbol BTCUSDT,ETHUSDT,SOLUSDT,BNBUSDT,XRPUSDT,DOGEUSDT,ADAUSDT,AVAXUSDT,LINKUSDT,LTCUSDT,DOTUSDT,ATOMUSDT,FILUSDT,TRXUSDT,ETCUSDT,BCHUSDT,NEARUSDT,UNIUSDT,AAVEUSDT,XLMUSDT,SANDUSDT,AXSUSDT,ALGOUSDT,VETUSDT --interval 4h --from 2022-01-01 --to 2026-11-20 --initial-cash 1000 --fee 0.0005 --slippage-bps 5 --leverage 2 --margin cross --history-len 50 --params p.toml"
+    },
+    {
+     "name": "same, gross (fee 0, slippage 0)",
+     "role": "strategy",
+     "final": "973.36",
+     "start": "1000",
+     "return_pct": "-2.7",
+     "max_drawdown_pct": "41.03",
+     "sharpe": "0.11",
+     "note": "before any cost the reversal book lost money: there is no premium for costs to eat",
+     "strategy": "long_short_momentum",
+     "params": "coins = [\"BTCUSDT\", \"ETHUSDT\", \"SOLUSDT\", \"BNBUSDT\", \"XRPUSDT\", \"DOGEUSDT\", \"ADAUSDT\", \"AVAXUSDT\", \"LINKUSDT\", \"LTCUSDT\", \"DOTUSDT\", \"ATOMUSDT\", \"FILUSDT\", \"TRXUSDT\", \"ETCUSDT\", \"BCHUSDT\", \"NEARUSDT\", \"UNIUSDT\", \"AAVEUSDT\", \"XLMUSDT\", \"SANDUSDT\", \"AXSUSDT\", \"ALGOUSDT\", \"VETUSDT\"]\ncapital = \"1000\"\nband = \"0.2\"\nfee = \"0\"\nslippage_bps = \"0\"\ndirection = \"reversal\"\nlookback = 6\nk = 5\nrebalance_bars = 42\n",
+     "command": "trade-bot backtest --venue binance-usdm --strategy long_short_momentum --symbol BTCUSDT,ETHUSDT,SOLUSDT,BNBUSDT,XRPUSDT,DOGEUSDT,ADAUSDT,AVAXUSDT,LINKUSDT,LTCUSDT,DOTUSDT,ATOMUSDT,FILUSDT,TRXUSDT,ETCUSDT,BCHUSDT,NEARUSDT,UNIUSDT,AAVEUSDT,XLMUSDT,SANDUSDT,AXSUSDT,ALGOUSDT,VETUSDT --interval 4h --from 2022-01-01 --to 2026-11-20 --initial-cash 1000 --fee 0 --slippage-bps 0 --leverage 2 --margin cross --history-len 50 --params p.toml"
+    },
+    {
+     "name": "reversal, 1-day lookback, k 5, daily, gross",
+     "role": "strategy",
+     "final": "348.42",
+     "start": "1000",
+     "return_pct": "-65.2",
+     "max_drawdown_pct": "77.97",
+     "sharpe": "-0.32",
+     "note": "21,289 fills; net (fee 0.05%, 5 bps) the wallet reached 0 and 14,006 orders were refused for margin",
+     "strategy": "long_short_momentum",
+     "params": "coins = [\"BTCUSDT\", \"ETHUSDT\", \"SOLUSDT\", \"BNBUSDT\", \"XRPUSDT\", \"DOGEUSDT\", \"ADAUSDT\", \"AVAXUSDT\", \"LINKUSDT\", \"LTCUSDT\", \"DOTUSDT\", \"ATOMUSDT\", \"FILUSDT\", \"TRXUSDT\", \"ETCUSDT\", \"BCHUSDT\", \"NEARUSDT\", \"UNIUSDT\", \"AAVEUSDT\", \"XLMUSDT\", \"SANDUSDT\", \"AXSUSDT\", \"ALGOUSDT\", \"VETUSDT\"]\ncapital = \"1000\"\nband = \"0.2\"\nfee = \"0\"\nslippage_bps = \"0\"\ndirection = \"reversal\"\nlookback = 6\nk = 5\nrebalance_bars = 6\n",
+     "command": "trade-bot backtest --venue binance-usdm --strategy long_short_momentum --symbol BTCUSDT,ETHUSDT,SOLUSDT,BNBUSDT,XRPUSDT,DOGEUSDT,ADAUSDT,AVAXUSDT,LINKUSDT,LTCUSDT,DOTUSDT,ATOMUSDT,FILUSDT,TRXUSDT,ETCUSDT,BCHUSDT,NEARUSDT,UNIUSDT,AAVEUSDT,XLMUSDT,SANDUSDT,AXSUSDT,ALGOUSDT,VETUSDT --interval 4h --from 2022-01-01 --to 2026-11-20 --initial-cash 1000 --fee 0 --slippage-bps 0 --leverage 2 --margin cross --history-len 50 --params p.toml"
+    },
+    {
+     "name": "hold the 24, test windows chained (2023 – Sep 2026)",
+     "role": "benchmark",
+     "return_pct": "+56.60",
+     "note": "from funding-spread-perps: the same windows"
+    },
+    {
+     "name": "reversal, picks chained, net (2023 – Sep 2026)",
+     "role": "strategy",
+     "return_pct": "-94.22",
+     "note": "grid lookback {6, 18, 42} bars (1, 3, 7 days) × k {2, 3, 5} × rebalance_bars {6, 42} (daily, weekly); median combination -83.17%; pick beat the median in 7 of 15; deflated Sharpe > 0.95 in 0 of 15; train +9.87% → test -13.89% a window",
+     "strategy": "long_short_momentum",
+     "params": "coins = [\"BTCUSDT\", \"ETHUSDT\", \"SOLUSDT\", \"BNBUSDT\", \"XRPUSDT\", \"DOGEUSDT\", \"ADAUSDT\", \"AVAXUSDT\", \"LINKUSDT\", \"LTCUSDT\", \"DOTUSDT\", \"ATOMUSDT\", \"FILUSDT\", \"TRXUSDT\", \"ETCUSDT\", \"BCHUSDT\", \"NEARUSDT\", \"UNIUSDT\", \"AAVEUSDT\", \"XLMUSDT\", \"SANDUSDT\", \"AXSUSDT\", \"ALGOUSDT\", \"VETUSDT\"]\ncapital = \"1000\"\nband = \"0.2\"\nfee = \"0.0005\"\nslippage_bps = \"5\"\ndirection = \"reversal\"\n[sweep]\nlookback = [6, 18, 42]\nk = [2, 3, 5]\nrebalance_bars = [6, 42]\n",
+     "command": "trade-bot sweep --venue binance-usdm --strategy long_short_momentum --params grid.toml --symbol BTCUSDT,ETHUSDT,SOLUSDT,BNBUSDT,XRPUSDT,DOGEUSDT,ADAUSDT,AVAXUSDT,LINKUSDT,LTCUSDT,DOTUSDT,ATOMUSDT,FILUSDT,TRXUSDT,ETCUSDT,BCHUSDT,NEARUSDT,UNIUSDT,AAVEUSDT,XLMUSDT,SANDUSDT,AXSUSDT,ALGOUSDT,VETUSDT --interval 4h --from 2022-01-01 --to 2026-11-20 --initial-cash 1000 --fee 0.0005 --slippage-bps 5 --leverage 2 --margin cross --history-len 50 --train-days 365 --test-days 90 --objective sharpe"
+    },
+    {
+     "name": "reversal, picks chained, gross (2023 – Sep 2026)",
+     "role": "strategy",
+     "return_pct": "-88.23",
+     "note": "same grid at fee 0 and slippage 0; median combination -56.03%: costs took about 27 points of the median's chained return, the sign was negative before them; deflated Sharpe > 0.95 in 0 of 15",
+     "strategy": "long_short_momentum",
+     "params": "coins = [\"BTCUSDT\", \"ETHUSDT\", \"SOLUSDT\", \"BNBUSDT\", \"XRPUSDT\", \"DOGEUSDT\", \"ADAUSDT\", \"AVAXUSDT\", \"LINKUSDT\", \"LTCUSDT\", \"DOTUSDT\", \"ATOMUSDT\", \"FILUSDT\", \"TRXUSDT\", \"ETCUSDT\", \"BCHUSDT\", \"NEARUSDT\", \"UNIUSDT\", \"AAVEUSDT\", \"XLMUSDT\", \"SANDUSDT\", \"AXSUSDT\", \"ALGOUSDT\", \"VETUSDT\"]\ncapital = \"1000\"\nband = \"0.2\"\nfee = \"0\"\nslippage_bps = \"0\"\ndirection = \"reversal\"\n[sweep]\nlookback = [6, 18, 42]\nk = [2, 3, 5]\nrebalance_bars = [6, 42]\n",
+     "command": "trade-bot sweep --venue binance-usdm --strategy long_short_momentum --params grid.toml --symbol BTCUSDT,ETHUSDT,SOLUSDT,BNBUSDT,XRPUSDT,DOGEUSDT,ADAUSDT,AVAXUSDT,LINKUSDT,LTCUSDT,DOTUSDT,ATOMUSDT,FILUSDT,TRXUSDT,ETCUSDT,BCHUSDT,NEARUSDT,UNIUSDT,AAVEUSDT,XLMUSDT,SANDUSDT,AXSUSDT,ALGOUSDT,VETUSDT --interval 4h --from 2022-01-01 --to 2026-11-20 --initial-cash 1000 --fee 0 --slippage-bps 0 --leverage 2 --margin cross --history-len 50 --train-days 365 --test-days 90 --objective sharpe"
+    },
+    {
+     "name": "momentum (the mirror), picks chained, net (2023 – Sep 2026)",
+     "role": "strategy",
+     "return_pct": "-76.63",
+     "note": "same grid, direction momentum: median combination -15.29%; pick beat the median in 6 of 15; deflated Sharpe > 0.95 in 0 of 15. Neither end of the ranking paid on these 24 coins",
+     "strategy": "long_short_momentum",
+     "params": "coins = [\"BTCUSDT\", \"ETHUSDT\", \"SOLUSDT\", \"BNBUSDT\", \"XRPUSDT\", \"DOGEUSDT\", \"ADAUSDT\", \"AVAXUSDT\", \"LINKUSDT\", \"LTCUSDT\", \"DOTUSDT\", \"ATOMUSDT\", \"FILUSDT\", \"TRXUSDT\", \"ETCUSDT\", \"BCHUSDT\", \"NEARUSDT\", \"UNIUSDT\", \"AAVEUSDT\", \"XLMUSDT\", \"SANDUSDT\", \"AXSUSDT\", \"ALGOUSDT\", \"VETUSDT\"]\ncapital = \"1000\"\nband = \"0.2\"\nfee = \"0.0005\"\nslippage_bps = \"5\"\ndirection = \"momentum\"\n[sweep]\nlookback = [6, 18, 42]\nk = [2, 3, 5]\nrebalance_bars = [6, 42]\n",
+     "command": "trade-bot sweep --venue binance-usdm --strategy long_short_momentum --params grid.toml --symbol BTCUSDT,ETHUSDT,SOLUSDT,BNBUSDT,XRPUSDT,DOGEUSDT,ADAUSDT,AVAXUSDT,LINKUSDT,LTCUSDT,DOTUSDT,ATOMUSDT,FILUSDT,TRXUSDT,ETCUSDT,BCHUSDT,NEARUSDT,UNIUSDT,AAVEUSDT,XLMUSDT,SANDUSDT,AXSUSDT,ALGOUSDT,VETUSDT --interval 4h --from 2022-01-01 --to 2026-11-20 --initial-cash 1000 --fee 0.0005 --slippage-bps 5 --leverage 2 --margin cross --history-len 50 --train-days 365 --test-days 90 --objective sharpe"
+    }
+   ],
+   "verdict": "no-edge",
+   "finding": "The a-priori case: short-term reversal is the return to providing liquidity (whoever buys what forced sellers dump is paid for it), found in equities at one week to a month. The crypto literature is mixed: Liu, Tsyvinski & Wu (NBER w25882) report weekly cross-sectional momentum, Dobrynskaya (Journal of Alternative Investments, 2023) momentum up to 2–4 weeks and reversal only beyond a month, Bianchi, Babiak & Dickerson (Riksbank WP 413) a reversal (liquidity-provision) return concentrated in the least active pairs (read from abstracts, not the full papers). On these 24 large, liquid perpetuals the reversal book lost before costs (1-day lookback, weekly: -2.7% gross; daily: -65%), every walk-forward pick lost out of sample (-94% net, -88% gross) and no train window's pick cleared a deflated Sharpe of 0.95. Shorting last week's winners is also what blows a margined book up: a single coin's rally costs the short more than the whole long leg can earn. Costs (0.05% + 5 bps a side) take a further 20–40 points on a weekly book and everything on a daily one. The mirror (momentum) lost on the same grid too, so the 24 coins' cross-section paid neither way over 2023–2026.",
+   "how": "The commands shown: built-in long_short_momentum with direction = \"reversal\" (or \"momentum\"), PerpPaperBroker with funding and cross margin. Holding numbers come from funding-spread-perps (research/funding_spread_hold.sh), whose windows are the same.",
+   "setup": [
+    "trade-bot fetch-data --venue binance-usdm --symbol BTCUSDT,ETHUSDT,SOLUSDT,BNBUSDT,XRPUSDT,DOGEUSDT,ADAUSDT,AVAXUSDT,LINKUSDT,LTCUSDT,DOTUSDT,ATOMUSDT,FILUSDT,TRXUSDT,ETCUSDT,BCHUSDT,NEARUSDT,UNIUSDT,AAVEUSDT,XLMUSDT,SANDUSDT,AXSUSDT,ALGOUSDT,VETUSDT --interval 4h --from 2021-06-01"
+   ],
+   "source": "crates/strategy/src/builtin/long_short_momentum.rs"
   }
  ]
 }

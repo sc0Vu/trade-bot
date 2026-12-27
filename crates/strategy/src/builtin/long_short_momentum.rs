@@ -27,6 +27,10 @@
 //! short the `k` best (short-term reversal: the side that pays whoever
 //! absorbs an overreaction). Ties still go in listed order (a tie at the
 //! top is longed first). Default `"momentum"`.
+//! Measured on 24 perps, 4h, 2022 – Nov 2026 (results
+//! `short-term-reversal-perps`): 1-day lookback, k 5, weekly lost 2.7%
+//! before costs and 40.6% after; walk-forward over lookback {1, 3, 7} days
+//! × k × daily/weekly, picks chained −94% net, −88% gross. No edge.
 //!
 //! Orders: `builtin::signed` (shared with `tsmom_long_short`): a flip
 //! closes reduce-only first and opens the other side at the next decision,
