@@ -263,6 +263,18 @@ delist_exit_hours = 24
 # kill_drawdown = "0.25"     # 25% from the peak
 # kill_capital = "1000"      # what the strategy trades with, in its quote
 
+# Exposure limits, whatever the strategy decides. Off by default.
+[limits]
+# The most this bot may hold, in the whitelist's (one) quote: the sum over
+# its own books of |qty x last close| (perps and CFDs by notional, long or
+# short) plus what its working orders could add (a quote-budget buy counts
+# its budget). An order that would take it past this is refused (exactly
+# at it is allowed), as the strategy hears a venue's refusal; sales and
+# reductions always pass, so a bot over its budget can still get out.
+# Backtests: --max-exposure. Checked by the engine, so a backtest refuses
+# exactly what a live or paper run does.
+# max_exposure = "5000"
+
 # Market-wide series handed to the strategy (`ctx.indicator`, Rhai
 # `ctx.indicator(series)`), as a backtest's --indicators does. Off by
 # default: nothing is fetched. Downloaded from Cboe (VIX) and FRED (the

@@ -77,6 +77,11 @@ These rules are invariants in the code, not just conventions:
   kill_drawdown` set, the engine closes every position and stops the run
   once equity falls that far from its peak, and refuses to start again
   until someone runs it with `--clear-kill-switch`.
+- **An exposure budget per bot.** With `[limits] max_exposure` set, the
+  engine refuses any order that would take what the bot holds (each
+  position at its last close, perps by notional either side, plus its
+  working orders) past that amount. Sales and reductions always pass.
+  Backtests apply the same rule (`--max-exposure`).
 - **Bankruptcy filings and broken stablecoin pegs gate new positions.**
   With `[filings]` (US stocks) the engine refuses orders that open or add
   on a stock for a year after its issuer files an SEC 8-K with item 1.03
@@ -218,6 +223,7 @@ are errors, so a typo fails loudly instead of falling back to a default.
 | `[engine]` | `history_len` | Candles of history kept per instrument (default 500) |
 | `[engine]` | `delist_exit_hours` | Hours before a scheduled delisting when the engine closes the position (default 24) |
 | `[engine]` | `kill_drawdown`, `kill_capital` | Kill switch, off unless both are set: once equity (`kill_capital` plus the run's P&L) falls `kill_drawdown` below its peak, the engine closes everything and stops; the next start is refused until `run --clear-kill-switch`. Backtests: `--kill-drawdown` |
+| `[limits]` | `max_exposure` | The most this bot may hold, in the quote (string): Σ \|qty · last close\| over its books (perps by notional, long or short) plus its working orders; an order that would add past it is refused, exactly at it allowed, sales never refused. Backtests: `--max-exposure` |
 | `[filings]` | `symbols`, `poll_minutes`, `listing_notice`, `exit_on_bankruptcy`, `window_days`, `data_dir` | Whitelisted US stocks whose SEC 8-Ks gate opening orders (item 1.03 bankruptcy; 3.01 listing notice only with `listing_notice = true`) for `window_days` (default 365); needs env `SEC_USER_AGENT` to download ([Filings and depegs](#filings-and-depegs)) |
 | `[depeg]` | `assets`, `threshold`, `bars`, `exit`, `poll_minutes`, `data_dir` | Quote stablecoins (`USDT`, `USDC`) whose broken USD peg (default 2 hourly closes more than `"0.02"` from $1) refuses opening orders on what they quote |
 | `[db]` | `url` | Where a run keeps its books; default `data/<network>.db` |

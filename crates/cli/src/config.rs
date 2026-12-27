@@ -53,6 +53,10 @@ pub struct Config {
     pub strategy: StrategySection,
     #[serde(default)]
     pub engine: EngineSection,
+    /// Exposure limits (`engine::EngineConfig::max_exposure`). Default
+    /// none.
+    #[serde(default)]
+    pub limits: LimitsSection,
     #[serde(default)]
     pub db: DbSection,
     #[serde(default)]
@@ -1201,6 +1205,19 @@ pub struct StrategySection {
     pub params: toml::Table,
 }
 
+/// `[limits]`: how much the bot may hold, whatever the strategy decides.
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LimitsSection {
+    /// The most this bot may hold, in the whitelist's quote (`"5000"`):
+    /// Σ |qty · last close| over its own books (perps by notional, either
+    /// side) plus what its working orders could add. The engine refuses an
+    /// order that would add past it (backtests alike: `--max-exposure`);
+    /// sales and reductions always pass. Unset: no budget.
+    #[serde(default)]
+    pub max_exposure: Option<Notional>,
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct EngineSection {
@@ -1335,6 +1352,9 @@ impl Config {
                 }
             }
             _ => bail!("engine.kill_drawdown and engine.kill_capital go together"),
+        }
+        if self.limits.max_exposure.is_some_and(|n| !n.is_positive()) {
+            bail!("limits.max_exposure must be positive");
         }
         if let Some(level) = &self.log.level {
             tracing_subscriber::EnvFilter::try_new(level)
@@ -2780,6 +2800,30 @@ mod tests {
                 "kill_drawdown = \"1\"\nkill_capital = \"1000\"",
                 "kill_drawdown = \"0.25\"\nkill_capital = \"0\"",
                 "kill_drawdown = 0.25\nkill_capital = \"1000\"",
+            ] {
+                assert!(with(bad).is_err(), "{bad}");
+            }
+            Ok(())
+        });
+    }
+
+    /// `[limits] max_exposure`: a positive string; a bare number, zero or
+    /// an unknown key refused.
+    #[test]
+    fn the_exposure_budget_is_a_positive_string() {
+        Jail::expect_with(|_| {
+            let with = |extra: &str| parse(&format!("{MIN}\n[limits]\n{extra}"));
+            let ok = with("max_exposure = \"5000\"").unwrap();
+            assert_eq!(
+                ok.limits.max_exposure,
+                Some(Notional::new(Decimal::new(5000, 0)))
+            );
+            assert_eq!(with("").unwrap().limits.max_exposure, None);
+            for bad in [
+                "max_exposure = 5000",
+                "max_exposure = \"0\"",
+                "max_exposure = \"-1\"",
+                "max_exposre = \"5000\"",
             ] {
                 assert!(with(bad).is_err(), "{bad}");
             }

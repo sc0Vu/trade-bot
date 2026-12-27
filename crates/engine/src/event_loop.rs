@@ -33,6 +33,14 @@ pub struct EngineConfig {
     /// What a broken quote peg (`MarketEvent::Depeg`) makes the engine
     /// refuse or close. Inert while no depeg arrives.
     pub depeg: DepegGate,
+    /// The most this bot may hold, in the whitelist's (one) quote
+    /// (`[limits] max_exposure`): Σ over the whitelist of
+    /// |`Instrument::notional`(qty, last close)| (perps and CFDs by
+    /// notional, either side) plus what working orders could add
+    /// (`exchange::exposure`). A Submit that would add past it is refused
+    /// (`risk::check_exposure`); reductions always pass. `None`: no
+    /// budget. Same in a backtest.
+    pub max_exposure: Option<Notional>,
 }
 
 /// The engine's response to an issuer's SEC 8-K filings, whatever the
@@ -136,6 +144,7 @@ impl Default for EngineConfig {
             kill_switch: None,
             filings: FilingGate::default(),
             depeg: DepegGate::default(),
+            max_exposure: None,
         }
     }
 }
@@ -286,6 +295,7 @@ async fn run_inner<P: Provider + ?Sized>(
         killed: None,
         filings: config.filings,
         depeg: config.depeg,
+        max_exposure: config.max_exposure,
     };
 
     strategy.on_start(&mut ctx);
@@ -553,6 +563,46 @@ struct Run<'a> {
     killed: Option<String>,
     filings: FilingGate,
     depeg: DepegGate,
+    max_exposure: Option<Notional>,
+}
+
+/// What the bot has at stake now (`exchange::exposure`): each whitelisted
+/// position at its last close, plus what each working or cancelling order
+/// (which may still fill) could add to it, counted in full (a partial fill
+/// already in the position is counted twice: errs toward refusing). An
+/// order that can't be valued fills the budget (refuse rather than guess).
+fn bot_exposure(ctx: &Context) -> Notional {
+    use exchange::exposure;
+    exposure::sum(ctx.instruments().flat_map(|i| {
+        let p = ctx.position(&i.id);
+        let close = ctx.last_candle(&i.id).map(|c| c.close);
+        let working = ctx
+            .open_orders(&i.id)
+            .chain(ctx.cancelling_orders(&i.id))
+            .map(move |o| {
+                exposure::added(i, p.qty(), o, close).unwrap_or(Notional::new(Decimal::MAX))
+            });
+        std::iter::once(exposure::held(i, &ctx.position(&i.id), close)).chain(working)
+    }))
+}
+
+/// The per-bot budget on one order risk built (`risk::check_exposure`).
+fn within_budget(
+    ctx: &Context,
+    limit: Option<Notional>,
+    order: Order,
+) -> Result<Order, risk::RiskRejection> {
+    let Some(limit) = limit else {
+        return Ok(order);
+    };
+    let Some(i) = ctx.instrument(&order.instrument) else {
+        return Err(risk::RiskRejection::NotInUniverse);
+    };
+    let close = ctx.last_candle(&i.id).map(|c| c.close);
+    let adding = exchange::exposure::added(i, ctx.position(&i.id).qty(), &order, close)
+        .map_err(|_| risk::RiskRejection::NoReferencePrice)?;
+    risk::check_exposure(limit, bot_exposure(ctx), adding)?;
+    Ok(order)
 }
 
 /// Whether a filing reporting `item` on `id` became known within `window`
@@ -1001,7 +1051,7 @@ impl Run<'_> {
                         if reduce {
                             o.with_reduce_only().map_err(risk::RiskRejection::Invalid)
                         } else {
-                            Ok(o)
+                            within_budget(ctx, self.max_exposure, o)
                         }
                     }) {
                         Ok(order) => {
@@ -1023,7 +1073,11 @@ impl Run<'_> {
                             }
                         }
                         Err(r) => {
-                            metrics::counter!(m::REJECTED, "source" => "risk", "code" => "risk")
+                            let code = match r {
+                                risk::RiskRejection::OverExposure => "exposure",
+                                _ => "risk",
+                            };
+                            metrics::counter!(m::REJECTED, "source" => "risk", "code" => code)
                                 .increment(1);
                             Err(r.to_string())
                         }
@@ -1170,6 +1224,131 @@ mod tests {
         assert!(r.fills.is_empty());
         assert_eq!(r.rejections.len(), 1);
         assert_eq!(r.rejections[0].reason, "notional below instrument minimum");
+    }
+
+    /// Submits the signals listed for each candle (by index).
+    struct Script(Vec<Vec<Signal>>, usize);
+    impl Strategy for Script {
+        fn name(&self) -> &str {
+            "script"
+        }
+        fn on_candle(&mut self, _ctx: &mut Context, _c: &Candle) -> Vec<Signal> {
+            let out = self.0.get(self.1).cloned().unwrap_or_default();
+            self.1 += 1;
+            out
+        }
+    }
+
+    fn budget_buy(quote: Decimal) -> Signal {
+        Signal::Submit {
+            instrument: btcusdt().id.clone(),
+            side: Side::Buy,
+            size: Size::Quote(Notional::new(quote)),
+            kind: OrderKind::Market,
+        }
+    }
+
+    /// Held 3 BTC (basis 300), budget 500. c0 (close 100): 3·100 = 300
+    /// held + a 200 budget buy = 500, exactly the budget: placed, fills at
+    /// c1's open 101 (200/101 = 1.98019 BTC, no fee). c1 (close 102):
+    /// 4.98019·102 = 507.97938 held, already past 500: another 200 buy is
+    /// refused; a sale at c2 still goes through.
+    #[tokio::test]
+    async fn the_exposure_budget_refuses_buys_past_it_and_never_a_sale() {
+        let held = Position::from_parts(
+            btcusdt().id.clone(),
+            Qty::new(dec!(3)),
+            Notional::new(dec!(300)),
+            Notional::ZERO,
+        )
+        .unwrap();
+        let mut provider = TestProvider::new(three_candles(), dec!(0), dec!(0));
+        provider.prior = Some(held);
+        let sell = Signal::Submit {
+            instrument: btcusdt().id.clone(),
+            side: Side::Sell,
+            size: Size::Base(Qty::new(dec!(1))),
+            kind: OrderKind::Market,
+        };
+        let mut s = Script(
+            vec![
+                vec![budget_buy(dec!(200))],
+                vec![budget_buy(dec!(200))],
+                vec![sell],
+            ],
+            0,
+        );
+        let cfg = EngineConfig {
+            max_exposure: Some(Notional::new(dec!(500))),
+            ..config()
+        };
+        let r = run(&provider, &mut s, Params::default(), &cfg)
+            .await
+            .unwrap();
+        assert_eq!(r.fills.len(), 1);
+        assert_eq!(r.fills[0].qty, Qty::new(dec!(1.98019)));
+        assert_eq!(r.rejections.len(), 1);
+        assert_eq!(
+            r.rejections[0].at,
+            Some(Timestamp::from_millis(2 * HOUR - 1))
+        );
+        assert_eq!(
+            r.rejections[0].reason,
+            risk::RiskRejection::OverExposure.to_string()
+        );
+        // 499.99 refuses the first buy too (500 > 499.99).
+        let mut provider = TestProvider::new(three_candles(), dec!(0), dec!(0));
+        provider.prior = r.positions.first().map(|_| {
+            Position::from_parts(
+                btcusdt().id.clone(),
+                Qty::new(dec!(3)),
+                Notional::new(dec!(300)),
+                Notional::ZERO,
+            )
+            .unwrap()
+        });
+        let mut s = Script(vec![vec![budget_buy(dec!(200))]], 0);
+        let cfg = EngineConfig {
+            max_exposure: Some(Notional::new(dec!(499.99))),
+            ..config()
+        };
+        let r = run(&provider, &mut s, Params::default(), &cfg)
+            .await
+            .unwrap();
+        assert!(r.fills.is_empty());
+        assert_eq!(r.rejections.len(), 1);
+    }
+
+    /// A working order counts: c0 rests a limit buy of 1 BTC at 50 (never
+    /// fills; valued at the last close, 1·100). Budget 250, flat. c1
+    /// (close 102): working 1·102 + a 200 budget buy = 302 > 250: refused,
+    /// though 200 alone would fit.
+    #[tokio::test]
+    async fn working_orders_count_against_the_budget() {
+        let provider = TestProvider::new(three_candles(), dec!(0), dec!(0));
+        let rest = Signal::Submit {
+            instrument: btcusdt().id.clone(),
+            side: Side::Buy,
+            size: Size::Base(Qty::new(dec!(1))),
+            kind: OrderKind::Limit {
+                price: Price::new(dec!(50)),
+                tif: bot_core::TimeInForce::Gtc,
+            },
+        };
+        let mut s = Script(vec![vec![rest], vec![budget_buy(dec!(200))]], 0);
+        let cfg = EngineConfig {
+            max_exposure: Some(Notional::new(dec!(250))),
+            ..config()
+        };
+        let r = run(&provider, &mut s, Params::default(), &cfg)
+            .await
+            .unwrap();
+        assert!(r.fills.is_empty());
+        assert_eq!(r.rejections.len(), 1);
+        assert_eq!(
+            r.rejections[0].at,
+            Some(Timestamp::from_millis(2 * HOUR - 1))
+        );
     }
 
     #[tokio::test]

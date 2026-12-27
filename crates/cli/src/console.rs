@@ -686,6 +686,7 @@ async fn run_backtest(
             earn_apr: None,
             delist_exit_hours: 24,
             kill_drawdown: None,
+            max_exposure: None,
             perp_symbol: Vec::new(),
             perp_cash: None,
             perp_fee: Decimal::new(5, 4),

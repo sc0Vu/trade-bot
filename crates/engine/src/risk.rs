@@ -5,11 +5,14 @@
 //! `Instrument::check_order`, and the venue's price band around its average
 //! price (`Instrument::check_band`) for limit prices. A quote-sized market buy stays a budget: the
 //! broker sizes it at the fill price, so it can't overspend when the price
-//! moves between decision and fill. Position limits and the freefall guard come
-//! later and slot in here.
+//! moves between decision and fill. The bot's exposure budget
+//! ([`check_exposure`], `[limits] max_exposure`) is checked here too, so a
+//! backtest refuses exactly what a live run does. The freefall guard comes
+//! later and slots in here.
 
 use bot_core::{
-    FilterError, Instrument, Order, OrderId, OrderKind, OrderSpec, Price, Side, Size, Timestamp,
+    FilterError, Instrument, Notional, Order, OrderId, OrderKind, OrderSpec, Price, Side, Size,
+    Timestamp,
 };
 use std::fmt;
 
@@ -24,6 +27,9 @@ pub enum RiskRejection {
     /// The sized, rounded order breaks a venue filter.
     Filter(FilterError),
     Invalid(bot_core::Error),
+    /// The order would take the bot's exposure past its budget
+    /// ([`check_exposure`]).
+    OverExposure,
 }
 
 impl fmt::Display for RiskRejection {
@@ -33,6 +39,10 @@ impl fmt::Display for RiskRejection {
             Self::NoReferencePrice => f.write_str("no reference price yet"),
             Self::Filter(e) => write!(f, "{e}"),
             Self::Invalid(e) => write!(f, "{e}"),
+            Self::OverExposure => f.write_str(
+                "order would take the bot's exposure past [limits] max_exposure: \
+                 only orders that reduce a position",
+            ),
         }
     }
 }
@@ -145,11 +155,43 @@ pub fn to_order(
     .map_err(RiskRejection::Invalid)
 }
 
+/// The per-bot budget (`[limits] max_exposure`): an order that adds
+/// exposure (`exchange::exposure::added`) is refused when `current` (the
+/// bot's holdings plus what its working orders could add) plus `adding`
+/// would exceed `limit`. Exactly at the limit is allowed: a budget names
+/// the most the bot may hold, as a venue's maximum does. An order that
+/// adds nothing (a sale, a cover) always passes, even over the budget, so
+/// a bot already past it (prices rose) can still get out.
+///
+/// Refused, not clipped: a clipped order is one the strategy didn't decide
+/// (a different size, maybe under the venue's minimum), and the strategy
+/// hears a refusal through `on_rejected` as it does a venue's `-2010`.
+pub fn check_exposure(
+    limit: Notional,
+    current: Notional,
+    adding: Notional,
+) -> Result<(), RiskRejection> {
+    if !adding.is_positive() {
+        return Ok(());
+    }
+    let after = current.get().saturating_add(adding.get());
+    if after > limit.get() {
+        tracing::debug!(
+            limit = %limit.get(),
+            current = %current.get(),
+            adding = %adding.get(),
+            "exposure budget refuses order"
+        );
+        return Err(RiskRejection::OverExposure);
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::tests_support::btcusdt;
-    use bot_core::{Notional, Qty, TimeInForce};
+    use bot_core::{Qty, TimeInForce};
     use rust_decimal_macros::dec;
 
     fn go(size: Size, kind: OrderKind, reference: Option<Price>) -> Result<Order, RiskRejection> {
@@ -365,5 +407,25 @@ mod tests {
             Timestamp::from_millis(0),
         );
         assert_eq!(none.unwrap_err(), RiskRejection::NotInUniverse);
+    }
+
+    /// Budget 1 000 with 600 held: 400 more is exactly the budget
+    /// (allowed), 400.01 is past it; a sale (adds 0) passes even when the
+    /// bot is already over (1 200 held).
+    #[test]
+    fn the_budget_allows_its_edge_and_never_blocks_an_exit() {
+        let n = |d| Notional::new(d);
+        assert_eq!(
+            check_exposure(n(dec!(1000)), n(dec!(600)), n(dec!(400))),
+            Ok(())
+        );
+        assert_eq!(
+            check_exposure(n(dec!(1000)), n(dec!(600)), n(dec!(400.01))),
+            Err(RiskRejection::OverExposure)
+        );
+        assert_eq!(
+            check_exposure(n(dec!(1000)), n(dec!(1200)), Notional::ZERO),
+            Ok(())
+        );
     }
 }

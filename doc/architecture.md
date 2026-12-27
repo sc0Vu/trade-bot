@@ -273,6 +273,22 @@ then exits with an error and leaves a marker that refuses the next start,
 so a supervisor's automatic restart can't trade on; a person clears it.
 Backtests apply the same rule (`--kill-drawdown`).
 
+**Exposure budget.** An optional per-bot limit (`[limits]
+max_exposure`, backtests `--max-exposure`), checked in `engine::risk` so a
+backtest refuses exactly what a live run refuses. Exposure is what is at
+stake in the quote (`exchange::exposure`): each whitelisted position as
+|`Instrument::notional`(qty, last close)| (a perp short counts like a long;
+without a close yet, |cost basis|), plus what every working or cancelling
+order could add if it filled whole (valued at the last close, a
+quote-budget buy at its budget). A Submit that would add past the budget
+is refused (the strategy hears `on_rejected`, the report records it);
+exactly at the budget is allowed, and an order that adds nothing (a sale,
+a cover, anything reduce-only) always passes, so a bot over its budget
+after a rally can still get out. Refused rather than clipped: a clipped
+order is one the strategy didn't decide, possibly under the venue's
+minimum. A partly filled working order is counted whole (errs toward
+refusing).
+
 **Halts.** A venue can also stop trading a coin with no schedule (a
 suspension, a break) and resume later. `MarketEvent::TradingStatus` reports
 it; while a coin is halted no order is sent on it (risk and the paper

@@ -347,6 +347,7 @@ async fn run_spot(cfg: config::Config, route: Route, cancel_orphans: bool) -> an
         kill_switch: cfg.engine.kill_switch(),
         filings: cfg.filings.gate(),
         depeg: cfg.depeg.gate(),
+        max_exposure: cfg.limits.max_exposure,
     };
     match (exchange, network) {
         (SpotExchange::BinanceUs, _) => eprintln!(
@@ -447,6 +448,7 @@ async fn run_okx(
         kill_switch: cfg.engine.kill_switch(),
         filings: cfg.filings.gate(),
         depeg: cfg.depeg.gate(),
+        max_exposure: cfg.limits.max_exposure,
     };
     if env == Env::Live {
         eprintln!("LIVE: sending real orders to OKX");
@@ -858,6 +860,7 @@ async fn run_local_paper<P: exchange::Provider + Sync>(
         kill_switch: cfg.engine.kill_switch(),
         filings: cfg.filings.gate(),
         depeg: cfg.depeg.gate(),
+        max_exposure: cfg.limits.max_exposure,
     };
     if !cfg.paper.as_ref().is_some_and(|p| p.persist) {
         let fed = macro_live::WithIndicators::new(provider, indicators);
@@ -1133,6 +1136,7 @@ async fn run_usdm_orders(
         kill_switch: cfg.engine.kill_switch(),
         filings: cfg.filings.gate(),
         depeg: cfg.depeg.gate(),
+        max_exposure: cfg.limits.max_exposure,
     };
     if network == Network::Live {
         eprintln!("LIVE: sending real orders to Binance USDⓈ-M futures");
@@ -1235,6 +1239,7 @@ async fn run_etoro(cfg: config::Config, network: Network, cfd: bool) -> anyhow::
         kill_switch: cfg.engine.kill_switch(),
         filings: cfg.filings.gate(),
         depeg: cfg.depeg.gate(),
+        max_exposure: cfg.limits.max_exposure,
     };
     let quote_source = quotes::EtoroQuotes(&provider);
     if account == Account::Real {
@@ -1571,6 +1576,11 @@ struct BacktestArgs {
     /// is stopped and everything closed (`0.25` = 25%).
     #[arg(long, value_parser = parse_decimal)]
     kill_drawdown: Option<Decimal>,
+    /// Exposure budget, as `[limits] max_exposure` live: the most the bot
+    /// may hold, in the quote (Σ |qty · last close|, working orders
+    /// included); orders that would add past it are refused, sales never.
+    #[arg(long, value_parser = parse_positive_decimal)]
+    max_exposure: Option<Decimal>,
     /// Hedge: USDⓈ-M perpetuals traded beside the spot `--symbol`s
     /// (`--venue binance`), in their own wallet (`--perp-cash`), with
     /// `--leverage`, `--margin` and `--perp-fee`; funding and mark prices
@@ -1728,6 +1738,13 @@ enum MarginArg {
 /// Exact decimal from text; never via a float (invariant 1).
 fn parse_decimal(s: &str) -> anyhow::Result<Decimal> {
     Decimal::from_str_exact(s).with_context(|| format!("{s:?} is not an exact decimal"))
+}
+
+/// A positive exact decimal (a limit: zero would refuse every order).
+fn parse_positive_decimal(s: &str) -> anyhow::Result<Decimal> {
+    let d = parse_decimal(s)?;
+    anyhow::ensure!(d > Decimal::ZERO, "{s:?} must be positive");
+    Ok(d)
 }
 
 async fn backtest(a: BacktestArgs) -> anyhow::Result<()> {
@@ -2071,6 +2088,7 @@ async fn backtest_report(
         }),
         filings: a.guards.filing_gate(),
         depeg: a.guards.depeg_gate(),
+        max_exposure: a.max_exposure.map(Notional::new),
     };
     let mut report = run_backtest(&provider, strategy.as_mut(), params, &config).await?;
     if let Some(key) = &a.risk_free {
@@ -3174,6 +3192,36 @@ mod tests {
             panic!("not fetch-data");
         };
         assert_eq!((a.venue, a.base_url), (Venue::Max, None));
+    }
+
+    /// `backtest --max-exposure`: an exact positive amount; zero refused
+    /// (it would refuse every buy).
+    #[test]
+    fn max_exposure_flag_is_positive() {
+        let parse = |v: &str| {
+            Cli::try_parse_from([
+                "cli",
+                "backtest",
+                "--strategy",
+                "sma_trend",
+                "--symbol",
+                "BTCUSDT",
+                "--from",
+                "2024-01-01",
+                "--to",
+                "2024-02-01",
+                "--slippage-bps",
+                "5",
+                "--max-exposure",
+                v,
+            ])
+        };
+        let Command::Backtest(a) = parse("5000").unwrap().command else {
+            panic!("not backtest");
+        };
+        assert_eq!(a.max_exposure, Some(Decimal::new(5000, 0)));
+        assert!(parse("0").is_err());
+        assert!(parse("1e3").is_err());
     }
 
     /// Revolut X: its own ids and host; its candles need a key, so
