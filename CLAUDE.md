@@ -1788,6 +1788,12 @@ skipped); fewer than 2k rankable → as many pairs as fit. Orders via
 `builtin::signed` (shared with tsmom_long_short: flip = reduce-only close
 first, resize only beyond `band`), reductions emitted first. Stateless.
 Restart + lookahead on the 3-coin spot fixture (long leg only).
+`direction` = `"momentum"` (default) | `"reversal"` (ranks the negated return: long k worst, short k
+best; ties listed order; restart + lookahead cases). Measured 24 perps 4h 2022–Nov 2026, 2x cross, fee
+0.05%, 5 bps: 1-day lookback k 5 weekly −2.7% gross / −40.6% net vs hold −58.1%; walk-forward
+lookback {6,18,42} × k {2,3,5} × rebalance_bars {6,42}: picks −94.22% net (median −83.17%), −88.23%
+gross (median −56.03%), DSR > 0.95 in 0/15; momentum same grid −76.63% (median −15.29%): no edge
+(results `short-term-reversal-perps`).
 
 `turn_of_month` — `long_flat` skeleton, calendar rule. Window (UTC, a bar's
 date = its close time's): bar day > days in month − `enter_days` (1–10) →
@@ -2057,7 +2063,7 @@ site/          static project page (index.html, no build; install.sh,
                measurement = add an entry there, not only prose
 research/      scripts behind published results no example covers (term_hold.rhai,
                fng.rhai, vix_term_nasdaq.py, macro_gates.rhai: curve / real-yield / Baa
-               gates on sma_trend, no edge 2026-12-20; dex_cex/: DEX↔CEX arbitrage measured 2026-12-25, not viable for a retail bot, Hyperliquid–Binance funding carry 2.1–3.3% APR < T-bills); not strategies to run
+               gates on sma_trend, no edge 2026-12-20; dex_cex/: DEX↔CEX arbitrage measured 2026-12-25, not viable for a retail bot, Hyperliquid–Binance funding carry 2.1–3.3% APR < T-bills; oi_positioning/: data.binance.vision futures/um metrics (OI, L/S, taker ratio) on 6 perps, IS 2022–24 / OOS 2025–26, nothing survived, no edge 2026-12-28; net_liquidity.rhai: hold/trend gated by net liquidity, WF BTC 4h gated hold +143.6% vs hold +350.1%, QQQ +117.2% vs +165.8%, no edge 2026-12-28); not strategies to run
 Dockerfile     debian + rustup (toolchain pin), system libssl, `--features rhai`
                (+ `strategies/` at /app/strategies); `run --paper` default,
                books in volume /app/data; live only via typed command (invariant 7)
