@@ -1,0 +1,359 @@
+//! The console's chart: cached bars by range (`GET /api/bars`), for the
+//! page's candlestick chart (TradingView Lightweight Charts, served by
+//! [`api::vendor`]).
+//!
+//! Bars come from `fetch-data`'s cache (the series `/api/catalog` lists),
+//! never the network. A page asks for a range and gets at most
+//! [`MAX_BARS`] bars per request plus where the next page starts, so a
+//! year of minute bars arrives in pages instead of one huge answer.
+//! Prices and volumes stay decimal strings (invariant 1): the browser
+//! turns them into numbers for drawing only.
+
+use super::{Console, Failure, bad};
+use crate::config::Venue;
+use crate::parse_interval;
+use axum::Json;
+use axum::extract::{Query, State};
+use bot_core::{Candle, InstrumentId, Interval, Symbol};
+use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::SystemTime;
+
+/// Most bars one `/api/bars` answer carries.
+pub(super) const MAX_BARS: usize = 5000;
+
+/// The last series read, kept while its file is unchanged: a page loads a
+/// range in several requests and each would otherwise parse the whole file.
+#[derive(Default)]
+pub(super) struct SeriesCache {
+    entry: Option<Cached>,
+}
+
+struct Cached {
+    path: PathBuf,
+    modified: Option<SystemTime>,
+    len: u64,
+    candles: Arc<Vec<Candle>>,
+}
+
+#[derive(Deserialize)]
+pub(super) struct BarsQuery {
+    venue: Venue,
+    symbol: String,
+    interval: String,
+    /// First open time wanted, UTC ms (inclusive); none: the oldest bar.
+    #[serde(default)]
+    from: Option<i64>,
+    /// End, UTC ms: bars opening before it; none: the newest bar.
+    #[serde(default)]
+    to: Option<i64>,
+    /// At most this many bars (≤ [`MAX_BARS`], the default).
+    #[serde(default)]
+    limit: Option<usize>,
+}
+
+/// One bar for the page: `[open ms, open, high, low, close, volume]`, the
+/// money as decimal text. The chart places a bar at its open time.
+pub(super) type Bar = (i64, String, String, String, String, String);
+
+#[derive(Serialize)]
+pub(super) struct Bars {
+    bars: Vec<Bar>,
+    /// Open time of the first bar past this page within the range, if any:
+    /// the next request's `from`.
+    next: Option<i64>,
+    /// Open times of the oldest and newest cached bars (the whole series).
+    first: Option<i64>,
+    last: Option<i64>,
+}
+
+/// The cached series of `id` at `interval`, oldest first, read through the
+/// one-entry cache.
+pub(super) fn series(
+    c: &Console,
+    id: &InstrumentId,
+    interval: Interval,
+) -> Result<Arc<Vec<Candle>>, Failure> {
+    let path = c
+        .data_dir
+        .join("klines")
+        .join(id.venue().as_str())
+        .join(format!("{}-{}.jsonl", id.symbol(), interval.code()));
+    let meta = std::fs::metadata(&path).map_err(|_| {
+        bad(format!(
+            "{id} {} is not cached: fetch-data it first",
+            interval.code()
+        ))
+    })?;
+    let (modified, len) = (meta.modified().ok(), meta.len());
+    let mut cache = c
+        .series
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(e) = &cache.entry
+        && e.path == path
+        && e.modified == modified
+        && e.len == len
+    {
+        return Ok(e.candles.clone());
+    }
+    let candles = Arc::new(
+        backtest::DataDir::new(c.data_dir.clone())
+            .read_klines(id, interval)
+            .map_err(|e| bad(format!("{e:#}")))?,
+    );
+    cache.entry = Some(Cached {
+        path,
+        modified,
+        len,
+        candles: candles.clone(),
+    });
+    Ok(candles)
+}
+
+/// The instrument a request names on its venue.
+pub(super) fn instrument(venue: Venue, symbol: &str) -> Result<InstrumentId, Failure> {
+    Ok(InstrumentId::new(
+        venue.id(),
+        Symbol::new(symbol.trim()).map_err(bad)?,
+    ))
+}
+
+/// `GET /api/bars`: cached bars of one series opening in `[from, to)`, at
+/// most `limit` of them, oldest first.
+pub(super) async fn bars(
+    State(c): State<Console>,
+    Query(q): Query<BarsQuery>,
+) -> Result<Json<Bars>, Failure> {
+    let id = instrument(q.venue, &q.symbol)?;
+    let interval = parse_interval(&q.interval).map_err(|e| bad(format!("{e:#}")))?;
+    let all = series(&c, &id, interval)?;
+    Ok(Json(page(&all, q.from, q.to, q.limit)))
+}
+
+/// The page of `all` (sorted by open time) for a range; see [`bars`].
+fn page(all: &[Candle], from: Option<i64>, to: Option<i64>, limit: Option<usize>) -> Bars {
+    let limit = limit.unwrap_or(MAX_BARS).clamp(1, MAX_BARS);
+    let start = from.map_or(0, |f| all.partition_point(|c| c.open_time.as_millis() < f));
+    let end = to.map_or(all.len(), |t| {
+        all.partition_point(|c| c.open_time.as_millis() < t)
+    });
+    let end_page = end.min(start.saturating_add(limit)).max(start);
+    Bars {
+        bars: all[start..end_page].iter().map(bar).collect(),
+        next: (end_page < end).then(|| all[end_page].open_time.as_millis()),
+        first: all.first().map(|c| c.open_time.as_millis()),
+        last: all.last().map(|c| c.open_time.as_millis()),
+    }
+}
+
+fn bar(c: &Candle) -> Bar {
+    (
+        c.open_time.as_millis(),
+        c.open.get().to_string(),
+        c.high.get().to_string(),
+        c.low.get().to_string(),
+        c.close.get().to_string(),
+        c.volume.get().to_string(),
+    )
+}
+
+#[cfg(test)]
+pub(super) mod tests {
+    use super::*;
+    use crate::console::tests::{console_at_data, temp};
+    use bot_core::{CandleSpec, Notional, Price, Qty, Timestamp};
+    use rust_decimal_macros::dec;
+
+    pub(crate) const HOUR: i64 = 3_600_000;
+
+    /// `n` hourly BTCUSDT bars from 0 with closes `closes[i]` (open = close,
+    /// high = close + 1, low = close − 1, volume 2), written to `dir`'s
+    /// cache with a spot instrument.
+    pub(crate) fn write_series(dir: &std::path::Path, closes: &[rust_decimal::Decimal]) {
+        use bot_core::{Asset, AssetClass, Instrument, InstrumentSpec};
+        let data = backtest::DataDir::new(dir.to_owned());
+        let id: InstrumentId = "binance:BTCUSDT".parse().unwrap();
+        data.write_instrument(
+            &Instrument::new(InstrumentSpec {
+                id: id.clone(),
+                class: AssetClass::Spot,
+                base: Asset::new("BTC").unwrap(),
+                quote: Asset::new("USDT").unwrap(),
+                tick_size: Price::new(dec!(0.01)),
+                lot_size: Qty::new(dec!(0.00001)),
+                min_qty: Qty::new(dec!(0.00001)),
+                min_notional: Notional::new(dec!(5)),
+                max_open_orders: None,
+                max_open_stops: None,
+                price_band: None,
+            })
+            .unwrap(),
+        )
+        .unwrap();
+        let bars: Vec<Candle> = closes
+            .iter()
+            .enumerate()
+            .map(|(i, c)| {
+                let i = i as i64;
+                Candle::new(CandleSpec {
+                    instrument: id.clone(),
+                    interval: Interval::H1,
+                    open_time: Timestamp::from_millis(i * HOUR),
+                    close_time: Timestamp::from_millis(i * HOUR + HOUR - 1),
+                    open: Price::new(*c),
+                    high: Price::new(*c + dec!(1)),
+                    low: Price::new(*c - dec!(1)),
+                    close: Price::new(*c),
+                    volume: Qty::new(dec!(2)),
+                    quote_volume: Notional::new(*c * dec!(2)),
+                })
+                .unwrap()
+            })
+            .collect();
+        data.write_klines(&id, Interval::H1, &bars).unwrap();
+    }
+
+    async fn get(c: &Console, query: &str) -> Result<Bars, Failure> {
+        let uri: axum::http::Uri = format!("/api/bars?{query}").parse().unwrap();
+        let q = Query::<BarsQuery>::try_from_uri(&uri).map_err(bad)?;
+        bars(State(c.clone()), q).await.map(|j| j.0)
+    }
+
+    /// Ten bars at 0..9 h: a range is `[from, to)` on open times, a page
+    /// holds `limit` bars and names where the next starts; prices are the
+    /// cache's text.
+    #[tokio::test]
+    async fn bars_come_from_the_cache_by_range_and_page() {
+        let dir = temp("bars");
+        let closes: Vec<_> = (0..10)
+            .map(|i| dec!(100) + rust_decimal::Decimal::from(i))
+            .collect();
+        write_series(&dir, &closes);
+        let c = console_at_data(&dir);
+
+        let all = get(&c, "venue=binance&symbol=BTCUSDT&interval=1h")
+            .await
+            .unwrap();
+        assert_eq!(all.bars.len(), 10);
+        assert_eq!(
+            (all.first, all.last, all.next),
+            (Some(0), Some(9 * HOUR), None)
+        );
+        assert_eq!(
+            all.bars[3],
+            (
+                3 * HOUR,
+                "103".into(),
+                "104".into(),
+                "102".into(),
+                "103".into(),
+                "2".into()
+            )
+        );
+
+        // From 2 h (inclusive) to 7 h (exclusive), 3 per page: 2, 3, 4
+        // then 5, 6.
+        let q = |from: i64| {
+            format!(
+                "venue=binance&symbol=BTCUSDT&interval=1h&from={from}&to={}&limit=3",
+                7 * HOUR
+            )
+        };
+        let p1 = get(&c, &q(2 * HOUR)).await.unwrap();
+        let t = |b: &Bars| b.bars.iter().map(|x| x.0 / HOUR).collect::<Vec<_>>();
+        assert_eq!((t(&p1), p1.next), (vec![2, 3, 4], Some(5 * HOUR)));
+        let p2 = get(&c, &q(p1.next.unwrap())).await.unwrap();
+        assert_eq!((t(&p2), p2.next), (vec![5, 6], None));
+        // A `from` between bars starts at the next one; a range past the
+        // data is empty, still naming the series' ends.
+        let mid = get(
+            &c,
+            "venue=binance&symbol=BTCUSDT&interval=1h&from=1&limit=1",
+        )
+        .await
+        .unwrap();
+        assert_eq!((t(&mid), mid.next), (vec![1], Some(2 * HOUR)));
+        let past = get(
+            &c,
+            &format!(
+                "venue=binance&symbol=BTCUSDT&interval=1h&from={}",
+                20 * HOUR
+            ),
+        )
+        .await
+        .unwrap();
+        assert!(past.bars.is_empty());
+        assert_eq!(past.last, Some(9 * HOUR));
+        // The limit is capped.
+        assert_eq!(page(&[], None, None, Some(1_000_000)).bars.len(), 0);
+
+        // Not cached / a bad symbol: refused with a reason.
+        let e = get(&c, "venue=binance&symbol=ETHUSDT&interval=1h")
+            .await
+            .err()
+            .unwrap();
+        assert!(e.1.contains("not cached"), "{}", e.1);
+        assert!(
+            get(&c, "venue=binance&symbol=BTCUSDT&interval=7m")
+                .await
+                .is_err()
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The cached series is reread once its file changes.
+    #[tokio::test]
+    async fn a_refetched_series_is_read_again() {
+        let dir = temp("bars-reread");
+        write_series(&dir, &[dec!(10), dec!(20)]);
+        let c = console_at_data(&dir);
+        let q = "venue=binance&symbol=BTCUSDT&interval=1h";
+        assert_eq!(get(&c, q).await.unwrap().bars.len(), 2);
+        write_series(&dir, &[dec!(10), dec!(20), dec!(30)]);
+        assert_eq!(get(&c, q).await.unwrap().bars.len(), 3);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The chart's routes sit behind the console's guard like every other:
+    /// another site's Host (DNS rebinding) or Origin is refused.
+    #[tokio::test]
+    async fn the_guard_covers_bars_and_the_library() {
+        let dir = temp("bars-guard");
+        write_series(&dir, &[dec!(10)]);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut c = console_at_data(&dir);
+        c.hosts = Arc::new(vec![format!("127.0.0.1:{}", addr.port())]);
+        tokio::spawn(async move { axum::serve(listener, crate::console::router(c)).await });
+        let http = reqwest::Client::new();
+        let url = format!("http://{addr}/api/bars?venue=binance&symbol=BTCUSDT&interval=1h");
+        let own = http.get(&url).send().await.unwrap();
+        assert_eq!(own.status().as_u16(), 200);
+        let rebound = http
+            .get(&url)
+            .header("host", "evil.example:80")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(rebound.status().as_u16(), 403);
+        let foreign = http
+            .get(&url)
+            .header("origin", "http://evil.example")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(foreign.status().as_u16(), 403);
+        let lib = format!("http://{addr}{}", api::vendor::SCRIPT_PATH);
+        assert_eq!(http.get(&lib).send().await.unwrap().status().as_u16(), 200);
+        let lib_rebound = http
+            .get(&lib)
+            .header("host", "evil.example:80")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(lib_rebound.status().as_u16(), 403);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

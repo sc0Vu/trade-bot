@@ -28,6 +28,9 @@
 //! so closing the last window ends the process. That is what the macOS
 //! `TradeBot.app` runs (`deploy/app/`).
 //!
+//! The chart ([`chart`]) draws cached bars (`/api/bars`, paged by range)
+//! with TradingView Lightweight Charts ([`api::vendor`], served from here).
+//!
 //! Backtests run through the same code as `trade-bot backtest`
 //! ([`crate::backtest_report`]), on the cache `fetch-data` fills, one at a
 //! time. Results are model output, labelled as such on the page.
@@ -51,6 +54,7 @@ use strategy::Params;
 use tokio::sync::{Mutex, watch};
 
 mod bots;
+mod chart;
 mod services;
 mod window;
 
@@ -112,6 +116,8 @@ pub(crate) struct Console {
     open_pages: Arc<watch::Sender<usize>>,
     /// The services `trade-bot service` installed, and how to drive them.
     services: Arc<services::Services>,
+    /// The last cached series the chart read ([`chart::series`]).
+    series: Arc<std::sync::Mutex<chart::SeriesCache>>,
 }
 
 /// Serves the console until the process ends (with `--app`: until its
@@ -243,6 +249,7 @@ impl Console {
             refreshing: Arc::new(Mutex::new(())),
             open_pages: Arc::new(watch::Sender::new(0)),
             services: Arc::new(services::Services::system()),
+            series: Arc::default(),
         }
     }
 }
@@ -251,6 +258,7 @@ fn router(console: Console) -> Router {
     Router::new()
         .route("/", get(|| async { Html(PAGE) }))
         .route("/api/catalog", get(catalog))
+        .route("/api/bars", get(chart::bars))
         .route("/api/scripts/{name}", get(read_script).put(save_script))
         .route("/api/examples/{strategy}", get(example_params))
         .route("/api/check", post(check))
@@ -1241,7 +1249,7 @@ mod tests {
         h
     }
 
-    fn temp(name: &str) -> PathBuf {
+    pub(super) fn temp(name: &str) -> PathBuf {
         let d = std::env::temp_dir().join(format!("console-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
