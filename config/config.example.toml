@@ -283,8 +283,10 @@ delist_exit_hours = 24
 # refuses past the cap. A failed read refuses opening orders until it works
 # (fail closed); sales always pass. Two bots on one account read apart, so
 # together they can overshoot by at most one order each. Runs with orders
-# only (Binance spot, Binance.US); refused on local paper runs, which have
-# no account.
+# only: Binance spot and Binance.US (coin balances), Binance USDⓈ-M (every
+# position's |notional|; another bot's symbol at the venue's own notional),
+# OKX spot (cashBal), eToro (portfolio units; instruments outside the
+# whitelist count 0). Refused on local paper runs, which have no account.
 # account_max = "20000"
 
 # Market-wide series handed to the strategy (`ctx.indicator`, Rhai

@@ -445,6 +445,57 @@ pub struct UsdmBroker {
     funding_from: HashMap<InstrumentId, Timestamp>,
     /// The venue's cancel-after timer, renewed while the engine settles.
     heartbeat: Option<crate::cancel_after::Heartbeat>,
+    /// `[limits] account_max` ([`crate::account_cap`]).
+    cap: Option<crate::account_cap::AccountCap>,
+}
+
+/// Every open position of the futures account (`GET /fapi/v3/positionRisk`
+/// without a symbol, weight 5) as [`Held`](crate::account_cap::Held): a
+/// whitelisted symbol by its `positionAmt` (valued at our last close),
+/// another by the venue's own `notional` when its `marginAsset` is
+/// `quote` (another bot's symbol: the venue values it, mark price), else
+/// unpriced. For `[limits] account_max`.
+pub(crate) async fn account_positions(
+    client: &SignedClient,
+    instruments: &HashMap<InstrumentId, Instrument>,
+    quote: &str,
+) -> Result<Vec<crate::account_cap::Held>, ExchangeError> {
+    use crate::account_cap::Held;
+    let v = client
+        .signed(Method::Get, "/fapi/v3/positionRisk", &[])
+        .await?;
+    let rows = v
+        .as_array()
+        .ok_or_else(|| ExchangeError::Decode("positionRisk".into()))?;
+    let dec = |r: &Value, k: &str| {
+        r[k].as_str()
+            .and_then(|s| Decimal::from_str(s).ok())
+            .ok_or_else(|| ExchangeError::Decode(format!("positionRisk {k}")))
+    };
+    let mut out = Vec::new();
+    for r in rows {
+        let amt = dec(r, "positionAmt")?;
+        if amt.is_zero() {
+            continue;
+        }
+        let symbol = r["symbol"]
+            .as_str()
+            .ok_or_else(|| ExchangeError::Decode("positionRisk symbol".into()))?;
+        let ours = instruments
+            .values()
+            .find(|i| i.id.symbol().as_str() == symbol);
+        out.push(match ours {
+            Some(i) => Held::Priced {
+                instrument: i.id.clone(),
+                qty: amt,
+            },
+            None if r["marginAsset"].as_str() == Some(quote) => {
+                Held::Valued(Notional::new(dec(r, "notional")?))
+            }
+            None => Held::Unpriced(symbol.to_owned()),
+        });
+    }
+    Ok(out)
 }
 
 impl UsdmBroker {
@@ -485,6 +536,7 @@ impl UsdmBroker {
             since,
             funding_from,
             heartbeat: None,
+            cap: None,
         })
     }
 
@@ -498,6 +550,42 @@ impl UsdmBroker {
     fn beat(&self) {
         if let Some(h) = &self.heartbeat {
             h.beat();
+        }
+    }
+
+    /// Refuses an order that would take the futures account past `cap`
+    /// (`[limits] account_max`): before each order that could open or
+    /// grow a position, every position's |notional| (whoever opened it:
+    /// `account_positions`, read again when older than the cap's max
+    /// age) + what our working orders could add + this one. See
+    /// [`crate::account_cap`].
+    pub fn with_account_cap(mut self, cap: crate::account_cap::AccountCap) -> Self {
+        self.cap = Some(cap);
+        self
+    }
+
+    /// `[limits] account_max` on one order.
+    async fn check_cap(&mut self, inst: &Instrument, order: &Order) -> Result<(), ExchangeError> {
+        let held = self.position(&order.instrument).qty();
+        let Some(quote) = self.cap.as_ref().map(|c| c.quote().as_str().to_owned()) else {
+            return Ok(());
+        };
+        if !crate::exposure::opens(inst, held, order) {
+            return Ok(());
+        }
+        if self.cap.as_ref().is_some_and(|c| c.due()) {
+            let read = account_positions(&self.client, &self.instruments, &quote).await;
+            if let Some(cap) = self.cap.as_mut() {
+                cap.record(read, &self.instruments)?;
+            }
+        }
+        let working = self.open.iter().filter_map(|o| {
+            let i = self.instruments.get(&o.order.instrument)?;
+            Some((i, self.position(&o.order.instrument).qty(), &o.order))
+        });
+        match self.cap.as_ref() {
+            Some(cap) => cap.check(inst, held, order, working),
+            None => Ok(()),
         }
     }
 
@@ -791,6 +879,7 @@ impl Broker for UsdmBroker {
             self.open.iter().filter(|o| !o.cancelling).map(|o| &o.order),
             &order,
         )?;
+        self.check_cap(&inst, &order).await?;
         let qty = match order.size {
             Size::Base(q) => q,
             Size::Quote(n) => {
@@ -957,6 +1046,9 @@ impl Broker for UsdmBroker {
 
     async fn settle(&mut self, event: &MarketEvent) -> Result<Vec<Fill>, ExchangeError> {
         self.beat();
+        if let Some(cap) = self.cap.as_mut() {
+            cap.observe(event);
+        }
         let mut fills = Vec::new();
         let mut idx = 0;
         while idx < self.open.len() {
@@ -1500,6 +1592,8 @@ pub struct UsdmConfig {
     /// arms it at start and renews it while the engine runs. Cancels the
     /// run's stops too when it fires.
     pub cancel_after: Option<Duration>,
+    /// `[limits] account_max` ([`crate::account_cap`]); `None`: unchecked.
+    pub account_max: Option<Notional>,
 }
 
 impl UsdmConfig {
@@ -1661,6 +1755,11 @@ impl Provider for UsdmProvider {
             "reconciled with Binance futures"
         );
         let since = Timestamp::from_millis(now_millis());
+        let cap = self
+            .config
+            .account_max
+            .map(|max| crate::account_cap::AccountCap::new(max, &instruments))
+            .transpose()?;
         let mut broker = UsdmBroker::open(
             client,
             instruments,
@@ -1670,6 +1769,9 @@ impl Provider for UsdmProvider {
         )
         .await?
         .with_recovered(r.fills);
+        if let Some(cap) = cap {
+            broker = broker.with_account_cap(cap);
+        }
         if let Some(timeout) = self.config.cancel_after {
             let countdown = UsdmCountdown::new(self.client().await?, &self.universe);
             let switch = crate::cancel_after::Switch::for_feed(
@@ -2201,6 +2303,7 @@ mod tests {
                     mode: MarginMode::Cross,
                 },
             )]),
+            account_max: None,
         };
         let t = FakeTransport::default();
         t.reply(200, r#"{"dualSidePosition":false}"#);
@@ -2814,5 +2917,38 @@ mod tests {
         countdown.disarm().await.unwrap();
         assert_eq!(o["status"], "CANCELED", "{o}");
         assert_eq!(a["algoStatus"], "CANCELED", "{a}");
+    }
+
+    /// Cap 30 000 USDT, BTC close 40 000. The futures account holds BTC
+    /// −0.5 (ours or not: 0.5 · 40 000 = 20 000), ETHUSDT 2 (another
+    /// bot's: the venue's notional 6 000.5) and XYZUSDC (USDC-margined:
+    /// unpriced, 0) = 26 000.5. A short of 0.09 adds 3 600 (29 600.5:
+    /// sent); a short of 0.01 more after it is refused (26 000.5 + working
+    /// 3 600 + 400 > 30 000).
+    #[tokio::test]
+    async fn the_account_cap_counts_every_position_by_notional() {
+        use crate::account_cap::{AccountCap, OVER_CAP, tests::refused};
+        let t = FakeTransport::default();
+        let db = TempDb::new().await;
+        let cap = AccountCap::new(Notional::new(dec!(30000)), &[btc()])
+            .unwrap()
+            .with_max_age(Duration::ZERO);
+        let mut b = broker(&t, &db).await.with_account_cap(cap);
+        // The candle's own align read: books and venue both flat on BTC.
+        t.reply(200, r#"[{"symbol":"BTCUSDT","positionAmt":"0"}]"#);
+        b.settle(&candle("40000")).await.unwrap();
+        let risk = r#"[{"symbol":"BTCUSDT","positionAmt":"-0.500","notional":"-20010","marginAsset":"USDT"},{"symbol":"ETHUSDT","positionAmt":"2","notional":"6000.5","marginAsset":"USDT"},{"symbol":"XYZUSDC","positionAmt":"1","notional":"99","marginAsset":"USDC"},{"symbol":"SOLUSDT","positionAmt":"0.000","notional":"0","marginAsset":"USDT"}]"#;
+        let short = |id: &str, q| order(id, Side::Sell, Size::Base(Qty::new(q)), OrderKind::Market);
+        t.reply(200, risk);
+        t.reply(200, r#"{"orderId":77}"#);
+        b.submit(short("o-1", dec!(0.09))).await.unwrap();
+        let before = t.sent().len();
+        t.reply(200, risk);
+        assert_eq!(
+            refused(b.submit(short("o-2", dec!(0.01))).await),
+            Some(OVER_CAP)
+        );
+        let paths: Vec<String> = t.sent()[before..].iter().map(|r| r.path.clone()).collect();
+        assert_eq!(paths, ["/fapi/v3/positionRisk"]);
     }
 }

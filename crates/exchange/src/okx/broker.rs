@@ -190,6 +190,8 @@ pub struct OkxBroker {
     books: Arc<dyn Books>,
     recovered: Vec<Fill>,
     account_check: Option<(Duration, Option<std::time::Instant>)>,
+    /// `[limits] account_max` ([`crate::account_cap`]).
+    cap: Option<crate::account_cap::AccountCap>,
     /// Ids of the stops submitted this run: their client id is
     /// [`stop_client_id`].
     stop_ids: HashSet<OrderId>,
@@ -222,6 +224,7 @@ impl OkxBroker {
             books,
             recovered: Vec::new(),
             account_check: None,
+            cap: None,
             stop_ids: HashSet::new(),
             heartbeat: None,
         })
@@ -255,6 +258,42 @@ impl OkxBroker {
     pub fn with_account_check(mut self, every: Duration) -> Self {
         self.account_check = Some((every, None));
         self
+    }
+
+    /// Refuses an order that would take the account's holdings past `cap`
+    /// (`[limits] account_max`): before each buy, every currency's
+    /// `cashBal` (`/api/v5/account/balance`, read again when older than the
+    /// cap's max age) valued at last close + our working buys + this one.
+    /// See [`crate::account_cap`].
+    pub fn with_account_cap(mut self, cap: crate::account_cap::AccountCap) -> Self {
+        self.cap = Some(cap);
+        self
+    }
+
+    /// `[limits] account_max` on one order: only an order that could open
+    /// or grow a position is checked.
+    async fn check_cap(&mut self, inst: &Instrument, order: &Order) -> Result<(), ExchangeError> {
+        let held = self.position(&order.instrument).qty();
+        if self.cap.is_none() || !crate::exposure::opens(inst, held, order) {
+            return Ok(());
+        }
+        if self.cap.as_ref().is_some_and(|c| c.due()) {
+            let read = super::reconcile::all_cash_balances(&self.client).await;
+            if let Some(cap) = self.cap.as_mut() {
+                let read = read.map(|b| {
+                    cap.spot_holdings(b.iter().map(|(a, q)| (a.as_str(), *q)), &self.instruments)
+                });
+                cap.record(read, &self.instruments)?;
+            }
+        }
+        let working = self.open.iter().filter_map(|o| {
+            let i = self.instruments.get(&o.order.instrument)?;
+            Some((i, self.position(&o.order.instrument).qty(), &o.order))
+        });
+        match self.cap.as_ref() {
+            Some(cap) => cap.check(inst, held, order, working),
+            None => Ok(()),
+        }
     }
 
     fn pending_sell_qty(&self, id: &InstrumentId) -> Qty {
@@ -818,6 +857,7 @@ impl Broker for OkxBroker {
                 return Err(ExchangeError::Rejected("sell exceeds holding"));
             }
         }
+        self.check_cap(&inst, &order).await?;
         let stop = is_stop(&order);
         let client_id = if stop {
             stop_client_id(&self.run_tag, &order.id)
@@ -926,6 +966,9 @@ impl Broker for OkxBroker {
 
     async fn settle(&mut self, event: &MarketEvent) -> Result<Vec<Fill>, ExchangeError> {
         self.beat();
+        if let Some(cap) = self.cap.as_mut() {
+            cap.observe(event);
+        }
         let mut fills = Vec::new();
         let mut idx = 0;
         while idx < self.open.len() {
@@ -1759,5 +1802,43 @@ pub(crate) mod tests {
         assert!(b.settle(&any_event()).await.unwrap().is_empty());
         assert!(b.open_orders().is_empty() && b.cancelling_orders().is_empty());
         assert!(db.store.unfinished_orders().await.unwrap().is_empty());
+    }
+
+    /// Cap 1 000 USDT, close 100. OKX holds 4 BTC (400), 7 OKB (no pair:
+    /// 0) and 9 000 USDT: a 600 buy reaches 1 000 exactly and is sent; a
+    /// 1 USDT buy after it is refused (400 + working 600 + 1 > 1 000) with
+    /// only the balance read sent. A failed read refuses.
+    #[tokio::test]
+    async fn the_account_cap_refuses_past_it_and_fails_closed() {
+        use crate::account_cap::{AccountCap, OVER_CAP, READ_FAILED, tests::refused};
+        let (b, t, _db) = broker().await;
+        let cap = AccountCap::new(Notional::new(dec!(1000)), &[btcusdt()])
+            .unwrap()
+            .with_max_age(Duration::ZERO);
+        let mut b = b.with_account_cap(cap);
+        b.settle(&crate::account_cap::tests::candle(&btcusdt(), dec!(100)))
+            .await
+            .unwrap();
+        let balance = r#"[{"details":[{"ccy":"BTC","cashBal":"4"},{"ccy":"OKB","cashBal":"7"},{"ccy":"USDT","cashBal":"9000"}]}]"#;
+        let buy = |id: &str, q| {
+            order(
+                id,
+                Side::Buy,
+                Size::Quote(Notional::new(q)),
+                OrderKind::Market,
+            )
+        };
+        t.ok(balance);
+        t.ok(r#"[{"ordId":"5","clOrdId":"tbruno1","sCode":"0","sMsg":""}]"#);
+        b.submit(buy("o-1", dec!(600))).await.unwrap();
+        let before = t.paths().len();
+        t.ok(balance);
+        assert_eq!(refused(b.submit(buy("o-2", dec!(1))).await), Some(OVER_CAP));
+        assert_eq!(t.paths()[before..], ["/api/v5/account/balance".to_owned()]);
+        t.reply(503, "unavailable");
+        assert_eq!(
+            refused(b.submit(buy("o-3", dec!(1))).await),
+            Some(READ_FAILED)
+        );
     }
 }

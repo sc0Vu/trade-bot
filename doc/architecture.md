@@ -306,7 +306,14 @@ broker's idle account check refreshes it for free. A failed read refuses
 opening orders (fail closed, warned once per streak); a stale read is
 never used. Two bots on one account read and submit apart, so together
 they can overshoot by at most one order each: a guard rail, not a lock.
-Built for Binance spot and Binance.US (`BinanceBroker::with_account_cap`).
+What each broker reads: Binance spot and Binance.US every coin balance
+(`/api/v3/account`), OKX every currency's `cashBal`
+(`/api/v5/account/balance`), Binance USDⓈ-M every open position
+(`/fapi/v3/positionRisk`: a whitelisted symbol at our last close, another
+at the venue's own `notional` when margined in the run's quote, perps by
+|notional| either side), eToro the portfolio (pnl read: units signed by
+side on universe instruments; other instruments count 0, no price for
+them).
 
 **Halts.** A venue can also stop trading a coin with no schedule (a
 suspension, a break) and resume later. `MarketEvent::TradingStatus` reports

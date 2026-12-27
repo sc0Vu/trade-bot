@@ -418,6 +418,7 @@ async fn run_okx(
             max_outage: std::time::Duration::from_secs(cfg.exchange.max_outage_secs),
             http_timeout: std::time::Duration::from_secs(cfg.exchange.http_timeout_secs),
             cancel_after: preflight::cancel_after(&cfg, route)?,
+            account_max: cfg.limits.account_max,
         },
         creds,
         cfg.whitelist.clone(),
@@ -1105,6 +1106,7 @@ async fn run_usdm_orders(
             mode: perp.margin,
             per_symbol: perp.overrides().clone(),
             cancel_after: preflight::cancel_after(&cfg, Route::UsdmOrders(network))?,
+            account_max: cfg.limits.account_max,
         },
         creds,
         cfg.whitelist.clone(),
@@ -1213,6 +1215,7 @@ async fn run_etoro(cfg: config::Config, network: Network, cfd: bool) -> anyhow::
             splits: etoro_splits(&cfg)?,
             dividends: dividends::for_run(&exchange::etoro::VENUE.parse()?)?,
             cfd,
+            account_max: cfg.limits.account_max,
         },
         cfg.whitelist.clone(),
         books.clone(),
@@ -1324,6 +1327,8 @@ async fn run_etoro_cfd_paper(cfg: config::Config, network: Network) -> anyhow::R
             dividends: dividends::for_run(&exchange::etoro::VENUE.parse()?)?,
             // The CFD paper provider re-classes its own instruments.
             cfd: false,
+            // A paper run has no account (preflight refuses the setting).
+            account_max: None,
         },
         CfdPaper {
             fees: paper_fee(

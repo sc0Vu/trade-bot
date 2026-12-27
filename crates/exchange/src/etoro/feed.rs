@@ -357,6 +357,8 @@ pub struct EtoroConfig {
     /// [`AssetClass::Cfd`], a sell from flat opens a CFD short, longs stay
     /// real (eToro has no 1x CFD long).
     pub cfd: bool,
+    /// `[limits] account_max` ([`crate::account_cap`]); `None`: unchecked.
+    pub account_max: Option<bot_core::Notional>,
 }
 
 /// The universe as eToro instruments with eToro's ids, in one batch:
@@ -603,19 +605,29 @@ impl Provider for EtoroProvider {
         // The private feed: exact close fees and take-profit outcomes.
         let stream =
             super::stream::EtoroStream::start(self.client.keys().clone(), self.client.account());
-        Ok(Box::new(
-            EtoroBroker::open(
-                Box::new(self.client.clone()),
-                instruments,
-                self.run_tag.clone(),
-                self.books.clone(),
-            )
-            .await?
-            .with_recovered(recovered)
-            .with_stream(stream)
-            .with_splits(self.config.splits.clone())
-            .with_account_check(),
-        ))
+        let cap = match self.config.account_max {
+            Some(max) => {
+                let universe: Vec<Instrument> =
+                    instruments.iter().map(|(i, _)| i.clone()).collect();
+                Some(crate::account_cap::AccountCap::new(max, &universe)?)
+            }
+            None => None,
+        };
+        let broker = EtoroBroker::open(
+            Box::new(self.client.clone()),
+            instruments,
+            self.run_tag.clone(),
+            self.books.clone(),
+        )
+        .await?
+        .with_recovered(recovered)
+        .with_stream(stream)
+        .with_splits(self.config.splits.clone())
+        .with_account_check();
+        Ok(Box::new(match cap {
+            Some(cap) => broker.with_account_cap(cap),
+            None => broker,
+        }))
     }
 
     async fn resolve(&self, query: &InstrumentQuery) -> Result<Vec<Instrument>, ExchangeError> {
@@ -717,6 +729,7 @@ mod tests {
                 splits: Vec::new(),
                 dividends: Vec::new(),
                 cfd: false,
+                account_max: None,
             },
             vec!["etoro:SPY".parse().unwrap(), "etoro:BTC".parse().unwrap()],
             books,

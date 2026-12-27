@@ -100,7 +100,15 @@ impl Route {
     /// routes whose broker reads the account (`exchange::account_cap`). A
     /// local paper run has no account: its limit is `max_exposure`.
     pub fn checks_account_max(self) -> bool {
-        matches!(self, Self::Spot(_) | Self::BinanceUsOrders)
+        matches!(
+            self,
+            Self::Spot(_)
+                | Self::BinanceUsOrders
+                | Self::UsdmOrders(_)
+                | Self::OkxOrders(_)
+                | Self::Etoro(_)
+                | Self::EtoroCfd(_)
+        )
     }
 
     /// The venue part of a local paper run's books file; `None` for runs
@@ -333,7 +341,8 @@ pub fn route(cfg: &Config, live: bool, i_understand: bool) -> anyhow::Result<Rou
     if cfg.limits.account_max.is_some() && !route.checks_account_max() {
         anyhow::bail!(
             "[limits] account_max needs a run with orders on a venue account it can read \
-             (Binance spot or Binance.US); a local paper run has no account: use \
+             (Binance spot, Binance.US, Binance USDⓈ-M, OKX, eToro); a local paper run has \
+             no account: use \
              [limits] max_exposure"
         );
     }

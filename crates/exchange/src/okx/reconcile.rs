@@ -418,6 +418,30 @@ pub(super) async fn cash_balances(
     Ok(out)
 }
 
+/// Every currency's `cashBal` (`GET /api/v5/account/balance`, no `ccy`:
+/// all the account holds), for `[limits] account_max`.
+pub(super) async fn all_cash_balances(
+    client: &OkxSignedClient,
+) -> Result<HashMap<String, Decimal>, ExchangeError> {
+    let data = client.get("/api/v5/account/balance", &[]).await?;
+    let details = data
+        .as_array()
+        .and_then(|a| a.first())
+        .and_then(|a| a["details"].as_array())
+        .ok_or_else(|| ExchangeError::Decode("account balance details".into()))?;
+    let mut out = HashMap::new();
+    for d in details {
+        let ccy = d["ccy"]
+            .as_str()
+            .ok_or_else(|| ExchangeError::Decode("balance ccy".into()))?;
+        let cash = d["cashBal"]
+            .as_str()
+            .ok_or_else(|| ExchangeError::Decode("balance cashBal".into()))?;
+        *out.entry(ccy.to_owned()).or_default() += super::public::dec(cash, "cashBal")?;
+    }
+    Ok(out)
+}
+
 /// The books may hold less of a coin than the account (coins the bot never
 /// bought), never more (fills that didn't happen, or coins moved outside
 /// the bot). Holdings of one coin's pairs are summed first.

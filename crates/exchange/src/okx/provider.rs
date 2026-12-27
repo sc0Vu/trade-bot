@@ -46,6 +46,8 @@ pub struct OkxConfig {
     /// timer at start and renews it while the engine runs. Stops are
     /// never covered.
     pub cancel_after: Option<Duration>,
+    /// `[limits] account_max` ([`crate::account_cap`]); `None`: unchecked.
+    pub account_max: Option<bot_core::Notional>,
 }
 
 /// See the module docs.
@@ -224,6 +226,11 @@ impl Provider for OkxProvider {
             .into_iter()
             .filter(|i| self.universe.contains(&i.id))
             .collect();
+        let cap = self
+            .config
+            .account_max
+            .map(|max| crate::account_cap::AccountCap::new(max, &instruments))
+            .transpose()?;
         let mut broker = OkxBroker::open(
             client,
             instruments,
@@ -233,6 +240,9 @@ impl Provider for OkxProvider {
         .await?
         .with_recovered(r.fills)
         .with_account_check(ACCOUNT_CHECK_EVERY);
+        if let Some(cap) = cap {
+            broker = broker.with_account_cap(cap);
+        }
         if let Some(timeout) = self.config.cancel_after {
             let countdown = OkxCountdown::new(self.client().await?, self.run_tag.clone());
             let switch = crate::cancel_after::Switch::for_feed(
@@ -285,6 +295,7 @@ mod tests {
             max_outage: Duration::from_secs(60),
             http_timeout: Duration::from_secs(10),
             cancel_after: None,
+            account_max: None,
         }
     }
 
