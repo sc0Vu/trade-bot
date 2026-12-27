@@ -1113,7 +1113,46 @@ start's reconcile finishes the job. Holdings are kept, not sold.
 
 A crash or `kill -9` can't be handled in-process. The orders stay live until
 the next start, so a long-running bot belongs under a supervisor that
-restarts it.
+restarts it, unless the venue's dead-man's switch covers them.
+
+### Cancel-after (dead-man's switch)
+
+`exchange::cancel_after`: a `Countdown` is a venue timer that cancels
+orders `timeout` after the last renewal (`arm(timeout)`, `disarm()`).
+`Heartbeat::start` arms it once (a refusal stops the start) and renews it
+from its own task every `timeout / 3`. Renewing from the event loop alone
+would not do: an hourly strategy has no event for an hour. Renewing from a
+free-running task alone would not either: a stuck engine would keep its
+orders alive. So the brokers call `Heartbeat::beat` on every `submit` and
+`settle`, and the task renews only while the last beat is within
+`quiet_limit = stale_after(interval) + max_outage`, the longest a healthy
+run goes without an event (the feed calls a socket stalled after two bars
+and a minute, then reconnects for up to `max_outage` before the run
+stops). Past it the engine is stuck, and the venue is left to cancel. A
+dead process takes the task with it; a dead network fails every renewal
+(warned once per streak). Dropping the broker, however the run ends,
+aborts the task. Close-out cancels the orders itself and then disarms, so
+the timer can't cancel an order placed by hand after the bot stopped. If
+close-out fails, the timer is left running as the backstop.
+
+A venue cancel is not a new path: `settle` reads the order as cancelled,
+records the fills it had, closes the journal row and drops it from
+`open_orders`, as for an expiry. A cancel while the bot is down is found by
+the next start's reconcile the same way.
+
+| | OKX `POST /api/v5/trade/cancel-all-after` | Binance `POST /fapi/v1/countdownCancelAll` |
+|---|---|---|
+| Docs read | 2026-12-27 (Trade, "Cancel All After") | 2026-12-27 ("Auto-Cancel All Open Orders") |
+| Scope | tag level: orders placed with `tag` = run tag (account level would cancel every bot's and manual order; ≤ 20 live tag timers per sub-account, 51071) | per symbol, every open order on it |
+| Timeout | `timeOut` 0 or 10–120 s | `countdownTime` ms, no published bound (500 ms accepted on demo) |
+| Cost | 1 request/s per user + tag | IP weight 10 per symbol |
+| Stops | untagged, so never covered (nor the order a triggered stop places) | cancelled too (demo DOGEUSDT 2026-12-27: STOP_MARKET, reduce-only STOP_MARKET and TAKE_PROFIT_MARKET algo orders cancelled with the LIMIT) |
+| Default | on, 60 s | off (owner keeps stops); `cancel_after_secs` opts in |
+
+Config: `[exchange] cancel_after_secs` (`preflight::cancel_after`, shared by
+`run` and `config check`): 10–120 and ≥ 3 × `http_timeout_secs` (one hung
+renewal can't use the window), 0 = off; OKX default
+max(60, 3 × `http_timeout_secs`); refused on other venues and local paper.
 
 
 **Supervision.** `trade-bot service install` runs a config as an OS

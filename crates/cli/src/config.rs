@@ -1011,7 +1011,21 @@ pub struct ExchangeSection {
     /// key: runs sharing one split it so together they stay under it.
     #[serde(default, deserialize_with = "opt_exact_decimal")]
     pub rate_budget: Option<Decimal>,
+    /// Venue-side dead-man's switch, in seconds (10–120; 0 = off): the
+    /// venue cancels the run's working orders this long after the bot
+    /// stops renewing a timer (process killed, network down, engine stuck).
+    /// Orders on OKX (default 60, stops never touched) and Binance USDⓈ-M
+    /// (default off: Binance's timer cancels stops too); refused anywhere
+    /// else. Must cover three requests (≥ 3 × `http_timeout_secs`).
+    pub cancel_after_secs: Option<u64>,
 }
+
+/// OKX's default cancel-after timeout, in seconds: renewed every 20 s, so
+/// two renewals can fail (10 s timeout each by default) before OKX
+/// cancels, and a dead bot's orders are gone within a minute.
+pub const DEFAULT_CANCEL_AFTER_SECS: u64 = 60;
+/// The range both venues take (OKX: 10–120 s; Binance publishes no bounds).
+pub const CANCEL_AFTER_SECS: std::ops::RangeInclusive<u64> = 10..=120;
 
 /// Default environment variables of a Binance.US key and secret.
 pub const US_KEY_VAR: &str = "BINANCE_US_API_KEY";
@@ -1146,6 +1160,33 @@ impl ExchangeSection {
             && (r <= Decimal::ZERO || r > Decimal::ONE)
         {
             bail!("exchange.rate_budget {r} must be in (0, 1]");
+        }
+        if let Some(n) = self.cancel_after_secs {
+            if !matches!(self.venue, Venue::Okx | Venue::BinanceUsdm) {
+                bail!(
+                    "exchange.cancel_after_secs: only orders on OKX and Binance USDⓈ-M have a \
+                     venue cancel-after timer"
+                );
+            }
+            if n != 0 {
+                self.check_cancel_after(n)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// `secs` is in [`CANCEL_AFTER_SECS`] and covers three whole requests,
+    /// so one hung renewal can't use up the window.
+    pub fn check_cancel_after(&self, secs: u64) -> anyhow::Result<()> {
+        if !CANCEL_AFTER_SECS.contains(&secs) {
+            bail!("exchange.cancel_after_secs {secs} must be 0 (off) or 10 to 120");
+        }
+        if secs < 3 * self.http_timeout_secs {
+            bail!(
+                "exchange.cancel_after_secs {secs} must be at least 3 × http_timeout_secs ({}): \
+                 renewals go every third of it and one may take a whole timeout",
+                3 * self.http_timeout_secs
+            );
         }
         Ok(())
     }

@@ -126,6 +126,18 @@ user_stream = true
 # "0.8"). Binance counts per IP and eToro per key, across processes: two
 # runs on one IP at "0.4" each stay under Binance's limit together.
 # rate_budget = "0.4"
+# Venue-side dead-man's switch, in seconds (10-120; 0 = off): the venue
+# cancels this run's working orders when the bot stops renewing a timer for
+# that long (process killed, power cut, network down, engine stuck), instead
+# of leaving them working until the next start's reconcile. Renewed every
+# third of it while the engine makes progress. Must be >= 3 x
+# http_timeout_secs. Orders on OKX: default 60 (a tag timer on this run's
+# regular orders; stops are never touched). Binance USD-M orders: default
+# off, because Binance's countdownCancelAll cancels every open order on the
+# symbol, STOP ORDERS INCLUDED (checked on demo 2026-12-27); set it only if
+# losing venue-side stops when the bot dies is acceptable. Refused on other
+# venues and on local paper runs.
+# cancel_after_secs = 60
 
 [strategy]
 # A registered strategy: atr_breakout, avwap, bollinger_reversion,

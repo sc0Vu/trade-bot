@@ -321,6 +321,32 @@ pub fn check(
     }
 }
 
+/// What the venue's cancel-after timer does on `route` (`exchange.
+/// cancel_after_secs`), for the venues that have one.
+fn cancel_after_note(cfg: &Config, route: preflight::Route) -> Option<String> {
+    use preflight::Route;
+    let secs = preflight::cancel_after(cfg, route)
+        .ok()?
+        .map(|d| d.as_secs());
+    Some(match (route, secs) {
+        (Route::OkxOrders(_), Some(s)) => format!(
+            "cancel-after: OKX cancels this run's orders {s} s after the bot stops renewing \
+             (stops excluded)"
+        ),
+        (Route::OkxOrders(_), None) => {
+            "cancel-after: off (orders stay working on OKX if the bot dies)".into()
+        }
+        (Route::UsdmOrders(_), Some(s)) => format!(
+            "cancel-after: Binance cancels every open order on these symbols, STOPS INCLUDED, \
+             {s} s after the bot stops renewing"
+        ),
+        (Route::UsdmOrders(_), None) => "cancel-after: off (default on Binance USDⓈ-M: its \
+             timer would cancel stops too; exchange.cancel_after_secs turns it on)"
+            .into(),
+        _ => return None,
+    })
+}
+
 /// The checks `run` makes before connecting, each reported (not stopping
 /// at the first), on a loaded config. `env` looks up an environment
 /// variable (only whether it is set is reported); `exists` a file.
@@ -358,6 +384,9 @@ pub fn check_loaded(
                      [paper] persist = true keeps them)"
                         .into(),
                 )),
+            }
+            if let Some(note) = cancel_after_note(cfg, *r) {
+                found.push(Finding::Note(note));
             }
         }
         Err(e) => found.push(Finding::Fail(format!("{e:#}"))),

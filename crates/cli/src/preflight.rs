@@ -7,8 +7,10 @@
 
 use crate::config::{self, Config, PerpFills, Venue};
 use crate::gate;
+use anyhow::Context;
 use exchange::binance::Network;
 use std::path::PathBuf;
+use std::time::Duration;
 
 /// The kind of run a config and its flags select. Every variant with a
 /// network has passed the live gate (invariant 7) for it.
@@ -202,7 +204,7 @@ pub fn route(cfg: &Config, live: bool, i_understand: bool) -> anyhow::Result<Rou
         "funding_carry trades Binance spot and USDⓈ-M together; a run trades one venue, \
          so it is backtest only for now (backtest --perp-symbol)"
     );
-    Ok(match cfg.exchange.venue {
+    let route = match cfg.exchange.venue {
         Venue::BinanceUsdm => {
             let venue_fills = cfg
                 .perp
@@ -319,7 +321,42 @@ pub fn route(cfg: &Config, live: bool, i_understand: bool) -> anyhow::Result<Rou
             gate::decide(cfg.mode, cfg.exchange.network, live, i_understand)?;
             Route::BinanceUsOrders
         }
-    })
+    };
+    cancel_after(cfg, route)?;
+    Ok(route)
+}
+
+/// The venue cancel-after timeout `route` runs with (`exchange.
+/// cancel_after_secs`; [`exchange::cancel_after`]): OKX orders
+/// default to [`config::DEFAULT_CANCEL_AFTER_SECS`] (raised to 3 ×
+/// `http_timeout_secs` if that is longer), Binance USDⓈ-M orders to off
+/// (its timer cancels stops too: on only when asked), 0 = off. Refused on
+/// a local paper route (no venue orders to cancel).
+pub fn cancel_after(cfg: &Config, route: Route) -> anyhow::Result<Option<Duration>> {
+    let asked = cfg.exchange.cancel_after_secs;
+    let secs = match route {
+        Route::OkxOrders(_) => {
+            let secs = asked.unwrap_or_else(|| {
+                config::DEFAULT_CANCEL_AFTER_SECS.max(3 * cfg.exchange.http_timeout_secs)
+            });
+            if secs != 0 {
+                cfg.exchange.check_cancel_after(secs).with_context(|| {
+                    "the default cancel-after timer doesn't fit http_timeout_secs: set \
+                     exchange.cancel_after_secs (0 turns it off)"
+                })?;
+            }
+            secs
+        }
+        Route::UsdmOrders(_) => asked.unwrap_or(0),
+        _ => {
+            anyhow::ensure!(
+                asked.is_none(),
+                "exchange.cancel_after_secs: a local paper run sends no orders to the venue"
+            );
+            0
+        }
+    };
+    Ok((secs > 0).then(|| Duration::from_secs(secs)))
 }
 
 /// The network a persisted local paper run's books are stamped with:
@@ -865,5 +902,94 @@ mod tests {
             kill_marker(&named),
             PathBuf::from("data/kill-switch/max-testnet-two.txt")
         );
+    }
+
+    /// The cancel-after timer per route: OKX orders on by default (60 s,
+    /// or 3 × the HTTP timeout when longer), Binance USDⓈ-M orders off
+    /// unless asked (its timer takes stops too), 0 = off; local paper and
+    /// other venues refused, as are values outside 10–120 or under three
+    /// request timeouts.
+    #[test]
+    fn cancel_after_per_route() {
+        let secs = |c: &Config| {
+            let r = route(c, false, false).unwrap();
+            cancel_after(c, r).unwrap().map(|d| d.as_secs())
+        };
+        let okx = |extra: &str| {
+            cfg(
+                "",
+                "okx:BTCUSDT",
+                &format!("[exchange]\nvenue = \"okx\"\nnetwork = \"demo\"\n{extra}"),
+            )
+        };
+        assert_eq!(secs(&okx("")), Some(60));
+        assert_eq!(secs(&okx("cancel_after_secs = 0")), None);
+        assert_eq!(secs(&okx("cancel_after_secs = 120")), Some(120));
+        assert_eq!(secs(&okx("http_timeout_secs = 30")), Some(90));
+        // Default 3 × 50 = 150 s: past OKX's 120, refused with the hint.
+        let slow = okx("http_timeout_secs = 50");
+        let e = format!("{:#}", route(&slow, false, false).unwrap_err());
+        assert!(e.contains("set exchange.cancel_after_secs"), "{e}");
+        assert_eq!(
+            secs(&okx("http_timeout_secs = 50\ncancel_after_secs = 0")),
+            None
+        );
+
+        let usdm = |fills: &str, extra: &str| {
+            cfg(
+                "",
+                "binance-usdm:BTCUSDT",
+                &format!(
+                    "[exchange]\nvenue = \"binance-usdm\"\ninterval = \"1m\"\n{extra}\n{PAPER}\n\
+                     [perp]\nleverage = 2\nmargin = \"isolated\"\nfills = \"{fills}\""
+                ),
+            )
+        };
+        assert_eq!(secs(&usdm("venue", "")), None);
+        assert_eq!(secs(&usdm("venue", "cancel_after_secs = 30")), Some(30));
+        let e = route(&usdm("local", "cancel_after_secs = 30"), false, false)
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("local paper"), "{e}");
+        let e = route(
+            &okx(&format!("cancel_after_secs = 60\n{PAPER}")),
+            false,
+            false,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(e.contains("local paper"), "{e}");
+
+        let refused = |head: &str, symbol: &str, body: &str| {
+            let text = format!(
+                r#"whitelist = ["{symbol}"]
+                {head}
+                {body}
+                [strategy]
+                name = "buy_and_hold"
+                params = {{ coin = "{symbol}", quote_amount = "100", fee = "0.001", slippage_bps = "5" }}
+                "#
+            );
+            let mut err = None;
+            Jail::expect_with(|_| {
+                err = Config::parse_str(&text).err().map(|e| format!("{e:#}"));
+                Ok(())
+            });
+            err.unwrap_or_else(|| panic!("accepted:\n{text}"))
+        };
+        let e = refused("", "binance:BTCUSDT", "[exchange]\ncancel_after_secs = 60");
+        assert!(e.contains("only orders on OKX"), "{e}");
+        for (n, why) in [
+            (5, "10 to 120"),
+            (121, "10 to 120"),
+            (20, "3 × http_timeout_secs"),
+        ] {
+            let e = refused(
+                "",
+                "okx:BTCUSDT",
+                &format!("[exchange]\nvenue = \"okx\"\ncancel_after_secs = {n}"),
+            );
+            assert!(e.contains(why), "{n}: {e}");
+        }
     }
 }

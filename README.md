@@ -1348,6 +1348,27 @@ For a long-running bot, run it under a supervisor (for example systemd with
 `Restart=always`). A crash or `kill -9` can't be handled in-process, and
 until the bot restarts and reconciles, its orders on Binance go unwatched.
 
+**Dead-man's switch (`[exchange] cancel_after_secs`).** On OKX and Binance
+USDⓈ-M the venue itself can cancel the bot's orders when the bot stops
+checking in: the bot renews a venue timer every third of
+`cancel_after_secs` while its engine is making progress, so a killed
+process, a power cut, a dead network or a stuck engine leaves orders
+working for at most that long, not until the next start. A cancel by the
+venue reaches the books and the strategy like any other cancellation (the
+order leaves `open_orders`; fills it had are kept). A clean exit cancels
+the orders itself and then turns the timer off.
+
+| Venue | Default | What the venue cancels |
+|---|---|---|
+| OKX (`cancel-all-after`, tag level) | 60 s | this run's regular orders only (tagged with its run tag); stops and other bots' or manual orders are never touched |
+| Binance USDⓈ-M (`countdownCancelAll`) | off | every open order on the run's symbols, **stops included** (checked on demo 2026-12-27) |
+
+The bot keeps venue-side stops by default, so on Binance USDⓈ-M the switch
+is on only when `cancel_after_secs` is set. The timeout is 10 to 120
+seconds and at least three request timeouts (`3 × http_timeout_secs`);
+`cancel_after_secs = 0` turns it off. Other venues and local paper runs
+refuse the setting: Binance spot and eToro have no such timer.
+
 Live trading:
 
 ```sh
@@ -1606,6 +1627,9 @@ price; client id `tb<run tag>S<N>`): stop-market (a market order once
 triggered) and GTC stop-limit (IOC/FOK stop-limits are refused before
 sending), polled as algo orders until they trigger and then as the order
 they placed; cancelled, reconciled and refused as orphans like the rest.
+Regular orders carry the run tag as OKX `tag`, and OKX cancels them 60 s
+after the bot stops renewing its tag timer (`cancel_after_secs`, see the
+dead-man's switch above); stops carry no tag and stay.
 Unlike paper: OKX refuses a stop already through the last price (a buy
 stop below it, a sell stop above it; a rejection the strategy sees), may
 place a triggered order smaller than asked when the balance falls short
