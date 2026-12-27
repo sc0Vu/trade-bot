@@ -46,6 +46,11 @@ pub enum ExchangeError {
     /// rather than trade on books that tell two stories.
     #[error("paper books: {0}")]
     PaperBooks(String),
+    /// A setting can't work with what the venue resolved (`[limits]
+    /// account_max` over a whitelist with two quote assets): the run
+    /// doesn't start.
+    #[error("configuration: {0}")]
+    Config(String),
 }
 
 /// Binance codes that refuse one order and say nothing about the account:
@@ -105,7 +110,8 @@ impl ExchangeError {
             | Self::Decode(_)
             | Self::RateLimited(_)
             | Self::Storage(_)
-            | Self::PaperBooks(_) => false,
+            | Self::PaperBooks(_)
+            | Self::Config(_) => false,
         }
     }
 }

@@ -1216,6 +1216,12 @@ pub struct LimitsSection {
     /// sales and reductions always pass. Unset: no budget.
     #[serde(default)]
     pub max_exposure: Option<Notional>,
+    /// The most the venue account may hold, whoever placed the trades
+    /// (other bots on the same key, the app): before an opening order the
+    /// broker reads the account (at most 5 s old) and refuses past it.
+    /// Order routes only (a local paper run has no account: refused).
+    #[serde(default)]
+    pub account_max: Option<Notional>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1355,6 +1361,9 @@ impl Config {
         }
         if self.limits.max_exposure.is_some_and(|n| !n.is_positive()) {
             bail!("limits.max_exposure must be positive");
+        }
+        if self.limits.account_max.is_some_and(|n| !n.is_positive()) {
+            bail!("limits.account_max must be positive");
         }
         if let Some(level) = &self.log.level {
             tracing_subscriber::EnvFilter::try_new(level)

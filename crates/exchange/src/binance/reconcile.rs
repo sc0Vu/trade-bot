@@ -393,28 +393,14 @@ pub(crate) fn check_fee_asset<'a>(
 /// balance moved outside the bot (a withdrawal, a testnet reset). At
 /// startup and, with `BinanceBroker::with_account_check`, during a run.
 /// Compared per asset: two pairs of one coin (BTCUSDT, BTCFDUSD) draw on
-/// one balance, so their holdings are summed first.
+/// one balance, so their holdings are summed first. Returns the balances
+/// read, for `[limits] account_max`.
 pub(crate) async fn check_balances(
     client: &SignedClient,
     instruments: &[Instrument],
     books: &dyn Books,
-) -> Result<(), ExchangeError> {
-    let account = client.signed(Method::Get, "/api/v3/account", &[]).await?;
-    let mut balances: HashMap<&str, Decimal> = HashMap::new();
-    for b in account["balances"]
-        .as_array()
-        .ok_or_else(|| ExchangeError::Decode("account balances".into()))?
-    {
-        let amount = |k: &str| {
-            b[k].as_str()
-                .and_then(|s| Decimal::from_str(s).ok())
-                .ok_or_else(|| ExchangeError::Decode(format!("balance {k}")))
-        };
-        let asset = b["asset"]
-            .as_str()
-            .ok_or_else(|| ExchangeError::Decode("balance asset".into()))?;
-        *balances.entry(asset).or_default() += amount("free")? + amount("locked")?;
-    }
+) -> Result<HashMap<String, Decimal>, ExchangeError> {
+    let balances = account_balances(client).await?;
     // Per base asset, in whitelist order (deterministic message).
     let mut held: Vec<(&str, Decimal)> = Vec::new();
     for inst in instruments {
@@ -436,7 +422,31 @@ pub(crate) async fn check_balances(
             )));
         }
     }
-    Ok(())
+    Ok(balances)
+}
+
+/// Every asset's free + locked units (`GET /api/v3/account`, weight 20):
+/// what [`check_balances`] compares and `[limits] account_max` values.
+pub(crate) async fn account_balances(
+    client: &SignedClient,
+) -> Result<HashMap<String, Decimal>, ExchangeError> {
+    let account = client.signed(Method::Get, "/api/v3/account", &[]).await?;
+    let mut balances: HashMap<String, Decimal> = HashMap::new();
+    for b in account["balances"]
+        .as_array()
+        .ok_or_else(|| ExchangeError::Decode("account balances".into()))?
+    {
+        let amount = |k: &str| {
+            b[k].as_str()
+                .and_then(|s| Decimal::from_str(s).ok())
+                .ok_or_else(|| ExchangeError::Decode(format!("balance {k}")))
+        };
+        let asset = b["asset"]
+            .as_str()
+            .ok_or_else(|| ExchangeError::Decode("balance asset".into()))?;
+        *balances.entry(asset.to_owned()).or_default() += amount("free")? + amount("locked")?;
+    }
+    Ok(balances)
 }
 
 #[cfg(test)]

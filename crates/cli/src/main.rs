@@ -315,6 +315,7 @@ async fn run_spot(cfg: config::Config, route: Route, cancel_orphans: bool) -> an
             max_outage: std::time::Duration::from_secs(cfg.exchange.max_outage_secs),
             user_stream: cfg.exchange.user_stream,
             earn: cfg.earn.to_exchange(),
+            account_max: cfg.limits.account_max,
         },
         creds,
         cfg.whitelist.clone(),

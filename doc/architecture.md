@@ -289,6 +289,25 @@ order is one the strategy didn't decide, possibly under the venue's
 minimum. A partly filled working order is counted whole (errs toward
 refusing).
 
+**Account cap.** `[limits] account_max` is the same idea one level up:
+the most a venue account may hold, whoever placed the trades (other bots on
+the same key, the app). Only a broker can see the account, so it is
+checked there, at submit, beside the open-order caps
+(`exchange::account_cap::AccountCap`); local paper runs have no account and
+refuse the setting. Before an order that could open or grow a position the
+broker values the account's holdings at its last closes (a coin with no
+whitelisted pair in the run's quote counts 0, warned once per asset:
+refusing would block every order for good over fee dust), adds what its
+own working orders could add and the order itself, and refuses past the
+cap with an order rejection. The account is read again when the last read
+is older than 5 s (`ACCOUNT_CAP_MAX_AGE`; Binance `/api/v3/account` is
+weight 20, so even 12 reads a minute is 5% of the budget), and the
+broker's idle account check refreshes it for free. A failed read refuses
+opening orders (fail closed, warned once per streak); a stale read is
+never used. Two bots on one account read and submit apart, so together
+they can overshoot by at most one order each: a guard rail, not a lock.
+Built for Binance spot and Binance.US (`BinanceBroker::with_account_cap`).
+
 **Halts.** A venue can also stop trading a coin with no schedule (a
 suspension, a break) and resume later. `MarketEvent::TradingStatus` reports
 it; while a coin is halted no order is sent on it (risk and the paper

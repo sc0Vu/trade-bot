@@ -1,6 +1,7 @@
 use super::fees::FeeValuer;
 use super::signed::{Method, SignedClient};
 use super::user_stream::{Changes, FULL_POLL_EVERY, UserStream};
+use crate::account_cap::AccountCap;
 use crate::{Books, Broker, ExchangeError};
 use async_trait::async_trait;
 use bot_core::{
@@ -108,6 +109,9 @@ pub struct BinanceBroker {
     /// Compare holdings with the account while idle, at most this often
     /// (`with_account_check`), and when it was last done.
     account_check: Option<(std::time::Duration, Option<std::time::Instant>)>,
+    /// `[limits] account_max`, checked before opening orders
+    /// ([`crate::account_cap`]).
+    cap: Option<AccountCap>,
 }
 
 /// How often a run compares its holdings with the account
@@ -159,6 +163,7 @@ impl BinanceBroker {
             full_poll_every: FULL_POLL_EVERY,
             earn: None,
             account_check: None,
+            cap: None,
         })
     }
 
@@ -170,6 +175,16 @@ impl BinanceBroker {
     /// the bot didn't buy). Startup applies the same rule.
     pub fn with_account_check(mut self, every: std::time::Duration) -> Self {
         self.account_check = Some((every, None));
+        self
+    }
+
+    /// Refuses an order that would take the account's holdings past `cap`
+    /// (`[limits] account_max`): before each buy, the account's coins
+    /// (`/api/v3/account`, read again when the last read is older than the
+    /// cap's max age; the idle account check refreshes it) valued at last
+    /// close + our working buys + this one. See [`crate::account_cap`].
+    pub fn with_account_cap(mut self, cap: AccountCap) -> Self {
+        self.cap = Some(cap);
         self
     }
 
@@ -207,6 +222,35 @@ impl BinanceBroker {
                 Size::Quote(_) => Qty::ZERO,
             })
             .sum()
+    }
+
+    /// `[limits] account_max` on one order (see [`Self::with_account_cap`]):
+    /// only an order that could open or grow a position is checked.
+    async fn check_cap(&mut self, order: &Order) -> Result<(), ExchangeError> {
+        let Some(inst) = self.instruments.get(&order.instrument) else {
+            return Err(ExchangeError::UnknownInstrument(order.instrument.clone()));
+        };
+        let held = self.position(&order.instrument).qty();
+        if self.cap.is_none() || !crate::exposure::opens(inst, held, order) {
+            return Ok(());
+        }
+        if self.cap.as_ref().is_some_and(AccountCap::due) {
+            let read = super::reconcile::account_balances(&self.client).await;
+            if let Some(cap) = self.cap.as_mut() {
+                let read = read.map(|b| {
+                    cap.spot_holdings(b.iter().map(|(a, q)| (a.as_str(), *q)), &self.instruments)
+                });
+                cap.record(read, &self.instruments)?;
+            }
+        }
+        let working = self.open.iter().filter_map(|o| {
+            let i = self.instruments.get(&o.order.instrument)?;
+            Some((i, self.position(&o.order.instrument).qty(), &o.order))
+        });
+        match self.cap.as_ref() {
+            Some(cap) => cap.check(inst, held, order, working),
+            None => Ok(()),
+        }
     }
 
     async fn poll(&mut self, idx: usize) -> Result<(Vec<Fill>, Polled), ExchangeError> {
@@ -585,6 +629,7 @@ impl Broker for BinanceBroker {
                 return Err(ExchangeError::Rejected("sell exceeds holding"));
             }
         }
+        self.check_cap(&order).await?;
         let client_id = self.client_order_id(&order.id);
         if client_id.len() > CLIENT_ID_MAX {
             return Err(ExchangeError::Rejected(
@@ -656,6 +701,9 @@ impl Broker for BinanceBroker {
     }
 
     async fn settle(&mut self, event: &MarketEvent) -> Result<Vec<Fill>, ExchangeError> {
+        if let Some(cap) = self.cap.as_mut() {
+            cap.observe(event);
+        }
         let wanted = self.take_poll_set();
         let mut fills = Vec::new();
         let mut idx = 0;
@@ -687,8 +735,18 @@ impl Broker for BinanceBroker {
         {
             *last = Some(std::time::Instant::now());
             let instruments: Vec<Instrument> = self.instruments.values().cloned().collect();
-            super::reconcile::check_balances(&self.client, &instruments, self.books.as_ref())
-                .await?;
+            let balances =
+                super::reconcile::check_balances(&self.client, &instruments, self.books.as_ref())
+                    .await?;
+            // The same read keeps the account cap's value fresh for free.
+            if let Some(cap) = self.cap.as_mut() {
+                let held = cap.spot_holdings(
+                    balances.iter().map(|(a, q)| (a.as_str(), *q)),
+                    &self.instruments,
+                );
+                // A whitelisted coin not yet priced: the next order reads.
+                let _ = cap.record(Ok(held), &self.instruments);
+            }
         }
         // The Earn sweep moves quote cash: never while a buy of ours could
         // be spending it. A failure is a warning: the cash is safe either
@@ -1789,5 +1847,52 @@ mod tests {
         b.settle(&closed_bar()).await.unwrap();
         b.settle(&closed_bar()).await.unwrap();
         assert_eq!(reads(&t), 3, "once per interval");
+    }
+
+    /// Cap 1 000 USDT, close 100. The account holds 5 + 1 locked BTC
+    /// (6 · 100 = 600), 2 BNB (no pair: 0) and 10 000 USDT (cash): a
+    /// 400 buy reaches 1 000 exactly and is sent; a 1 USDT buy next is
+    /// refused before any request but the account read (600 + our working
+    /// 400 + 1 > 1 000). A failed read refuses (fail closed), nothing sent.
+    #[tokio::test]
+    async fn the_account_cap_refuses_buys_past_it_and_fails_closed() {
+        let (b, t, _db) = broker().await;
+        let cap = AccountCap::new(Notional::new(dec!(1000)), &[btcusdt()])
+            .unwrap()
+            .with_max_age(std::time::Duration::ZERO);
+        let mut b = b.with_account_cap(cap);
+        b.settle(&closed_bar()).await.unwrap();
+        let account = r#"{"balances":[{"asset":"BTC","free":"5","locked":"1"},{"asset":"BNB","free":"2","locked":"0"},{"asset":"USDT","free":"10000","locked":"0"}]}"#;
+        let buy = |id: &str, q| {
+            order(
+                id,
+                Side::Buy,
+                Size::Quote(Notional::new(q)),
+                OrderKind::Market,
+            )
+        };
+        t.reply(200, account);
+        t.reply(200, r#"{"symbol":"BTCUSDT","orderId":28,"orderListId":-1,"clientOrderId":"x","transactTime":1700000000000}"#);
+        b.submit(buy("o-1", dec!(400))).await.unwrap();
+        let sent = t.sent().len();
+        t.reply(200, account);
+        assert_eq!(
+            crate::account_cap::tests::refused(b.submit(buy("o-2", dec!(1))).await),
+            Some(crate::account_cap::OVER_CAP)
+        );
+        let paths: Vec<String> = t.sent()[sent..].iter().map(|r| r.path.clone()).collect();
+        assert_eq!(paths, ["/api/v3/account"]);
+        t.reply(500, r#"{"code":-1001,"msg":"down"}"#);
+        assert_eq!(
+            crate::account_cap::tests::refused(b.submit(buy("o-3", dec!(1))).await),
+            Some(crate::account_cap::READ_FAILED)
+        );
+        assert!(
+            t.sent()
+                .iter()
+                .filter(|r| r.path == "/api/v3/order")
+                .count()
+                == 1
+        );
     }
 }

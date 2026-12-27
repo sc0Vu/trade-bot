@@ -274,6 +274,18 @@ delist_exit_hours = 24
 # Backtests: --max-exposure. Checked by the engine, so a backtest refuses
 # exactly what a live or paper run does.
 # max_exposure = "5000"
+# The most the venue ACCOUNT may hold, whoever placed the trades (other
+# bots on the same key, the app, you): before an order that could open or
+# grow a position, the broker reads the account (again if its last read is
+# older than 5 s), values every coin it can price at its last close (a coin
+# without a whitelisted pair in this quote, like BNB kept for fees, counts
+# 0 with one warning), adds its own working orders and this one, and
+# refuses past the cap. A failed read refuses opening orders until it works
+# (fail closed); sales always pass. Two bots on one account read apart, so
+# together they can overshoot by at most one order each. Runs with orders
+# only (Binance spot, Binance.US); refused on local paper runs, which have
+# no account.
+# account_max = "20000"
 
 # Market-wide series handed to the strategy (`ctx.indicator`, Rhai
 # `ctx.indicator(series)`), as a backtest's --indicators does. Off by

@@ -100,6 +100,9 @@ pub struct BinanceConfig {
     /// Keep a share of the quote cash in Simple Earn ([`super::earn`]);
     /// live only (the CLI refuses it elsewhere).
     pub earn: Option<super::earn::EarnConfig>,
+    /// `[limits] account_max`: the most the account may hold, in the
+    /// whitelist's quote ([`crate::account_cap`]). `None`: unchecked.
+    pub account_max: Option<bot_core::Notional>,
 }
 
 impl BinanceConfig {
@@ -347,6 +350,7 @@ impl Provider for BinanceSpotProvider {
             let first = q.next();
             first.filter(|f| q.all(|x| x == *f))
         };
+        let cap_instruments = instruments.clone();
         let broker = BinanceBroker::open(
             client,
             instruments,
@@ -356,6 +360,12 @@ impl Provider for BinanceSpotProvider {
         .await?
         .with_recovered(r.fills)
         .with_account_check(super::broker::ACCOUNT_CHECK_EVERY);
+        let broker = match self.config.account_max {
+            Some(max) => {
+                broker.with_account_cap(crate::account_cap::AccountCap::new(max, &cap_instruments)?)
+            }
+            None => broker,
+        };
         let broker = match (self.config.earn, quote) {
             (Some(cfg), Some(asset)) => broker.with_earn(super::earn::EarnSweep::new(cfg, asset)),
             _ => broker,
@@ -402,6 +412,7 @@ mod tests {
             max_outage: std::time::Duration::from_secs(600),
             user_stream: true,
             earn: None,
+            account_max: None,
         }
     }
 

@@ -96,6 +96,13 @@ impl Route {
         self.paper_family().is_some()
     }
 
+    /// Whether `[limits] account_max` is enforced on this route: order
+    /// routes whose broker reads the account (`exchange::account_cap`). A
+    /// local paper run has no account: its limit is `max_exposure`.
+    pub fn checks_account_max(self) -> bool {
+        matches!(self, Self::Spot(_) | Self::BinanceUsOrders)
+    }
+
     /// The venue part of a local paper run's books file; `None` for runs
     /// with orders.
     fn paper_family(self) -> Option<&'static str> {
@@ -323,6 +330,13 @@ pub fn route(cfg: &Config, live: bool, i_understand: bool) -> anyhow::Result<Rou
         }
     };
     cancel_after(cfg, route)?;
+    if cfg.limits.account_max.is_some() && !route.checks_account_max() {
+        anyhow::bail!(
+            "[limits] account_max needs a run with orders on a venue account it can read \
+             (Binance spot or Binance.US); a local paper run has no account: use \
+             [limits] max_exposure"
+        );
+    }
     Ok(route)
 }
 
@@ -503,6 +517,29 @@ mod tests {
             books_url(&spot, Route::Spot(Network::Demo)).as_deref(),
             Some("sqlite://data/demo.db?mode=rwc")
         );
+    }
+
+    /// `[limits] account_max` needs an account: accepted on Binance spot
+    /// orders, refused on a local paper run (MAX) before anything starts.
+    #[test]
+    fn account_max_needs_an_order_route() {
+        let limits = "[limits]\naccount_max = \"5000\"";
+        let spot = cfg(
+            "",
+            "binance:BTCUSDT",
+            &format!("[exchange]\nnetwork = \"demo\"\n{limits}"),
+        );
+        assert_eq!(
+            route(&spot, false, false).unwrap(),
+            Route::Spot(Network::Demo)
+        );
+        let paper = cfg(
+            "",
+            "max:BTCUSDT",
+            &format!("[exchange]\nvenue = \"max\"\n{PAPER}\n{limits}"),
+        );
+        let e = route(&paper, false, false).unwrap_err().to_string();
+        assert!(e.contains("account_max"), "{e}");
     }
 
     /// Each venue's config picks its run; the network is the configured
