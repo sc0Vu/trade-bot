@@ -33,7 +33,7 @@ pub use perp::{
 pub use provider::{BacktestProvider, HedgeSetup, PaperConfig, PerpSetup};
 pub use quality::{SuspectMove, suspect_moves};
 pub use report::{
-    CashInterest, EarnModel, MIN_CAGR_DAYS, MIN_VAR_DAYS, Relative, Report, RiskFree,
+    CashInterest, EarnModel, MIN_CAGR_DAYS, MIN_VAR_DAYS, Relative, Report, RiskFree, TradeLine,
 };
 pub use restart::{RestartError, RestartReport, check_restart};
 pub use runner::{BacktestError, run_backtest};

@@ -8,13 +8,18 @@
 //! year of minute bars arrives in pages instead of one huge answer.
 //! Prices and volumes stay decimal strings (invariant 1): the browser
 //! turns them into numbers for drawing only.
+//!
+//! A backtest's answer carries what the chart draws over the bars: every
+//! fill ([`Trade`], a marker: kind, realized P&L, the engine's exits and
+//! the venue's forced closes told apart) and the equity and drawdown
+//! curves ([`curves`]) for the pane under the price.
 
 use super::{Console, Failure, bad};
 use crate::config::Venue;
 use crate::parse_interval;
 use axum::Json;
 use axum::extract::{Query, State};
-use bot_core::{Candle, InstrumentId, Interval, Symbol};
+use bot_core::{Candle, Decimal, InstrumentId, Interval, Symbol};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -157,6 +162,104 @@ fn bar(c: &Candle) -> Bar {
         c.close.get().to_string(),
         c.volume.get().to_string(),
     )
+}
+
+/// `(UTC ms, decimal text)`: one point of a curve.
+pub(super) type Point = (i64, String);
+
+/// One fill for the page's markers and trade list; money as decimal text.
+#[derive(Serialize, Debug, PartialEq)]
+pub(super) struct Trade {
+    /// Fill time, UTC ms (a market fill: the bar's open).
+    pub(super) t: i64,
+    pub(super) instrument: String,
+    /// `buy` / `sell`.
+    pub(super) side: &'static str,
+    pub(super) qty: String,
+    pub(super) price: String,
+    /// The fee and the asset it was charged in (`base`, `quote`, or the
+    /// third asset's code).
+    pub(super) fee: String,
+    pub(super) fee_asset: String,
+    /// What a closing fill realized (fees in it); `None` when it opened or
+    /// added.
+    pub(super) realized: Option<String>,
+    /// `market`, `limit`, `stop`, `stop_limit`; `exit` (the engine's own
+    /// close: delisting, kill switch, a guard); `liquidation` (the venue's
+    /// forced close: paper liquidation, CFD close-out).
+    pub(super) kind: &'static str,
+    /// Why the engine exited (`kind` `exit`).
+    pub(super) reason: Option<String>,
+    pub(super) reduce_only: bool,
+    /// The run's order id (`o-N`; `liq-N` for a forced close).
+    pub(super) order: String,
+}
+
+/// The page's view of one booked fill.
+pub(super) fn trade(t: &backtest::TradeLine) -> Trade {
+    use bot_core::{Fee, OrderKind, Side};
+    let f = &t.fill;
+    let (fee, fee_asset) = match &f.fee {
+        Fee::Base(q) => (q.get().normalize().to_string(), "base".to_owned()),
+        Fee::Quote(n) => (n.get().normalize().to_string(), "quote".to_owned()),
+        Fee::Other { asset, amount, .. } => {
+            (amount.get().normalize().to_string(), asset.to_string())
+        }
+    };
+    let kind = match &t.order {
+        None => "liquidation",
+        Some(p) if p.exit.is_some() => "exit",
+        Some(p) => match p.kind {
+            OrderKind::Market => "market",
+            OrderKind::Limit { .. } => "limit",
+            OrderKind::StopMarket { .. } => "stop",
+            OrderKind::StopLimit { .. } => "stop_limit",
+        },
+    };
+    Trade {
+        t: f.ts.as_millis(),
+        instrument: f.instrument.to_string(),
+        side: match f.side {
+            Side::Buy => "buy",
+            Side::Sell => "sell",
+        },
+        qty: f.qty.get().normalize().to_string(),
+        price: f.price.get().normalize().to_string(),
+        fee,
+        fee_asset,
+        realized: t.realized.map(|r| r.get().normalize().to_string()),
+        kind,
+        reason: t.order.as_ref().and_then(|p| p.exit.clone()),
+        reduce_only: t.order.as_ref().is_some_and(|p| p.reduce_only),
+        order: f.order_id.to_string(),
+    }
+}
+
+/// The report's equity curve and its drawdown, both thinned to at most
+/// about `max` points (every k-th, plus the last): `(ms, equity)` rounded
+/// to cents and `(ms, % below the running peak)` to 0.01%. The peak starts
+/// at the initial cash and sees every point, thinned out or not, so the
+/// deepest drawdown shown never exceeds the report's and a fall between
+/// kept points still counts at the next kept one's peak. Display only.
+pub(super) fn curves(r: &backtest::Report, max: usize) -> (Vec<Point>, Vec<Point>) {
+    let points = &r.equity_curve;
+    let step = points.len().div_ceil(max.max(1)).max(1);
+    let mut peak = r.initial_cash.get();
+    let (mut curve, mut drawdown) = (Vec::new(), Vec::new());
+    for (i, (t, e)) in points.iter().enumerate() {
+        let e = e.get();
+        peak = peak.max(e);
+        if i % step == 0 || i + 1 == points.len() {
+            let dd = if peak.is_sign_positive() && !peak.is_zero() {
+                (peak - e) / peak * Decimal::ONE_HUNDRED
+            } else {
+                Decimal::ZERO
+            };
+            curve.push((t.as_millis(), e.round_dp(2).normalize().to_string()));
+            drawdown.push((t.as_millis(), dd.round_dp(2).normalize().to_string()));
+        }
+    }
+    (curve, drawdown)
 }
 
 #[cfg(test)]

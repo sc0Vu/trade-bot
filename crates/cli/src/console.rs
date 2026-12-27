@@ -64,6 +64,9 @@ const PAGE: &str = include_str!("console.html");
 const MAX_SCRIPT: usize = 256 * 1024;
 /// Most points of an equity curve sent to the page (display only).
 const MAX_POINTS: usize = 2000;
+/// Most fills listed in a backtest answer (the chart's markers); a run
+/// with more lists its first ones and says so in a note.
+const MAX_TRADES: usize = 20_000;
 /// With `--app`: how long the first window may take to open (a cold
 /// browser start) before the console gives up and stops.
 const FIRST_WINDOW: Duration = Duration::from_secs(120);
@@ -709,6 +712,12 @@ struct Outcome {
     rejected_signals: usize,
     /// (close time ms, equity), thinned to at most `MAX_POINTS`.
     curve: Vec<(i64, String)>,
+    /// (close time ms, drawdown % below the running peak), at the same
+    /// points as `curve`; the peak starts at the initial cash and runs over
+    /// every point, kept or thinned out (as `max_drawdown_pct`).
+    drawdown: Vec<(i64, String)>,
+    /// Every fill, in ledger order (at most `MAX_TRADES`).
+    trades: Vec<chart::Trade>,
     notes: Vec<String>,
 }
 
@@ -1060,18 +1069,15 @@ fn outcome(r: &backtest::Report, notes: Vec<String>) -> Outcome {
     } else {
         (r.final_equity.get() / initial - Decimal::ONE) * hundred
     };
-    let step = r.equity_curve.len().div_ceil(MAX_POINTS).max(1);
-    let mut curve: Vec<(i64, String)> = r
-        .equity_curve
-        .iter()
-        .step_by(step)
-        .map(|(t, e)| (t.as_millis(), e.get().round_dp(2).to_string()))
-        .collect();
-    if let Some((t, e)) = r.equity_curve.last()
-        && curve.last().is_none_or(|(lt, _)| *lt != t.as_millis())
-    {
-        curve.push((t.as_millis(), e.get().round_dp(2).to_string()));
+    let (curve, drawdown) = chart::curves(r, MAX_POINTS);
+    let mut notes = notes;
+    if r.trades.len() > MAX_TRADES {
+        notes.push(format!(
+            "chart: the first {MAX_TRADES} of {} fills are marked",
+            r.trades.len()
+        ));
     }
+    let trades = r.trades.iter().take(MAX_TRADES).map(chart::trade).collect();
     Outcome {
         final_equity: format!("{:.2}", r.final_equity.get()),
         return_pct: format!("{ret:.2}"),
@@ -1100,6 +1106,8 @@ fn outcome(r: &backtest::Report, notes: Vec<String>) -> Outcome {
         win_rate_pct: r.win_rate.map(|w| format!("{:.1}", w * hundred)),
         rejected_signals: r.rejected_signals,
         curve,
+        drawdown,
+        trades,
         notes,
     }
 }
@@ -1560,6 +1568,7 @@ mod tests {
             forgiven: Notional::ZERO,
             equity_curve: curve,
             killed: None,
+            trades: vec![],
         };
         let o = outcome(&r, vec![]);
         assert_eq!(
@@ -1604,6 +1613,135 @@ mod tests {
         assert_eq!(
             outcome(&paid, vec![]).cash_interest.as_deref(),
             Some("389.73")
+        );
+    }
+
+    /// The backtest answer lists every fill and the equity and drawdown
+    /// curves the chart draws, as the report booked them. sma_trend, SMA 2,
+    /// band 0, 120 a buy, fee 0.1% (Binance: buy fee in base, sell in
+    /// quote), no slippage, closes 100 100 110 120 90 90 (open = close):
+    /// c2 110 > SMA 105 → buy at c3's open 120: 1 BTC, fee 0.001 BTC,
+    /// 0.999 held, basis 120; c4 90 < 105 → sell 0.999 at c5's open 90:
+    /// 89.91 less 0.08991 fee = 89.82009, realized −30.17991.
+    /// Equity: 1000, 1000, 1000, 880 + 0.999·120 = 999.88,
+    /// 880 + 0.999·90 = 969.91, 969.82009; drawdown from 1000: 0, 0, 0,
+    /// 0.012% → 0.01, 3.009% → 3.01, 3.017991% → 3.02.
+    #[tokio::test]
+    async fn the_backtest_answer_carries_fills_and_curves_for_the_chart() {
+        use chart::tests::{HOUR, write_series};
+        let dir = temp("chart-backtest");
+        write_series(
+            &dir,
+            &[
+                dec!(100),
+                dec!(100),
+                dec!(110),
+                dec!(120),
+                dec!(90),
+                dec!(90),
+            ],
+        );
+        let c = console_at_data(&dir);
+        let r: BacktestRequest = serde_json::from_value(serde_json::json!({
+            "strategy": "sma_trend",
+            "params": "coin = \"BTCUSDT\"\nsma_period = 2\nband_pct = \"0\"\nquote_amount = \"120\"\nfee = \"0.001\"\nslippage_bps = \"0\"\n",
+            "venue": "binance", "symbols": ["BTCUSDT"], "interval": "1h",
+            "from": "1970-01-01", "to": "1970-01-02", "initial_cash": "1000",
+            "fee": "0.001", "slippage_bps": "0", "history_len": 2,
+        }))
+        .unwrap();
+        let o = match run_backtest(State(c), Json(r)).await {
+            Ok(j) => j.0.strategy,
+            Err(f) => panic!("{}", f.1),
+        };
+        let trades: Vec<_> = o
+            .trades
+            .iter()
+            .map(|t| {
+                (
+                    t.t / HOUR,
+                    t.side,
+                    t.qty.as_str(),
+                    t.price.as_str(),
+                    t.fee.as_str(),
+                    t.fee_asset.as_str(),
+                    t.realized.as_deref(),
+                    t.kind,
+                )
+            })
+            .collect();
+        assert_eq!(
+            trades,
+            vec![
+                (3, "buy", "1", "120", "0.001", "base", None, "market"),
+                (
+                    5,
+                    "sell",
+                    "0.999",
+                    "90",
+                    "0.08991",
+                    "quote",
+                    Some("-30.17991"),
+                    "market"
+                ),
+            ]
+        );
+        assert_eq!(o.trades[0].instrument, "binance:BTCUSDT");
+        let at = |v: &[(i64, String)]| -> Vec<(i64, String)> {
+            v.iter()
+                .map(|(t, x)| {
+                    (
+                        (t + 1) / HOUR,
+                        x.parse::<Decimal>().unwrap().normalize().to_string(),
+                    )
+                })
+                .collect()
+        };
+        let want = |xs: [&str; 6]| -> Vec<(i64, String)> {
+            xs.iter()
+                .enumerate()
+                .map(|(i, x)| (i as i64 + 1, (*x).to_owned()))
+                .collect()
+        };
+        assert_eq!(
+            at(&o.curve),
+            want(["1000", "1000", "1000", "999.88", "969.91", "969.82"])
+        );
+        assert_eq!(
+            at(&o.drawdown),
+            want(["0", "0", "0", "0.01", "3.01", "3.02"])
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Thinning keeps every k-th point and the last, and the drawdown's
+    /// peak still sees the points thinned out: 1000, 1200 (dropped), 900,
+    /// 950 every 2nd → kept 1000, 900, 950 with drawdowns 0, 25, 20.83
+    /// (from 1200, not 1000).
+    #[test]
+    fn thinned_curves_keep_the_peak_of_dropped_points() {
+        let r = backtest::Report {
+            initial_cash: Notional::new(dec!(1000)),
+            equity_curve: [dec!(1000), dec!(1200), dec!(900), dec!(950)]
+                .iter()
+                .enumerate()
+                .map(|(i, e)| (Timestamp::from_millis(i as i64), Notional::new(*e)))
+                .collect(),
+            ..backtest::Report::compute(
+                &engine::RunReport::default(),
+                &[],
+                &[],
+                Notional::new(dec!(1000)),
+            )
+        };
+        let (curve, dd) = chart::curves(&r, 2);
+        assert_eq!(
+            curve,
+            vec![(0, "1000".into()), (2, "900".into()), (3, "950".into())]
+        );
+        assert_eq!(
+            dd,
+            vec![(0, "0".into()), (2, "25".into()), (3, "20.83".into())]
         );
     }
 

@@ -158,6 +158,22 @@ pub struct Rejection {
     pub reason: String,
 }
 
+/// An order the broker accepted: what kind it was and who sent it, so a
+/// fill can be told apart afterwards (a stop's fill from a market one, the
+/// engine's own forced exit from the strategy's). Fills name their order
+/// by id; a broker's own forced closes (paper liquidation `liq-N`) have
+/// no entry here.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Placed {
+    pub id: OrderId,
+    pub kind: OrderKind,
+    pub reduce_only: bool,
+    /// Set for the engine's own exits (`close_instrument`): why it closed
+    /// the position ("delisting exit", "kill switch", a guard's reason).
+    /// `None`: the strategy's signal.
+    pub exit: Option<String>,
+}
+
 /// What a run did.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct RunReport {
@@ -173,6 +189,8 @@ pub struct RunReport {
     /// Losses the venue absorbed at forced closes
     /// ([`exchange::Broker::forgiven`]): the report books them back.
     pub forgiven: Vec<exchange::Forgiven>,
+    /// Every order the broker accepted, in submit order ([`Placed`]).
+    pub placed: Vec<Placed>,
 }
 
 /// What a live run looks like after one event: enough for a status page,
@@ -872,6 +890,12 @@ impl Run<'_> {
                 match self.broker.submit(order).await {
                     Ok(_) => {
                         tracing::warn!(order = %self.broker.client_order_id(&oid), instrument = %id, side = ?side, "engine exit: closing the position");
+                        self.report.placed.push(Placed {
+                            id: oid.clone(),
+                            kind: OrderKind::Market,
+                            reduce_only: true,
+                            exit: Some(why.to_owned()),
+                        });
                         self.exit_sells.insert(oid);
                         Ok(())
                     }
@@ -1066,6 +1090,12 @@ impl Run<'_> {
                                     )
                                     .increment(1);
                                     tracing::info!(order = %self.broker.client_order_id(&id), %instrument, ?side, "order submitted");
+                                    self.report.placed.push(Placed {
+                                        id,
+                                        kind: order.kind,
+                                        reduce_only: order.reduce_only(),
+                                        exit: None,
+                                    });
                                     strategy.on_order(ctx, &order);
                                     Ok(())
                                 }
@@ -2275,6 +2305,17 @@ mod tests {
         );
         assert!(r.positions[0].is_flat());
         assert!(r.rejections.is_empty(), "{:?}", r.rejections);
+        // The report tells the strategy's buy from the engine's exit.
+        let placed: Vec<(&str, Option<&str>, bool)> = r
+            .placed
+            .iter()
+            .map(|p| (p.id.as_str(), p.exit.as_deref(), p.reduce_only))
+            .collect();
+        assert_eq!(
+            placed,
+            vec![("o-1", None, false), ("o-2", Some("delisting exit"), true)]
+        );
+        assert_eq!(r.fills[1].order_id.as_str(), "o-2");
     }
 
     /// Announced too late to sell in time: lead 1h, delisting at 5h, the

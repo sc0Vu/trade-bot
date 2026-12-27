@@ -143,6 +143,31 @@ pub struct Report {
     pub equity_curve: Vec<(bot_core::Timestamp, Notional)>,
     /// Why the engine's kill switch ended the run early, if it did.
     pub killed: Option<String>,
+    /// Every fill in the order the ledger applied it, with what it
+    /// realized and the order behind it (for charts and trade lists).
+    pub trades: Vec<TradeLine>,
+}
+
+/// One fill as the report booked it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TradeLine {
+    pub fill: Fill,
+    /// Realized P&L of a fill that closed (part of) a position, fees in it
+    /// (as [`Report::profit_factor`] counts it); `None` for one that opened
+    /// or added.
+    pub realized: Option<Notional>,
+    /// The order it filled ([`engine::Placed`]: kind, the engine's own
+    /// exit); `None` when the broker closed the position itself (a paper
+    /// liquidation or CFD close-out, ids `liq-N`).
+    pub order: Option<engine::Placed>,
+}
+
+impl TradeLine {
+    /// A close the venue forced (liquidation, CFD close-out): no order of
+    /// the run's behind it.
+    pub fn forced_by_venue(&self) -> bool {
+        self.order.is_none()
+    }
 }
 
 /// The share of cash a run keeps in Simple Earn (`[earn] ratio`) and the
@@ -334,6 +359,16 @@ impl Report {
         splits.sort_by_key(|s| s.at);
         let mut splits = splits.into_iter().peekable();
         let mut fills = run.fills.iter().peekable();
+        let placed: HashMap<&bot_core::OrderId, &engine::Placed> =
+            run.placed.iter().map(|p| (&p.id, p)).collect();
+        let mut trades = Vec::with_capacity(run.fills.len());
+        let mut book = |f: &Fill, realized: Option<Notional>| {
+            trades.push(TradeLine {
+                fill: f.clone(),
+                realized,
+                order: placed.get(&f.order_id).map(|p| (*p).clone()),
+            });
+        };
         let mut forgiven = run.forgiven.iter().peekable();
         let mut equity = Vec::new();
         let mut curve = Vec::new();
@@ -372,7 +407,7 @@ impl Report {
                     ledger.split(s);
                 }
                 if let Some(inst) = by_id.get(&f.instrument) {
-                    ledger.apply(f, inst);
+                    book(f, ledger.apply(f, inst));
                 }
                 // What the venue absorbed at this forced close: the broker
                 // stamped it with the liquidation fill.
@@ -414,7 +449,7 @@ impl Report {
         // but apply any so the ledger is complete.
         for f in fills {
             if let Some(inst) = by_id.get(&f.instrument) {
-                ledger.apply(f, inst);
+                book(f, ledger.apply(f, inst));
             }
         }
         ledger.instant_done();
@@ -462,6 +497,7 @@ impl Report {
             forgiven: ledger.forgiven,
             equity_curve: curve.into_iter().zip(equity).collect(),
             killed: run.killed.clone(),
+            trades,
         }
     }
 }
@@ -530,7 +566,8 @@ impl Ledger {
         }
     }
 
-    fn apply(&mut self, f: &Fill, inst: &Instrument) {
+    /// Books `f`; what it realized if it closed (part of) a position.
+    fn apply(&mut self, f: &Fill, inst: &Instrument) -> Option<Notional> {
         self.fees += match &f.fee {
             Fee::Quote(n) => *n,
             Fee::Base(q) => inst.notional(*q, f.price),
@@ -544,7 +581,7 @@ impl Ledger {
                 .or_insert_with(|| Position::flat(f.instrument.clone()));
             let (before, held) = (pos.realized_pnl(), pos.qty().get());
             if pos.apply(f, inst).is_err() {
-                return;
+                return None;
             }
             let realized = pos.realized_pnl() - before;
             self.cash += realized;
@@ -552,8 +589,9 @@ impl Ledger {
             let closes = !held.is_zero() && held.is_sign_positive() == (f.side == Side::Sell);
             if closes {
                 self.close(realized);
+                return Some(realized);
             }
-            return;
+            return None;
         }
         let notional = inst.notional(f.qty, f.price);
         // A third-asset fee (BNB) valued in quote counts as a quote fee,
@@ -570,14 +608,18 @@ impl Ledger {
         // The broker already applied this fill to its own position, so it
         // can't fail here; if it somehow does, cash is left untouched too.
         if pos.apply(f, inst).is_err() {
-            return;
+            return None;
         }
         match f.side {
-            Side::Buy => self.cash -= notional + quote_fee,
+            Side::Buy => {
+                self.cash -= notional + quote_fee;
+                None
+            }
             Side::Sell => {
                 self.cash += notional - quote_fee;
                 let realized = pos.realized_pnl() - before;
                 self.close(realized);
+                Some(realized)
             }
         }
     }
@@ -1023,6 +1065,61 @@ mod tests {
             ts: Timestamp::from_millis(ts),
         })
         .unwrap()
+    }
+
+    /// Each fill is listed in ledger order with what it realized (the
+    /// known-input case: the sell realizes 5·(120 − 100) − 0.5 − 0.6 =
+    /// 98.9, the buy nothing) and the order behind it: `o-1` placed as a
+    /// stop by the strategy; a fill under an id the run never placed (a
+    /// paper liquidation's `liq-1`) is the venue's own close.
+    #[test]
+    fn trades_carry_realized_and_their_order() {
+        let id = btcusdt().id.clone();
+        let candles = vec![
+            candle(&id, 0, ["100", "100", "100", "100"]),
+            candle(&id, 1, ["100", "110", "100", "110"]),
+            candle(&id, 2, ["110", "110", "90", "90"]),
+            candle(&id, 3, ["120", "120", "120", "120"]),
+        ];
+        let stop = engine::Placed {
+            id: OrderId::new("o-1").unwrap(),
+            kind: bot_core::OrderKind::StopMarket {
+                stop: Price::new(dec!(100)),
+            },
+            reduce_only: false,
+            exit: None,
+        };
+        let mut sell = fill(Side::Sell, dec!(5), dec!(120), dec!(0.6), 3 * HOUR);
+        sell = Fill::new(bot_core::FillSpec {
+            order_id: OrderId::new("liq-1").unwrap(),
+            ..(*sell).clone()
+        })
+        .unwrap();
+        let run = RunReport {
+            fills: vec![fill(Side::Buy, dec!(5), dec!(100), dec!(0.5), HOUR), sell],
+            placed: vec![stop.clone()],
+            ..Default::default()
+        };
+        let r = Report::compute(&run, &candles, &[btcusdt()], Notional::new(dec!(1000)));
+        let got: Vec<(Side, Option<Notional>, Option<engine::Placed>, bool)> = r
+            .trades
+            .iter()
+            .map(|t| {
+                (
+                    t.fill.side,
+                    t.realized,
+                    t.order.clone(),
+                    t.forced_by_venue(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            got,
+            vec![
+                (Side::Buy, None, Some(stop), false),
+                (Side::Sell, Some(Notional::new(dec!(98.9))), None, true),
+            ]
+        );
     }
 
     /// Known-input regression test (CLAUDE.md DoD): fixed candles and fills,

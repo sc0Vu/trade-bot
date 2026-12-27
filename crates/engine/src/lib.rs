@@ -13,7 +13,7 @@ pub mod risk;
 pub use error::EngineError;
 pub use event_loop::{
     DEFAULT_DELIST_EXIT, DEFAULT_FILING_WINDOW, DepegGate, EngineConfig, FilingGate, KillSwitch,
-    Observer, Rejection, RunReport, Snapshot, run, run_observed,
+    Observer, Placed, Rejection, RunReport, Snapshot, run, run_observed,
 };
 
 #[cfg(test)]
