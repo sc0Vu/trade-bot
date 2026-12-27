@@ -16,6 +16,15 @@
 //! strategy decides by ([`overlay_lines`]: its own `Strategy::overlay`,
 //! the same indicator code and windows, each bar valued from bars up to
 //! it only).
+//!
+//! `/chart` ([`TERMINAL`]) is the full-window view of the same routes: a
+//! toolbar (symbol search over the cache, interval buttons for the cached
+//! intervals, candles / bars / line, the strategy's lines as toggles,
+//! fit / reset), a legend that follows the crosshair, volume in the price
+//! pane, equity and drawdown in resizable panes, and a side panel with the
+//! backtest form, the report and the fills (a click scrolls the chart to
+//! one). Dark by default, light remembered per browser. Read only, like
+//! the console page.
 
 use super::{Console, Failure, bad};
 use crate::config::Venue;
@@ -27,6 +36,10 @@ use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::SystemTime;
+
+/// The full-window chart page (`/chart`): plain HTML + JS, no build step;
+/// its only other script is the vendored chart library.
+pub(super) const TERMINAL: &str = include_str!("chart.html");
 
 /// Most bars one `/api/bars` answer carries.
 pub(super) const MAX_BARS: usize = 5000;
@@ -637,5 +650,60 @@ pub(super) mod tests {
         assert!(page.contains("Copyright (с) 2025 TradingView, Inc."));
         assert!(page.contains("https://www.tradingview.com/"));
         assert!(api::vendor::NOTICE.contains("Copyright (с) 2025 TradingView, Inc."));
+    }
+
+    /// The full-window chart: same library and notice, the console's
+    /// read-only routes only (no other write than a backtest run), dark
+    /// unless the browser chose light, and the console links to it.
+    #[test]
+    fn the_full_chart_page_uses_the_same_routes_and_credits_the_library() {
+        let page = TERMINAL;
+        assert!(page.contains(&format!(
+            "<script src=\"{}\"></script>",
+            api::vendor::SCRIPT_PATH
+        )));
+        assert!(
+            !page.contains("<script src=\"http"),
+            "no third-party script"
+        );
+        assert!(page.contains("attributionLogo: true"));
+        assert!(page.contains("Copyright (с) 2025 TradingView, Inc."));
+        for route in [
+            "/api/catalog",
+            "/api/bars?",
+            "/api/backtest",
+            "/api/examples/",
+        ] {
+            assert!(page.contains(route), "{route}");
+        }
+        let posts = page.matches("method: \"POST\"").count();
+        assert_eq!(posts, 1, "only the backtest is posted");
+        assert!(!page.contains("method: \"PUT\"") && !page.contains("DELETE"));
+        assert!(page.contains("color-scheme: dark") && page.contains("\"trade-bot-theme\""));
+        assert!(crate::console::PAGE.contains("href=\"/chart\""));
+    }
+
+    /// `/chart` is served, behind the same Host / Origin guard.
+    #[tokio::test]
+    async fn the_full_chart_is_served_behind_the_guard() {
+        let dir = temp("chart-page");
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut c = console_at_data(&dir);
+        c.hosts = Arc::new(vec![format!("127.0.0.1:{}", addr.port())]);
+        tokio::spawn(async move { axum::serve(listener, crate::console::router(c)).await });
+        let http = reqwest::Client::new();
+        let url = format!("http://{addr}/chart");
+        let own = http.get(&url).send().await.unwrap();
+        assert_eq!(own.status().as_u16(), 200);
+        assert!(own.text().await.unwrap().contains("id=\"chart\""));
+        let rebound = http
+            .get(&url)
+            .header("host", "evil.example:80")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(rebound.status().as_u16(), 403);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

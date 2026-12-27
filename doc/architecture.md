@@ -1576,6 +1576,13 @@ the license asks.
   bar. The engine never calls it. Raw cached bars: a split inside the range
   isn't rescaled as the engine's history is. Over 100,000 bars per symbol,
   no lines (note).
+- **Full-window view:** `/chart` (`console/chart.html`, plain JS like the
+  console page) uses the same routes (`/api/catalog`, `/api/bars`,
+  `/api/examples`, `/api/backtest`) behind the same guard, and nothing
+  else: no new route, no new write. The console page hands a backtest to
+  it through `localStorage` (`chart:request`), never the URL. Theme, chart
+  type, hidden lines and the last symbol are browser preferences in
+  `localStorage`.
 
 Its *My bots* view (`console::bots`, `GET /api/bots`) reads every bot in
 `<data_dir>/bots.json` (written only through `PUT /api/bots/list`, checked

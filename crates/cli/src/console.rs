@@ -261,6 +261,7 @@ impl Console {
 fn router(console: Console) -> Router {
     Router::new()
         .route("/", get(|| async { Html(PAGE) }))
+        .route("/chart", get(|| async { Html(chart::TERMINAL) }))
         .route("/api/catalog", get(catalog))
         .route("/api/bars", get(chart::bars))
         .route("/api/scripts/{name}", get(read_script).put(save_script))

@@ -262,7 +262,8 @@
   </section>
 
   <section class="wide" id="chartsec">
-    <h2>Chart</h2>
+    <h2>Chart <a class="fine" href="/chart" id="cfull" style="float:right;font-weight:normal;text-transform:none"
+      title="Full-window chart: symbol search, intervals, chart types, the backtest's report and fills beside it">Open full chart ↗</a></h2>
     <div class="row">
       <div><label for="cvenue">Venue</label><select id="cvenue"></select></div>
       <div><label for="civ">Interval</label><select id="civ"></select></div>
@@ -827,8 +828,13 @@ function chartHover(param) {
 }
 
 /// After a backtest: the chart switches to its venue, interval, range and first symbol.
+// Opened from here after a backtest, the full chart reruns it there.
+$("cfull").addEventListener("click", () => {
+  try { localStorage.setItem("chart:request", lastBt ? JSON.stringify(lastBt.body) : ""); } catch {}
+});
 function chartFromBacktest(body, reply) {
   lastBt = { body, reply };
+
   $("cvenue").value = body.venue; chartFillIntervals();
   $("civ").value = body.interval; chartFillSymbols();
   if (body.symbols.length) $("csym").value = body.symbols[0];

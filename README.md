@@ -990,6 +990,17 @@ installer's copy isn't quarantined).
   (quantity, price, fee, realized P&L of a closing fill, order kind). A
   multi-symbol run: pick the symbol; equity is the whole account. Read
   only: nothing on the chart places or changes an order.
+  *Open full chart* (`/chart`) gives the same chart the whole window, laid
+  out like a trading terminal: a toolbar with a symbol search over the
+  cache, interval buttons (those cached), candles / bars / line,
+  the strategy's lines as toggles, fit and reset; a legend at the top left
+  that follows the crosshair (OHLC, volume, line values); volume at the
+  bottom of the price pane; equity and drawdown in panes you can resize by
+  dragging; and a side panel with the backtest form, the report (strategy
+  vs buy-and-hold) and the fill list: click a fill and the chart scrolls to
+  it. Dark by default; the sun/moon button switches, remembered by the
+  browser. Opened after a backtest on the console page, it reruns that
+  backtest there.
 - **Check lookahead**: reruns the strategy with every candle after a cut
   point rewritten, at 10 cut points, and fails if any decision or fill up
   to the cut changed (the strategy read ahead). It says so when a pass is
