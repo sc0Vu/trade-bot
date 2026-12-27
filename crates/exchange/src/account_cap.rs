@@ -12,8 +12,9 @@
 //! hears (`on_rejected`) and the run goes on.
 //!
 //! **Freshness.** The account is read again before an opening order when
-//! the last read is older than [`ACCOUNT_CAP_MAX_AGE`] (5 s); the brokers'
-//! idle account checks refresh it for free. 5 s because the read is
+//! the last read is older than [`ACCOUNT_CAP_MAX_AGE`] (5 s); Binance
+//! spot's idle account check (the same `/api/v3/account` read) refreshes
+//! it for free. 5 s because the read is
 //! cheap next to an order (Binance `/api/v3/account` weight 20 of 4 800 a
 //! minute: at most 12 reads a minute = 5%; OKX balance 10 per 2 s; eToro
 //! portfolio 60 a minute) and staleness is what lets two bots overshoot:

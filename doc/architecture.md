@@ -301,8 +301,8 @@ refusing would block every order for good over fee dust), adds what its
 own working orders could add and the order itself, and refuses past the
 cap with an order rejection. The account is read again when the last read
 is older than 5 s (`ACCOUNT_CAP_MAX_AGE`; Binance `/api/v3/account` is
-weight 20, so even 12 reads a minute is 5% of the budget), and the
-broker's idle account check refreshes it for free. A failed read refuses
+weight 20, so even 12 reads a minute is 5% of the budget); on Binance
+spot the idle account check, the same read, refreshes it for free. A failed read refuses
 opening orders (fail closed, warned once per streak); a stale read is
 never used. Two bots on one account read and submit apart, so together
 they can overshoot by at most one order each: a guard rail, not a lock.
