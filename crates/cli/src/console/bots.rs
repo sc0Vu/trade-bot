@@ -17,6 +17,14 @@
 //! (short) when the bot has a quote newer than its last bar, else the last
 //! close. Totals are per quote currency (USDT, USD, TWD don't add without
 //! a rate the console doesn't have).
+//!
+//! Venues ([`venue_shares`]): the value held per venue (the venue part of
+//! each instrument id: `binance`, `binance-usdm`, `okx`, `etoro`, …) and
+//! its share of everything held in that currency, so the page can warn
+//! when one venue holds more than the user's threshold (kept in the
+//! browser, like the market panel's: a warning, never an action). Built
+//! from the bots' own books only (no venue connection, no key): a bot that
+//! didn't answer is listed as missing from the totals, not guessed.
 
 use super::{Console, Failure, bad};
 use axum::Json;
@@ -122,7 +130,27 @@ pub(crate) fn check_list(list: &[BotEntry]) -> Result<(), String> {
 pub(crate) struct Overview {
     pub bots: Vec<BotView>,
     pub totals: Vec<Total>,
+    /// Value held per venue and its share of its currency's total.
+    pub venues: Vec<VenueShare>,
+    /// Bots that didn't answer: left out of `totals` and `venues`.
+    pub missing: Vec<String>,
     pub kill_switches: Vec<KillMarker>,
+}
+
+/// What the bots hold on one venue in one currency.
+#[derive(Debug, Serialize, PartialEq, Eq)]
+pub(crate) struct VenueShare {
+    pub venue: String,
+    pub currency: String,
+    /// Σ |qty| × mark of the venue's marked positions.
+    pub value: Decimal,
+    /// `value` ÷ everything held in `currency` (all venues), 4 dp;
+    /// `None` when that total is 0.
+    pub share: Option<Decimal>,
+    /// Bots with a position there, in list order.
+    pub bots: Vec<String>,
+    /// Positions there without a price yet (left out of `value`).
+    pub unmarked: usize,
 }
 
 #[derive(Debug, Serialize)]
@@ -231,6 +259,12 @@ pub(crate) async fn overview(State(c): State<Console>) -> Result<Json<Overview>,
     let bots = futures_util::future::join_all(list.iter().map(|b| read_bot(&client, b))).await;
     Ok(Json(Overview {
         totals: sum(bots.iter().flat_map(|b| b.totals.iter().cloned())),
+        venues: venue_shares(&bots),
+        missing: bots
+            .iter()
+            .filter(|b| b.error.is_some())
+            .map(|b| b.name.clone())
+            .collect(),
         bots,
         kill_switches: kill_markers(&c.data_dir),
     }))
@@ -404,6 +438,54 @@ fn position_view(p: &Position, candles: &[Candle], quotes: &[QuoteBody]) -> Posi
         unrealized,
         realized: p.realized_pnl().get(),
     }
+}
+
+/// Value per (venue, currency) over the bots that answered, each venue's
+/// share of its currency's total. Ordered by currency, then value
+/// (largest first), then venue name. Flat positions are left out.
+pub(crate) fn venue_shares(bots: &[BotView]) -> Vec<VenueShare> {
+    let mut by: BTreeMap<(String, String), VenueShare> = BTreeMap::new();
+    for b in bots.iter().filter(|b| b.error.is_none()) {
+        for p in b.positions.iter().filter(|p| !p.qty.is_zero()) {
+            let venue = p.instrument.venue().as_str().to_owned();
+            let e = by
+                .entry((p.currency.clone(), venue.clone()))
+                .or_insert_with(|| VenueShare {
+                    venue,
+                    currency: p.currency.clone(),
+                    value: Decimal::ZERO,
+                    share: None,
+                    bots: Vec::new(),
+                    unmarked: 0,
+                });
+            match p.value {
+                Some(v) => e.value += v,
+                None => e.unmarked += 1,
+            }
+            if !e.bots.contains(&b.name) {
+                e.bots.push(b.name.clone());
+            }
+        }
+    }
+    let mut totals: BTreeMap<String, Decimal> = BTreeMap::new();
+    for v in by.values() {
+        *totals.entry(v.currency.clone()).or_default() += v.value;
+    }
+    let mut out: Vec<VenueShare> = by
+        .into_values()
+        .map(|mut v| {
+            let total = totals.get(&v.currency).copied().unwrap_or_default();
+            v.share = (!total.is_zero()).then(|| (v.value / total).round_dp(4));
+            v
+        })
+        .collect();
+    out.sort_by(|a, b| {
+        a.currency
+            .cmp(&b.currency)
+            .then(b.value.cmp(&a.value))
+            .then(a.venue.cmp(&b.venue))
+    });
+    out
 }
 
 /// Adds totals up per currency, currencies in name order.
@@ -671,6 +753,21 @@ mod tests {
             unmarked: 0,
         };
         assert_eq!(o.totals, vec![usd, usdt]);
+        // Unanswered bots are named, not counted; each venue holds all of
+        // its currency here.
+        assert_eq!(o.missing, ["nokey", "gone"]);
+        let shares: Vec<(&str, &str, Decimal, Option<Decimal>)> = o
+            .venues
+            .iter()
+            .map(|v| (v.venue.as_str(), v.currency.as_str(), v.value, v.share))
+            .collect();
+        assert_eq!(
+            shares,
+            [
+                ("etoro", "USD", dec!(384), Some(dec!(1))),
+                ("binance", "USDT", dec!(31000), Some(dec!(1)))
+            ]
+        );
         assert_eq!(
             o.kill_switches,
             vec![KillMarker {
@@ -689,5 +786,87 @@ mod tests {
             serde_json::from_str(&holding("binance:BTCUSDT", "1", "50000", "0")).unwrap();
         let v = position_view(&p, &[], &[]);
         assert_eq!((v.mark, v.value, v.unrealized), (None, None, None));
+    }
+
+    fn view(name: &str, error: Option<&str>, positions: Vec<PositionView>) -> BotView {
+        BotView {
+            name: name.into(),
+            url: String::new(),
+            error: error.map(str::to_owned),
+            network: None,
+            strategy: None,
+            started_at: None,
+            at: None,
+            fills: 0,
+            rejections: 0,
+            open_orders: 0,
+            positions,
+            totals: Vec::new(),
+        }
+    }
+
+    fn held(inst: &str, qty: Decimal, value: Option<Decimal>) -> PositionView {
+        let instrument = id(inst);
+        PositionView {
+            currency: currency(&instrument),
+            instrument,
+            qty,
+            mark: None,
+            quoted: false,
+            value,
+            unrealized: None,
+            realized: Decimal::ZERO,
+        }
+    }
+
+    /// USDT held: binance 6 000 (bot a) + 1 000 (bot b) = 7 000, okx 3 000
+    /// (+ one unpriced position), binance-usdm short 2 000 by |notional|:
+    /// total 12 000 → shares 0.5833, 0.25, 0.1667 (rounded to 4 dp). A
+    /// flat position and a bot that didn't answer count nothing.
+    #[test]
+    fn venue_shares_split_each_currency() {
+        let bots = [
+            view(
+                "a",
+                None,
+                vec![
+                    held("binance:BTCUSDT", dec!(0.1), Some(dec!(6000))),
+                    held("okx:ETHUSDT", dec!(1), Some(dec!(3000))),
+                    held("binance:ETHUSDT", dec!(0), Some(dec!(0))),
+                ],
+            ),
+            view(
+                "b",
+                None,
+                vec![
+                    held("binance:SOLUSDT", dec!(10), Some(dec!(1000))),
+                    held("binance-usdm:BTCUSDT", dec!(-0.05), Some(dec!(2000))),
+                    held("okx:SOLUSDT", dec!(1), None),
+                ],
+            ),
+            view(
+                "down",
+                Some("not reachable"),
+                vec![held("binance:BTCUSDT", dec!(9), Some(dec!(540000)))],
+            ),
+        ];
+        let shares = venue_shares(&bots);
+        // (venue, value, share, bots, unmarked)
+        type Row<'a> = (&'a str, Decimal, Option<Decimal>, Vec<&'a str>, usize);
+        let got: Vec<Row> = shares
+            .iter()
+            .map(|v| {
+                let bots = v.bots.iter().map(String::as_str).collect();
+                (v.venue.as_str(), v.value, v.share, bots, v.unmarked)
+            })
+            .collect();
+        assert_eq!(
+            got,
+            [
+                ("binance", dec!(7000), Some(dec!(0.5833)), vec!["a", "b"], 0),
+                ("okx", dec!(3000), Some(dec!(0.25)), vec!["a", "b"], 1),
+                ("binance-usdm", dec!(2000), Some(dec!(0.1667)), vec!["b"], 0),
+            ]
+        );
     }
 }

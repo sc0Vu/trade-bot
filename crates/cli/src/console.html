@@ -137,6 +137,16 @@
     <table id="botstable"><thead><tr><th>Bot</th><th>Strategy · network</th><th>Last event</th>
       <th>Positions</th><th>Value</th><th>Unrealized</th><th>Realized</th></tr></thead><tbody></tbody></table>
     <ul class="kills" id="kills"></ul>
+    <h3>Venues</h3>
+    <table id="venuetable"><thead><tr><th>Venue</th><th>Value</th><th>Share</th><th>Bots</th></tr></thead>
+      <tbody></tbody></table>
+    <p class="fine" id="venuemissing"></p>
+    <div class="bar"><label for="venuewarn">Warn when one venue holds more than</label>
+      <input id="venuewarn" type="number" min="1" max="100" step="1" style="width:5em"> %</div>
+    <p class="fine">What the listed bots hold on each venue (their books, valued as above) and its share of
+      everything they hold in that currency. The threshold is yours, kept in this browser; it only colours the
+      row, it never acts. Bots that didn't answer are named and left out of the totals. Limits that act:
+      <code>[limits] max_exposure</code> (per bot) and <code>account_max</code> (per venue account).</p>
     <div class="bar"><button id="botsrefresh">Refresh</button><button id="botsedit">Edit list</button>
       <span id="botsstatus" class="status"></span></div>
     <div id="botsform" class="hidden">
@@ -806,12 +816,44 @@ function renderBots(o) {
   if (!o.bots.length) {
     const tr = document.createElement("tr"); const td = cell(tr, "No bots listed: Edit list to add one."); td.colSpan = 7; tb.appendChild(tr);
   }
+  renderVenues(o);
   $("kills").innerHTML = "";
   for (const k of o.kill_switches) {
     const li = document.createElement("li");
     li.textContent = `kill switch tripped: ${k.bot} — ${k.text} (review, then run --clear-kill-switch)`;
     $("kills").appendChild(li);
   }
+}
+// Venue concentration: a warning threshold (share of a currency's total)
+// kept in this browser, colour only.
+let venueWarn = Number(localStorageGet("bots:venue_warn") || "50");
+if (!(venueWarn > 0 && venueWarn <= 100)) venueWarn = 50;
+$("venuewarn").value = venueWarn;
+let lastOverview = null;
+$("venuewarn").addEventListener("change", () => {
+  const v = Number($("venuewarn").value);
+  if (v > 0 && v <= 100) { venueWarn = v; localStorageSet("bots:venue_warn", String(v)); }
+  if (lastOverview) renderVenues(lastOverview);
+});
+function renderVenues(o) {
+  lastOverview = o;
+  const tb = $("venuetable").tBodies[0]; tb.innerHTML = "";
+  for (const v of o.venues) {
+    const pct = v.share == null ? null : Number(v.share) * 100;
+    const over = pct != null && pct > venueWarn;
+    const tr = document.createElement("tr");
+    if (over) tr.title = `more than ${venueWarn}% of what the bots hold in ${v.currency} is on ${v.venue}`;
+    cell(tr, v.venue, over ? "neg" : "");
+    cell(tr, money(v.value) + " " + v.currency + (v.unmarked ? ` (+${v.unmarked} without a price)` : ""));
+    cell(tr, pct == null ? "–" : pct.toFixed(1) + "%" + (over ? " (over " + venueWarn + "%)" : ""), over ? "neg" : "");
+    cell(tr, v.bots.join(", "));
+    tb.appendChild(tr);
+  }
+  if (!o.venues.length) {
+    const tr = document.createElement("tr"); const td = cell(tr, "Nothing held."); td.colSpan = 4; tb.appendChild(tr);
+  }
+  $("venuemissing").textContent = o.missing.length
+    ? "Not in the totals (no answer): " + o.missing.join(", ") : "";
 }
 const SVC_STATE = { running: "running", starting: "starting", stopping: "stopping (closing out)",
   stopped: "stopped", failed: "failed", not_loaded: "stopped (unloaded)", unknown: "unknown" };

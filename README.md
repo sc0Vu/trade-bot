@@ -890,7 +890,13 @@ the bots under *Edit list* with a name and that address. The console reads
 each bot's read-only API every 15 seconds and shows:
 - its strategy and network, and its last event;
 - what it holds, with value, unrealized and realized P&L;
-- totals per quote currency (USDT, USD and TWD aren't added together).
+- totals per quote currency (USDT, USD and TWD aren't added together);
+- per venue (`binance`, `binance-usdm`, `okx`, `etoro`, ...) the value the
+  bots hold there and its share of everything held in that currency, in red
+  above a threshold you set (default 50%, kept in your browser). It only
+  warns; the limits that act are `[limits] max_exposure` and
+  `account_max`. Bots that didn't answer are named and left out of the
+  totals.
 
 A bot that isn't running shows as unreachable. A tripped kill switch on
 this machine is listed in red. A bot's books know its fills but not its

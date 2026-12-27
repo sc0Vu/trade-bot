@@ -1533,6 +1533,14 @@ use the console to reach any other address.
   the symbol's suffix. There is no conversion rate.
 - **Kill switches:** tripped markers under `<data_dir>/kill-switch/` are
   listed.
+- **Venues:** `venue_shares` sums the marked value per (venue, currency)
+  over the bots that answered (venue = the instrument id's venue part,
+  perps by |qty| × mark either side) and divides by that currency's total
+  (4 dp). The page colours a venue above the user's share threshold
+  (localStorage `bots:venue_warn`, like the market panel's thresholds:
+  per browser, colour only). Unanswered bots go to `missing`, never into
+  a total. No venue is asked and no key is held: the view is the bots'
+  own books.
 
 *Services on this machine* (`console::services`, `GET /api/services`,
 `POST /api/services/{name}` with `{action, confirm}`) lists the services
