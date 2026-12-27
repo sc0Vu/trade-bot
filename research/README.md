@@ -12,6 +12,7 @@ every one of them measured no edge (`funding-spread-perps`: inconclusive, not ro
 | `fng.rhai` | `fng-btc`, `fng-btc-walk-forward`: BTC on Crypto Fear & Greed |
 | `vix_term_nasdaq.py` | `vix-term-nasdaq`: the same term rule on the Nasdaq since 2009, outside the engine |
 | `macro_gates.rhai` | `macro-gates`: sma_trend gated by the yield curve, the real yield's rise or the Baa spread (SPY, BTC) |
+| `net_liquidity.rhai` | `net-liquidity-gate`: BTC and QQQ held, or traded on their trend, only while Fed net liquidity grows |
 | `tsmom_perps.sh` | `tsmom-long-short-ten-perps`: tsmom_long_short against holding on ten USDⓈ-M perpetuals |
 | `hour_of_day.py` | `hour-of-day-btc`: BTC's hourly and weekday mean returns against the cost of trading in and out daily, outside the engine |
 | `funding_spread_hold.sh` | `funding-spread-perps`: holding the same perpetuals equally (one backtest per coin, or the sweep's test windows chained) |

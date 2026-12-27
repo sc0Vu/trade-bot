@@ -1223,6 +1223,11 @@ it reads today, so it can differ slightly from what a live run would have
 seen then. These are context and regime filters. Few stress episodes
 fall inside their histories, so any edge they appear to give rests on a
 handful of events.
+Measured: holding BTC or QQQ only while net liquidity grows (above its
+13-week mean or its level N weeks back) halved the time in the market and
+the drawdown but, chosen walk-forward, trailed holding on both and the
+ungated trend on both (results `net-liquidity-gate`,
+`research/net_liquidity.rhai`).
 
 CNN's Fear & Greed index is not included: its endpoint refuses
 non-browser clients.

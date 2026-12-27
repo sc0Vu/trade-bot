@@ -1839,6 +1839,194 @@
     "python3 research/oi_positioning/analyze.py research/oi_positioning/data data 0.0005 5"
    ],
    "source": "research/oi_positioning/analyze.py"
+  },
+  {
+   "id": "net-liquidity-gate",
+   "title": "Fed net liquidity as a gate on BTC and QQQ",
+   "question": "Does holding BTC or QQQ, or trading its trend, only while Fed net liquidity (balance sheet − Treasury account − reverse repos) is growing beat holding or the ungated trend?",
+   "measured": "2026-12-28",
+   "market": "Binance BTCUSDT spot 4h (1d checked); eToro QQQ daily (cached bars; dividends replayed); FRED WALCL − WTREGEN − RRPONTSYD weekly",
+   "window": [
+    "2018-01-01",
+    "2026-12-01"
+   ],
+   "method": "walk-forward",
+   "costs": "BTC fee 0.1%, QQQ no order fee (eToro ETFs); slippage 5 bps; each weekly value taken as known 3 days after its Wednesday, as first published (FRED vintages, cached)",
+   "sizing": "BTC $1,000 per entry of $3,000; QQQ $9,000 per entry of $10,000; walk-forward 365 days' training, 90 days' test, best Sharpe picked",
+   "rows": [
+    {
+     "name": "BTC 4h · buy and hold",
+     "role": "benchmark",
+     "final": "6430.23",
+     "start": "3000",
+     "return_pct": "+114.3",
+     "max_drawdown_pct": "55.31",
+     "sharpe": "0.43",
+     "strategy": "rhai",
+     "params": "script = \"research/net_liquidity.rhai\"\ncoin = \"BTCUSDT\"\nquote_amount = \"1000\"\nmode = \"hold\"\nsma_period = 1\ngate = \"none\"\nweeks = 1\nmax_age_days = 14\nfee = \"0.001\"\nslippage_bps = \"5\"\n",
+     "command": "trade-bot backtest --venue binance --strategy rhai --symbol BTCUSDT --interval 4h --from 2018-01-01 --to 2026-12-01 --initial-cash 3000 --fee 0.001 --slippage-bps 5 --history-len 300 --params p.toml --indicators net_liquidity"
+    },
+    {
+     "name": "BTC 4h · held while net liquidity is above its 13-week mean",
+     "role": "strategy",
+     "final": "6627.81",
+     "start": "3000",
+     "return_pct": "+120.9",
+     "max_drawdown_pct": "37.19",
+     "sharpe": "0.58",
+     "note": "in the market 48% of the time, 93 fills; the 13-week change instead: 6061.52 (+102.1%), drawdown 40.14%. Daily bars: hold +114.9%, gated +120.8%",
+     "strategy": "rhai",
+     "params": "script = \"research/net_liquidity.rhai\"\ncoin = \"BTCUSDT\"\nquote_amount = \"1000\"\nmode = \"hold\"\nsma_period = 1\ngate = \"mean\"\nweeks = 13\nmax_age_days = 14\nfee = \"0.001\"\nslippage_bps = \"5\"\n",
+     "command": "trade-bot backtest --venue binance --strategy rhai --symbol BTCUSDT --interval 4h --from 2018-01-01 --to 2026-12-01 --initial-cash 3000 --fee 0.001 --slippage-bps 5 --history-len 300 --params p.toml --indicators net_liquidity"
+    },
+    {
+     "name": "BTC 4h · sma_trend 50, no gate",
+     "role": "benchmark",
+     "final": "4473.35",
+     "start": "3000",
+     "return_pct": "+49.1",
+     "max_drawdown_pct": "24.65",
+     "sharpe": "0.42",
+     "strategy": "rhai",
+     "params": "script = \"research/net_liquidity.rhai\"\ncoin = \"BTCUSDT\"\nquote_amount = \"1000\"\nmode = \"trend\"\nsma_period = 50\ngate = \"none\"\nweeks = 1\nmax_age_days = 14\nfee = \"0.001\"\nslippage_bps = \"5\"\n",
+     "command": "trade-bot backtest --venue binance --strategy rhai --symbol BTCUSDT --interval 4h --from 2018-01-01 --to 2026-12-01 --initial-cash 3000 --fee 0.001 --slippage-bps 5 --history-len 300 --params p.toml --indicators net_liquidity"
+    },
+    {
+     "name": "BTC 4h · sma_trend 50, buys only above the 13-week mean",
+     "role": "strategy",
+     "final": "4672.20",
+     "start": "3000",
+     "return_pct": "+55.7",
+     "max_drawdown_pct": "16.89",
+     "sharpe": "0.61",
+     "note": "daily bars, sma 50 days: 9856.96 (+228.6%) ungated vs 8665.96 (+188.9%) gated, drawdown 28.27% vs 14.41%",
+     "strategy": "rhai",
+     "params": "script = \"research/net_liquidity.rhai\"\ncoin = \"BTCUSDT\"\nquote_amount = \"1000\"\nmode = \"trend\"\nsma_period = 50\ngate = \"mean\"\nweeks = 13\nmax_age_days = 14\nfee = \"0.001\"\nslippage_bps = \"5\"\n",
+     "command": "trade-bot backtest --venue binance --strategy rhai --symbol BTCUSDT --interval 4h --from 2018-01-01 --to 2026-12-01 --initial-cash 3000 --fee 0.001 --slippage-bps 5 --history-len 300 --params p.toml --indicators net_liquidity"
+    },
+    {
+     "name": "BTC 4h · buy and hold, test windows chained (2019 – Nov 2026)",
+     "role": "benchmark",
+     "return_pct": "+350.05",
+     "note": "buy_and_hold through the same sweep (one combination)"
+    },
+    {
+     "name": "BTC 4h · sma_trend, no gate, picks chained",
+     "role": "benchmark",
+     "return_pct": "+109.87",
+     "note": "grid sma_period {20, 50, 100} (the same as sma_trend's published one, reproduced through the script); median +63.75%; deflated Sharpe > 0.95 in 6 of 32",
+     "strategy": "rhai",
+     "params": "script = \"research/net_liquidity.rhai\"\ncoin = \"BTCUSDT\"\nquote_amount = \"1000\"\nmax_age_days = 14\nfee = \"0.001\"\nslippage_bps = \"5\"\nmode = \"trend\"\nweeks = 1\n[sweep]\nsma_period = [20, 50, 100]\ngate = [\"none\"]\n",
+     "command": "trade-bot sweep --venue binance --strategy rhai --params grid.toml --symbol BTCUSDT --interval 4h --from 2018-01-01 --to 2026-12-01 --initial-cash 3000 --fee 0.001 --slippage-bps 5 --history-len 300 --train-days 365 --test-days 90 --objective sharpe --indicators net_liquidity"
+    },
+    {
+     "name": "BTC 4h · gated hold, picks chained",
+     "role": "strategy",
+     "return_pct": "+143.55",
+     "note": "grid gate {change, mean} × weeks {4, 13, 26}; median combination +197.18%; pick beat the median in 14 of 32; deflated Sharpe > 0.95 in 8 of 32",
+     "strategy": "rhai",
+     "params": "script = \"research/net_liquidity.rhai\"\ncoin = \"BTCUSDT\"\nquote_amount = \"1000\"\nmax_age_days = 14\nfee = \"0.001\"\nslippage_bps = \"5\"\nmode = \"hold\"\nsma_period = 1\n[sweep]\ngate = [\"change\", \"mean\"]\nweeks = [4, 13, 26]\n",
+     "command": "trade-bot sweep --venue binance --strategy rhai --params grid.toml --symbol BTCUSDT --interval 4h --from 2018-01-01 --to 2026-12-01 --initial-cash 3000 --fee 0.001 --slippage-bps 5 --history-len 300 --train-days 365 --test-days 90 --objective sharpe --indicators net_liquidity"
+    },
+    {
+     "name": "BTC 4h · gated sma_trend, picks chained",
+     "role": "strategy",
+     "return_pct": "+79.89",
+     "note": "grid sma_period {20, 50, 100} × gate {change, mean} × weeks {4, 13, 26}; median +47.92%; pick beat the median in 22 of 32; deflated Sharpe > 0.95 in 4 of 32",
+     "strategy": "rhai",
+     "params": "script = \"research/net_liquidity.rhai\"\ncoin = \"BTCUSDT\"\nquote_amount = \"1000\"\nmax_age_days = 14\nfee = \"0.001\"\nslippage_bps = \"5\"\nmode = \"trend\"\n[sweep]\nsma_period = [20, 50, 100]\ngate = [\"change\", \"mean\"]\nweeks = [4, 13, 26]\n",
+     "command": "trade-bot sweep --venue binance --strategy rhai --params grid.toml --symbol BTCUSDT --interval 4h --from 2018-01-01 --to 2026-12-01 --initial-cash 3000 --fee 0.001 --slippage-bps 5 --history-len 300 --train-days 365 --test-days 90 --objective sharpe --indicators net_liquidity"
+    },
+    {
+     "name": "QQQ 1d · buy and hold",
+     "role": "benchmark",
+     "final": "41123.71",
+     "start": "10000",
+     "return_pct": "+311.2",
+     "max_drawdown_pct": "33.55",
+     "sharpe": "0.91",
+     "strategy": "rhai",
+     "params": "script = \"research/net_liquidity.rhai\"\ncoin = \"QQQ\"\nquote_amount = \"9000\"\nmode = \"hold\"\nsma_period = 1\ngate = \"none\"\nweeks = 1\nmax_age_days = 14\nfee = \"0\"\nslippage_bps = \"5\"\n",
+     "command": "trade-bot backtest --venue etoro --strategy rhai --symbol QQQ --interval 1d --from 2019-01-01 --to 2026-12-01 --initial-cash 10000 --slippage-bps 5 --history-len 300 --params p.toml --indicators net_liquidity"
+    },
+    {
+     "name": "QQQ 1d · held while above the 13-week mean",
+     "role": "strategy",
+     "final": "19899.08",
+     "start": "10000",
+     "return_pct": "+99.0",
+     "max_drawdown_pct": "15.91",
+     "sharpe": "0.83",
+     "note": "13-week change instead: 20068.72 (+100.7%)",
+     "strategy": "rhai",
+     "params": "script = \"research/net_liquidity.rhai\"\ncoin = \"QQQ\"\nquote_amount = \"9000\"\nmode = \"hold\"\nsma_period = 1\ngate = \"mean\"\nweeks = 13\nmax_age_days = 14\nfee = \"0\"\nslippage_bps = \"5\"\n",
+     "command": "trade-bot backtest --venue etoro --strategy rhai --symbol QQQ --interval 1d --from 2019-01-01 --to 2026-12-01 --initial-cash 10000 --slippage-bps 5 --history-len 300 --params p.toml --indicators net_liquidity"
+    },
+    {
+     "name": "QQQ 1d · sma_trend 50, no gate",
+     "role": "benchmark",
+     "final": "20311.13",
+     "start": "10000",
+     "return_pct": "+103.1",
+     "max_drawdown_pct": "14.29",
+     "sharpe": "0.91",
+     "strategy": "rhai",
+     "params": "script = \"research/net_liquidity.rhai\"\ncoin = \"QQQ\"\nquote_amount = \"9000\"\nmode = \"trend\"\nsma_period = 50\ngate = \"none\"\nweeks = 1\nmax_age_days = 14\nfee = \"0\"\nslippage_bps = \"5\"\n",
+     "command": "trade-bot backtest --venue etoro --strategy rhai --symbol QQQ --interval 1d --from 2019-01-01 --to 2026-12-01 --initial-cash 10000 --slippage-bps 5 --history-len 300 --params p.toml --indicators net_liquidity"
+    },
+    {
+     "name": "QQQ 1d · sma_trend 50, buys only above the 13-week mean",
+     "role": "strategy",
+     "final": "16226.29",
+     "start": "10000",
+     "return_pct": "+62.3",
+     "max_drawdown_pct": "10.37",
+     "sharpe": "0.79",
+     "strategy": "rhai",
+     "params": "script = \"research/net_liquidity.rhai\"\ncoin = \"QQQ\"\nquote_amount = \"9000\"\nmode = \"trend\"\nsma_period = 50\ngate = \"mean\"\nweeks = 13\nmax_age_days = 14\nfee = \"0\"\nslippage_bps = \"5\"\n",
+     "command": "trade-bot backtest --venue etoro --strategy rhai --symbol QQQ --interval 1d --from 2019-01-01 --to 2026-12-01 --initial-cash 10000 --slippage-bps 5 --history-len 300 --params p.toml --indicators net_liquidity"
+    },
+    {
+     "name": "QQQ 1d · buy and hold, test windows chained (2020 – Nov 2026)",
+     "role": "benchmark",
+     "return_pct": "+165.81"
+    },
+    {
+     "name": "QQQ 1d · sma_trend, no gate, picks chained",
+     "role": "benchmark",
+     "return_pct": "+89.97",
+     "note": "median +126.24%; deflated Sharpe > 0.95 in 2 of 28",
+     "strategy": "rhai",
+     "params": "script = \"research/net_liquidity.rhai\"\ncoin = \"QQQ\"\nquote_amount = \"9000\"\nmax_age_days = 14\nfee = \"0\"\nslippage_bps = \"5\"\nmode = \"trend\"\nweeks = 1\n[sweep]\nsma_period = [20, 50, 100]\ngate = [\"none\"]\n",
+     "command": "trade-bot sweep --venue etoro --strategy rhai --params grid.toml --symbol QQQ --interval 1d --from 2019-01-01 --to 2026-12-01 --initial-cash 10000 --slippage-bps 5 --history-len 300 --train-days 365 --test-days 90 --objective sharpe --indicators net_liquidity"
+    },
+    {
+     "name": "QQQ 1d · gated hold, picks chained",
+     "role": "strategy",
+     "return_pct": "+117.22",
+     "note": "median +102.38%; pick beat the median in 14 of 28; deflated Sharpe > 0.95 in 4 of 28",
+     "strategy": "rhai",
+     "params": "script = \"research/net_liquidity.rhai\"\ncoin = \"QQQ\"\nquote_amount = \"9000\"\nmax_age_days = 14\nfee = \"0\"\nslippage_bps = \"5\"\nmode = \"hold\"\nsma_period = 1\n[sweep]\ngate = [\"change\", \"mean\"]\nweeks = [4, 13, 26]\n",
+     "command": "trade-bot sweep --venue etoro --strategy rhai --params grid.toml --symbol QQQ --interval 1d --from 2019-01-01 --to 2026-12-01 --initial-cash 10000 --slippage-bps 5 --history-len 300 --train-days 365 --test-days 90 --objective sharpe --indicators net_liquidity"
+    },
+    {
+     "name": "QQQ 1d · gated sma_trend, picks chained",
+     "role": "strategy",
+     "return_pct": "+61.51",
+     "note": "median +54.30%; pick beat the median in 12 of 28; deflated Sharpe > 0.95 in 3 of 28",
+     "strategy": "rhai",
+     "params": "script = \"research/net_liquidity.rhai\"\ncoin = \"QQQ\"\nquote_amount = \"9000\"\nmax_age_days = 14\nfee = \"0\"\nslippage_bps = \"5\"\nmode = \"trend\"\n[sweep]\nsma_period = [20, 50, 100]\ngate = [\"change\", \"mean\"]\nweeks = [4, 13, 26]\n",
+     "command": "trade-bot sweep --venue etoro --strategy rhai --params grid.toml --symbol QQQ --interval 1d --from 2019-01-01 --to 2026-12-01 --initial-cash 10000 --slippage-bps 5 --history-len 300 --train-days 365 --test-days 90 --objective sharpe --indicators net_liquidity"
+    }
+   ],
+   "verdict": "no-edge",
+   "finding": "The a-priori case: when the Fed's balance sheet grows (or the Treasury account and reverse repos drain), reserves look for assets, and BTC and the Nasdaq are said to follow that liquidity. Gating on it halves the time in the market and with it the drawdown, but on QQQ it cut the return from +311% to about +100% and the gated trend trailed the plain one; on BTC a 13-week-mean gate matched holding's return over 2018–2026 with a 37% instead of 55% drawdown in one hand-picked setting, yet chosen walk-forward the gated hold chained +144% against +350% for holding and +197% for its own median setting, and the gated trend +80% against +110% ungated. Few train windows' picks cleared a deflated Sharpe of 0.95 (4–8 of 32 on BTC, 3–4 of 28 on QQQ). A weekly macro series turned the BTC holding on and off 27–46 times in nine years: that is a handful of independent bets, which explains both the one good-looking setting and its failure out of sample.",
+   "how": "The commands shown with research/net_liquidity.rhai (needs the rhai feature); the replayed values are the first releases in data/macro/first/net_liquidity.csv (written by fetch-macro with FRED_API_KEY set); without that file the backtest warns and uses today's revised values. Holding's chained test windows come from buy_and_hold through the same sweep.",
+   "setup": [
+    "trade-bot fetch-data --symbol BTCUSDT --interval 4h --from 2017-09-07",
+    "trade-bot fetch-macro"
+   ],
+   "source": "research/net_liquidity.rhai"
   }
  ]
 }
