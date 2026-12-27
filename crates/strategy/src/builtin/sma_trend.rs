@@ -95,13 +95,7 @@ impl SmaTrend {
     /// Mean of the last `sma_period` closes, ending at the current bar;
     /// `None` until that many have closed.
     fn sma(&self, ctx: &Context) -> Option<Decimal> {
-        let n = self.p.sma_period;
-        let hist = ctx.history(&self.p.coin);
-        if hist.len() < n {
-            return None;
-        }
-        let sum: Decimal = hist.rev().take(n).map(|c| c.close.get()).sum();
-        Some(sum / Decimal::from(n))
+        crate::indicator::sma(ctx.history(&self.p.coin), self.p.sma_period)
     }
 
     /// Lot-rounded units held, if a sell of them would pass the venue's
@@ -147,6 +141,17 @@ impl Strategy for SmaTrend {
         _ctx: &Context,
     ) -> Result<(), StrategyError> {
         super::stateless_restore(NAME, &state)
+    }
+
+    /// The average and, with a band, its edges: buy above `upper`, sell
+    /// below `lower`.
+    fn overlay(&self, instrument: &InstrumentId, bars: &[&Candle]) -> Vec<(&'static str, Decimal)> {
+        super::sma_band_overlay(
+            instrument == &self.p.coin,
+            bars,
+            self.p.sma_period,
+            self.p.band_pct,
+        )
     }
 
     fn on_candle(&mut self, ctx: &mut Context, c: &Candle) -> Vec<Signal> {
@@ -466,5 +471,30 @@ mod tests {
             s.restore_state(serde_json::json!({ "v": 2 }), &ctx)
                 .is_err()
         );
+    }
+
+    /// The chart's lines are the decision's: closes 100, 110, 120 with
+    /// SMA 3 and band 10% → sma 110, upper 121 (buy above), lower 99 (sell
+    /// below); two bars → nothing yet; another coin → nothing.
+    #[test]
+    fn overlay_is_the_average_and_its_band() {
+        let s = build(NAME, &params("band_pct = \"0.1\"")).unwrap();
+        let bars = [candle(0, "100"), candle(1, "110"), candle(2, "120")];
+        let refs: Vec<&Candle> = bars.iter().collect();
+        let id = btcusdt().id.clone();
+        assert_eq!(
+            s.overlay(&id, &refs),
+            vec![
+                ("sma", dec!(110)),
+                ("upper", dec!(121)),
+                ("lower", dec!(99))
+            ]
+        );
+        assert!(s.overlay(&id, &refs[..2]).is_empty());
+        let other: InstrumentId = "binance:ETHUSDT".parse().unwrap();
+        assert!(s.overlay(&other, &refs).is_empty());
+        // No band: the average alone.
+        let plain = build(NAME, &params("")).unwrap();
+        assert_eq!(plain.overlay(&id, &refs), vec![("sma", dec!(110))]);
     }
 }

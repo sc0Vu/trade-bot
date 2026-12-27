@@ -85,12 +85,7 @@ impl DualMaCross {
     /// Mean of the last `n` closes, ending at the current bar; `None` until
     /// that many have closed.
     fn sma(ctx: &Context, coin: &InstrumentId, n: usize) -> Option<Decimal> {
-        let hist = ctx.history(coin);
-        if hist.len() < n {
-            return None;
-        }
-        let sum: Decimal = hist.rev().take(n).map(|c| c.close.get()).sum();
-        Some(sum / Decimal::from(n))
+        crate::indicator::sma(ctx.history(coin), n)
     }
 
     /// Lot-rounded units held, if a sell of them would pass the venue's
@@ -126,6 +121,21 @@ impl Strategy for DualMaCross {
         _ctx: &Context,
     ) -> Result<(), StrategyError> {
         super::stateless_restore(NAME, &state)
+    }
+
+    /// Both averages: long while `fast` is above `slow`.
+    fn overlay(&self, instrument: &InstrumentId, bars: &[&Candle]) -> Vec<(&'static str, Decimal)> {
+        if instrument != &self.p.coin {
+            return Vec::new();
+        }
+        let sma = |n| crate::indicator::sma(bars.iter().copied(), n);
+        [
+            ("fast", sma(self.p.fast_period)),
+            ("slow", sma(self.p.slow_period)),
+        ]
+        .into_iter()
+        .filter_map(|(k, v)| Some((k, v?)))
+        .collect()
     }
 
     fn on_candle(&mut self, ctx: &mut Context, c: &Candle) -> Vec<Signal> {

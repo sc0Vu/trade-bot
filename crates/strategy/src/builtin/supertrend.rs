@@ -107,6 +107,18 @@ impl Strategy for Supertrend {
         super::stateless_restore(NAME, &state)
     }
 
+    /// The supertrend line (the lower band while up, the upper while
+    /// down), over the same newest `window` bars as the decision.
+    fn overlay(&self, instrument: &InstrumentId, bars: &[&Candle]) -> Vec<(&'static str, Decimal)> {
+        if instrument != &self.p.coin || bars.len() < self.p.window {
+            return Vec::new();
+        }
+        let window = &bars[bars.len() - self.p.window..];
+        indicator::supertrend(window, self.p.period, self.p.mult)
+            .map(|(_, line)| vec![("supertrend", line)])
+            .unwrap_or_default()
+    }
+
     fn on_candle(&mut self, ctx: &mut Context, c: &Candle) -> Vec<Signal> {
         let coin = &self.p.coin;
         if !long_flat::deciding(ctx, coin, c) {

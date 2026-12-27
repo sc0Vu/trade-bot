@@ -96,8 +96,15 @@ impl BollingerReversion {
 
     /// `None` until `period` closes exist.
     fn band(&self, ctx: &Context) -> Option<Band> {
+        self.band_of(ctx.history(&self.p.coin))
+    }
+
+    /// The band over the newest `period` of `hist` (oldest first).
+    fn band_of<'a>(
+        &self,
+        hist: impl DoubleEndedIterator<Item = &'a Candle> + ExactSizeIterator,
+    ) -> Option<Band> {
         let n = self.p.period;
-        let hist = ctx.history(&self.p.coin);
         if hist.len() < n {
             return None;
         }
@@ -151,6 +158,24 @@ impl Strategy for BollingerReversion {
         _ctx: &Context,
     ) -> Result<(), StrategyError> {
         super::stateless_restore(NAME, &state)
+    }
+
+    /// The mean (sell above it) and the lower band (buy below it). The
+    /// decision squares both sides instead of taking a root; the drawn
+    /// band uses `Decimal`'s approximate square root (display only).
+    fn overlay(&self, instrument: &InstrumentId, bars: &[&Candle]) -> Vec<(&'static str, Decimal)> {
+        use rust_decimal::MathematicalOps;
+        if instrument != &self.p.coin {
+            return Vec::new();
+        }
+        let Some(b) = self.band_of(bars.iter().copied()) else {
+            return Vec::new();
+        };
+        let mut out = vec![("mid", b.mid)];
+        if let Some(sd) = b.var.sqrt() {
+            out.push(("lower", b.mid - self.p.k * sd));
+        }
+        out
     }
 
     fn on_candle(&mut self, ctx: &mut Context, c: &Candle) -> Vec<Signal> {

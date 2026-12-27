@@ -19,7 +19,9 @@ pub use error::StrategyError;
 pub use params::{Params, exact_decimal};
 pub use registry::{StrategyRegistration, build, names};
 
-use bot_core::{Candle, CorpAction, Fill, MarketEvent, Order, Signal, Split};
+use bot_core::{
+    Candle, CorpAction, Decimal, Fill, InstrumentId, MarketEvent, Order, Signal, Split,
+};
 
 /// A trading strategy: a pure decision function from market events to
 /// signals.
@@ -122,4 +124,23 @@ pub trait Strategy: Send {
     /// filter), with the reason. Not called for errors that stop the run.
     /// Signals submitted here are routed with the next event's.
     fn on_rejected(&mut self, _ctx: &mut Context, _signal: &Signal, _reason: &str) {}
+
+    /// The lines this strategy decides by, valued at the newest of `bars`:
+    /// `instrument`'s closed candles, oldest first, ending at the bar being
+    /// valued and at most `history_len` long (as the history the strategy
+    /// saw on that bar). Same code and windows as its decisions, so a
+    /// chart can draw exactly what it compared the close with (an SMA, a
+    /// channel, bands); a line without enough bars yet is left out.
+    ///
+    /// Display only: the engine never calls it and nothing here can reach
+    /// a decision, the books or an order. A pure function of `bars` and
+    /// the params: no lookahead (nothing after the newest bar is passed),
+    /// no state. Default: no lines.
+    fn overlay(
+        &self,
+        _instrument: &InstrumentId,
+        _bars: &[&Candle],
+    ) -> Vec<(&'static str, Decimal)> {
+        Vec::new()
+    }
 }

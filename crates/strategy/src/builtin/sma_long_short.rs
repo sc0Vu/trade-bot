@@ -95,13 +95,7 @@ impl SmaLongShort {
     }
 
     fn sma(&self, ctx: &Context) -> Option<Decimal> {
-        let n = self.p.sma_period;
-        let hist = ctx.history(&self.p.coin);
-        if hist.len() < n {
-            return None;
-        }
-        let sum: Decimal = hist.rev().take(n).map(|c| c.close.get()).sum();
-        Some(sum / Decimal::from(n))
+        crate::indicator::sma(ctx.history(&self.p.coin), self.p.sma_period)
     }
 
     fn held(&self, ctx: &Context, c: &Candle) -> Held {
@@ -144,6 +138,17 @@ impl Strategy for SmaLongShort {
         _ctx: &Context,
     ) -> Result<(), StrategyError> {
         super::stateless_restore(NAME, &state)
+    }
+
+    /// The average and, with a band, its edges: long above `upper`,
+    /// short (or flat) below `lower`.
+    fn overlay(&self, instrument: &InstrumentId, bars: &[&Candle]) -> Vec<(&'static str, Decimal)> {
+        super::sma_band_overlay(
+            instrument == &self.p.coin,
+            bars,
+            self.p.sma_period,
+            self.p.band_pct,
+        )
     }
 
     fn on_candle(&mut self, ctx: &mut Context, c: &Candle) -> Vec<Signal> {

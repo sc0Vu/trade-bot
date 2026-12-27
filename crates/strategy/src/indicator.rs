@@ -10,6 +10,35 @@
 
 use bot_core::{Candle, Decimal, Price};
 
+/// Simple moving average: the mean close of the newest `n` candles (the
+/// current bar included). `None` with fewer than `n`, or for an `n` of 0.
+pub fn sma<'a, I>(candles: I, n: usize) -> Option<Decimal>
+where
+    I: DoubleEndedIterator<Item = &'a Candle> + ExactSizeIterator,
+{
+    if n == 0 || candles.len() < n {
+        return None;
+    }
+    let sum: Decimal = candles.rev().take(n).map(|c| c.close.get()).sum();
+    Some(sum / Decimal::from(n))
+}
+
+/// Donchian channel: (highest high, lowest low) of the `n` candles before
+/// the newest, the current bar excluded (a close can't break above its own
+/// high). Needs `n + 1` candles; `None` with fewer, or for an `n` of 0.
+pub fn donchian<'a, I>(candles: I, n: usize) -> Option<(Price, Price)>
+where
+    I: DoubleEndedIterator<Item = &'a Candle> + ExactSizeIterator,
+{
+    if n == 0 || candles.len() < n + 1 {
+        return None;
+    }
+    let prior: Vec<&Candle> = candles.rev().skip(1).take(n).collect();
+    let high = prior.iter().map(|c| c.high).max()?;
+    let low = prior.iter().map(|c| c.low).min()?;
+    Some((high, low))
+}
+
 /// True range of `c`: the largest of its high-low range and the distances
 /// from `prev_close` (the bar before's close) to its high and its low. A gap
 /// between bars counts as movement, which the high-low range alone would
@@ -266,6 +295,41 @@ mod tests {
 
     fn px(s: &str) -> Price {
         s.parse().unwrap()
+    }
+
+    /// Closes 10, 20, 30, 40: SMA 3 = (20 + 30 + 40)/3 = 30, of the first
+    /// three = 20; fewer than n bars or n = 0 → none.
+    #[test]
+    fn sma_is_the_mean_of_the_newest_closes() {
+        let bars: Vec<Candle> = [10, 20, 30, 40]
+            .iter()
+            .enumerate()
+            .map(|(i, c)| {
+                let c = c.to_string();
+                bar(i as i64, &c, &c, &c, &c)
+            })
+            .collect();
+        assert_eq!(sma(bars.iter(), 3), Some(dec!(30)));
+        assert_eq!(sma(bars[..3].iter(), 3), Some(dec!(20)));
+        assert_eq!(sma(bars[..2].iter(), 3), None);
+        assert_eq!(sma(bars.iter(), 0), None);
+    }
+
+    /// Highs 5 9 7 6, lows 1 3 2 4: the channel of 2 before the newest
+    /// (bars 1, 2) = (9, 2); the newest bar's own high/low never count;
+    /// needs n + 1 bars.
+    #[test]
+    fn donchian_spans_the_bars_before_the_newest() {
+        let bars = [
+            bar(0, "3", "5", "1", "3"),
+            bar(1, "4", "9", "3", "4"),
+            bar(2, "5", "7", "2", "5"),
+            bar(3, "5", "60", "0.5", "5"),
+        ];
+        assert_eq!(donchian(bars.iter(), 2), Some((px("9"), px("2"))));
+        assert_eq!(donchian(bars[..3].iter(), 2), Some((px("9"), px("1"))));
+        assert_eq!(donchian(bars[..2].iter(), 2), None);
+        assert_eq!(donchian(bars.iter(), 0), None);
     }
 
     /// Each of the three terms can be the largest.

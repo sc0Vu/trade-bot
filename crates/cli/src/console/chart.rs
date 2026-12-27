@@ -12,7 +12,10 @@
 //! A backtest's answer carries what the chart draws over the bars: every
 //! fill ([`Trade`], a marker: kind, realized P&L, the engine's exits and
 //! the venue's forced closes told apart) and the equity and drawdown
-//! curves ([`curves`]) for the pane under the price.
+//! curves ([`curves`]) for the pane under the price, and the lines the
+//! strategy decides by ([`overlay_lines`]: its own `Strategy::overlay`,
+//! the same indicator code and windows, each bar valued from bars up to
+//! it only).
 
 use super::{Console, Failure, bad};
 use crate::config::Venue;
@@ -262,6 +265,60 @@ pub(super) fn curves(r: &backtest::Report, max: usize) -> (Vec<Point>, Vec<Point
     (curve, drawdown)
 }
 
+/// Most bars per instrument the strategy's lines are computed over; a
+/// longer range gets none (and a note): each bar costs a window's work.
+pub(super) const MAX_OVERLAY_BARS: usize = 100_000;
+
+/// One line the strategy draws over an instrument's candles.
+#[derive(Serialize, Debug, PartialEq)]
+pub(super) struct Line {
+    pub(super) instrument: String,
+    /// The strategy's name for it (`sma`, `upper`, `high`, ...).
+    pub(super) name: &'static str,
+    /// (bar open ms, value as decimal text), oldest first; bars without a
+    /// value yet (too little history) are left out.
+    pub(super) points: Vec<Point>,
+}
+
+/// `strategy`'s lines ([`strategy::Strategy::overlay`]) on `id` over the
+/// bars of `all` opening in `[from, to)`: each bar valued with the bars up
+/// to and including it, at most `history_len` of them (the history the
+/// strategy saw when deciding on that bar; bars before `from` count, as
+/// the backtest's warm-up). Raw cached bars: a split inside the range
+/// isn't rescaled here, as the engine's history is. `None` past
+/// [`MAX_OVERLAY_BARS`].
+pub(super) fn overlay_lines(
+    strategy: &dyn strategy::Strategy,
+    id: &InstrumentId,
+    all: &[Candle],
+    from: i64,
+    to: i64,
+    history_len: usize,
+) -> Option<Vec<Line>> {
+    let start = all.partition_point(|c| c.open_time.as_millis() < from);
+    let end = all.partition_point(|c| c.open_time.as_millis() < to);
+    if end.saturating_sub(start) > MAX_OVERLAY_BARS {
+        return None;
+    }
+    let refs: Vec<&Candle> = all.iter().collect();
+    let mut lines: Vec<Line> = Vec::new();
+    for t in start..end {
+        let window = &refs[(t + 1).saturating_sub(history_len.max(1))..=t];
+        for (name, value) in strategy.overlay(id, window) {
+            let at = (refs[t].open_time.as_millis(), value.normalize().to_string());
+            match lines.iter_mut().find(|l| l.name == name) {
+                Some(l) => l.points.push(at),
+                None => lines.push(Line {
+                    instrument: id.to_string(),
+                    name,
+                    points: vec![at],
+                }),
+            }
+        }
+    }
+    Some(lines)
+}
+
 #[cfg(test)]
 pub(super) mod tests {
     use super::*;
@@ -457,6 +514,107 @@ pub(super) mod tests {
             .await
             .unwrap();
         assert_eq!(lib_rebound.status().as_u16(), 403);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// sma_trend's lines over cached bars, valued from bars up to each one
+    /// (closes 100 102 104 106 108 110 at 0..5 h; SMA 3, band 1%,
+    /// history 3, range from 2 h): SMA at 2 h = (100+102+104)/3 = 102,
+    /// 3 h 104, 4 h 106, 5 h 108; upper ×1.01 = 103.02, 105.04, 107.06,
+    /// 109.08; lower ×0.99 = 100.98, 102.96, 104.94, 106.92. The bars
+    /// before `from` count as warm-up; a bar never sees a later one.
+    #[test]
+    fn strategy_lines_follow_the_decision_windows() {
+        let dir = temp("overlay-sma");
+        let closes: Vec<_> = [100, 102, 104, 106, 108, 110]
+            .iter()
+            .map(|c| rust_decimal::Decimal::from(*c))
+            .collect();
+        write_series(&dir, &closes);
+        let id: InstrumentId = "binance:BTCUSDT".parse().unwrap();
+        let all = backtest::DataDir::new(dir.clone())
+            .read_klines(&id, Interval::H1)
+            .unwrap();
+        let params = strategy::Params::from_toml(
+            "coin = \"binance:BTCUSDT\"\nsma_period = 3\nband_pct = \"0.01\"\nquote_amount = \"100\"\nfee = \"0\"\nslippage_bps = \"0\"\n",
+        )
+        .unwrap();
+        let s = strategy::build("sma_trend", &params).unwrap();
+        let lines = overlay_lines(s.as_ref(), &id, &all, 2 * HOUR, 6 * HOUR, 3).unwrap();
+        let get = |name: &str| -> Vec<(i64, String)> {
+            lines
+                .iter()
+                .find(|l| l.name == name)
+                .unwrap()
+                .points
+                .iter()
+                .map(|(t, v)| (t / HOUR, v.clone()))
+                .collect()
+        };
+        let want = |xs: [&str; 4]| -> Vec<(i64, String)> {
+            xs.iter()
+                .enumerate()
+                .map(|(i, x)| (i as i64 + 2, (*x).to_owned()))
+                .collect()
+        };
+        assert_eq!(get("sma"), want(["102", "104", "106", "108"]));
+        assert_eq!(get("upper"), want(["103.02", "105.04", "107.06", "109.08"]));
+        assert_eq!(get("lower"), want(["100.98", "102.96", "104.94", "106.92"]));
+        assert!(lines.iter().all(|l| l.instrument == "binance:BTCUSDT"));
+        // From the first bar: no value until 3 closes exist.
+        let from0 = overlay_lines(s.as_ref(), &id, &all, 0, 6 * HOUR, 3).unwrap();
+        assert_eq!(from0[0].points.first().map(|p| p.0), Some(2 * HOUR));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// donchian_breakout's channel (2 bars before the current): highs are
+    /// close + 1, lows close − 1 for closes 10 30 20 40 50 → at 2 h
+    /// (bars 0, 1) high 31 low 9; 3 h (1, 2) 31 / 19; 4 h (2, 3) 41 / 19.
+    #[test]
+    fn the_channel_line_excludes_the_current_bar() {
+        let dir = temp("overlay-donchian");
+        let closes: Vec<_> = [10, 30, 20, 40, 50]
+            .iter()
+            .map(|c| rust_decimal::Decimal::from(*c))
+            .collect();
+        write_series(&dir, &closes);
+        let id: InstrumentId = "binance:BTCUSDT".parse().unwrap();
+        let all = backtest::DataDir::new(dir.clone())
+            .read_klines(&id, Interval::H1)
+            .unwrap();
+        let params = strategy::Params::from_toml(
+            "coin = \"binance:BTCUSDT\"\nchannel_period = 2\nquote_amount = \"100\"\nfee = \"0\"\nslippage_bps = \"0\"\n",
+        )
+        .unwrap();
+        let s = strategy::build("donchian_breakout", &params).unwrap();
+        let lines = overlay_lines(s.as_ref(), &id, &all, 0, 5 * HOUR, 500).unwrap();
+        let pts = |name: &str| -> Vec<(i64, String)> {
+            lines
+                .iter()
+                .find(|l| l.name == name)
+                .unwrap()
+                .points
+                .iter()
+                .map(|(t, v)| (t / HOUR, v.clone()))
+                .collect()
+        };
+        let p = |v: [(i64, &str); 3]| {
+            v.iter()
+                .map(|(t, x)| (*t, (*x).to_owned()))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(pts("high"), p([(2, "31"), (3, "31"), (4, "41")]));
+        assert_eq!(pts("low"), p([(2, "9"), (3, "19"), (4, "19")]));
+        // A strategy without lines draws none.
+        let dca = strategy::build(
+            "dca",
+            &strategy::Params::from_toml("coin = \"binance:BTCUSDT\"\nquote_amount = \"10\"\nevery = \"hour\"\nfee = \"0\"\nslippage_bps = \"0\"\n").unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            overlay_lines(dca.as_ref(), &id, &all, 0, 5 * HOUR, 500),
+            Some(vec![])
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

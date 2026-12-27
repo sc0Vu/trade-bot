@@ -85,16 +85,7 @@ impl DonchianBreakout {
     /// (highest high, lowest low) of the `channel_period` candles before the
     /// current one; `None` until that many exist.
     fn channel(&self, ctx: &Context) -> Option<(Price, Price)> {
-        let n = self.p.channel_period;
-        let hist = ctx.history(&self.p.coin);
-        if hist.len() < n + 1 {
-            return None;
-        }
-        // Newest first; skip the current bar.
-        let prior: Vec<&Candle> = hist.rev().skip(1).take(n).collect();
-        let high = prior.iter().map(|c| c.high).max()?;
-        let low = prior.iter().map(|c| c.low).min()?;
-        Some((high, low))
+        crate::indicator::donchian(ctx.history(&self.p.coin), self.p.channel_period)
     }
 
     /// Lot-rounded units held, if a sell of them would pass the venue's
@@ -130,6 +121,17 @@ impl Strategy for DonchianBreakout {
         _ctx: &Context,
     ) -> Result<(), StrategyError> {
         super::stateless_restore(NAME, &state)
+    }
+
+    /// The channel of the bars before the current one: buy on a close
+    /// above `high`, sell on one below `low`.
+    fn overlay(&self, instrument: &InstrumentId, bars: &[&Candle]) -> Vec<(&'static str, Decimal)> {
+        if instrument != &self.p.coin {
+            return Vec::new();
+        }
+        crate::indicator::donchian(bars.iter().copied(), self.p.channel_period)
+            .map(|(h, l)| vec![("high", h.get()), ("low", l.get())])
+            .unwrap_or_default()
     }
 
     fn on_candle(&mut self, ctx: &mut Context, c: &Candle) -> Vec<Signal> {
@@ -385,5 +387,26 @@ mod tests {
             s.restore_state(serde_json::json!({ "v": 2 }), &ctx)
                 .is_err()
         );
+    }
+
+    /// The chart's channel is the decision's: highs 5 9 7 and lows 1 3 2
+    /// before the newest bar (high 60, low 0.5: excluded) → high 9, low 1
+    /// with a 3-bar channel; three bars → nothing yet.
+    #[test]
+    fn overlay_is_the_channel_before_the_current_bar() {
+        let s = build(NAME, &params_with(3)).unwrap();
+        let bars = [
+            ohlc(0, "3", "5", "1", "3"),
+            ohlc(1, "4", "9", "3", "4"),
+            ohlc(2, "5", "7", "2", "5"),
+            ohlc(3, "5", "60", "0.5", "5"),
+        ];
+        let refs: Vec<&Candle> = bars.iter().collect();
+        let id = btcusdt().id.clone();
+        assert_eq!(
+            s.overlay(&id, &refs),
+            vec![("high", dec!(9)), ("low", dec!(1))]
+        );
+        assert!(s.overlay(&id, &refs[..3]).is_empty());
     }
 }

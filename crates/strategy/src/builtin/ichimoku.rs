@@ -104,6 +104,32 @@ impl Strategy for Ichimoku {
         super::stateless_restore(NAME, &state)
     }
 
+    /// Tenkan, kijun and the cloud the current close is judged against
+    /// (its spans as computed `displacement` bars back), over the same
+    /// newest bars as the decision.
+    fn overlay(&self, instrument: &InstrumentId, bars: &[&Candle]) -> Vec<(&'static str, Decimal)> {
+        let n = self.needed();
+        if instrument != &self.p.coin || bars.len() < n {
+            return Vec::new();
+        }
+        indicator::ichimoku(
+            &bars[bars.len() - n..],
+            self.p.tenkan,
+            self.p.kijun,
+            self.p.senkou_b,
+            self.displacement(),
+        )
+        .map(|(tenkan, kijun, bottom, top)| {
+            vec![
+                ("tenkan", tenkan),
+                ("kijun", kijun),
+                ("cloud_top", top),
+                ("cloud_bottom", bottom),
+            ]
+        })
+        .unwrap_or_default()
+    }
+
     fn on_candle(&mut self, ctx: &mut Context, c: &Candle) -> Vec<Signal> {
         let coin = &self.p.coin;
         if !long_flat::deciding(ctx, coin, c) {

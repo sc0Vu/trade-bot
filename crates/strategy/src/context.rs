@@ -102,7 +102,7 @@ impl Context {
     pub fn history(
         &self,
         id: &InstrumentId,
-    ) -> impl DoubleEndedIterator<Item = &Candle> + ExactSizeIterator {
+    ) -> impl DoubleEndedIterator<Item = &Candle> + ExactSizeIterator + Clone {
         self.history.get(id).map(VecDeque::iter).unwrap_or_default()
     }
 

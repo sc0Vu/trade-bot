@@ -113,9 +113,17 @@ impl AtrBreakout {
     /// Entry and stop levels on the current bar; `None` until `period + 1`
     /// candles have closed.
     fn levels(&self, ctx: &Context) -> Option<Levels> {
+        self.levels_of(ctx.history(&self.p.coin))
+    }
+
+    /// The levels over the newest bars of `hist` (oldest first).
+    fn levels_of<'a, I>(&self, hist: I) -> Option<Levels>
+    where
+        I: DoubleEndedIterator<Item = &'a Candle> + ExactSizeIterator + Clone,
+    {
         let n = self.p.period;
-        let atr = indicator::atr(ctx.history(&self.p.coin), n)?;
-        let window: Vec<&Candle> = ctx.history(&self.p.coin).rev().take(n).collect();
+        let atr = indicator::atr(hist.clone(), n)?;
+        let window: Vec<&Candle> = hist.rev().take(n).collect();
         let mid = window.iter().map(|c| c.close.get()).sum::<Decimal>() / Decimal::from(n);
         let peak = window.iter().map(|c| c.high).max()?.get();
         Some(Levels {
@@ -157,6 +165,17 @@ impl Strategy for AtrBreakout {
         _ctx: &Context,
     ) -> Result<(), StrategyError> {
         super::stateless_restore(NAME, &state)
+    }
+
+    /// The two levels: `entry` (mean close + entry_mult·ATR, buy above
+    /// it) and `stop` (highest high − exit_mult·ATR, sell below it).
+    fn overlay(&self, instrument: &InstrumentId, bars: &[&Candle]) -> Vec<(&'static str, Decimal)> {
+        if instrument != &self.p.coin {
+            return Vec::new();
+        }
+        self.levels_of(bars.iter().copied())
+            .map(|l| vec![("entry", l.entry), ("stop", l.stop)])
+            .unwrap_or_default()
     }
 
     fn on_candle(&mut self, ctx: &mut Context, c: &Candle) -> Vec<Signal> {

@@ -724,6 +724,9 @@ struct Outcome {
 #[derive(Serialize)]
 struct BacktestReply {
     strategy: Outcome,
+    /// The lines the strategy decides by, per instrument of the universe
+    /// ([`chart::overlay_lines`]); empty for a strategy without any.
+    overlays: Vec<chart::Line>,
     benchmark: Option<Outcome>,
     /// Why the benchmark couldn't run (the strategy's result stands).
     benchmark_error: Option<String>,
@@ -802,6 +805,7 @@ async fn run_backtest(
         .await
         .map_err(|e| bad(format!("{e:#}")))?;
     let mut strategy = outcome(&report, notes);
+    let overlays = overlays(&c, &r, &mut strategy.notes)?;
     let (benchmark, benchmark_error) = match &r.benchmark {
         None => (None, None),
         Some(sym) => {
@@ -833,9 +837,43 @@ async fn run_backtest(
     };
     Ok(Json(BacktestReply {
         strategy,
+        overlays,
         benchmark,
         benchmark_error,
     }))
+}
+
+/// The strategy's chart lines on each symbol of the request, over the
+/// backtest's range (see [`chart::overlay_lines`]). A symbol whose range
+/// is too long gets none and a note.
+fn overlays(
+    c: &Console,
+    r: &BacktestRequest,
+    notes: &mut Vec<String>,
+) -> Result<Vec<chart::Line>, Failure> {
+    let ids =
+        crate::symbols::qualify(&r.symbols, &r.venue.id()).map_err(|e| bad(format!("{e:#}")))?;
+    let (name, params) = resolve_in(c, &r.choice, &ids)?;
+    let Ok(s) = strategy::build(&name, &params) else {
+        return Ok(Vec::new()); // the backtest itself said why
+    };
+    let interval = parse_interval(&r.interval).map_err(bad)?;
+    let (from, to) = (
+        date::parse(&r.from).map_err(bad)?.as_millis(),
+        date::parse(&r.to).map_err(bad)?.as_millis(),
+    );
+    let mut out = Vec::new();
+    for id in &ids {
+        let all = chart::series(c, id, interval)?;
+        match chart::overlay_lines(s.as_ref(), id, &all, from, to, r.history_len.unwrap_or(500)) {
+            Some(lines) => out.extend(lines),
+            None => notes.push(format!(
+                "chart: {id} has more than {} bars in range: no strategy lines drawn",
+                chart::MAX_OVERLAY_BARS
+            )),
+        }
+    }
+    Ok(out)
 }
 
 /// Cut points the console's property checks try (a backtest or two each).
@@ -1650,10 +1688,23 @@ mod tests {
             "fee": "0.001", "slippage_bps": "0", "history_len": 2,
         }))
         .unwrap();
-        let o = match run_backtest(State(c), Json(r)).await {
-            Ok(j) => j.0.strategy,
+        let reply = match run_backtest(State(c), Json(r)).await {
+            Ok(j) => j.0,
             Err(f) => panic!("{}", f.1),
         };
+        // The SMA it decided by: (c[i-1] + c[i]) / 2 from bar 1 on.
+        let sma: Vec<(i64, &str)> = reply.overlays[0]
+            .points
+            .iter()
+            .map(|(t, v)| (t / HOUR, v.as_str()))
+            .collect();
+        assert_eq!(reply.overlays.len(), 1);
+        assert_eq!(reply.overlays[0].name, "sma");
+        assert_eq!(
+            sma,
+            vec![(1, "100"), (2, "105"), (3, "115"), (4, "105"), (5, "90")]
+        );
+        let o = reply.strategy;
         let trades: Vec<_> = o
             .trades
             .iter()

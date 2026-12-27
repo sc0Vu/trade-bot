@@ -30,6 +30,30 @@ pub(crate) fn check_version(name: &str, state: &serde_json::Value) -> Result<(),
     }
 }
 
+/// [`Strategy::overlay`](crate::Strategy::overlay) of the SMA trend
+/// strategies: `sma` over `period` closes and, with a band, `upper` /
+/// `lower` = sma·(1 ± band). Nothing for another instrument (`ours` false)
+/// or before `period` bars.
+pub(crate) fn sma_band_overlay(
+    ours: bool,
+    bars: &[&bot_core::Candle],
+    period: usize,
+    band: bot_core::Decimal,
+) -> Vec<(&'static str, bot_core::Decimal)> {
+    use bot_core::Decimal;
+    let Some(sma) = crate::indicator::sma(bars.iter().copied(), period).filter(|_| ours) else {
+        return Vec::new();
+    };
+    if band.is_zero() {
+        return vec![("sma", sma)];
+    }
+    vec![
+        ("sma", sma),
+        ("upper", sma * (Decimal::ONE + band)),
+        ("lower", sma * (Decimal::ONE - band)),
+    ]
+}
+
 pub(crate) fn state_error(name: &str, reason: impl ToString) -> StrategyError {
     StrategyError::State {
         strategy: name.to_owned(),
@@ -71,6 +95,79 @@ pub mod tsmom_long_short;
 pub mod turn_of_month;
 pub mod vol_target;
 pub mod volatility_breakout;
+
+#[cfg(test)]
+mod overlay_tests {
+    use super::test_support::candle;
+    use crate::{Params, build};
+    use bot_core::Candle;
+
+    /// Every strategy with chart lines draws them once it has the bars its
+    /// decision needs, and none before (a zig-zag of 40 bars: the newest
+    /// valued with all 40, then with only 1).
+    #[test]
+    fn strategies_with_lines_draw_them_from_enough_bars() {
+        let common = "coin = \"binance:BTCUSDT\"\nfee = \"0.001\"\nslippage_bps = \"10\"\n";
+        let cases = [
+            (
+                "sma_long_short",
+                "sma_period = 3\nnotional = \"1000\"\n",
+                vec!["sma"],
+            ),
+            (
+                "dual_ma_cross",
+                "fast_period = 2\nslow_period = 4\nquote_amount = \"1000\"\n",
+                vec!["fast", "slow"],
+            ),
+            (
+                "bollinger_reversion",
+                "period = 4\nk = \"2\"\nquote_amount = \"1000\"\n",
+                vec!["mid", "lower"],
+            ),
+            (
+                "atr_breakout",
+                "period = 3\nentry_mult = \"1\"\nexit_mult = \"2\"\nquote_amount = \"1000\"\n",
+                vec!["entry", "stop"],
+            ),
+            (
+                "supertrend",
+                "period = 3\nmult = \"2\"\nwindow = 8\nquote_amount = \"1000\"\n",
+                vec!["supertrend"],
+            ),
+            (
+                "ichimoku",
+                "tenkan = 2\nkijun = 3\nsenkou_b = 4\ndisplacement = 2\nquote_amount = \"1000\"\n",
+                vec!["tenkan", "kijun", "cloud_top", "cloud_bottom"],
+            ),
+        ];
+        let bars: Vec<Candle> = (0..40)
+            .map(|i| {
+                candle(
+                    i,
+                    if i % 3 == 0 {
+                        "100"
+                    } else if i % 3 == 1 {
+                        "104"
+                    } else {
+                        "97"
+                    },
+                )
+            })
+            .collect();
+        let refs: Vec<&Candle> = bars.iter().collect();
+        let id = bars[0].instrument.clone();
+        for (name, extra, want) in cases {
+            let s = build(
+                name,
+                &Params::from_toml(&format!("{common}{extra}")).unwrap(),
+            )
+            .unwrap();
+            let got: Vec<&str> = s.overlay(&id, &refs).into_iter().map(|(k, _)| k).collect();
+            assert_eq!(got, want, "{name}");
+            assert!(s.overlay(&id, &refs[..1]).is_empty(), "{name}");
+        }
+    }
+}
 
 #[cfg(test)]
 pub(crate) mod test_support {

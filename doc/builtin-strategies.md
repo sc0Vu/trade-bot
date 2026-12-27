@@ -65,6 +65,15 @@ Registration is that `inventory::submit!`: there is no central list.
 - **Sizes come from params or the books, never the wallet**: the strategy
   can't see balances. Say in the docs what capital a config needs.
 
+Optional: **chart lines**. `Strategy::overlay(instrument, bars)` returns
+the lines the decision compares the close with (an average, a channel,
+bands), valued at the newest of `bars` with the same window code the
+decision uses: factor the computation into one function both call (see
+`sma_trend`, `donchian_breakout`, `atr_breakout`). The console draws them
+over the candles of a backtest; the engine never calls it. Done for
+sma_trend, sma_long_short, dual_ma_cross, bollinger_reversion,
+donchian_breakout, atr_breakout, supertrend and ichimoku.
+
 ## 3. Saved state
 
 After every event the engine saves `save_state()`; a restart hands it to
