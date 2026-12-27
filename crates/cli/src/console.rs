@@ -598,6 +598,69 @@ struct BacktestRequest {
     /// Share of that rate (`--cash-share`, decimal text); `None`: 1.
     #[serde(default)]
     cash_share: Option<String>,
+    /// Stocks whose SEC 8-Ks to replay (`backtest --filings`); empty: none.
+    #[serde(default)]
+    filings: Vec<String>,
+    /// `--filing-window-days`; `None`: 365.
+    #[serde(default)]
+    filing_window_days: Option<u64>,
+    /// `--listing-gate`: item 3.01 gates too.
+    #[serde(default)]
+    listing_gate: bool,
+    /// `--exit-on-bankruptcy`.
+    #[serde(default)]
+    exit_on_bankruptcy: bool,
+    /// Quote stablecoins to watch (`--depeg`); empty: none.
+    #[serde(default)]
+    depeg: Vec<String>,
+    /// `--depeg-threshold` (decimal text); `None` or empty: 0.02.
+    #[serde(default)]
+    depeg_threshold: Option<String>,
+    /// `--depeg-bars`; `None`: 2.
+    #[serde(default)]
+    depeg_bars: Option<usize>,
+    /// `--depeg-exit`.
+    #[serde(default)]
+    depeg_exit: bool,
+}
+
+impl BacktestRequest {
+    /// The guard flags as `backtest` parses them. `only` keeps the filings
+    /// of that one symbol (the benchmark's universe), else all.
+    fn guards(&self, only: Option<&str>) -> Result<crate::GuardArgs, Failure> {
+        let words = |v: &[String]| -> Vec<String> {
+            v.iter()
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty())
+                .collect()
+        };
+        let filings = words(&self.filings)
+            .into_iter()
+            .filter(|k| {
+                only.is_none_or(|sym| {
+                    k.rsplit(':')
+                        .next()
+                        .is_some_and(|s| s.eq_ignore_ascii_case(sym))
+                })
+            })
+            .collect();
+        Ok(crate::GuardArgs {
+            filings,
+            filing_window_days: self.filing_window_days,
+            listing_gate: self.listing_gate,
+            exit_on_bankruptcy: self.exit_on_bankruptcy,
+            depeg: words(&self.depeg),
+            depeg_threshold: self
+                .depeg_threshold
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| parse_decimal(s).map_err(|e| bad(format!("depeg threshold: {e:#}"))))
+                .transpose()?,
+            depeg_bars: self.depeg_bars,
+            depeg_exit: self.depeg_exit,
+        })
+    }
 }
 
 /// One run's figures for the page; money and ratios as exact strings.
@@ -659,60 +722,64 @@ async fn run_backtest(
         ));
     };
     let (name, params) = resolve(&c, &r.choice)?;
-    let args = |strategy: String, symbols: &[String]| -> Result<BacktestArgs, Failure> {
-        Ok(BacktestArgs {
-            strategy,
-            venue: r.venue,
-            params: None,
-            symbol: symbols
-                .iter()
-                .map(|s| Symbol::new(s).map_err(bad))
-                .collect::<Result<_, _>>()?,
-            interval: parse_interval(&r.interval).map_err(bad)?,
-            from: date::parse(&r.from).map_err(bad)?,
-            to: date::parse(&r.to).map_err(bad)?,
-            initial_cash: parse_decimal(&r.initial_cash).map_err(|e| bad(format!("{e:#}")))?,
-            fee: optional_fee(&r.fee)?,
-            slippage_bps: parse_decimal(&r.slippage_bps).map_err(|e| bad(format!("{e:#}")))?,
-            slippage_extended_bps: None,
-            slippage_overnight_bps: None,
-            delistings: None,
-            splits: None,
-            dividends: None,
-            dividend_tax: Decimal::new(3, 1),
-            max_volume_share: None,
-            max_gap_hours: None,
-            earn_ratio: None,
-            earn_apr: None,
-            delist_exit_hours: 24,
-            kill_drawdown: None,
-            max_exposure: None,
-            perp_symbol: Vec::new(),
-            perp_cash: None,
-            perp_fee: Decimal::new(5, 4),
-            history_len: r.history_len.unwrap_or(500),
-            data_dir: c.data_dir.clone(),
-            leverage: r.leverage,
-            margin: MarginArg::Isolated,
-            cfd: false,
-            clearance: None,
-            guards: Default::default(),
-            indicators: r.indicators.clone(),
-            risk_free: r.risk_free.clone().filter(|k| !k.trim().is_empty()),
-            cash_interest: r.cash_interest.clone().filter(|k| !k.trim().is_empty()),
-            cash_share: r
-                .cash_share
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(|s| parse_decimal(s).map_err(|e| bad(format!("cash share: {e:#}"))))
-                .transpose()?,
-        })
-    };
+    // `bench`: the benchmark run, whose universe is its one symbol: only
+    // that symbol's filings apply to it (the same gates, the same data).
+    let args =
+        |strategy: String, symbols: &[String], bench: bool| -> Result<BacktestArgs, Failure> {
+            let only = bench.then(|| symbols.first().map(String::as_str)).flatten();
+            Ok(BacktestArgs {
+                strategy,
+                venue: r.venue,
+                params: None,
+                symbol: symbols
+                    .iter()
+                    .map(|s| Symbol::new(s).map_err(bad))
+                    .collect::<Result<_, _>>()?,
+                interval: parse_interval(&r.interval).map_err(bad)?,
+                from: date::parse(&r.from).map_err(bad)?,
+                to: date::parse(&r.to).map_err(bad)?,
+                initial_cash: parse_decimal(&r.initial_cash).map_err(|e| bad(format!("{e:#}")))?,
+                fee: optional_fee(&r.fee)?,
+                slippage_bps: parse_decimal(&r.slippage_bps).map_err(|e| bad(format!("{e:#}")))?,
+                slippage_extended_bps: None,
+                slippage_overnight_bps: None,
+                delistings: None,
+                splits: None,
+                dividends: None,
+                dividend_tax: Decimal::new(3, 1),
+                max_volume_share: None,
+                max_gap_hours: None,
+                earn_ratio: None,
+                earn_apr: None,
+                delist_exit_hours: 24,
+                kill_drawdown: None,
+                max_exposure: None,
+                perp_symbol: Vec::new(),
+                perp_cash: None,
+                perp_fee: Decimal::new(5, 4),
+                history_len: r.history_len.unwrap_or(500),
+                data_dir: c.data_dir.clone(),
+                leverage: r.leverage,
+                margin: MarginArg::Isolated,
+                cfd: false,
+                clearance: None,
+                guards: r.guards(only)?,
+                indicators: r.indicators.clone(),
+                risk_free: r.risk_free.clone().filter(|k| !k.trim().is_empty()),
+                cash_interest: r.cash_interest.clone().filter(|k| !k.trim().is_empty()),
+                cash_share: r
+                    .cash_share
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|s| parse_decimal(s).map_err(|e| bad(format!("cash share: {e:#}"))))
+                    .transpose()?,
+            })
+        };
     if r.symbols.is_empty() {
         return Err(bad("pick at least one symbol"));
     }
-    let main = args(name, &r.symbols)?;
+    let main = args(name, &r.symbols, false)?;
     let (report, notes) = backtest_report(&main, params)
         .await
         .map_err(|e| bad(format!("{e:#}")))?;
@@ -720,7 +787,7 @@ async fn run_backtest(
     let (benchmark, benchmark_error) = match &r.benchmark {
         None => (None, None),
         Some(sym) => {
-            let b = args("buy_and_hold".into(), std::slice::from_ref(sym))?;
+            let b = args("buy_and_hold".into(), std::slice::from_ref(sym), true)?;
             // 1% of the cash left over, as the examples do: a quote-budget
             // buy plus its fee must fit.
             let budget = (b.initial_cash * Decimal::new(99, 2)).round_dp(2);
@@ -834,7 +901,7 @@ fn check_input(c: &Console, r: &BacktestRequest) -> Result<CheckInput, Failure> 
         paper,
     )
     .map_err(bad)?;
-    let events = if r.indicators.is_empty() {
+    let mut events = if r.indicators.is_empty() {
         Vec::new()
     } else {
         let to = date::parse(&r.to).map_err(bad)?;
@@ -842,6 +909,16 @@ fn check_input(c: &Console, r: &BacktestRequest) -> Result<CheckInput, Failure> 
             .map_err(|e| bad(format!("{e:#}")))?
             .0
     };
+    // Filings and depegs as `backtest_report` replays them, so the check
+    // sees the gates the backtest ran with.
+    let guards = r.guards(None)?;
+    events.extend(
+        guards
+            .events(&c.data_dir, &ids)
+            .map_err(|e| bad(format!("{e:#}")))?
+            .0,
+    );
+    events.sort_by_key(bot_core::MarketEvent::ts);
     Ok(CheckInput {
         name,
         params,
@@ -852,6 +929,8 @@ fn check_input(c: &Console, r: &BacktestRequest) -> Result<CheckInput, Failure> 
         config: engine::EngineConfig {
             whitelist: ids,
             history_len: r.history_len.unwrap_or(500),
+            filings: guards.filing_gate(),
+            depeg: guards.depeg_gate(),
             ..Default::default()
         },
     })
@@ -876,6 +955,12 @@ async fn lookahead(
     )
     .await
     .map_err(|e| bad(format!("{e:#}")))?;
+    let ids =
+        crate::symbols::qualify(&r.symbols, &r.venue.id()).map_err(|e| bad(format!("{e:#}")))?;
+    r.guards(None)?
+        .fetch_missing(&c.data_dir, &ids, date::parse(&r.to).map_err(bad)?)
+        .await
+        .map_err(|e| bad(format!("{e:#}")))?;
     let i = check_input(&c, &r)?;
     let checked = backtest::check_lookahead_with_events(
         &i.instruments,
@@ -1160,6 +1245,151 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
         d
+    }
+
+    /// The backtest form's guard fields reach `backtest_report` as the
+    /// CLI's flags do (same fixture and expectations as main's
+    /// `backtests_gate_on_cached_filings_and_depegs`): dca buys hourly from
+    /// flat 100 bars; plain, equity first moves at 2h − 1; USDT off its peg
+    /// until known back at 5h10 → first at 7h − 1; an 8-K with item 1.03
+    /// known at 0:15 → no fill, the buy-and-hold benchmark gated too (its
+    /// symbol's filings apply to it). The lookahead check runs with them.
+    #[tokio::test]
+    async fn the_backtest_form_replays_filings_and_depegs() {
+        use bot_core::{Asset, AssetClass, Candle, CandleSpec, Instrument, InstrumentSpec};
+        use bot_core::{Interval, Price, Qty};
+        const HOUR: i64 = 3_600_000;
+        let dir = temp("guards");
+        let data = backtest::DataDir::new(dir.clone());
+        let id: bot_core::InstrumentId = "binance:BTCUSDT".parse().unwrap();
+        data.write_instrument(
+            &Instrument::new(InstrumentSpec {
+                id: id.clone(),
+                class: AssetClass::Spot,
+                base: Asset::new("BTC").unwrap(),
+                quote: Asset::new("USDT").unwrap(),
+                tick_size: Price::new(dec!(0.01)),
+                lot_size: Qty::new(dec!(0.00001)),
+                min_qty: Qty::new(dec!(0.00001)),
+                min_notional: Notional::new(dec!(5)),
+                max_open_orders: None,
+                max_open_stops: None,
+                price_band: None,
+            })
+            .unwrap(),
+        )
+        .unwrap();
+        let bars: Vec<Candle> = (0..49)
+            .map(|i: i64| {
+                Candle::new(CandleSpec {
+                    instrument: id.clone(),
+                    interval: Interval::H1,
+                    open_time: Timestamp::from_millis(i * HOUR),
+                    close_time: Timestamp::from_millis(i * HOUR + HOUR - 1),
+                    open: Price::new(dec!(100)),
+                    high: Price::new(dec!(100)),
+                    low: Price::new(dec!(100)),
+                    close: Price::new(dec!(100)),
+                    volume: Qty::new(dec!(1)),
+                    quote_volume: Notional::new(dec!(100)),
+                })
+                .unwrap()
+            })
+            .collect();
+        data.write_klines(&id, Interval::H1, &bars).unwrap();
+        let mut csv = String::from("open_ms,close\n");
+        for h in -3..60i64 {
+            let c = if h < 3 { "0.95" } else { "1.0" };
+            csv.push_str(&format!("{},{c}\n", h * HOUR));
+        }
+        let p_dir = dir.join("depeg").join("bitstamp");
+        std::fs::create_dir_all(&p_dir).unwrap();
+        std::fs::write(p_dir.join("USDTUSD-1h.csv"), csv).unwrap();
+        let f_dir = dir.join("filings").join("sec");
+        std::fs::create_dir_all(&f_dir).unwrap();
+        std::fs::write(
+            f_dir.join("BTCUSDT.json"),
+            r#"{"ticker":"BTCUSDT","cik":1,"filings":[{"accession":"0000000001-70-000001","form":"8-K","items":["1.03"],"accepted_at":0}]}"#,
+        )
+        .unwrap();
+        let c = console_at_data(&dir);
+        let request = |extra: serde_json::Value| -> BacktestRequest {
+            let mut v = serde_json::json!({
+                "strategy": "dca",
+                "params": "coin = \"binance:BTCUSDT\"\nquote_amount = \"10\"\nevery = \"hour\"\nfee = \"0.001\"\nslippage_bps = \"0\"\n",
+                "venue": "binance", "symbols": ["BTCUSDT"], "interval": "1h",
+                "from": "1970-01-01", "to": "1970-01-03", "initial_cash": "1000",
+                "fee": "0.001", "slippage_bps": "0", "history_len": 1,
+            });
+            for (k, x) in extra.as_object().unwrap() {
+                v[k] = x.clone();
+            }
+            serde_json::from_value(v).unwrap()
+        };
+        let first_move = |o: &Outcome| {
+            o.curve
+                .iter()
+                .find(|(_, e)| e.parse::<Decimal>().unwrap() != dec!(1000))
+                .map(|(t, _)| *t)
+        };
+        let run = |extra| {
+            let c = c.clone();
+            let r = request(extra);
+            async move {
+                match run_backtest(State(c), Json(r)).await {
+                    Ok(j) => j.0,
+                    Err(f) => panic!("{}", f.1),
+                }
+            }
+        };
+
+        let plain = run(serde_json::json!({})).await;
+        assert_eq!(first_move(&plain.strategy), Some(2 * HOUR - 1));
+        let depeg = run(serde_json::json!({"depeg": ["USDT"]})).await;
+        assert_eq!(
+            first_move(&depeg.strategy),
+            Some(7 * HOUR - 1),
+            "{:?}",
+            depeg.strategy.notes
+        );
+        let filed = run(serde_json::json!({
+            "filings": ["BTCUSDT"], "listing_gate": true, "benchmark": "BTCUSDT",
+        }))
+        .await;
+        assert_eq!(filed.strategy.fills, 0, "{:?}", filed.strategy.notes);
+        assert!(
+            filed
+                .strategy
+                .notes
+                .iter()
+                .any(|n| n.contains("1 SEC 8-Ks replayed")),
+            "{:?}",
+            filed.strategy.notes
+        );
+        assert_eq!(filed.benchmark.as_ref().map(|b| b.fills), Some(0));
+        // Another universe's stock is refused, as by the CLI.
+        let other = request(serde_json::json!({"filings": ["ETHUSDT"]}));
+        let err = run_backtest(State(c.clone()), Json(other))
+            .await
+            .err()
+            .unwrap();
+        assert!(err.1.contains("not in the whitelist"), "{}", err.1);
+        let bad = request(serde_json::json!({"depeg": ["USDT"], "depeg_threshold": "x"}));
+        assert!(run_backtest(State(c.clone()), Json(bad)).await.is_err());
+
+        let checked = match lookahead(
+            State(c.clone()),
+            Json(request(
+                serde_json::json!({"depeg": ["USDT"], "filings": ["BTCUSDT"]}),
+            )),
+        )
+        .await
+        {
+            Ok(j) => j.0,
+            Err(f) => panic!("{}", f.1),
+        };
+        assert!(checked.passed, "{:?}", checked.error);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Own page: allowed. Another site's Host (DNS rebinding) or Origin,

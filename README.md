@@ -1037,7 +1037,9 @@ trade-bot backtest --strategy dca --symbol BTCUSDC --interval 1h \
 A filings cache missing or written before `--to` is downloaded first (with
 the agent set; else the cache alone, with a warning); a depeg cache ending
 before `--to` is extended. Runs keep both caches current. The ticker map is
-today's: a company no longer listed can't be looked up by ticker.
+today's: a company no longer listed can't be looked up by ticker. The
+console's backtest form has the same fields (*SEC filings of*, *Depeg
+guard on*).
 
 ## Market indicators
 

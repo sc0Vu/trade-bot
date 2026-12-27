@@ -1716,6 +1716,65 @@ impl GuardArgs {
         }
     }
 
+    /// The `--filings` symbols as ids of `whitelist`, checked.
+    fn watched(&self, whitelist: &[InstrumentId]) -> anyhow::Result<Vec<InstrumentId>> {
+        anyhow::ensure!(
+            self.filing_window_days != Some(0),
+            "--filing-window-days must be >= 1"
+        );
+        self.filings
+            .iter()
+            .map(|k| config::whitelisted(k, whitelist, "--filings"))
+            .collect()
+    }
+
+    /// Brings the filing and depeg caches up to `to` (what the flags ask
+    /// for only); notes what it did.
+    async fn fetch_missing(
+        &self,
+        data_dir: &std::path::Path,
+        whitelist: &[InstrumentId],
+        to: Timestamp,
+    ) -> anyhow::Result<Vec<String>> {
+        let mut notes = Vec::new();
+        if !self.filings.is_empty() {
+            let watched = self.watched(whitelist)?;
+            notes.extend(
+                filings::fetch_missing(&filings::Hosts::default(), data_dir, &watched, to).await?,
+            );
+        }
+        if !self.depeg.is_empty() {
+            let (assets, _) = self.depeg_rule()?;
+            notes.extend(depeg::fetch_missing(depeg::BITSTAMP, data_dir, &assets, to).await?);
+        }
+        Ok(notes)
+    }
+
+    /// The cached filings and depeg transitions the flags ask for, as
+    /// events oldest first, with notes. Reads the caches only (backtest and
+    /// the console's lookahead check alike).
+    fn events(
+        &self,
+        data_dir: &std::path::Path,
+        whitelist: &[InstrumentId],
+    ) -> anyhow::Result<(Vec<MarketEvent>, Vec<String>)> {
+        let mut out = Vec::new();
+        let mut notes = Vec::new();
+        if !self.filings.is_empty() {
+            let (events, n) = filings::events(data_dir, &self.watched(whitelist)?)?;
+            out.extend(events);
+            notes.extend(n);
+        }
+        if !self.depeg.is_empty() {
+            let (assets, rule) = self.depeg_rule()?;
+            let (events, n) = depeg::events(data_dir, &assets, rule)?;
+            out.extend(events);
+            notes.extend(n);
+        }
+        out.sort_by_key(MarketEvent::ts);
+        Ok((out, notes))
+    }
+
     /// The watched coins and the rule, checked.
     fn depeg_rule(&self) -> anyhow::Result<(Vec<bot_core::Asset>, depeg::Rule)> {
         let d = depeg::Rule::default();
@@ -2023,28 +2082,9 @@ async fn backtest_report(
         provider = provider.with_events(events);
         notes.extend(n);
     }
-    if !a.guards.filings.is_empty() {
-        anyhow::ensure!(
-            a.guards.filing_window_days != Some(0),
-            "--filing-window-days must be >= 1"
-        );
-        let watched = a
-            .guards
-            .filings
-            .iter()
-            .map(|k| config::whitelisted(k, &ids, "--filings"))
-            .collect::<anyhow::Result<Vec<_>>>()?;
-        notes.extend(
-            filings::fetch_missing(&filings::Hosts::default(), &a.data_dir, &watched, a.to).await?,
-        );
-        let (events, n) = filings::events(&a.data_dir, &watched)?;
-        provider = provider.with_events(events);
-        notes.extend(n);
-    }
-    if !a.guards.depeg.is_empty() {
-        let (assets, rule) = a.guards.depeg_rule()?;
-        notes.extend(depeg::fetch_missing(depeg::BITSTAMP, &a.data_dir, &assets, a.to).await?);
-        let (events, n) = depeg::events(&a.data_dir, &assets, rule)?;
+    if !a.guards.filings.is_empty() || !a.guards.depeg.is_empty() {
+        notes.extend(a.guards.fetch_missing(&a.data_dir, &ids, a.to).await?);
+        let (events, n) = a.guards.events(&a.data_dir, &ids)?;
         provider = provider.with_events(events);
         notes.extend(n);
     }

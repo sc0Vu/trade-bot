@@ -219,6 +219,23 @@
       <div><label for="cs_in" title="Share of that rate paid, in (0, 1]">share</label>
         <input id="cs_in" placeholder="1" spellcheck="false"></div>
     </div>
+    <div class="row">
+      <div><label for="fil_in" title="Whitelisted US stocks whose SEC 8-K filings to replay (needs SEC_USER_AGENT in the console's env to download; cached under data/filings). After a bankruptcy filing (item 1.03) opening orders are refused for the window">SEC filings of</label>
+        <input id="fil_in" placeholder="empty = none, e.g. AAPL,MSFT" spellcheck="false"></div>
+      <div><label for="filw_in" title="Days the filing gate holds after the filing">gate days</label>
+        <input id="filw_in" placeholder="365" spellcheck="false"></div>
+      <div><label title="Also refuse opening orders after item 3.01 (listing notice; a voluntary exchange move is filed under it too)"><input id="fill_in" type="checkbox"> listing gate</label>
+        <label title="Close the position at market after item 1.03"><input id="filx_in" type="checkbox"> exit on bankruptcy</label></div>
+    </div>
+    <div class="row">
+      <div><label for="dp_in" title="Quote stablecoins to watch against Bitstamp's hourly USD price (keyless): while one is off its peg, opening orders priced in it are refused">Depeg guard on</label>
+        <input id="dp_in" placeholder="empty = none, e.g. USDT,USDC" spellcheck="false"></div>
+      <div><label for="dpt_in" title="Largest distance from $1 still counted as pegged">threshold</label>
+        <input id="dpt_in" placeholder="0.02" spellcheck="false"></div>
+      <div><label for="dpb_in" title="Consecutive hourly closes that change the peg state">bars</label>
+        <input id="dpb_in" placeholder="2" spellcheck="false"></div>
+      <div><label title="Close positions priced in a depegged coin at market (paid in that coin)"><input id="dpx_in" type="checkbox"> exit on depeg</label></div>
+    </div>
     <label for="bench">Benchmark: buy and hold</label>
     <select id="bench"></select>
     <div class="bar"><button id="run" class="primary">Run backtest</button>
@@ -448,7 +465,7 @@ async function run() {
     risk_free: $("rf_in").value.trim() || null,
     cash_interest: $("ci_in").value.trim() || null,
     cash_share: $("cs_in").value.trim() || null,
-  });
+  }, guards());
   if (!body.slippage_bps) { setStatus($("runstatus"), "Set slippage: a market order never fills at the price it saw.", "err"); return; }
   $("run").disabled = true;
   setStatus($("runstatus"), "running…");
@@ -470,11 +487,23 @@ function checkBody() {
     slippage_bps: $("slip").value.trim() || "0",
     history_len: parseInt($("hist").value, 10) || 500,
     indicators: macroKeys(),
-  });
+  }, guards());
 }
 
 function macroKeys() {
   return $("macro_in").value.split(",").map((s) => s.trim()).filter((s) => s);
+}
+
+/// The filing and depeg guard fields, as `backtest --filings ..` / `--depeg ..`.
+function guards() {
+  const list = (id) => $(id).value.split(",").map((s) => s.trim()).filter((s) => s);
+  const int = (id) => { const n = parseInt($(id).value, 10); return Number.isFinite(n) ? n : null; };
+  return {
+    filings: list("fil_in"), filing_window_days: int("filw_in"),
+    listing_gate: $("fill_in").checked, exit_on_bankruptcy: $("filx_in").checked,
+    depeg: list("dp_in"), depeg_threshold: $("dpt_in").value.trim() || null,
+    depeg_bars: int("dpb_in"), depeg_exit: $("dpx_in").checked,
+  };
 }
 
 /// Runs a property check; `label` names it, `vacuous` explains a pass
