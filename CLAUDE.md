@@ -1052,6 +1052,22 @@ by signed `GET /api/v3/account` + `canTrade`, bad key = error before first candl
    Config: `[paper]` + `[perp]` required (fills local only), leverage ≤ coin maxLeverage, cross refused
    on onlyIsolated, no 1s / URL overrides / key vars, live refused; no db/resume. Smoke 2026-12-25: 1m
    sma_long_short BTC, fill at next open, fee 0.045%. No signed client: no order ever sent.
+1j. **Bar sources** (`--source tiingo|alpaca` on fetch-data / backtest / sweep, console "Bars from";
+   `cli::sources`, `backtest::source`): a backtest's VENUE keeps filters, fees, fill model, asset class; a
+   SOURCE replaces only its bars. `fetch-data --source` = `fetch_reference` (venue: filters + fee; eToro
+   dividends) + `fetch_bars` (`BarSource`; every `HistorySource` is one) into
+   `klines/<source>/<TICKER>-<iv>.jsonl`, ids `<source>:<TICKER>` (never the venue's cache).
+   `DataDir::with_sourcing(BarSourcing)` reads the source series, `recut` to the venue id + day:
+   `DayCut::NewYork17` (eToro: D = 17:00 NY D−1 → 17:00 D), `NewYorkMidnight` (Alpaca); trading date =
+   UTC date of source open + 12 h; eToro `.RTH` drops bars not touching 9:30–16:00 NY. Venues etoro +
+   alpaca only; tiingo 1d only; alpaca-on-alpaca refused. Ticker: `.RTH` dropped, Tiingo `.`→`-`,
+   `--source-symbol V=T`. Warning "bars from <source> …, live and paper runs trade <venue>'s own prices";
+   `run` has no --source. results.json `bars` required iff a command has --source. Raw prices only
+   (adjusted = double-counted dividends/splits under our replay). Tiingo (`exchange::tiingo`, docs
+   2026-12-28): `/tiingo/daily/<t>/prices`, env `TIINGO_API_KEY` (header, never URL), numbers from text,
+   quote volume ≈ v·mean(ohlc), day kept 2 h after close (corrections to 20:00 NY), limiter 50/h; free
+   plan = personal use, own token, cached bars not to be published. Checked: eToro SPY.RTH recast as
+   Tiingo stamps → backtest = eToro's own exactly (12600.21119192). Never run with a real key.
 1c. **eToro** — `exchange::etoro` (docs api-portal.etoro.com, read
    2026-11-18; OpenAPI v1.417.0). A broker: positions, not an order book.
    Keys `ETORO_PUBLIC_KEY` (x-api-key) + `ETORO_PRIVATE_KEY` (x-user-key),
