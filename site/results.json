@@ -2108,6 +2108,95 @@
     "python3 research/fomc/placebo.py data 1"
    ],
    "source": "research/fomc/pre_fomc.rhai"
+  },
+  {
+   "id": "vol-managed-spy",
+   "title": "Volatility-managed SPY",
+   "question": "Moreira and Muir (Journal of Finance, 2017) scale a portfolio by the inverse of last month's variance: more in calm months, less in wild ones, with a higher Sharpe ratio. Does sizing SPY by its recent volatility beat holding it?",
+   "measured": "2026-12-28",
+   "market": "eToro SPY (24/5 session), daily bars",
+   "window": [
+    "2019-01-01",
+    "2026-12-01"
+   ],
+   "method": "walk-forward",
+   "costs": "no order fee (eToro charges ETFs none, read 2026-12-21), slippage 5 bps; dividends replayed (longs 70%)",
+   "sizing": "vol_target manages $9,000 of $10,000 at weight min(1, target_vol / annualized volatility); 365 days' training, 90 days' test, 28 windows",
+   "rows": [
+    {
+     "name": "buy and hold",
+     "role": "benchmark",
+     "final": "29036.85",
+     "start": "10000",
+     "return_pct": "+190.4",
+     "max_drawdown_pct": "30.65",
+     "sharpe": "0.87",
+     "note": "CAGR 14.42%",
+     "strategy": "buy_and_hold",
+     "params": "coin = \"SPY\"\nquote_amount = \"9000\"\nfee = \"0.0002\"\nslippage_bps = \"5\"\n",
+     "command": "trade-bot backtest --venue etoro --strategy buy_and_hold --symbol SPY --interval 1d --from 2019-01-01 --to 2026-12-01 --initial-cash 10000 --slippage-bps 5 --history-len 300 --params p.toml"
+    },
+    {
+     "name": "buy and hold, the walk-forward's test windows chained",
+     "role": "benchmark",
+     "return_pct": "+112.6",
+     "strategy": "buy_and_hold",
+     "params": "coin = \"SPY\"\nquote_amount = \"9000\"\nfee = \"0.0002\"\nslippage_bps = \"5\"\n[sweep]\nquote_amount = [\"9000\"]\n",
+     "command": "trade-bot sweep --venue etoro --strategy buy_and_hold --params grid.toml --symbol SPY --interval 1d --from 2019-01-01 --to 2026-12-01 --initial-cash 10000 --slippage-bps 5 --history-len 300 --train-days 365 --test-days 90"
+    },
+    {
+     "name": "vol_target picks, chained",
+     "role": "strategy",
+     "return_pct": "+54.3",
+     "note": "grid target_vol {0.10, 0.15, 0.20} × vol_period {20, 60} × band {0.05, 0.10}; median combination +65.0%; pick beat the median in 12 of 28 windows; train +12.71% → test +1.70% a window; deflated Sharpe > 0.95 in 7 of 28",
+     "strategy": "vol_target",
+     "params": "coin = \"SPY\"\ncapital = \"9000\"\nmax_weight = \"1\"\nfee = \"0\"\nslippage_bps = \"5\"\n[sweep]\ntarget_vol = [\"0.10\", \"0.15\", \"0.20\"]\nvol_period = [20, 60]\nband = [\"0.05\", \"0.10\"]\n",
+     "command": "trade-bot sweep --venue etoro --strategy vol_target --params grid.toml --symbol SPY --interval 1d --from 2019-01-01 --to 2026-12-01 --initial-cash 10000 --slippage-bps 5 --history-len 300 --train-days 365 --test-days 90"
+    },
+    {
+     "name": "vol_target 0.15, 20 days, band 0.05, whole window (best Sharpe of the grid, picked in hindsight)",
+     "role": "strategy",
+     "final": "22415.34",
+     "start": "10000",
+     "return_pct": "+124.2",
+     "max_drawdown_pct": "15.11",
+     "sharpe": "0.95",
+     "note": "CAGR 10.74%; the grid's 12 combinations: CAGR 6.3–12.1%, drawdown 10.3–21.6%, Sharpe 0.76–0.95",
+     "strategy": "vol_target",
+     "params": "coin = \"SPY\"\ncapital = \"9000\"\ntarget_vol = \"0.15\"\nvol_period = 20\nmax_weight = \"1\"\nband = \"0.05\"\nfee = \"0\"\nslippage_bps = \"5\"\n",
+     "command": "trade-bot backtest --venue etoro --strategy vol_target --symbol SPY --interval 1d --from 2019-01-01 --to 2026-12-01 --initial-cash 10000 --slippage-bps 5 --history-len 300 --params p.toml"
+    },
+    {
+     "name": "vol_target 0.20, 20 days, band 0.10, whole window",
+     "role": "strategy",
+     "final": "24741.24",
+     "start": "10000",
+     "return_pct": "+147.4",
+     "max_drawdown_pct": "18.27",
+     "sharpe": "0.94",
+     "note": "CAGR 12.13%",
+     "strategy": "vol_target",
+     "params": "coin = \"SPY\"\ncapital = \"9000\"\ntarget_vol = \"0.20\"\nvol_period = 20\nmax_weight = \"1\"\nband = \"0.10\"\nfee = \"0\"\nslippage_bps = \"5\"\n",
+     "command": "trade-bot backtest --venue etoro --strategy vol_target --symbol SPY --interval 1d --from 2019-01-01 --to 2026-12-01 --initial-cash 10000 --slippage-bps 5 --history-len 300 --params p.toml"
+    },
+    {
+     "name": "the paper's rule, outside the engine: monthly weight ∝ 1 / last month's variance, scaled to SPY's volatility, uncapped (up to 4.1x), borrowing at the 3-month bill rate",
+     "role": "strategy",
+     "return_pct": "+73.3",
+     "max_drawdown_pct": "27.5",
+     "sharpe": "0.32",
+     "note": "prices only, 2019-02 to 2026-11; SPY held on the same reading +171.5%, Sharpe 0.63 (both over the bill rate); capped at 2x +73.3%, Sharpe 0.35; capped at 1x +97.4%, Sharpe 0.58. Financing at the bill rate is the cheapest case: real margin costs more"
+    }
+   ],
+   "verdict": "risk-only",
+   "finding": "Sizing by volatility halves the drawdown (15–20% against 31%) and in hindsight lifts Sharpe a little (0.95 against 0.87), but on spot it can only hold less than all of the capital, never more, so it gives up return: the grid's best made +124% against +190% for holding, and parameters chosen on the past year made +54% chained out of sample against +65% for the median combination and +113% for holding over the same windows. The deflated Sharpe cleared 0.95 in only 7 of 28 training windows. Moreira and Muir's gain needs leverage in calm months, which the engine can't model on eToro: vol_target caps the weight at 1 on spot, a 1x CFD is the same exposure plus a 0.15% fee a side, and leveraged CFDs pay overnight fees the backtester doesn't model. Outside the engine, their uncapped rule financed at the bill rate did worse than holding here (Sharpe 0.32 against 0.63): a calm January put it at 1.6x for February 2020 as the fall began, and March's variance held it at 0.02–0.3x through the April–July rebound. Seven years with one crash is too little to judge the paper's 1926–2015 result, but nothing here argues for building leverage.",
+   "how": "trade-bot sweep and backtest rows as listed. vol_target annualizes by bars in a 365-day year, so on daily SPY bars (about 247 a year) its volatility reads about 1.2x the trading-day figure and target_vol 0.15 acts like 0.125. The paper's rule: research/vol_managed.py over the cached daily closes and FRED 3-month bill rate (calendar months, weight from the previous month's sum of squared daily returns, scale set over the whole window as in the paper, which leaves Sharpe unchanged).",
+   "setup": [
+    "trade-bot fetch-macro",
+    "trade-bot fetch-data --venue etoro --symbol SPY --interval 1d --from 2018-08-01",
+    "python3 research/vol_managed.py data"
+   ],
+   "source": "research/vol_managed.py"
   }
  ]
 }

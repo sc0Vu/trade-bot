@@ -4,7 +4,7 @@ The scripts behind results on the project page's
 [Results](https://sc0vu.github.io/trade-bot/results.html) tab
 (`site/results.json`) that no built-in strategy or example covers. They
 are kept so those numbers can be reproduced, not as strategies to run:
-every one of them measured no edge (`funding-spread-perps`: inconclusive, not robust).
+every one of them measured no edge (`funding-spread-perps`: inconclusive, not robust; `vol-managed-spy`: lower risk, not more return).
 
 | File | Result |
 |---|---|
@@ -18,6 +18,7 @@ every one of them measured no edge (`funding-spread-perps`: inconclusive, not ro
 | `funding_spread_hold.sh` | `funding-spread-perps`: holding the same perpetuals equally (one backtest per coin, or the sweep's test windows chained) |
 | `funding_spread_pit.py` | `funding-spread-perps`: the rule on a point-in-time universe (the 40 most traded Binance perps of December 2021, delisted ones included), outside the engine |
 | `fomc/` | `pre-fomc-drift-spy`: SPY held only from 24 hours to 1 hour before each scheduled FOMC statement (`pre_fomc.rhai`; `params.toml` = the Fed's calendar 2018–2026, sourced), and `placebo.py`: per-event statistics and random-day placebo, outside the engine |
+| `vol_managed.py` | `vol-managed-spy`: Moreira and Muir's monthly inverse-variance SPY, uncapped and capped, financed at the bill rate, outside the engine (the engine rows use the built-in `vol_target`) |
 | `oi_positioning/` | `oi-positioning-perps`: open interest, long/short ratios and taker ratio against the next day's and week's return on six perpetuals (`fetch.py` downloads, `analyze.py` measures), outside the engine |
 
 The `.rhai` files need a build with the `rhai` feature. Each result's
