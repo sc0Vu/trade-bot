@@ -1092,7 +1092,11 @@ by signed `GET /api/v3/account` + `canTrade`, bad key = error before first candl
    real, long, 1x) → `AssetClass::Spot`, quote USD; no tick/unit step
    published → tick 1e-8, lot 1e-6 fractional (observed: every position eToro
    opened had 6 decimals; 1 whole), min notional =
-   `minPositionExposure`. History `/api/v1/data/instruments/{id}/candles`
+   `minPositionExposure`. History (503 every symbol 2026-12-27/28 → `EtoroClient::history_or_recent`: 5xx → recent
+   endpoint's newest 1000 bars cut to the range, 1d restamped + 1h only (4h kept as error);
+   `Fallback { source, oldest, exhausted }` via `bars_or_fallback` → `fetch_bars` notes; fallback after
+   cached bars not reaching the range start → `DataError::Hole`, nothing written; quirks for users:
+   doc/venues/etoro.md) `/api/v1/data/instruments/{id}/candles`
    (date range, exact strings, bid side, loaded daily); live-current
    `/api/v1/market-data/.../history/candles/desc/{iv}/{n}` (numbers read
    raw, forming bar dropped; daily bars = history's bars (O/H/L/C equal on every shared bar, SPY AAPL
@@ -2120,7 +2124,7 @@ site/          static project page (index.html, no build; install.sh,
                measurement = add an entry there, not only prose
 research/      scripts behind published results no example covers (term_hold.rhai,
                fng.rhai, vix_term_nasdaq.py, macro_gates.rhai: curve / real-yield / Baa
-               gates on sma_trend, no edge 2026-12-20; dex_cex/: DEX↔CEX arbitrage measured 2026-12-25, not viable for a retail bot, Hyperliquid–Binance funding carry 2.1–3.3% APR < T-bills; fomc/: pre-FOMC drift SPY 1h 2019–26 +21 bps/meeting gross (t 2.3), placebo p ≈ 0.11, +10.7% vs hold +190.4%: no edge (Fed calendar published ≥ 1 y ahead → not lookahead); vol_managed.py + vol_target WF on SPY daily: picks +54% vs hold +113%, dd halved: risk only (vol_target annualizes daily by √365); oi_positioning/: data.binance.vision futures/um metrics (OI, L/S, taker ratio) on 6 perps, IS 2022–24 / OOS 2025–26, nothing survived, no edge 2026-12-28; net_liquidity.rhai: hold/trend gated by net liquidity, WF BTC 4h gated hold +143.6% vs hold +350.1%, QQQ +117.2% vs +165.8%, no edge 2026-12-28); not strategies to run
+               gates on sma_trend, no edge 2026-12-20; dex_cex/: DEX↔CEX arbitrage measured 2026-12-25, not viable for a retail bot, Hyperliquid–Binance funding carry 2.1–3.3% APR < T-bills; fomc/: pre-FOMC drift SPY 1h 2019–26 +21 bps/meeting gross (t 2.3), placebo p ≈ 0.11, +10.7% vs hold +190.4%: no edge (Fed calendar published ≥ 1 y ahead → not lookahead); vol_managed.py + vol_target WF on SPY daily: picks +54% vs hold +113%, dd halved: risk only (vol_target annualizes daily by √365); oi_positioning/: data.binance.vision futures/um metrics (OI, L/S, taker ratio) on 6 perps, IS 2022–24 / OOS 2025–26, nothing survived, no edge 2026-12-28; etf_rotation/: SPY/EFA/IEF/GLD dual momentum + risk parity on fallback bars 2024-02..2026-12, WF 365/90: DM+trend picks +37.0% vs SPY +29.1%, beat median 1/7, bootstrap lead −45..+160 → inconclusive; risk parity dd 7.3% vs 18.2%, +34% vs +49% → risk only (2026-12-28); net_liquidity.rhai: hold/trend gated by net liquidity, WF BTC 4h gated hold +143.6% vs hold +350.1%, QQQ +117.2% vs +165.8%, no edge 2026-12-28); not strategies to run
 Dockerfile     debian + rustup (toolchain pin), system libssl, `--features rhai`
                (+ `strategies/` at /app/strategies); `run --paper` default,
                books in volume /app/data; live only via typed command (invariant 7)
@@ -2138,7 +2142,8 @@ deploy/        service/ (systemd + launchd templates for `trade-bot service`);
                Prometheus + Alertmanager + Loki/Alloy (tails `[log] file`) + Grafana
                compose, alerts.yml (+ promtool unit tests alerts_test.yml), dashboard;
                keep in sync with metric names and log keys (cli test pins alloy keys)
-doc/           architecture.md (human-facing; update with design changes),
+doc/           architecture.md (human-facing; update with design changes), venues/etoro.md (eToro API
+               behaviour, dated; add each new observation),
                scripting.md (Rhai API for script writers; its example
                is run, keep in sync with script/rhai.rs), builtin-strategies.md
                (adding a Rust built-in: rules, state, tests, docs checklist)
