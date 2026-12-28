@@ -762,7 +762,17 @@ holding. The seed is fixed, so a rerun prints the same ranges. These are
 statistics for reading, computed in floating point, never money or an
 input to a decision; and they only reshuffle returns the run saw, so a
 market it never met is outside every range. The console has the same
-field. The fill model is stated, not hidden; see
+field.
+
+Every backtest also prints the *probabilistic Sharpe ratio* (PSR, Bailey &
+López de Prado, "The Sharpe Ratio Efficient Frontier", 2012): the
+probability that the true Sharpe is above zero, given how many returns
+the run has and how skewed and fat-tailed they are, and the *minimum track
+record*, the number of steps (and calendar days at the run's step length)
+the same Sharpe would need for 95% confidence. sma_trend 50 on BTC daily,
+2020 to November 2026: PSR 0.9998, minimum 564 days, the run has 2,525.
+Both treat returns as independent; a trend follower's are not quite, so
+read them as optimistic. The fill model is stated, not hidden; see
 [doc/architecture.md](doc/architecture.md#backtest-fill-model). Two
 approximations to keep in mind: instrument filters are today's, not
 historical (on old, low prices today's coarser tick makes taker fills

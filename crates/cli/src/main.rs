@@ -1881,6 +1881,9 @@ async fn backtest(a: BacktestArgs) -> anyhow::Result<()> {
         eprintln!("{n}");
     }
     println!("{report}");
+    if let Some(c) = stats::SharpeConfidence::of(&report.equity_curve) {
+        println!("{c}");
+    }
     let mut bench = None;
     if let Some(sym) = &a.stats.benchmark {
         let b = benchmark_args(&a, sym);

@@ -6,6 +6,8 @@
 //!   (stationary bootstrap, Politis & Romano, "The Stationary Bootstrap",
 //!   JASA 89(428), 1994), and for the strategy-minus-benchmark difference
 //!   when both ran on the same close times.
+//! - [`SharpeConfidence`]: the probabilistic Sharpe ratio against zero
+//!   and the minimum track record length at 95% ([`crate::dsr`]).
 //!
 //! **f64 on purpose**, as [`crate::dsr`]: these are statistics printed for
 //! a person, never money and never an input to an order, a position or the
@@ -405,6 +407,86 @@ impl fmt::Display for BootstrapLines<'_> {
     }
 }
 
+/// Confidence the MinTRL is stated at.
+pub const TRL_CONFIDENCE: f64 = 0.95;
+
+/// How sure a run's Sharpe is above zero, from its length and the shape
+/// of its returns (Bailey & López de Prado 2012; per-step Sharpe, never
+/// annualized: annualizing scales SR and √T alike). Assumes the returns
+/// are independent draws: autocorrelated returns (a trend follower's)
+/// overstate it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SharpeConfidence {
+    pub moments: crate::dsr::Moments,
+    /// PSR(0): probability the true per-step Sharpe is above 0.
+    pub psr: Option<f64>,
+    /// Returns needed for PSR(0) ≥ 95% at this Sharpe, skew and kurtosis;
+    /// `None` at a Sharpe ≤ 0 (no length suffices).
+    pub min_steps: Option<f64>,
+    /// The same in calendar days at the run's mean step length.
+    pub min_days: Option<f64>,
+}
+
+impl SharpeConfidence {
+    /// Of an equity curve's per-step returns; `None` under 2 returns or
+    /// without dispersion.
+    pub fn of(curve: &[(Timestamp, Notional)]) -> Option<Self> {
+        let returns: Vec<f64> = step_returns(curve).into_iter().map(|r| r.1).collect();
+        let moments = crate::dsr::Moments::of(&returns)?;
+        let min_steps = crate::dsr::min_track_record(&moments, 0.0, TRL_CONFIDENCE);
+        let day_per_step = match (curve.first(), curve.last()) {
+            (Some(a), Some(b)) if curve.len() > 1 => Some(
+                (b.0.as_millis() - a.0.as_millis()) as f64
+                    / 86_400_000.0
+                    / (curve.len() - 1) as f64,
+            ),
+            _ => None,
+        };
+        Some(Self {
+            moments,
+            psr: crate::dsr::probabilistic_sharpe(&moments, 0.0),
+            min_steps,
+            min_days: min_steps.zip(day_per_step).map(|(n, d)| n * d),
+        })
+    }
+
+    /// `0.9731`.
+    pub fn psr_text(&self) -> String {
+        self.psr.map_or("n/a".into(), |p| format!("{p:.4}"))
+    }
+
+    /// `412 steps (~412 days)`, or why there is none.
+    pub fn min_track_text(&self) -> String {
+        match (self.min_steps, self.min_days) {
+            (Some(n), Some(d)) => format!("{:.0} steps (~{:.0} days)", n.ceil(), d.ceil()),
+            (Some(n), None) => format!("{:.0} steps", n.ceil()),
+            _ => "never: Sharpe not above 0".into(),
+        }
+    }
+}
+
+impl fmt::Display for SharpeConfidence {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let m = &self.moments;
+        writeln!(
+            f,
+            "PSR (Sharpe > 0) {} (Bailey & López de Prado 2012: probability the true Sharpe is \
+             above 0, from {} returns, skew {:.2}, kurtosis {:.2}; assumes independent returns)",
+            self.psr_text(),
+            m.observations,
+            m.skew,
+            m.kurtosis
+        )?;
+        write!(
+            f,
+            "min track record {} for {:.0}% confidence the Sharpe is above 0; the run has {}",
+            self.min_track_text(),
+            TRL_CONFIDENCE * 100.0,
+            m.observations
+        )
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -513,6 +595,34 @@ mod tests {
         assert!((v.total_return.point.unwrap() - own).abs() < 1e-12);
         assert_eq!(v.sharpe.range, None);
         assert_eq!(v.sharpe.undefined, 400);
+    }
+
+    /// Equity 100, 101, 99.99, 101.9898, 101.9898 a day apart: returns
+    /// exactly 0.01, −0.01, 0.02, 0, the `dsr::tests` hand example
+    /// (PSR(0) 0.7463067, MinTRL 19.469843 returns); 4 steps over 4 days =
+    /// 1 day a step, so 19.47 days, shown rounded up (20). A falling run
+    /// has no MinTRL and PSR under ½.
+    #[test]
+    fn sharpe_confidence_from_a_curve() {
+        let c = curve(&[
+            dec!(100),
+            dec!(101),
+            dec!(99.99),
+            dec!(101.9898),
+            dec!(101.9898),
+        ]);
+        let s = SharpeConfidence::of(&c).unwrap();
+        assert!((s.min_steps.unwrap() - 19.469_843_3).abs() < 1e-6);
+        assert!((s.min_days.unwrap() - 19.469_843_3).abs() < 1e-6);
+        assert!((s.psr.unwrap() - 0.746_306_7).abs() < 5e-8);
+        assert_eq!(s.min_track_text(), "20 steps (~20 days)");
+        assert_eq!(s.psr_text(), "0.7463");
+        let down =
+            SharpeConfidence::of(&curve(&[dec!(100), dec!(99), dec!(97), dec!(96)])).unwrap();
+        assert_eq!(down.min_steps, None);
+        assert!(down.psr.unwrap() < 0.5);
+        assert_eq!(down.min_track_text(), "never: Sharpe not above 0");
+        assert_eq!(SharpeConfidence::of(&curve(&[dec!(100), dec!(101)])), None);
     }
 
     #[test]

@@ -711,6 +711,10 @@ struct Outcome {
     /// Against the benchmark run (strategy column only).
     beta: Option<String>,
     correlation: Option<String>,
+    /// Probabilistic Sharpe ratio against 0 ([`stats::SharpeConfidence`]).
+    psr: Option<String>,
+    /// Minimum track record at 95%: `N steps (~D days)`, or why none.
+    min_track_record: Option<String>,
     /// Block-bootstrap 5–95% ranges (`lo to hi`), if asked for
     /// ([`stats::Bootstrap`]).
     return_range: Option<String>,
@@ -1169,6 +1173,7 @@ fn outcome(r: &backtest::Report, notes: Vec<String>) -> Outcome {
         ));
     }
     let trades = r.trades.iter().take(MAX_TRADES).map(chart::trade).collect();
+    let confidence = stats::SharpeConfidence::of(&r.equity_curve);
     Outcome {
         final_equity: fixed(r.final_equity.get(), 2),
         return_pct: fixed(ret, 2),
@@ -1192,6 +1197,10 @@ fn outcome(r: &backtest::Report, notes: Vec<String>) -> Outcome {
             .then(|| fixed(r.cash_interest.get(), 2)),
         beta: None,
         correlation: None,
+        psr: confidence.as_ref().map(stats::SharpeConfidence::psr_text),
+        min_track_record: confidence
+            .as_ref()
+            .map(stats::SharpeConfidence::min_track_text),
         return_range: None,
         sharpe_range: None,
         max_drawdown_range: None,
@@ -1781,6 +1790,9 @@ mod tests {
         );
         assert_eq!(s.return_range, b.return_range);
         assert!(s.max_drawdown_range.is_some());
+        // Same curve, same PSR and track record in both columns.
+        assert!(s.psr.is_some());
+        assert_eq!((&s.psr, &s.min_track_record), (&b.psr, &b.min_track_record));
         assert_eq!(
             s.minus_benchmark_return.as_deref(),
             Some("+0.00% (5–95%: +0.00% to +0.00%)")

@@ -15,6 +15,11 @@
 //!   T = return observations, γ₃ skewness, γ₄ kurtosis (Pearson: 3 for a
 //!   normal distribution, not excess) of the chosen run's returns.
 //!
+//! The same root gives the probabilistic Sharpe ratio PSR(SR*) against a
+//! fixed threshold and the minimum track record length (Bailey & López de
+//! Prado, "The Sharpe Ratio Efficient Frontier", Journal of Risk 15(2),
+//! 2012), which `backtest` prints for every run ([`crate::stats`]).
+//!
 //! Every Sharpe here is per observation (per bar), never annualized.
 //!
 //! **f64 on purpose.** This is a statistic about a sweep, not money: it is
@@ -196,6 +201,27 @@ pub fn probabilistic_sharpe(m: &Moments, threshold: f64) -> Option<f64> {
     Some(normal_cdf((sr - threshold) * (t - 1.0).sqrt() / var.sqrt()))
 }
 
+/// Minimum track record length (Bailey & López de Prado, "The Sharpe Ratio
+/// Efficient Frontier", Journal of Risk 15(2), 2012): the number of
+/// returns, at `m`'s Sharpe, skew and kurtosis, needed before PSR(`threshold`)
+/// reaches `confidence`: 1 + (1 − γ₃·SR + (γ₄ − 1)/4·SR²)·(Φ⁻¹(confidence) /
+/// (SR − threshold))². PSR is increasing in T, so a run longer than this
+/// has PSR above `confidence`. `None` when SR ≤ `threshold` (no length
+/// suffices), `confidence` is outside (0, 1), or the variance term isn't
+/// positive.
+pub fn min_track_record(m: &Moments, threshold: f64, confidence: f64) -> Option<f64> {
+    let sr = m.sharpe;
+    if sr <= threshold {
+        return None;
+    }
+    let var = 1.0 - m.skew * sr + (m.kurtosis - 1.0) / 4.0 * sr * sr;
+    if var <= 0.0 {
+        return None;
+    }
+    let z = normal_inv(confidence)?;
+    Some(1.0 + var * (z / (sr - threshold)).powi(2))
+}
+
 /// Deflated Sharpe ratio of the chosen run `m` after `trials` trials whose
 /// per-bar Sharpe estimates had variance `variance`.
 pub fn deflated_sharpe(m: &Moments, variance: f64, trials: usize) -> Option<f64> {
@@ -306,6 +332,40 @@ mod tests {
     /// 0.5772157·1.1619569) = 0.08528045; PSR term √(1 + 0.64/4·0.15) =
     /// √1.024; DSR = Φ((0.3872983 − 0.0852804)·√3 / √1.024) = Φ(0.5169438)
     /// = 0.69740 (5 dp).
+    /// PSR and MinTRL on the hand example below (SR = √0.15, skew 0,
+    /// kurtosis 1.64, T = 4; variance term 1 + 0.64/4·0.15 = 1.024):
+    /// PSR(0) = Φ(√0.15·√3/√1.024) = Φ(0.6629…) = 0.7463067 and
+    /// PSR(0.1) = Φ((√0.15 − 0.1)·√3/√1.024) = 0.6885517 (Python
+    /// statistics.NormalDist); MinTRL(0, 95%) = 1 + 1.024·(1.6448536 /
+    /// 0.3872983)² = 19.469843, MinTRL(0.1) = 34.565124. At exactly that
+    /// many returns PSR is the confidence (the formula is PSR solved for T).
+    #[test]
+    fn psr_and_min_track_record_by_hand() {
+        let m = Moments::of(&[0.01, -0.01, 0.02, 0.0]).unwrap();
+        assert!(close(
+            probabilistic_sharpe(&m, 0.0).unwrap(),
+            0.746_306_7,
+            5e-8
+        ));
+        assert!(close(
+            probabilistic_sharpe(&m, 0.1).unwrap(),
+            0.688_551_7,
+            5e-8
+        ));
+        let n = min_track_record(&m, 0.0, 0.95).unwrap();
+        assert!(close(n, 19.469_843_3, 1e-6));
+        assert!(close(
+            min_track_record(&m, 0.1, 0.95).unwrap(),
+            34.565_123_8,
+            1e-6
+        ));
+        // T is a count, but PSR is smooth in it: at T = MinTRL it is 95%.
+        let psr = normal_cdf(m.sharpe * (n - 1.0).sqrt() / 1.024f64.sqrt());
+        assert!(close(psr, 0.95, 1e-12));
+        assert_eq!(min_track_record(&m, 0.4, 0.95), None); // SR ≤ threshold
+        assert_eq!(min_track_record(&m, 0.0, 1.0), None);
+    }
+
     #[test]
     fn a_worked_example_by_hand() {
         let m = Moments::of(&[0.01, -0.01, 0.02, 0.0]).unwrap();

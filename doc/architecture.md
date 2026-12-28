@@ -526,6 +526,14 @@ how far a result could be luck, for `backtest` and the console, in `f64`
   Against `--benchmark`, steps between shared close times are resampled as
   pairs and each statistic is strategy − benchmark. SplitMix64 with seed
   1: reruns print the same.
+- **PSR and minimum track record** (always): from the per-step returns'
+  Sharpe SR, skew γ₃ and Pearson kurtosis γ₄ (`dsr::Moments`),
+  PSR(SR*) = Φ((SR − SR*)·√(n − 1) / √(1 − γ₃·SR + (γ₄ − 1)/4·SR²)) with
+  SR* = 0, and MinTRL = 1 + (1 − γ₃·SR + (γ₄ − 1)/4·SR²)·(Φ⁻¹(0.95) /
+  (SR − SR*))² returns (Bailey & López de Prado, "The Sharpe Ratio
+  Efficient Frontier", Journal of Risk 15(2), 2012), in calendar days at
+  the curve's mean step; none at SR ≤ 0. Per-step SR: annualizing scales
+  SR and √n alike. Independent returns assumed.
 
 Regression tests (`crates/backtest/tests/ratio_hop*.rs`, `sma_trend.rs`)
 replay small hand-built fixtures and assert values worked out by hand, so a
