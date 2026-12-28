@@ -1432,7 +1432,10 @@ by signed `GET /api/v3/account` + `canTrade`, bad key = error before first candl
    of n"; f64 (statistic, not money, never a decision); combos correlated → N overstated → DSR
    errs low.
    Backtest statistics (`cli::stats`, f64, display only like `cli::dsr`; `StatsArgs` flattened in
-   `BacktestArgs`, `sweep` refuses them): `--benchmark SYM` = buy_and_hold of SYM, same cash/costs/period
+   `BacktestArgs`, `sweep` refuses them): `--benchmark SYM` = buy_and_hold of SYM, same cash/costs/period (`--benchmark-amount X` ≤ initial cash, default 99%: one
+   quote-budget buy, set to the strategy's deployed amount for equal exposure; `--benchmark-leverage N`
+   binance-usdm / hyperliquid only, default the run's; both need `--benchmark`; console `benchmark_amount`;
+   a hedge's benchmark holds spot: `benchmark_args` drops `--leverage`/`--clearance` off perp venues)
    (`benchmark_args` / `benchmark_params`, shared with the console), report + beta/correlation. PSR(0) +
    MinTRL always (Bailey & López de Prado 2012, `dsr::min_track_record`: 1 + (1 − γ₃SR + (γ₄−1)/4·SR²)
    (Φ⁻¹(0.95)/SR)², per-step SR, days = × mean step; none at SR ≤ 0; independent returns assumed).
