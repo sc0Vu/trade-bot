@@ -952,7 +952,8 @@ venue's keys are needed: eToro's for eToro symbols), and writes the bars
 to the source's own cache, `data/klines/<source>/<TICKER>-<interval>.jsonl`.
 They never go into the venue's cache: drop `--source` and the backtest runs
 on the venue's bars again, untouched. `backtest`, `sweep` and the console
-(*Bars from*) take the same flag. Symbols map to the source's ticker by
+(*Bars from*) take the same flag; after a console backtest on a source the
+chart draws that source's bars under its fills. Symbols map to the source's ticker by
 dropping eToro's `.RTH` (`SPY.RTH` → `SPY`); Tiingo writes share classes
 with a dash (`BRK.B` → `BRK-B`). Anything else: `--source-symbol
 SPY.RTH=SPY,BRK.B=BRK-B` (a mapping for a symbol not in the run is refused,

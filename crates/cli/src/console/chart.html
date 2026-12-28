@@ -285,10 +285,29 @@ function legend(param) {
 }
 
 // --- Symbol picker, intervals
-function seriesOf(venue, symbol) { return catalog.data.filter((d) => d.venue === venue && d.symbol === symbol); }
+// A backtest on a source's bars (--source): its symbols are series too, read
+// through that source (re-cut as the backtest read them).
+// A backtest handed over from the console page keeps its source here until
+// the rerun's own body (which carries it on) replaces it.
+let handedSource = null;
+function sourcedBody() { return bt ? (bt.body.source ? bt.body : null) : handedSource; }
+function sourcedSeries() {
+  const b = sourcedBody();
+  return b ? b.symbols.map((s) => ({ venue: b.venue, symbol: s, interval: b.interval })) : [];
+}
+/// The source flags for /api/bars and a rerun when the shown series is the backtest's sourced one.
+function sourceHere() {
+  const b = sourcedBody();
+  if (!b || b.venue !== cur.venue || b.interval !== cur.interval) return {};
+  if (!b.symbols.some((s) => s.toUpperCase() === cur.symbol.toUpperCase())) return {};
+  return { source: b.source, source_symbols: b.source_symbols || "" };
+}
+function seriesOf(venue, symbol) {
+  return [...catalog.data, ...sourcedSeries()].filter((d) => d.venue === venue && d.symbol === symbol);
+}
 function symbolsList() {
   const seen = new Map();
-  for (const d of catalog.data) seen.set(d.venue + ":" + d.symbol, d);
+  for (const d of [...catalog.data, ...sourcedSeries()]) seen.set(d.venue + ":" + d.symbol, d);
   return [...seen.values()];
 }
 function renderSymList() {
@@ -328,7 +347,8 @@ function renderIntervals() {
 
 // --- Bars
 async function fetchBars(from, to) {
-  const q = (extra) => "/api/bars?" + new URLSearchParams(Object.assign({ venue: cur.venue, symbol: cur.symbol, interval: cur.interval }, extra));
+  const q = (extra) => "/api/bars?" + new URLSearchParams(Object.assign({ venue: cur.venue, symbol: cur.symbol, interval: cur.interval },
+    sourceHere(), extra));
   if (from === null) {
     const head = await api(q({ limit: 1 }));
     if (head.last === null) return { bars: [], truncated: false };
@@ -556,7 +576,7 @@ async function run() {
     initial_cash: $("cash").value.trim(), fee: $("fee").value.trim(), slippage_bps: $("slip").value.trim(),
     history_len: parseInt($("hist").value, 10) || 500, benchmark: $("bench").checked ? cur.symbol : null,
     risk_free: "tbill_3m",
-  });
+  }, sourceHere());
   const msg = $("btmsg");
   if (!body.slippage_bps) { msg.textContent = "Set slippage: a market order never fills at the price it saw."; msg.className = "msg err"; return; }
   $("run").disabled = true; msg.textContent = "running…"; msg.className = "msg";
@@ -627,6 +647,8 @@ if (store.get("chart:panel") === "off") $("side").classList.add("hidden");
       if ([...$("strat").options].some((o) => o.value === v)) { $("strat").value = v; store.set("chart:strategy", v); }
       $("params").value = b.params || $("params").value;
       cur = { venue: b.venue, symbol: (b.symbols || [])[0], interval: b.interval };
+      // A sourced backtest reruns on the same source.
+      if (b.source) handedSource = { venue: b.venue, interval: b.interval, symbols: b.symbols || [], source: b.source, source_symbols: b.source_symbols || "" };
       $("sym").value = cur.symbol; renderIntervals();
       await run();
       return;

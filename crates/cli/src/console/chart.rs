@@ -3,7 +3,8 @@
 //! [`api::vendor`]).
 //!
 //! Bars come from `fetch-data`'s cache (the series `/api/catalog` lists),
-//! never the network. A page asks for a range and gets at most
+//! never the network; after a backtest on a source's bars (`--source`),
+//! the page passes that source and gets them as the backtest read them. A page asks for a range and gets at most
 //! [`MAX_BARS`] bars per request plus where the next page starts, so a
 //! year of minute bars arrives in pages instead of one huge answer.
 //! Prices and volumes stay decimal strings (invariant 1): the browser
@@ -53,6 +54,8 @@ pub(super) struct SeriesCache {
 
 struct Cached {
     path: PathBuf,
+    /// The series as named (a sourced read re-cuts the source's file to it).
+    id: InstrumentId,
     modified: Option<SystemTime>,
     len: u64,
     candles: Arc<Vec<Candle>>,
@@ -72,6 +75,13 @@ pub(super) struct BarsQuery {
     /// At most this many bars (≤ [`MAX_BARS`], the default).
     #[serde(default)]
     limit: Option<usize>,
+    /// The last backtest's `--source`: the venue symbol's bars as that
+    /// backtest read them (the source's series, re-cut); none: the venue's.
+    #[serde(default)]
+    source: Option<crate::sources::Source>,
+    /// Its `--source-symbol` pairs, `SPY.RTH=SPY`, comma-separated.
+    #[serde(default)]
+    source_symbols: String,
 }
 
 /// One bar for the page: `[open ms, open, high, low, close, volume]`, the
@@ -89,18 +99,28 @@ pub(super) struct Bars {
     last: Option<i64>,
 }
 
-/// The cached series of `id` at `interval`, oldest first, read through the
-/// one-entry cache.
+/// The cached series of `id` (on `venue`) at `interval`, oldest first, read
+/// through the one-entry cache. With a `source` set the bars are read as a
+/// backtest with those flags reads them ([`crate::sources::SourceArgs::data_dir`]:
+/// the source's series re-cut to `id`), so the chart draws what the
+/// backtest traded on.
 pub(super) fn series(
     c: &Console,
+    venue: Venue,
     id: &InstrumentId,
     interval: Interval,
+    source: &crate::sources::SourceArgs,
 ) -> Result<Arc<Vec<Candle>>, Failure> {
-    let path = c
-        .data_dir
-        .join("klines")
-        .join(id.venue().as_str())
-        .join(format!("{}-{}.jsonl", id.symbol(), interval.code()));
+    let dir = source
+        .data_dir(
+            backtest::DataDir::new(c.data_dir.clone()),
+            venue,
+            std::slice::from_ref(id),
+            interval,
+            &mut Vec::new(),
+        )
+        .map_err(|e| bad(format!("{e:#}")))?;
+    let path = dir.bars_path(id, interval);
     let meta = std::fs::metadata(&path).map_err(|_| {
         bad(format!(
             "{id} {} is not cached: fetch-data it first",
@@ -114,18 +134,19 @@ pub(super) fn series(
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     if let Some(e) = &cache.entry
         && e.path == path
+        && e.id == *id
         && e.modified == modified
         && e.len == len
     {
         return Ok(e.candles.clone());
     }
     let candles = Arc::new(
-        backtest::DataDir::new(c.data_dir.clone())
-            .read_klines(id, interval)
+        dir.read_klines(id, interval)
             .map_err(|e| bad(format!("{e:#}")))?,
     );
     cache.entry = Some(Cached {
         path,
+        id: id.clone(),
         modified,
         len,
         candles: candles.clone(),
@@ -149,7 +170,8 @@ pub(super) async fn bars(
 ) -> Result<Json<Bars>, Failure> {
     let id = instrument(q.venue, &q.symbol)?;
     let interval = parse_interval(&q.interval).map_err(|e| bad(format!("{e:#}")))?;
-    let all = series(&c, &id, interval)?;
+    let source = super::source_args(q.source, &q.source_symbols, None)?;
+    let all = series(&c, q.venue, &id, interval, &source)?;
     Ok(Json(page(&all, q.from, q.to, q.limit)))
 }
 
@@ -385,6 +407,97 @@ pub(super) mod tests {
         let uri: axum::http::Uri = format!("/api/bars?{query}").parse().unwrap();
         let q = Query::<BarsQuery>::try_from_uri(&uri).map_err(bad)?;
         bars(State(c.clone()), q).await.map(|j| j.0)
+    }
+
+    /// After a backtest on `--source tiingo` bars, `/api/bars` with the same
+    /// source reads Tiingo's days re-cut to eToro's (17:00 New York the day
+    /// before → 17:00): Fri 2024-03-08 → Thu 17:00 EST (22:00 UTC), Mon
+    /// 2024-03-11 → Sun 17:00 EDT (21:00 UTC: clocks went forward that
+    /// morning). Without the source the venue's own (uncached) series is
+    /// asked for; a mapped ticker reads that ticker's file.
+    #[tokio::test]
+    async fn bars_come_through_the_backtests_source() {
+        let dir = temp("bars-sourced");
+        let data = backtest::DataDir::new(dir.clone());
+        for ticker in ["SPY", "VOO"] {
+            let id: InstrumentId = format!("tiingo:{ticker}").parse().unwrap();
+            let day = |open: i64, close: rust_decimal::Decimal| {
+                Candle::new(CandleSpec {
+                    instrument: id.clone(),
+                    interval: Interval::D1,
+                    open_time: Timestamp::from_millis(open),
+                    close_time: Timestamp::from_millis(open + 86_400_000 - 1),
+                    open: Price::new(close),
+                    high: Price::new(close + dec!(1)),
+                    low: Price::new(close - dec!(1)),
+                    close: Price::new(close),
+                    volume: Qty::new(dec!(2)),
+                    quote_volume: Notional::new(close * dec!(2)),
+                })
+                .unwrap()
+            };
+            let base = if ticker == "SPY" {
+                dec!(500)
+            } else {
+                dec!(460)
+            };
+            // 2024-03-08 and 2024-03-11, 00:00 UTC (Tiingo's day stamps).
+            let bars = vec![
+                day(1_709_856_000_000, base),
+                day(1_710_115_200_000, base + dec!(2.5)),
+            ];
+            data.write_klines(&id, Interval::D1, &bars).unwrap();
+        }
+        let c = console_at_data(&dir);
+        let q = "venue=etoro&symbol=SPY.RTH&interval=1d&source=tiingo";
+        let b = get(&c, q).await.unwrap();
+        let s = |v: &str| v.to_owned();
+        assert_eq!(
+            b.bars,
+            vec![
+                (
+                    1_709_848_800_000,
+                    s("500"),
+                    s("501"),
+                    s("499"),
+                    s("500"),
+                    s("2")
+                ),
+                (
+                    1_710_104_400_000,
+                    s("502.5"),
+                    s("503.5"),
+                    s("501.5"),
+                    s("502.5"),
+                    s("2")
+                ),
+            ]
+        );
+        assert_eq!(
+            (b.first, b.last),
+            (Some(1_709_848_800_000), Some(1_710_104_400_000))
+        );
+        // Mapped to another ticker: its file, not the cached SPY entry.
+        let mapped = get(&c, &format!("{q}&source_symbols=SPY.RTH%3DVOO"))
+            .await
+            .unwrap();
+        assert_eq!(mapped.bars[0].4, "460");
+        // The venue's own series: not cached.
+        assert!(
+            get(&c, "venue=etoro&symbol=SPY.RTH&interval=1d")
+                .await
+                .is_err()
+        );
+        // A mapping without a source is refused, as the backtest refuses it.
+        assert!(
+            get(
+                &c,
+                "venue=etoro&symbol=SPY.RTH&interval=1d&source_symbols=SPY.RTH%3DVOO"
+            )
+            .await
+            .is_err()
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Ten bars at 0..9 h: a range is `[from, to)` on open times, a page

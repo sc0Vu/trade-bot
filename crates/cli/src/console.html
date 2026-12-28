@@ -673,9 +673,20 @@ function chartInit() {
   cchart.subscribeClick(chartHover);
 }
 
+// A backtest on a source's bars (--source): its venue, interval and symbols
+// are chart series too, read through that source (re-cut as it read them).
+function btSourced() { return lastBt && lastBt.body.source ? lastBt.body : null; }
+/// The source flags for /api/bars when the last backtest read this series from a source.
+function btSourceFor(venue, interval, symbol) {
+  const b = btSourced();
+  if (!b || b.venue !== venue || b.interval !== interval) return {};
+  if (!b.symbols.some((s) => s.toUpperCase() === symbol.toUpperCase())) return {};
+  return { source: b.source, source_symbols: b.source_symbols || "" };
+}
+
 function chartFillSelects() {
   if (!catalog) return;
-  const venues = [...new Set(catalog.data.map((d) => d.venue))];
+  const venues = [...new Set([...catalog.data.map((d) => d.venue), ...(btSourced() ? [btSourced().venue] : [])])];
   const keep = $("cvenue").value;
   $("cvenue").innerHTML = "";
   for (const v of venues) option($("cvenue"), v);
@@ -685,7 +696,9 @@ function chartFillSelects() {
 
 function chartFillIntervals() {
   const venue = $("cvenue").value;
-  const ivs = [...new Set(catalog.data.filter((d) => d.venue === venue).map((d) => d.interval))];
+  const b = btSourced();
+  const ivs = [...new Set([...catalog.data.filter((d) => d.venue === venue).map((d) => d.interval),
+    ...(b && b.venue === venue ? [b.interval] : [])])];
   const keep = $("civ").value;
   $("civ").innerHTML = "";
   for (const i of ivs) option($("civ"), i);
@@ -705,7 +718,8 @@ function chartFillSymbols() {
 }
 
 async function fetchBars(venue, symbol, interval, from, to) {
-  const q = (extra) => "/api/bars?" + new URLSearchParams(Object.assign({ venue, symbol, interval }, extra));
+  const q = (extra) => "/api/bars?" + new URLSearchParams(Object.assign({ venue, symbol, interval },
+    btSourceFor(venue, interval, symbol), extra));
   if (from === null) {
     // No start: the newest 5000 bars.
     const head = await api(q({ limit: 1 }));
@@ -891,6 +905,7 @@ $("cfull").addEventListener("click", () => {
 function chartFromBacktest(body, reply) {
   lastBt = { body, reply };
 
+  chartFillSelects();
   $("cvenue").value = body.venue; chartFillIntervals();
   $("civ").value = body.interval; chartFillSymbols();
   if (body.symbols.length) $("csym").value = body.symbols[0];

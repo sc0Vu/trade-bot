@@ -86,8 +86,9 @@ impl DataDir {
         self
     }
 
-    /// Where `id`'s bars are read from: its source's series when sourced.
-    fn bars_path(&self, id: &InstrumentId, interval: Interval) -> PathBuf {
+    /// Where `id`'s bars are read from: its source's series when sourced
+    /// (the file [`read_klines`](Self::read_klines) reads).
+    pub fn bars_path(&self, id: &InstrumentId, interval: Interval) -> PathBuf {
         match self.sourcing.as_ref().and_then(|s| s.series.get(id)) {
             Some(s) => self.klines_path(&s.from, interval),
             None => self.klines_path(id, interval),

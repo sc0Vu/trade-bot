@@ -1672,7 +1672,12 @@ the license asks.
   last open times. The page loads up to 40 pages. The last series read is
   kept while its file's size and mtime are unchanged (a range arrives in
   several requests). Prices and volumes stay decimal text; the page turns
-  them into numbers for drawing only.
+  them into numbers for drawing only. Optional `source` + `source_symbols`
+  (the backtest form's *Bars from* / *Source tickers*) read through the
+  same path as `backtest --source` (`SourceArgs::data_dir`: the source's
+  series re-cut to the venue symbol), and so do the backtest's strategy
+  lines: after a sourced backtest both pages pass its source for its own
+  symbols, so the candles under the fills are the bars it traded on.
 - **Fills:** the backtest answer lists every fill as the report booked it
   (`Report.trades`: the fill, what a closing fill realized, the order
   behind it). The engine records every accepted order in `RunReport.placed`

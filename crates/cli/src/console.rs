@@ -716,29 +716,40 @@ struct BacktestRequest {
     source_symbols: String,
 }
 
+/// `--source` + `--source-symbol` as `backtest` parses them, from a page's
+/// source and comma-separated `V=T` pairs; `only` keeps the mapping of that
+/// one symbol. Shared by the backtest and the chart's bars, so both read
+/// the same series.
+fn source_args(
+    source: Option<crate::sources::Source>,
+    pairs_text: &str,
+    only: Option<&str>,
+) -> Result<crate::sources::SourceArgs, Failure> {
+    let mut pairs = Vec::new();
+    for p in pairs_text
+        .split(',')
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+    {
+        pairs.push(crate::sources::parse_pair(p).map_err(|e| bad(format!("{e:#}")))?);
+    }
+    if let Some(o) = only {
+        pairs.retain(|(v, _)| v.as_str().eq_ignore_ascii_case(o));
+    }
+    if source.is_none() && !pairs.is_empty() {
+        return Err(bad("source symbols need a source"));
+    }
+    Ok(crate::sources::SourceArgs {
+        source,
+        source_symbol: pairs,
+    })
+}
+
 impl BacktestRequest {
     /// The source flags as `backtest` parses them; `only` keeps the
     /// mapping of that one symbol (the benchmark's universe).
     fn source(&self, only: Option<&str>) -> Result<crate::sources::SourceArgs, Failure> {
-        let mut pairs = Vec::new();
-        for p in self
-            .source_symbols
-            .split(',')
-            .map(str::trim)
-            .filter(|p| !p.is_empty())
-        {
-            pairs.push(crate::sources::parse_pair(p).map_err(|e| bad(format!("{e:#}")))?);
-        }
-        if let Some(o) = only {
-            pairs.retain(|(v, _)| v.as_str().eq_ignore_ascii_case(o));
-        }
-        if self.source.is_none() && !pairs.is_empty() {
-            return Err(bad("source symbols need a source"));
-        }
-        Ok(crate::sources::SourceArgs {
-            source: self.source,
-            source_symbol: pairs,
-        })
+        source_args(self.source, &self.source_symbols, only)
     }
 
     /// The guard flags as `backtest` parses them. `only` keeps the filings
@@ -1069,9 +1080,11 @@ fn overlays(
         date::parse(&r.from).map_err(bad)?.as_millis(),
         date::parse(&r.to).map_err(bad)?.as_millis(),
     );
+    // The bars the backtest read: a source's, re-cut, when it had one.
+    let source = r.source(None)?;
     let mut out = Vec::new();
     for id in &ids {
-        let all = chart::series(c, id, interval)?;
+        let all = chart::series(c, r.venue, id, interval, &source)?;
         match chart::overlay_lines(s.as_ref(), id, &all, from, to, r.history_len.unwrap_or(500)) {
             Some(lines) => out.extend(lines),
             None => notes.push(format!(
