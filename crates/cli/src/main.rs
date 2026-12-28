@@ -2002,6 +2002,12 @@ fn benchmark_args(a: &BacktestArgs, sym: &Symbol) -> BacktestArgs {
     b.max_exposure = None;
     b.perp_symbol = Vec::new();
     b.perp_cash = None;
+    // A hedge's margin terms belong to its futures leg: the benchmark
+    // holds spot, where `--leverage` / `--clearance` are refused.
+    if !matches!(a.venue, Venue::BinanceUsdm | Venue::Hyperliquid) && !a.cfd {
+        b.leverage = None;
+        b.clearance = None;
+    }
     b.guards.filings.retain(|k| {
         k.rsplit(':')
             .next()
@@ -3352,6 +3358,54 @@ mod tests {
         assert_eq!(t["fee"].as_str(), Some("0.001"));
         assert_eq!(t["slippage_bps"].as_str(), Some("5"));
         strategy::build("buy_and_hold", &benchmark_params(&b).unwrap()).unwrap();
+    }
+
+    /// A spot + futures hedge (`--perp-symbol`) with `--benchmark`: the
+    /// benchmark holds spot alone, so the hedge's `--leverage` and
+    /// `--clearance` are dropped (kept, `backtest_report` refuses them on
+    /// spot and the benchmark never runs); a perp venue keeps them.
+    #[test]
+    fn a_hedges_benchmark_holds_spot_without_the_futures_leverage() {
+        let parse = |venue: &str, extra: &[&str]| {
+            let mut v = vec![
+                "cli",
+                "backtest",
+                "--venue",
+                venue,
+                "--strategy",
+                "funding_carry",
+                "--symbol",
+                "BTCUSDT",
+                "--from",
+                "2024-01-01",
+                "--to",
+                "2024-02-01",
+                "--slippage-bps",
+                "5",
+                "--leverage",
+                "2",
+                "--clearance",
+                "0.01",
+                "--benchmark",
+                "BTCUSDT",
+            ];
+            v.extend_from_slice(extra);
+            let Command::Backtest(a) = Cli::parse_from(v).command else {
+                panic!("not backtest");
+            };
+            a
+        };
+        let a = parse(
+            "binance",
+            &["--perp-symbol", "BTCUSDT", "--perp-cash", "500"],
+        );
+        let b = benchmark_args(&a, a.stats.benchmark.as_ref().unwrap());
+        assert_eq!((b.leverage, b.clearance), (None, None));
+        assert!(b.perp_symbol.is_empty() && b.perp_cash.is_none());
+        let a = parse("binance-usdm", &[]);
+        let b = benchmark_args(&a, a.stats.benchmark.as_ref().unwrap());
+        assert_eq!(b.leverage, Some(2));
+        assert_eq!(b.clearance, Some(Decimal::new(1, 2)));
     }
 
     /// `backtest --indicators` end to end, through the same function as the
