@@ -272,7 +272,7 @@ mod tests {
             &venue,
         )
         .unwrap();
-        assert_eq!(lists.len(), 2);
+        assert_eq!(lists.len(), 6, "SPY, QQQ, TLT, IEF, EFA, GLD");
         let spy = &lists[0];
         assert_eq!(spy.symbols.len(), 2);
         assert_eq!(spy.dividends.len(), 2 * 31, "31 quarters × SPY, SPY.RTH");
@@ -281,6 +281,16 @@ mod tests {
                 .iter()
                 .any(|d| d.at == day_ms("2024-12-20").unwrap() && d.per_unit == dec!(1.965548))
         );
+        // iShares pays monthly, plus a second December payment: 8 years × 12.
+        let tlt = &lists[2];
+        assert_eq!(tlt.dividends.len(), 96);
+        assert!(
+            tlt.dividends
+                .iter()
+                .any(|d| d.at == day_ms("2024-12-18").unwrap() && d.per_unit == dec!(0.351032))
+        );
+        // GLD holds bullion: listed, pays nothing.
+        assert!(lists[5].dividends.is_empty());
     }
     /// Alpaca's list: the same two ETFs, one symbol each.
     #[test]
