@@ -2027,6 +2027,87 @@
     "trade-bot fetch-macro"
    ],
    "source": "research/net_liquidity.rhai"
+  },
+  {
+   "id": "pre-fomc-drift-spy",
+   "title": "The pre-FOMC drift on SPY",
+   "question": "Lucca and Moench found the S&P 500 rose about 49 bps on average in the 24 hours before scheduled Fed announcements (1994–2011). Does holding SPY only in that window still pay, and does it beat holding?",
+   "measured": "2026-12-28",
+   "market": "eToro SPY (24/5 session), 1h bars (regular hours only before 2025) and daily bars",
+   "window": [
+    "2019-01-01",
+    "2026-12-01"
+   ],
+   "method": "backtest",
+   "costs": "no order fee (eToro charges ETFs none, read 2026-12-21), slippage 1 bp a side (the measured regular-hours half-spread is 0.2 bps; both trades fall in regular hours); dividends replayed (longs 70%)",
+   "sizing": "$9,000 per entry out of $10,000",
+   "rows": [
+    {
+     "name": "buy and hold",
+     "role": "benchmark",
+     "final": "29036.85",
+     "start": "10000",
+     "return_pct": "+190.4",
+     "max_drawdown_pct": "30.65",
+     "sharpe": "0.87",
+     "strategy": "buy_and_hold",
+     "params": "coin = \"SPY\"\nquote_amount = \"9000\"\nfee = \"0.0002\"\nslippage_bps = \"5\"\n",
+     "command": "trade-bot backtest --venue etoro --strategy buy_and_hold --symbol SPY --interval 1d --from 2019-01-01 --to 2026-12-01 --initial-cash 10000 --slippage-bps 5 --history-len 300 --params p.toml"
+    },
+    {
+     "name": "pre-FOMC: buy 14:00 New York the day before, sell 13:00 on the day (1h bars)",
+     "role": "strategy",
+     "final": "11068.14",
+     "start": "10000",
+     "return_pct": "+10.7",
+     "max_drawdown_pct": "2.30",
+     "sharpe": "0.65",
+     "note": "62 announcements, in the market 2.9% of the time; per event +21.1 bps before costs (t 2.34), hit rate 61%; 2019–2021 +11.7 bps (t 0.75, 23 events), 2022–Nov 2026 +26.7 bps (t 2.42, 39 events); selling at the 14:00 open instead: +20.0 bps",
+     "strategy": "rhai",
+     "params_file": "research/fomc/params.toml",
+     "command": "trade-bot backtest --venue etoro --strategy rhai --symbol SPY --interval 1h --from 2019-01-01 --to 2026-12-01 --initial-cash 10000 --slippage-bps 1 --history-len 10 --params research/fomc/params.toml"
+    },
+    {
+     "name": "same, no costs",
+     "role": "strategy",
+     "final": "11179.96",
+     "start": "10000",
+     "return_pct": "+11.8",
+     "max_drawdown_pct": "2.18",
+     "sharpe": "0.71",
+     "strategy": "rhai",
+     "params_file": "research/fomc/params.toml",
+     "command": "trade-bot backtest --venue etoro --strategy rhai --symbol SPY --interval 1h --from 2019-01-01 --to 2026-12-01 --initial-cash 10000 --fee 0 --slippage-bps 0 --history-len 10 --params research/fomc/params.toml"
+    },
+    {
+     "name": "same params on daily bars: 17:00 the day before to 17:00 on the day, the announcement's reaction included",
+     "role": "strategy",
+     "final": "9294.54",
+     "start": "10000",
+     "return_pct": "-7.1",
+     "max_drawdown_pct": "9.87",
+     "sharpe": "-0.26",
+     "note": "win rate 52%: the hours after 14:00 gave back more than the drift before it",
+     "strategy": "rhai",
+     "params_file": "research/fomc/params.toml",
+     "command": "trade-bot backtest --venue etoro --strategy rhai --symbol SPY --interval 1d --from 2019-01-01 --to 2026-12-01 --initial-cash 10000 --slippage-bps 1 --history-len 10 --params research/fomc/params.toml"
+    },
+    {
+     "name": "placebo: the same hours before 14:00 on 62 random other Tuesdays to Thursdays, median of 1,000 draws",
+     "role": "benchmark",
+     "return_pct": "+3.1",
+     "note": "before costs, compounded on the whole stake; 5% to 95% of draws -9.3% to +17.0%; the FOMC days on the same reading +13.8%, reached by 108 of the 1,000 draws (per-event mean +21.1 bps vs +5.5 bps median)"
+    }
+   ],
+   "verdict": "no-edge",
+   "finding": "The drift shows up but smaller and weaker than published: +21 bps a meeting against 49 in Lucca and Moench's 1994–2011 sample, and it is all in 2022–2026; in 2019–2021 it was 12 bps at t 0.75, in line with Kurov, Wolfe and Gilbert (Finance Research Letters, 2021), who found it had disappeared after 2015. The t-statistic of 2.3 overstates it: the pre-announcement hours are calmer than other days, and against random Tuesdays to Thursdays over the same hours 108 of 1,000 random draws of as many days did as well (p about 0.11), not significant at 5%. As a strategy it sits in cash 97% of the time, so it made +10.7% while holding made +190.4%; for a holder it changes nothing, since a holder is already long through every window. Holding through the announcement (daily bars) lost money. Not built further.",
+   "how": "The calendar is the Fed's published schedule of scheduled meetings (federalreserve.gov fomccalendars.htm and fomchistorical2018–2020.htm, statement release times from each press release, read 2026-12-28; unscheduled meetings and notation votes left out), in research/fomc/params.toml. Published a year or more ahead, so trading on it is not lookahead. research/fomc/pre_fomc.rhai holds SPY when the next bar opens between 24 hours and 60 minutes before an announcement. research/fomc/placebo.py recomputes each event's return from the cached 1h bars (it matches the backtest: +19.1 bps net a meeting, $17.23 on $9,000), the t-statistic, hit rate and subperiods, and the placebo. Sources for the published effect: Lucca and Moench, Journal of Finance 70(1), 2015 (49 bps from their 2012 Boston Fed slides); Kurov, Wolfe and Gilbert, Finance Research Letters 40, 2021.",
+   "setup": [
+    "trade-bot fetch-data --venue etoro --symbol SPY --interval 1h --from 2019-01-01",
+    "trade-bot fetch-data --venue etoro --symbol SPY --interval 1d --from 2018-08-01",
+    "python3 research/fomc/placebo.py data 1"
+   ],
+   "source": "research/fomc/pre_fomc.rhai"
   }
  ]
 }
