@@ -1094,14 +1094,16 @@ by signed `GET /api/v3/account` + `canTrade`, bad key = error before first candl
    opened had 6 decimals; 1 whole), min notional =
    `minPositionExposure`. History (503 every symbol 2026-12-27/28 → `EtoroClient::history_or_recent`: 5xx → recent
    endpoint's newest 1000 bars cut to the range, 1d restamped + 1h only (4h kept as error);
-   `Fallback { source, oldest, exhausted }` via `bars_or_fallback` → `fetch_bars` notes; fallback after
-   cached bars not reaching the range start → `DataError::Hole`, nothing written; quirks for users:
+   `Fallback { source, oldest, exhausted }` via `bars_or_fallback` → `fetch_bars` notes; stand-in after
+   cached bars kept only if its oldest (before the cut) ≤ last cached open + interval, else
+   `DataError::Hole` (25 h DST step refused unless overlapping), nothing written; quirks for users:
    doc/venues/etoro.md) `/api/v1/data/instruments/{id}/candles`
    (date range, exact strings, bid side, loaded daily); live-current
    `/api/v1/market-data/.../history/candles/desc/{iv}/{n}` (numbers read
    raw, forming bar dropped; daily bars = history's bars (O/H/L/C equal on every shared bar, SPY AAPL
    AAPL.RTH BTC 2022–26, checked 2026-12-28) but labelled 00:00 UTC of the day they end vs history's
-   17:00 NY open → `market::daily_open` restamps (US DST rule; label ≠ midnight → decode error),
+   17:00 NY open → `market::daily_open` restamps (US DST rule; closed row label ≠ midnight → decode error; a row at/after the forming bar's open
+   dropped, debug; forming row = 00:00 UTC too, SPY/BTC 2026-12-28),
    `market::closed_by` = past stamped close AND 17:00 NY (23/25 h bars at a clock change); 1h equal;
    recent 4h = UTC groupings of its own 1h, history 4h unverified). Volume often null → 0, quote volume 0 (no
    avwap). CLI `fetch-data`/`backtest --venue etoro` (fees in quote; gap
@@ -2071,7 +2073,9 @@ crates/
                optional `cash_interest` + `cash_share` = `--cash-interest`, row "Cash interest (assumed)";
                strategy also `Report::versus` benchmark: beta, correlation over shared close times);
                guard: Host = own loopback addr, Origin same, writes JSON only;
-               chart: `GET /api/bars` (cache only, ≤ 5000 per page, `next`, decimal strings); backtest answer
+               chart: `GET /api/bars` (cache only, ≤ 5000 per page, `next`, decimal strings; optional `source` +
+               `source_symbols` → read as `backtest --source`, overlays too; console + `/chart` pass the last
+               backtest's source); backtest answer
                adds `trades` (`Report.trades` TradeLine: kind, realized, order; liquidation = id never placed;
                from `RunReport.placed`), `drawdown`, `overlays` (`Strategy::overlay` per bar, ≤ history_len bars
                up to it); `/chart` = full-window terminal view (`console/chart.html`: symbol search, interval
