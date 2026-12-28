@@ -623,8 +623,9 @@ pub struct FetchSummary {
 /// usually real exchange outages).
 ///
 /// A stand-in source ([`Klines::fallback`]) is kept, with a note, unless
-/// it would open such a gap: after cached bars, its oldest bar must be at
-/// or before the range's start, or it must have served all the venue has
+/// it would open such a gap: after cached bars, its oldest bar (before the
+/// cut to the range) must be at or before the last cached bar's open plus
+/// one interval (overlap, or the very next bar), or it must have served all the venue has
 /// ([`DataError::Hole`] otherwise, nothing written). Before cached bars or
 /// in an empty cache it may reach less far back: a later fetch fills the
 /// head.
@@ -672,7 +673,7 @@ pub async fn fetch_bars<S: BarSource + ?Sized>(
         .into_iter()
         .map(|c| (c.open_time, c))
         .collect();
-    // (start, end, whether cached bars come before it)
+    // (start, end, open of the last cached bar before it)
     let mut ranges = Vec::new();
     match (
         series.keys().next().copied(),
@@ -680,24 +681,32 @@ pub async fn fetch_bars<S: BarSource + ?Sized>(
     ) {
         (Some(first), Some(last)) => {
             if from < first {
-                ranges.push((from, first, false));
+                ranges.push((from, first, None));
             }
             let after = Timestamp::from_millis(last.as_millis() + 1);
             if after < to {
-                ranges.push((after, to, true));
+                ranges.push((after, to, Some(last)));
             }
         }
-        _ => ranges.push((from, to, false)),
+        _ => ranges.push((from, to, None)),
     }
     let mut downloaded = 0;
     let mut notes = Vec::new();
-    for (start, end, after_cache) in ranges {
+    for (start, end, last_cached) in ranges {
         let got = source
             .bars_or_fallback(id.symbol(), interval, start, end)
             .await?;
         if let Some(f) = &got.fallback {
-            let reached = f.oldest.is_some_and(|o| o <= start);
-            if after_cache && !reached && !f.exhausted {
+            // After cached bars: the stand-in's oldest bar (before its cut
+            // to the range) at or before the last cached one overlaps the
+            // cache, or is the very next bar on the interval grid; either
+            // way no bar can be missing between them. Later than that, a
+            // bar may be missing or not (a weekend): unprovable → refused.
+            let reached = f.oldest.is_some_and(|o| match last_cached {
+                Some(last) => o.as_millis() <= last.as_millis() + interval.as_millis(),
+                None => o <= start,
+            });
+            if last_cached.is_some() && !reached && !f.exhausted {
                 return Err(DataError::Hole(format!(
                     "{id} {}: {}, but its oldest bar ({}) is after the cache's last one; \
                      nothing written: try again once the history endpoint answers",
@@ -1133,6 +1142,116 @@ mod tests {
             "{:?}",
             s.notes
         );
+    }
+
+    /// A venue whose history fails and whose stand-in serves exactly
+    /// `hours` (ascending; hours absent = market closed), cut to the range.
+    struct Sparse {
+        hours: Vec<i64>,
+    }
+    #[async_trait]
+    impl HistorySource for Sparse {
+        async fn instrument(&self, _: &Symbol) -> Result<Instrument, ExchangeError> {
+            Ok(btcusdt())
+        }
+        async fn klines(
+            &self,
+            _: &Symbol,
+            _: Interval,
+            _: Timestamp,
+            _: Timestamp,
+        ) -> Result<Vec<Candle>, ExchangeError> {
+            Err(ExchangeError::Http("HTTP 503".into()))
+        }
+        async fn klines_or_fallback(
+            &self,
+            _: &Symbol,
+            _: Interval,
+            start: Timestamp,
+            end: Timestamp,
+        ) -> Result<Klines, ExchangeError> {
+            let id = btcusdt().id.clone();
+            Ok(Klines {
+                candles: self
+                    .hours
+                    .iter()
+                    .map(|&i| candle(&id, i, ["1", "1", "1", "1"]))
+                    .filter(|c| start <= c.open_time && c.open_time < end)
+                    .collect(),
+                fallback: Some(Fallback {
+                    source: "stand-in".into(),
+                    oldest: self
+                        .hours
+                        .first()
+                        .map(|&h| Timestamp::from_millis(h * 3_600_000)),
+                    exhausted: false,
+                }),
+            })
+        }
+    }
+
+    /// Cache ends at hour 2. A stand-in whose oldest bar is hour 3, the
+    /// very next one, leaves nothing missing → kept. One reaching back to
+    /// hour 2 that then skips 3 and 4 (market closed: the venue has no
+    /// such bars) overlaps the cache → kept, the gap as the venue served
+    /// it. One starting at hour 5 could hide bars 3 and 4 → refused.
+    #[tokio::test]
+    async fn a_stand_in_next_to_or_over_the_cache_is_no_hole() {
+        let id = btcusdt().id.clone();
+        let (from, to) = (
+            Timestamp::from_millis(0),
+            Timestamp::from_millis(10 * 3_600_000),
+        );
+        let cached = |name: &str| {
+            let dir = DataDir::new(temp_dir(name));
+            let cs: Vec<Candle> = (0..3)
+                .map(|i| candle(&id, i, ["1", "1", "1", "1"]))
+                .collect();
+            dir.write_klines(&id, Interval::H1, &cs).unwrap();
+            dir
+        };
+
+        let dir = cached("standin-next");
+        let s = fetch(&StandIn { oldest: 3 }, &dir, &id, Interval::H1, from, to)
+            .await
+            .unwrap();
+        assert_eq!((s.downloaded, s.cached), (7, 10));
+        assert_eq!(hours(&dir), (0..10).collect::<Vec<_>>());
+        assert!(
+            s.notes[0].contains("covers the whole range"),
+            "{:?}",
+            s.notes
+        );
+
+        let dir = cached("standin-closed");
+        let s = fetch(
+            &Sparse {
+                hours: vec![2, 5, 6],
+            },
+            &dir,
+            &id,
+            Interval::H1,
+            from,
+            to,
+        )
+        .await
+        .unwrap();
+        assert_eq!((s.downloaded, s.cached), (2, 5));
+        assert_eq!(hours(&dir), vec![0, 1, 2, 5, 6]);
+
+        let dir = cached("standin-missing");
+        let err = fetch(
+            &Sparse { hours: vec![5, 6] },
+            &dir,
+            &id,
+            Interval::H1,
+            from,
+            to,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, DataError::Hole(_)), "{err}");
+        assert_eq!(hours(&dir), vec![0, 1, 2]);
     }
 
     /// An instrument file from before the price band existed is replaced

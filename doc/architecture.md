@@ -773,7 +773,8 @@ and a live run see one bar at one time. The same restamp lets
 `fetch-data` stand the recent endpoint in for the history one when that
 answers 5xx (`EtoroClient::history_or_recent`, daily and hourly only: the
 newest 1000 bars, a note saying how far back; `backtest::fetch` refuses a
-stand-in that would leave a gap after cached bars, since gaps inside the
+stand-in that would leave a gap after cached bars (kept only if its
+oldest bar overlaps the cache's last or is the very next bar), since gaps inside the
 cache are never filled later). A daily bar is taken once past both
 its stamped close and 17:00 New York (`closed_by`: across a clock change it
 lasts 23 or 25 hours), polled hourly since 17:00 New York is an hour
