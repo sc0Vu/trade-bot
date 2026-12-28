@@ -253,10 +253,19 @@ pub(super) fn trade(t: &backtest::TradeLine) -> Trade {
 
 /// The report's equity curve and its drawdown, both thinned to at most
 /// about `max` points (every k-th, plus the last): `(ms, equity)` rounded
-/// to cents and `(ms, % below the running peak)` to 0.01%. The peak starts
+/// to cents and `(ms, % below the running peak)` to 0.01% (half away from
+/// zero, as the report's figures: [`cents`]). The peak starts
 /// at the initial cash and sees every point, thinned out or not, so the
 /// deepest drawdown shown never exceeds the report's and a fall between
 /// kept points still counts at the next kept one's peak. Display only.
+/// `d` to 2 decimals, half away from zero (999.125 → "999.13"; the default
+/// `round_dp` rounds a tie to even: "999.12"), trailing zeros dropped.
+fn cents(d: Decimal) -> String {
+    d.round_dp_with_strategy(2, rust_decimal::RoundingStrategy::MidpointAwayFromZero)
+        .normalize()
+        .to_string()
+}
+
 pub(super) fn curves(r: &backtest::Report, max: usize) -> (Vec<Point>, Vec<Point>) {
     let points = &r.equity_curve;
     let step = points.len().div_ceil(max.max(1)).max(1);
@@ -271,8 +280,8 @@ pub(super) fn curves(r: &backtest::Report, max: usize) -> (Vec<Point>, Vec<Point
             } else {
                 Decimal::ZERO
             };
-            curve.push((t.as_millis(), e.round_dp(2).normalize().to_string()));
-            drawdown.push((t.as_millis(), dd.round_dp(2).normalize().to_string()));
+            curve.push((t.as_millis(), cents(e)));
+            drawdown.push((t.as_millis(), cents(dd)));
         }
     }
     (curve, drawdown)
@@ -528,6 +537,17 @@ pub(super) mod tests {
             .unwrap();
         assert_eq!(lib_rebound.status().as_u16(), 403);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Ties round away from zero: 999.125 → 999.13, -3.015 → -3.02;
+    /// 3.017991 → 3.02; whole 10 → "10".
+    #[test]
+    fn curve_points_round_half_away_from_zero() {
+        use rust_decimal_macros::dec;
+        assert_eq!(cents(dec!(999.125)), "999.13");
+        assert_eq!(cents(dec!(-3.015)), "-3.02");
+        assert_eq!(cents(dec!(3.017991)), "3.02");
+        assert_eq!(cents(dec!(10.00)), "10");
     }
 
     /// sma_trend's lines over cached bars, valued from bars up to each one

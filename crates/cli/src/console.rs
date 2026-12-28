@@ -827,8 +827,8 @@ async fn run_backtest(
                 Ok(p) => match backtest_report(&b, p).await {
                     Ok((rep, notes)) => {
                         if let Some(rel) = report.versus(&rep) {
-                            strategy.beta = Some(format!("{:.2}", rel.beta));
-                            strategy.correlation = Some(format!("{:.2}", rel.correlation));
+                            strategy.beta = Some(fixed(rel.beta, 2));
+                            strategy.correlation = Some(fixed(rel.correlation, 2));
                         }
                         (Some(outcome(&rep, notes)), None)
                     }
@@ -1101,6 +1101,18 @@ async fn restart(
     }))
 }
 
+/// `d` with exactly `dp` decimals, rounded half away from zero (3.017991
+/// → "3.02", -0.125 → "-0.13"). `Decimal`'s own `{:.2}` cuts the digits
+/// off instead (3.017991 → "3.01"), which reads a drawdown or return as
+/// smaller than it was.
+fn fixed(d: Decimal, dp: u32) -> String {
+    let mut r = d.round_dp_with_strategy(dp, rust_decimal::RoundingStrategy::MidpointAwayFromZero);
+    if r.is_zero() {
+        r.set_sign_positive(true); // -0.001 → "0.00", not "-0.00"
+    }
+    format!("{r:.prec$}", prec = dp as usize)
+}
+
 fn outcome(r: &backtest::Report, notes: Vec<String>) -> Outcome {
     let hundred = Decimal::ONE_HUNDRED;
     let initial = r.initial_cash.get();
@@ -1119,31 +1131,31 @@ fn outcome(r: &backtest::Report, notes: Vec<String>) -> Outcome {
     }
     let trades = r.trades.iter().take(MAX_TRADES).map(chart::trade).collect();
     Outcome {
-        final_equity: format!("{:.2}", r.final_equity.get()),
-        return_pct: format!("{ret:.2}"),
-        max_drawdown_pct: format!("{:.2}", r.max_drawdown * hundred),
-        sharpe: r.sharpe.map(|s| format!("{s:.2}")),
-        excess_sharpe: r.excess_sharpe.map(|s| format!("{s:.2}")),
-        sortino: r.sortino.map(|s| format!("{s:.2}")),
-        exposure_pct: r.exposure.map(|x| format!("{:.1}", x * hundred)),
-        cagr_pct: r.cagr.map(|c| format!("{:.2}", c * hundred)),
-        calmar: r.calmar.map(|c| format!("{c:.2}")),
-        longest_drawdown_days: format!("{:.1}", r.longest_drawdown_days),
-        profit_factor: r.profit_factor.map(|p| format!("{p:.2}")),
-        expectancy: r.expectancy.map(|e| format!("{:.2}", e.get())),
-        turnover: r.turnover.map(|t| format!("{t:.2}")),
-        var_95_pct: r.var_95.map(|v| format!("{:.2}", v * hundred)),
-        cvar_95_pct: r.cvar_95.map(|v| format!("{:.2}", v * hundred)),
-        fees: format!("{:.2}", r.fees.get()),
+        final_equity: fixed(r.final_equity.get(), 2),
+        return_pct: fixed(ret, 2),
+        max_drawdown_pct: fixed(r.max_drawdown * hundred, 2),
+        sharpe: r.sharpe.map(|s| fixed(s, 2)),
+        excess_sharpe: r.excess_sharpe.map(|s| fixed(s, 2)),
+        sortino: r.sortino.map(|s| fixed(s, 2)),
+        exposure_pct: r.exposure.map(|x| fixed(x * hundred, 1)),
+        cagr_pct: r.cagr.map(|c| fixed(c * hundred, 2)),
+        calmar: r.calmar.map(|c| fixed(c, 2)),
+        longest_drawdown_days: fixed(r.longest_drawdown_days, 1),
+        profit_factor: r.profit_factor.map(|p| fixed(p, 2)),
+        expectancy: r.expectancy.map(|e| fixed(e.get(), 2)),
+        turnover: r.turnover.map(|t| fixed(t, 2)),
+        var_95_pct: r.var_95.map(|v| fixed(v * hundred, 2)),
+        cvar_95_pct: r.cvar_95.map(|v| fixed(v * hundred, 2)),
+        fees: fixed(r.fees.get(), 2),
         cash_interest: r
             .cash_rate
             .is_some()
-            .then(|| format!("{:.2}", r.cash_interest.get())),
+            .then(|| fixed(r.cash_interest.get(), 2)),
         beta: None,
         correlation: None,
         fills: r.fills,
         closed_trades: r.closed_trades,
-        win_rate_pct: r.win_rate.map(|w| format!("{:.1}", w * hundred)),
+        win_rate_pct: r.win_rate.map(|w| fixed(w * hundred, 1)),
         rejected_signals: r.rejected_signals,
         curve,
         drawdown,
@@ -1567,6 +1579,21 @@ mod tests {
         assert!(resolve(&c, &both).is_err());
     }
 
+    /// Half away from zero at the shown decimals, zeros padded: 3.017991 →
+    /// 3.02 (cut off: 3.01); the tie 3.025 → 3.03 (tie to even: 3.02);
+    /// -0.125 → -0.13; one decimal 2.04 → 2.0, 2.05 → 2.1; 7 → 7.00;
+    /// -0.001 → 0.00 (no negative zero).
+    #[test]
+    fn figures_round_half_away_from_zero() {
+        assert_eq!(fixed(dec!(3.017991), 2), "3.02");
+        assert_eq!(fixed(dec!(3.025), 2), "3.03");
+        assert_eq!(fixed(dec!(-0.125), 2), "-0.13");
+        assert_eq!(fixed(dec!(2.04), 1), "2.0");
+        assert_eq!(fixed(dec!(2.05), 1), "2.1");
+        assert_eq!(fixed(dec!(7), 2), "7.00");
+        assert_eq!(fixed(dec!(-0.001), 2), "0.00");
+    }
+
     /// 10,000 → 12,500 is +25.00%; drawdown 0.1 is 10.00% (fixed decimals, so
     /// the page's columns line up); a 5,000-point curve is
     /// thinned to every 3rd point (⌈5000 / 2000⌉) plus the last.
@@ -1764,6 +1791,9 @@ mod tests {
             at(&o.drawdown),
             want(["0", "0", "0", "0.01", "3.01", "3.02"])
         );
+        // The report's deepest fall, 3.017991%, rounds up (cut off it
+        // read 3.01).
+        assert_eq!(o.max_drawdown_pct, "3.02");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
