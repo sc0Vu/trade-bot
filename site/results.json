@@ -53,16 +53,16 @@
      "command": "trade-bot backtest --venue binance --strategy rhai --symbol BTCUSDT --interval 4h --from 2018-03-01 --to 2026-12-01 --initial-cash 3000 --fee 0.001 --slippage-bps 5 --history-len 300 --params p.toml --indicators crypto_fng",
      "stats": {
       "measured": "2026-12-28",
-      "benchmark": "buy and hold BTCUSDT, 99% of the cash at once, same costs (17,100.38 at the end)",
-      "flags": "--benchmark BTCUSDT --bootstrap 1000 --cost-sweep --regimes",
+      "benchmark": "buy and hold BTCUSDT, $1,000 at once (this row's entry), rest of the $3,000 idle, same costs (7,747.52 at the end, the buy-and-hold row)",
+      "flags": "--benchmark BTCUSDT --benchmark-amount 1000 --bootstrap 1000 --cost-sweep --regimes",
       "vs_benchmark": {
        "return_pct": [
-        "-12783.82",
-        "+158.07"
+        "-1068.22",
+        "+155.39"
        ],
        "sharpe": [
-        "-0.15",
-        "+0.84"
+        "-0.02",
+        "+1.02"
        ]
       },
       "psr": "0.9982",
@@ -94,7 +94,7 @@
         "hold_pct": "-18.49"
        }
       ],
-      "note": "Holding here is all in, this row $1,000 of $3,000, so the return range compares unequal exposure; the Sharpe range does not depend on size and crosses 0: its Sharpe lead is not distinguishable from luck"
+      "note": "Both at $1,000 of $3,000. Return and Sharpe ranges both cross 0: the Sharpe lead (from cutting drawdown) is not distinguishable from luck, and the return trails holding at every cost"
      }
     },
     {
@@ -516,17 +516,17 @@
      "command": "make macro-backtest",
      "stats": {
       "measured": "2026-12-28",
-      "benchmark": "buy and hold BTCUSDT, 99% of the cash at once, same costs (13,188.32 at the end)",
-      "flags": "--benchmark BTCUSDT --bootstrap 1000 --cost-sweep --regimes",
-      "command": "trade-bot backtest --strategy rhai --symbol BTCUSDT --interval 4h --from 2018-01-01 --to 2026-12-01 --initial-cash 3000 --fee 0.001 --slippage-bps 5 --params config/examples/macro/params/rhai-regime_trend.toml --indicators vix,sp500 --benchmark BTCUSDT --bootstrap 1000 --cost-sweep --regimes",
+      "benchmark": "buy and hold BTCUSDT, $1,000 at once (this row's entry), rest of the $3,000 idle, same costs (6,430.23 at the end, the buy-and-hold row)",
+      "flags": "--benchmark BTCUSDT --benchmark-amount 1000 --bootstrap 1000 --cost-sweep --regimes",
+      "command": "trade-bot backtest --strategy rhai --symbol BTCUSDT --interval 4h --from 2018-01-01 --to 2026-12-01 --initial-cash 3000 --fee 0.001 --slippage-bps 5 --params config/examples/macro/params/rhai-regime_trend.toml --indicators vix,sp500 --benchmark BTCUSDT --benchmark-amount 1000 --bootstrap 1000 --cost-sweep --regimes",
       "vs_benchmark": {
        "return_pct": [
-        "-11897.09",
-        "+80.33"
+        "-829.53",
+        "+66.89"
        ],
        "sharpe": [
-        "-0.79",
-        "+0.19"
+        "-0.67",
+        "+0.41"
        ]
       },
       "psr": "0.8205",
@@ -558,7 +558,7 @@
         "hold_pct": "-37.06"
        }
       ],
-      "note": "Holding here is all in, this row $1,000 of $3,000, so the return range compares unequal exposure; the Sharpe range does not depend on size"
+      "note": "Both at $1,000 of $3,000. The Sharpe range straddles 0 around a point estimate below holding's, and the return trails holding at every cost"
      }
     },
     {
@@ -1048,16 +1048,16 @@
      "command": "trade-bot backtest --venue binance-usdm --strategy tsmom_long_short --symbol BTCUSDT --interval 4h --from 2022-01-01 --to 2026-07-01 --initial-cash 1000 --fee 0.0005 --slippage-bps 2 --leverage 2 --margin isolated --params p.toml",
      "stats": {
       "measured": "2026-12-28",
-      "benchmark": "buy and hold BTCUSDT, 99% of the cash at once, same costs (508.12 at the end)",
-      "flags": "--benchmark BTCUSDT --bootstrap 1000 --cost-sweep --regimes",
+      "benchmark": "buy and hold BTCUSDT at 1x, 99% of the cash at once, same costs (874.59 at the end, the 1x buy-and-hold row)",
+      "flags": "--benchmark BTCUSDT --benchmark-leverage 1 --bootstrap 1000 --cost-sweep --regimes",
       "vs_benchmark": {
        "return_pct": [
-        "+5.91",
-        "+610.20"
+        "-378.32",
+        "+526.99"
        ],
        "sharpe": [
-        "+0.19",
-        "+2.71"
+        "-0.55",
+        "+1.71"
        ]
       },
       "psr": "0.9461",
@@ -1083,7 +1083,7 @@
         "hold_pct": "+42.39"
        }
       ],
-      "note": "The --benchmark run keeps --leverage 2, so holding here is 2x (−49.2%), not this entry's 1x hold row (−12.5%). The lead over it stays above 0 in 95% of resamples on this one coin and window; the ten-perp entry and the 2023–2026 rows still decide: no edge"
+      "note": "Against the 1x hold row. Both ranges cross 0: the lead (+131.9 points, still ahead at double costs) is not distinguishable from luck on this one coin and window. An earlier run against a 2x hold, liquidated in 2022 (−49.2%), put the lead above 0 in 95% of resamples; that came from the hold's liquidation, not the rule. The ten-perp entry and the 2023–2026 rows decide: no edge"
      }
     },
     {
