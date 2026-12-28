@@ -140,6 +140,7 @@
   </aside>
 </div>
 <script src="/vendor/lightweight-charts-5.4.0.js"></script>
+<script src="/strategy-lines.js"></script>
 <script>
 "use strict";
 // A trading-terminal view of the running bot over the API's read-only routes: /candles once
@@ -148,7 +149,6 @@
 const $ = (id) => document.getElementById(id);
 const L = LightweightCharts;
 const TOKEN_KEY = "trade-bot-token";
-const LINE_COLORS = ["#f59e0b", "#a855f7", "#14b8a6", "#ec4899", "#84cc16", "#94a3b8"];
 const css = (n) => getComputedStyle(document.documentElement).getPropertyValue(n).trim();
 const sec = (ms) => Math.floor(ms / 1000);
 const num = (s) => (s === null || s === undefined ? NaN : Number(s));
@@ -262,38 +262,10 @@ async function load() {
 
 // --- The strategy's lines: price lines over the bars, oscillators each in a pane below.
 async function drawOverlays() {
-  for (const s of lineSeries.values()) chart.removeSeries(s);
-  lineSeries = new Map();
-  while (chart.panes().length > 1) chart.removePane(chart.panes().length - 1);
   let lines = [];
   try { lines = await get("/overlays?instrument=" + encodeURIComponent(inst)); } catch {}
-  const osc = [];
-  for (const l of lines) if (l.pane && !osc.includes(l.pane)) osc.push(l.pane);
-  let k = 0;
-  const leveled = new Set();
-  for (const line of lines) {
-    const pane = line.pane ? 1 + osc.indexOf(line.pane) : 0;
-    const color = LINE_COLORS[k++ % LINE_COLORS.length];
-    const s = line.histogram
-      ? chart.addSeries(L.HistogramSeries, { color: css("--muted"), priceLineVisible: false, lastValueVisible: false,
-          visible: !hidden.has(line.name) }, pane)
-      : chart.addSeries(L.LineSeries, { color, lineWidth: 1.5, priceLineVisible: false, lastValueVisible: false,
-          crosshairMarkerVisible: false, visible: !hidden.has(line.name) }, pane);
-    s.setData(line.points.map(([t, v]) => line.histogram
-      ? { time: sec(t), value: +v, color: (+v >= 0 ? css("--good") : css("--bad")) + "99" }
-      : { time: sec(t), value: +v }));
-    if (line.pane && !leveled.has(line.pane)) {
-      leveled.add(line.pane);
-      for (const lv of line.levels) s.createPriceLine({ price: +lv, color: css("--muted"), lineWidth: 1,
-        lineStyle: L.LineStyle.Dashed, axisLabelVisible: true, title: "" });
-    }
-    lineSeries.set(line.name, s);
-  }
-  const panes = chart.panes();
-  if (osc.length) {
-    panes[0].setStretchFactor(Math.max(0.4, 0.75 - 0.15 * osc.length));
-    for (let i = 1; i < panes.length; i++) panes[i].setStretchFactor(0.2);
-  }
+  lineSeries = StrategyLines.draw(chart, lineSeries, lines,
+    { css, hidden, stretch: (n) => [Math.max(0.4, 0.75 - 0.15 * n), 0.2] });
   renderIndicators();
 }
 function renderIndicators() {

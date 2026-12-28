@@ -1431,7 +1431,12 @@ way too: the API sees the engine only through snapshots). A copy built
 from the same params gives the same lines because `overlay` is stateless;
 a script strategy draws none (default). Lines need their window inside
 the kept bars: the oldest kept bars have no value yet. The page asks once
-when an instrument is picked and once per new bar of it.
+when an instrument is picked and once per new bar of it. The dashboard's
+chart on `/` draws the same lines from the same route with the same code
+(`api/src/strategy-lines.js`, served at `/strategy-lines.js` outside the
+token layer: no data): price lines over the bars, each oscillator in a
+110 px pane added under the 440 px chart, names as a legend, values in
+the hover line.
 
 **How a position is valued** (in the browser, display only):
 

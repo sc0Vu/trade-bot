@@ -33,7 +33,9 @@
 //! orders, average entry and the strategy's lines (oscillators in panes
 //! under the price), and a side panel with positions, P&L, working orders
 //! and fills (click one to scroll to it). Same token flow as `/`; it holds
-//! no data either.
+//! no data either. Both pages draw the strategy's lines with one script,
+//! `/strategy-lines.js` (no data, no token): `/` in a compact chart, the
+//! oscillator panes added below it.
 //!
 //! The page is installable as an app ([`app`]: `/app.webmanifest` and its
 //! icons, outside the token check like the page). Browsers install only
@@ -221,6 +223,10 @@ const DASHBOARD: &str = include_str!("dashboard.html");
 /// The full-window chart page (`/chart`): static, like the dashboard.
 const CHART: &str = include_str!("chart.html");
 
+/// Draws the strategy's `/overlays` lines on a chart: one script both pages
+/// load (`/strategy-lines.js`), so `/` and `/chart` draw them alike.
+const STRATEGY_LINES: &str = include_str!("strategy-lines.js");
+
 /// Binds `listen` and serves the API in the background. Returns the bound
 /// address (useful with port 0) once listening.
 pub async fn serve(listen: SocketAddr, state: ApiState) -> std::io::Result<SocketAddr> {
@@ -253,6 +259,15 @@ fn router(state: ApiState) -> Router {
         Router::new()
             .route("/", get(|| async { Html(DASHBOARD) }))
             .route("/chart", get(|| async { Html(CHART) }))
+            .route(
+                "/strategy-lines.js",
+                get(|| async {
+                    (
+                        [(header::CONTENT_TYPE, "text/javascript; charset=utf-8")],
+                        STRATEGY_LINES,
+                    )
+                }),
+            )
             .merge(app::routes("trade-bot dashboard", "dashboard"))
             .merge(vendor::routes())
     } else {
@@ -1095,7 +1110,8 @@ mod tests {
     /// kept bars, behind the token: sma_trend SMA 2 over closes 100, 110,
     /// 130 → 105 at bar 1, 120 at bar 2 (bar 0 has one close: no point).
     /// `?instrument=` picks one (any case); another instrument → nothing;
-    /// no function registered → `[]`. `/chart` is served like `/`.
+    /// no function registered → `[]`. `/chart` is served like `/`; both
+    /// draw the lines with `/strategy-lines.js`.
     #[tokio::test]
     async fn overlays_route_draws_the_registered_lines_behind_the_token() {
         let db = db().await;
@@ -1165,9 +1181,30 @@ mod tests {
             ask("?instrument=binance:ETHUSDT").await,
             serde_json::json!([])
         );
-        let page = reqwest::get(format!("http://{addr}/chart")).await.unwrap();
-        assert_eq!(page.status().as_u16(), 200);
-        assert!(page.text().await.unwrap().contains("/overlays"));
+        // Both pages ask /overlays and draw the lines with the one shared
+        // script, served (no token: it holds no data) as JavaScript.
+        for path in ["/chart", "/"] {
+            let page = reqwest::get(format!("http://{addr}{path}")).await.unwrap();
+            assert_eq!(page.status().as_u16(), 200);
+            let html = page.text().await.unwrap();
+            assert!(html.contains("/overlays?instrument="), "{path}");
+            assert!(
+                html.contains(r#"<script src="/strategy-lines.js">"#),
+                "{path}"
+            );
+            assert!(html.contains("StrategyLines.draw("), "{path}");
+        }
+        let js = reqwest::get(format!("http://{addr}/strategy-lines.js"))
+            .await
+            .unwrap();
+        assert_eq!(js.status().as_u16(), 200);
+        assert!(
+            js.headers()[header::CONTENT_TYPE]
+                .to_str()
+                .unwrap()
+                .starts_with("text/javascript")
+        );
+        assert!(js.text().await.unwrap().contains("const StrategyLines"));
         // Nothing registered: no lines.
         let (base, _tx) = start(&db, None).await;
         let (_, none) = get(&format!("{base}/overlays")).await;

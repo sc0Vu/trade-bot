@@ -75,6 +75,8 @@
   .chartbar select { font: inherit; padding: 4px 8px; border: 1px solid var(--line); border-radius: 6px;
                      background: var(--bg); color: var(--ink); }
   #chart-info { min-height: 1.4em; font-variant-numeric: tabular-nums; }
+  #chart-lines { display: flex; gap: 10px; flex-wrap: wrap; font-size: 12px; }
+  #chart-lines i { display: inline-block; width: 12px; height: 3px; margin-right: 4px; vertical-align: middle; }
 </style>
 <script>
   // Theme before first paint: saved choice, else the system's.
@@ -125,12 +127,14 @@
     <h2>Chart</h2>
     <div class="chartbar"><select id="chart-inst" aria-label="Instrument"></select>
       <span class="fine" id="chart-state"></span>
-      <a class="fine" href="/chart" style="margin-left:auto">Full chart (strategy lines, panes) ↗</a></div>
+      <span id="chart-lines"></span>
+      <a class="fine" href="/chart" style="margin-left:auto">Full chart ↗</a></div>
     <div id="chart"></div>
     <div class="fine" id="chart-info"></div>
     <p class="fine">The run's recent closed bars (as many as the strategy keeps, UTC), new ones added as the bot
       handles them; fills from the books as markers (buy below the bar, sell above); dashed lines = working
-      orders (limit, stop) and the position's average entry. Display only. Charts by
+      orders (limit, stop) and the position's average entry; coloured lines = the strategy's own, from its code
+      over these bars (oscillators in small panes below). Display only. Charts by
       <a href="https://www.tradingview.com/" rel="noopener">TradingView</a> Lightweight Charts™, Copyright (с) 2025
       TradingView, Inc. (Apache-2.0; <a href="/vendor/lightweight-charts/NOTICE">NOTICE</a>,
       <a href="/vendor/lightweight-charts/LICENSE">LICENSE</a>).</p>
@@ -181,6 +185,7 @@
   <p class="fine">Read-only: nothing on this page can place, cancel or change an order. Updates as the bot handles each event, and as quotes arrive.</p>
 </main>
 <script src="/vendor/lightweight-charts-5.4.0.js"></script>
+<script src="/strategy-lines.js"></script>
 <script>
 "use strict";
 const $ = (id) => document.getElementById(id);
@@ -375,6 +380,9 @@ async function books() {
 // become numbers here for drawing only.
 let chart = null, candleSeries = null, volumeSeries = null, chartMarkerApi = null;
 let chartInst = null, chartTimes = [], chartTrades = [], chartLines = [], chartLoading = false;
+let chartOverlay = new Map(); // the strategy's lines: name → series
+// Price pane height, and each oscillator pane's below it (px): the chart grows by one per pane.
+const CHART_H = 440, PANE_H = 110;
 const cssVar = (n) => getComputedStyle(document.documentElement).getPropertyValue(n).trim();
 const sec = (ms) => Math.floor(ms / 1000);
 
@@ -429,11 +437,30 @@ async function chartReload() {
     chartTimes = mine.map((c) => sec(c.open_time));
     chartMarkers();
     if (lastStatus) chartPriceLines(lastStatus.live);
+    await chartOverlays();
     chart.timeScale().fitContent();
     $("chart-state").textContent = mine.length ? `${mine.length} bars` : "no bar yet";
   } catch (e) {
     $("chart-state").textContent = e.message;
   } finally { chartLoading = false; }
+}
+
+/// The strategy's lines for the picked instrument (`/overlays`), drawn as `/chart` draws them; the
+/// chart grows by a compact pane per oscillator. A failed read keeps the bars, without lines.
+async function chartOverlays() {
+  let lines = [];
+  try { lines = await get("/overlays?instrument=" + encodeURIComponent(chartInst)); } catch {}
+  const panes = new Set(lines.filter((l) => l.pane).map((l) => l.pane)).size;
+  $("chart").style.height = CHART_H + PANE_H * panes + "px";
+  chartOverlay = StrategyLines.draw(chart, chartOverlay, lines, { css: cssVar, stretch: () => [CHART_H, PANE_H] });
+  const legend = $("chart-lines");
+  legend.innerHTML = "";
+  for (const [name, s] of chartOverlay) {
+    const span = document.createElement("span"), sw = document.createElement("i");
+    sw.style.background = s.options().color;
+    span.append(sw, document.createTextNode(name));
+    legend.appendChild(span);
+  }
 }
 
 /// Index of the last bar opening at or before `s` (seconds), or -1.
@@ -502,6 +529,7 @@ function chartStatus(live) {
     volumeSeries.update(volPoint(c));
     chartTimes.push(sec(c.open_time));
     $("chart-state").textContent = `${chartTimes.length} bars`;
+    chartOverlays();
   }
   chartPriceLines(live);
 }
@@ -511,8 +539,10 @@ function chartHover(param) {
   const b = param.seriesData.get(candleSeries);
   if (!b) return;
   const fills = chartTrades.filter((t) => t.instrument === chartInst && chartTimes[chartBarAt(sec(t.ts))] === param.time);
+  const lines = [...chartOverlay].map(([name, s]) => [name, param.seriesData.get(s)])
+    .filter(([, d]) => d && d.value !== undefined).map(([name, d]) => `  ${name} ${fmt(d.value)}`).join("");
   $("chart-info").textContent = `${utc(param.time * 1000)}  O ${fmt(b.open)}  H ${fmt(b.high)}  L ${fmt(b.low)}  C ${fmt(b.close)}`
-    + fills.map((t) => ` · ${t.side} ${raw(t.qty)} @ ${raw(t.price)} (fee ${fee(t.fee)})`).join("");
+    + lines + fills.map((t) => ` · ${t.side} ${raw(t.qty)} @ ${raw(t.price)} (fee ${fee(t.fee)})`).join("");
 }
 
 function state(text, bad) {

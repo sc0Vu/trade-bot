@@ -235,7 +235,7 @@ are errors, so a typo fails loudly instead of falling back to a default.
 | `[db]` | `url` | Where a run keeps its books; default `data/<network>.db` |
 | `[metrics]` | `enabled`, `listen`, `include_money`, `allow_public` | Prometheus `/metrics` during `run`; off, loopback-only and money-free by default |
 | `[api]` | `enabled`, `listen`, `allow_public` | Read-only JSON API during `run` (default `127.0.0.1:9185`); a public address needs a token in `TRADEBOT_API_TOKEN` |
-| `[api]` | `dashboard` | A read-only web dashboard at `http://<listen>/` while the bot runs (needs `enabled`): positions with value and P&L (eToro: at the live bid/ask, polled every 10 s; else the last close), open orders, latest bars, a candlestick chart with fills, working orders and average entry (and a full-window chart with the strategy's lines at `/chart`), market indicators (with `[indicators]`), recent trades and orders, updated as each event is handled (server-sent events, `/events`) |
+| `[api]` | `dashboard` | A read-only web dashboard at `http://<listen>/` while the bot runs (needs `enabled`): positions with value and P&L (eToro: at the live bid/ask, polled every 10 s; else the last close), open orders, latest bars, a candlestick chart with fills, working orders, average entry and the strategy's lines (and a full-window chart at `/chart`), market indicators (with `[indicators]`), recent trades and orders, updated as each event is handled (server-sent events, `/events`) |
 | `[log]` | `level` | What `run` logs, as a `RUST_LOG`-style filter (default `info,sqlx=warn`); `RUST_LOG`, when set, overrides it |
 | `[log]` | `format` | Console lines as `text` (default) or `json` |
 | `[log]` | `file` | Also append JSON lines here for a log shipper (Loki via `deploy/`, Datadog, Vector); unset = no file |
@@ -1488,8 +1488,9 @@ running bot serves a dashboard at <http://127.0.0.1:9185/>: the run, its
 positions with value and P&L, open orders, the latest
 bars, a candlestick chart of the run's bars (as many as the strategy keeps,
 new ones added as they close) with its fills as markers and its working
-orders and average entry as price lines (a full-window chart with the
-strategy's own lines at `/chart`), the market indicators the strategy has (with `[indicators]`), and
+orders and average entry as price lines, and the strategy's own lines
+(oscillators in small panes below; the full-window chart is at `/chart`),
+the market indicators the strategy has (with `[indicators]`), and
 recent trades and orders, updated the moment the bot handles
 an event (it follows `/events`, a server-sent event stream). On eToro the
 bot also polls the live bid and ask every 10 s, so positions are valued at
