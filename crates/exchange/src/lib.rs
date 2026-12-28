@@ -31,6 +31,7 @@ pub mod split_watch;
 pub mod streak;
 #[cfg(test)]
 mod test_db;
+pub mod tiingo;
 mod traits;
 
 pub use error::ExchangeError;

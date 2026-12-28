@@ -52,6 +52,16 @@ impl UsSession {
     }
 }
 
+/// Hours New York is behind UTC at `at`: 4 on daylight time, else 5 (US
+/// rule as [`UsSession`]).
+pub fn new_york_behind_utc_hours(at: Timestamp) -> i64 {
+    if us_daylight_saving(at.as_millis()) {
+        4
+    } else {
+        5
+    }
+}
+
 /// Days since 1970-01-01 of a proleptic Gregorian date (H. Hinnant's
 /// `days_from_civil`).
 fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
@@ -204,6 +214,20 @@ impl SlippageModel for BpsSlippage {
 
 #[cfg(test)]
 mod tests {
+
+    /// 2024-03-10 is the second Sunday of March: daylight time from 7:00
+    /// UTC (2:00 EST); 2024-11-03 back at 6:00 UTC (2:00 EDT).
+    #[test]
+    fn new_york_is_four_or_five_hours_behind() {
+        let at = |ms: i64| new_york_behind_utc_hours(Timestamp::from_millis(ms));
+        let mar10 = 19_792 * 86_400_000;
+        assert_eq!(at(mar10 + 7 * 3_600_000 - 1), 5);
+        assert_eq!(at(mar10 + 7 * 3_600_000), 4);
+        let nov3 = 20_030 * 86_400_000;
+        assert_eq!(at(nov3 + 6 * 3_600_000 - 1), 4);
+        assert_eq!(at(nov3 + 6 * 3_600_000), 5);
+    }
+
     use super::*;
     use crate::paper::test_support::btcusdt;
     use rust_decimal_macros::dec;

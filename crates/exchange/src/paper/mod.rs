@@ -22,7 +22,7 @@ pub use fill_model::{
 };
 pub use perp::{PerpPaperBroker, PerpTerms};
 pub(crate) use slippage::us_daylight_saving;
-pub use slippage::{BpsSlippage, SlippageModel, UsSession};
+pub use slippage::{BpsSlippage, SlippageModel, UsSession, new_york_behind_utc_hours};
 
 #[cfg(test)]
 pub(crate) mod test_support {
