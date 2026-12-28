@@ -787,6 +787,7 @@ async fn run_backtest(
                 cfd: false,
                 clearance: None,
                 guards: r.guards(only)?,
+                stats: Default::default(),
                 indicators: r.indicators.clone(),
                 risk_free: r.risk_free.clone().filter(|k| !k.trim().is_empty()),
                 cash_interest: r.cash_interest.clone().filter(|k| !k.trim().is_empty()),
@@ -812,18 +813,8 @@ async fn run_backtest(
         None => (None, None),
         Some(sym) => {
             let b = args("buy_and_hold".into(), std::slice::from_ref(sym), true)?;
-            // 1% of the cash left over, as the examples do: a quote-budget
-            // buy plus its fee must fit.
-            let budget = (b.initial_cash * Decimal::new(99, 2)).round_dp(2);
-            let text = format!(
-                "coin = {coin}\nquote_amount = \"{budget}\"\nfee = \"{fee}\"\nslippage_bps = \"{slip}\"\n",
-                coin = toml::Value::String(format!("{}:{sym}", r.venue.id())),
-                // Stated, unused in buy_and_hold's decision.
-                fee = b.fee.unwrap_or_default(),
-                slip = b.slippage_bps,
-            );
-            match Params::from_toml(&text) {
-                Err(e) => (None, Some(e.to_string())),
+            match crate::benchmark_params(&b) {
+                Err(e) => (None, Some(format!("{e:#}"))),
                 Ok(p) => match backtest_report(&b, p).await {
                     Ok((rep, notes)) => {
                         if let Some(rel) = report.versus(&rep) {

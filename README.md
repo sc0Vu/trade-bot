@@ -742,7 +742,12 @@ it): a trend rule out of the market earns something while it waits.
 It is an assumption, labelled in the report: whether your broker pays
 interest on a balance, and how much, isn't measured. Spot only. On SPY
 2019–2026 the full rate lifts sma_trend from +65% to +81% and holding
-from +190% to +194%, so trend still trails holding by a wide margin. The fill model is stated, not hidden; see
+from +190% to +194%, so trend still trails holding by a wide margin.
+
+`--benchmark BTCUSDT` also backtests buy-and-hold of that symbol (cached on
+the same venue) with the same cash, fees, slippage and period, prints its
+report after the strategy's, and the strategy's beta and correlation to it,
+as the console does. The fill model is stated, not hidden; see
 [doc/architecture.md](doc/architecture.md#backtest-fill-model). Two
 approximations to keep in mind: instrument filters are today's, not
 historical (on old, low prices today's coarser tick makes taker fills

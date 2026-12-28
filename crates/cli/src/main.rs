@@ -1686,6 +1686,21 @@ struct BacktestArgs {
     clearance: Option<Decimal>,
     #[command(flatten)]
     guards: GuardArgs,
+    #[command(flatten)]
+    stats: StatsArgs,
+}
+
+/// What `backtest` reports beyond the run itself: a benchmark run and
+/// statistics about the result. `sweep` refuses them (each would multiply
+/// its grid's runs).
+#[derive(Args, Clone, Debug, Default, PartialEq, Eq)]
+struct StatsArgs {
+    /// Also backtest buy-and-hold of this symbol (cached on `--venue`)
+    /// with the same cash, fee, slippage and period, as the yardstick:
+    /// its report and the strategy's beta and correlation to it are
+    /// printed after the strategy's.
+    #[arg(long)]
+    benchmark: Option<Symbol>,
 }
 
 /// The backtest's filing and depeg gates (`[filings]` / `[depeg]` of a
@@ -1858,8 +1873,63 @@ async fn backtest(a: BacktestArgs) -> anyhow::Result<()> {
         eprintln!("{n}");
     }
     println!("{report}");
+    if let Some(sym) = &a.stats.benchmark {
+        let b = benchmark_args(&a, sym);
+        let (bench, notes) = backtest_report(&b, benchmark_params(&b)?)
+            .await
+            .context("benchmark")?;
+        for n in notes {
+            eprintln!("benchmark: {n}");
+        }
+        println!("\nbenchmark: buy_and_hold {sym}\n{bench}");
+        match report.versus(&bench) {
+            Some(rel) => println!(
+                "beta             {} (correlation {}, over {} shared steps)",
+                rel.beta.round_dp(2),
+                rel.correlation.round_dp(2),
+                rel.steps
+            ),
+            None => println!("beta             n/a (too few shared steps, or one side flat)"),
+        }
+    }
     println!("(model output under the stated fill model; unverified against live)");
     Ok(())
+}
+
+/// The benchmark run beside `a`: buy-and-hold of `sym` with `a`'s venue,
+/// period, cash, costs and history; only `sym`'s filings gate it (its
+/// universe); no kill switch, exposure cap or hedge (plain holding).
+fn benchmark_args(a: &BacktestArgs, sym: &Symbol) -> BacktestArgs {
+    let mut b = a.clone();
+    b.strategy = "buy_and_hold".into();
+    b.params = None;
+    b.symbol = vec![sym.clone()];
+    b.kill_drawdown = None;
+    b.max_exposure = None;
+    b.perp_symbol = Vec::new();
+    b.perp_cash = None;
+    b.guards.filings.retain(|k| {
+        k.rsplit(':')
+            .next()
+            .is_some_and(|s| s.eq_ignore_ascii_case(sym.as_str()))
+    });
+    b.stats = StatsArgs::default();
+    b
+}
+
+/// buy_and_hold's params for the benchmark run `b` (its one symbol): 99%
+/// of the cash, so a quote-budget buy plus its fee fits (as the examples
+/// do); fee and slippage stated, unused in its decision.
+fn benchmark_params(b: &BacktestArgs) -> anyhow::Result<Params> {
+    let sym = b.symbol.first().context("benchmark needs a symbol")?;
+    let budget = (b.initial_cash * Decimal::new(99, 2)).round_dp(2);
+    let text = format!(
+        "coin = {coin}\nquote_amount = \"{budget}\"\nfee = \"{fee}\"\nslippage_bps = \"{slip}\"\n",
+        coin = toml::Value::String(format!("{}:{sym}", b.venue.id())),
+        fee = b.fee.unwrap_or_default(),
+        slip = b.slippage_bps,
+    );
+    Ok(Params::from_toml(&text)?)
 }
 
 /// Runs the backtest `a` describes: the report, and the notes and warnings
@@ -3086,6 +3156,52 @@ mod tests {
             "{err:#}"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `--benchmark ETHUSDT` beside a BTC run: buy-and-hold of ETH alone,
+    /// 99% of the 1000 cash (990, room for the buy's fee), the run's fee
+    /// and slippage stated, only ETH's filings, no kill switch.
+    #[test]
+    fn the_benchmark_holds_its_symbol_with_the_runs_cash_and_costs() {
+        let Command::Backtest(a) = Cli::parse_from([
+            "cli",
+            "backtest",
+            "--strategy",
+            "sma_trend",
+            "--symbol",
+            "BTCUSDT",
+            "--from",
+            "2024-01-01",
+            "--to",
+            "2024-02-01",
+            "--fee",
+            "0.001",
+            "--slippage-bps",
+            "5",
+            "--kill-drawdown",
+            "0.2",
+            "--filings",
+            "BTCUSDT,ethusdt",
+            "--benchmark",
+            "ETHUSDT",
+        ])
+        .command
+        else {
+            panic!("not backtest");
+        };
+        let sym = a.stats.benchmark.clone().unwrap();
+        let b = benchmark_args(&a, &sym);
+        assert_eq!(b.strategy, "buy_and_hold");
+        assert_eq!(b.symbol, vec![Symbol::new("ETHUSDT").unwrap()]);
+        assert_eq!(b.guards.filings, vec!["ethusdt".to_owned()]);
+        assert_eq!(b.kill_drawdown, None);
+        assert_eq!(b.stats, StatsArgs::default());
+        let t: toml::Table = benchmark_params(&b).unwrap().parse("params").unwrap();
+        assert_eq!(t["coin"].as_str(), Some("binance:ETHUSDT"));
+        assert_eq!(t["quote_amount"].as_str(), Some("990.00"));
+        assert_eq!(t["fee"].as_str(), Some("0.001"));
+        assert_eq!(t["slippage_bps"].as_str(), Some("5"));
+        strategy::build("buy_and_hold", &benchmark_params(&b).unwrap()).unwrap();
     }
 
     /// `backtest --indicators` end to end, through the same function as the

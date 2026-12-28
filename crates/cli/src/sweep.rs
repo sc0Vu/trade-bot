@@ -333,6 +333,10 @@ pub async fn run(a: &SweepArgs) -> anyhow::Result<Sweep> {
         std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
     let table: toml::Table =
         toml::from_str(&text).with_context(|| format!("parsing {}", path.display()))?;
+    anyhow::ensure!(
+        a.backtest.stats == crate::StatsArgs::default(),
+        "--benchmark is for backtest, not sweep"
+    );
     let grid = expand(table, a.max_combos)?;
     let windows = windows(a.backtest.from, a.backtest.to, a.train_days, a.test_days)?;
     let mut notes = BTreeSet::new();
@@ -776,6 +780,7 @@ mod tests {
                 cfd: false,
                 clearance: None,
                 guards: Default::default(),
+                stats: Default::default(),
             },
             train_days: 3,
             test_days: 2,
