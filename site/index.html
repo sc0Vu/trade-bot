@@ -243,8 +243,9 @@ footer .wrap { display: flex; justify-content: space-between; gap: 16px; flex-wr
       <div class="eyebrow">Rust · event-driven · open source</div>
       <h1>The backtest <em>is</em> the live run.</h1>
       <p class="lede">A trading bot where a backtest and a live run execute the same strategy code through the same
-        engine loop. Only the data feed and the broker are swapped. Binance spot and USDⓈ-M perpetuals (crypto and stock), eToro stocks
-        and crypto, and MAX, with exact decimal money and no lookahead.</p>
+        engine loop. Only the data feed and the broker are swapped. Orders on Binance spot and USDⓈ-M perpetuals (crypto and stock),
+        Binance.US, OKX and eToro (stocks, crypto, 1x stock CFDs); data and local paper trading on MAX, Bybit, Hyperliquid and
+        Alpaca; history from Revolut X. Exact decimal money and no lookahead.</p>
       <div class="cta">
         <a class="btn primary" href="https://github.com/sc0Vu/trade-bot">View on GitHub</a>
         <a class="btn" href="#start">Install</a>
@@ -263,22 +264,26 @@ footer .wrap { display: flex; justify-content: space-between; gap: 16px; flex-wr
 
   <div class="stats" role="list">
     <div class="stat" role="listitem"><b>29</b><span>built-in strategies, plus Rhai and Lua scripts</span></div>
-    <div class="stat" role="listitem"><b>4</b><span>venues: Binance spot, USDⓈ-M, eToro, MAX</span></div>
+    <div class="stat" role="listitem"><b>10</b><span>venues; orders built on 5, none yet run with real money</span></div>
     <div class="stat" role="listitem"><b>0</b><span>floats in money: every price is a Decimal</span></div>
     <div class="stat" role="listitem"><b>3</b><span>separate locks before a real order</span></div>
   </div>
-  <p class="status"><strong>Status: v1 (release v0.3.0).</strong> Backtesting and paper trading are the supported paths: Binance testnet
-    or Demo Trading, eToro's demo account, paper on Binance futures or MAX live bars. Real-money trading is behind three
-    separate locks and has not been exercised against mainnet. No strategy here has a demonstrated edge: backtest
-    results come from a stated fill model and are not a promise.</p>
+  <p class="status"><strong>Status: v1 (release v0.3.0).</strong> Backtesting and paper trading are the supported paths: venue-side
+    fake money (Binance testnet or Demo Trading, Binance futures demo, eToro's demo account) or the local paper broker on a
+    venue's live bars. Real-money orders exist for Binance spot, Binance USDⓈ-M, Binance.US, OKX and eToro, behind three
+    separate locks, and none has been run with real money; OKX and Binance.US orders have never been sent, not even to a
+    demo. No strategy here has a demonstrated edge: backtest results come from a stated fill model and are not a promise.
+    What was checked where, with dates: <a href="https://github.com/sc0Vu/trade-bot/blob/main/doc/venues/README.md">venue
+    capability matrix</a>.</p>
 </div>
 
 <section id="venues">
   <div class="wrap">
     <div class="kicker">Where it trades</div>
-    <h2>One engine, four venues</h2>
+    <h2>One engine, ten venues</h2>
     <p class="sub">A venue is a provider: a market-data feed plus a broker. Adding one never touches the engine or a
-      strategy, which is why every strategy runs on every venue that offers its asset class.</p>
+      strategy, which is why every strategy runs on every venue that offers its asset class. Full matrix, with the date of each
+      check: <a href="https://github.com/sc0Vu/trade-bot/blob/main/doc/venues/README.md">doc/venues</a>.</p>
     <div class="venues">
       <div class="venue">
         <h3>Binance spot</h3>
@@ -300,7 +305,7 @@ footer .wrap { display: flex; justify-content: space-between; gap: 16px; flex-wr
           market-if-touched buys, take-profit sells; an order placed while the market is closed waits for the open,
           as the backtest assumes; requests paced within eToro's limits; exact fees from the private WebSocket
           feed.</p>
-        <div class="caps"><span class="cap ok">backtest</span><span class="cap ok">demo account</span><span class="cap part">CFD shorts: 1x, demo-checked</span><span class="cap part">live: not run on real money</span><span class="cap part">sells: eToro close endpoint failing (2026-12-07)</span></div>
+        <div class="caps"><span class="cap ok">backtest</span><span class="cap ok">demo account</span><span class="cap part">CFD shorts: 1x, demo-checked</span><span class="cap part">live: not run on real money</span></div>
       </div>
       <div class="venue">
         <h3>MAX (MaiCoin)</h3>
@@ -339,7 +344,8 @@ footer .wrap { display: flex; justify-content: space-between; gap: 16px; flex-wr
       <div class="venue">
         <h3>Alpaca</h3>
         <p class="what">US stocks. Its free IEX bars need an API key (a paper account's will do): backtests on raw
-          history with splits and dividends replayed, and paper trading on the same bars with the local fill model.
+          history with splits and dividends replayed, and paper trading on the same bars with the local fill model (which
+          books the listed splits and dividends too).
           No orders yet, and never run against Alpaca by this project (no key at hand).</p>
         <div class="caps"><span class="cap part">backtest: untested on Alpaca</span><span class="cap part">paper: untested on Alpaca</span><span class="cap no">orders</span></div>
       </div>
@@ -398,9 +404,10 @@ footer .wrap { display: flex; justify-content: space-between; gap: 16px; flex-wr
         <p>Backtests warn about bars that jump over 30% (unadjusted splits, bad prints). Live runs compare their
           books with the account (eToro and Binance futures every bar, Binance spot once a minute while idle) and stop
           if a manual trade or an unlisted split changed them. Listed stock splits are replayed in backtests and
-          booked live. eToro's prices aren't dividend-adjusted, so cash dividends (eToro's own list for stocks,
-          issuer records for SPY and QQQ) are replayed too: a long receives its share after tax, a short pays
-          the dividend, in backtests and CFD paper runs.</p></div>
+          booked live. eToro's and Alpaca's prices aren't dividend-adjusted, so cash dividends (eToro's own list for
+          stocks, issuer records for ETFs) are replayed too: a long receives its share after tax, a short pays
+          the dividend, in backtests and in eToro CFD and Alpaca paper runs. eToro account runs don't book them
+          in the bot's books yet (eToro credits the account).</p></div>
       <div class="card"><h3><span class="ico">⌂</span>A console that can't trade</h3>
         <p><code>trade-bot console</code> puts all your running bots on one page (holdings, P&amp;L per currency,
           the share held on each venue with a warning threshold you set, tripped kill switches, read from each
