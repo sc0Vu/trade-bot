@@ -1,20 +1,31 @@
 # trade-bot
 
-An event-driven trading bot in Rust. It trades Binance spot today and is
-built so that more venues and asset classes (US equities next, options and
-perpetual futures later) can be added without rewriting it.
+An event-driven trading bot in Rust. It backtests, paper trades and sends
+orders on several venues and asset classes: Binance spot (testnet, Demo
+Trading, live), Binance USDⓈ-M perpetuals, Binance.US, OKX spot, eToro
+(stocks and crypto as the real asset, and 1x stock CFDs), and, for data and
+local paper trading only, MAX, Bybit, Hyperliquid perpetuals and Alpaca US
+stocks. Revolut X is history only (backtests; runs are refused). What each
+venue supports, and what has actually been run against it, is in the
+[venue capability matrix](doc/venues/README.md).
 
 The core idea: **a backtest and a live run execute the same strategy code
 through the same engine loop.** Only the provider differs, either cached
-candles with a simulated broker or Binance's WebSocket feed with a real
-broker. If the two ever behaved differently in a way a strategy could see,
-that would be a bug.
+candles with a simulated broker or a venue's live feed with a real (or
+local paper) broker. If the two ever behaved differently in a way a
+strategy could see, that would be a bug.
 
-> **Status: v1.** Backtesting and paper trading (Binance testnet or Demo
-> Trading) are the supported paths. Real-money trading exists but is behind
-> three separate locks, and it has not been exercised against mainnet. No
-> strategy here has a demonstrated edge: backtest results come from a stated
-> fill model and are not a promise.
+> **Status: v1.** Backtesting and paper trading are the supported paths:
+> venue-side fake money (Binance testnet or Demo Trading, Binance futures
+> demo, eToro's demo account) or the local paper broker on a venue's live
+> bars. Real-money orders are implemented for Binance spot, Binance USDⓈ-M,
+> Binance.US, OKX and eToro, behind three separate locks, and **none of
+> them has been run with real money**. OKX and Binance.US orders have never
+> been sent at all, not even to a demo account. No strategy here has a
+> demonstrated edge: no published measurement
+> ([results](https://sc0vu.github.io/trade-bot/results.html)) holds up
+> after costs and out of sample, and backtest results come from a stated
+> fill model, not a promise.
 
 [![Deploy to Render](https://render.com/images/deploy-to-render-button.svg)](https://render.com/deploy?repo=https://github.com/sc0Vu/trade-bot)
 [![Deploy on any VPS](https://img.shields.io/badge/Deploy-any%20VPS-0080FF)](deploy/vps/README.md)
@@ -47,7 +58,8 @@ only once you upload your config as a Secret File (see
 - [Development](#development)
 - [License](#license)
 
-More depth: [doc/architecture.md](doc/architecture.md); writing strategies:
+What runs where: [doc/venues/README.md](doc/venues/README.md). More depth:
+[doc/architecture.md](doc/architecture.md); writing strategies:
 [doc/scripting.md](doc/scripting.md) (scripts),
 [doc/builtin-strategies.md](doc/builtin-strategies.md) (Rust). Project page:
 <https://sc0vu.github.io/trade-bot/>.
