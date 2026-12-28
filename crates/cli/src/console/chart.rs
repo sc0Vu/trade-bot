@@ -291,24 +291,17 @@ pub(super) fn curves(r: &backtest::Report, max: usize) -> (Vec<Point>, Vec<Point
 /// longer range gets none (and a note): each bar costs a window's work.
 pub(super) const MAX_OVERLAY_BARS: usize = 100_000;
 
-/// One line the strategy draws over an instrument's candles.
-#[derive(Serialize, Debug, PartialEq)]
-pub(super) struct Line {
-    pub(super) instrument: String,
-    /// The strategy's name for it (`sma`, `upper`, `high`, ...).
-    pub(super) name: &'static str,
-    /// (bar open ms, value as decimal text), oldest first; bars without a
-    /// value yet (too little history) are left out.
-    pub(super) points: Vec<Point>,
-}
+/// One line the strategy draws over an instrument's candles, with the
+/// pane it goes in ([`strategy::ChartLine`]).
+pub(super) type Line = strategy::ChartLine;
 
-/// `strategy`'s lines ([`strategy::Strategy::overlay`]) on `id` over the
-/// bars of `all` opening in `[from, to)`: each bar valued with the bars up
-/// to and including it, at most `history_len` of them (the history the
-/// strategy saw when deciding on that bar; bars before `from` count, as
-/// the backtest's warm-up). Raw cached bars: a split inside the range
-/// isn't rescaled here, as the engine's history is. `None` past
-/// [`MAX_OVERLAY_BARS`].
+/// `strategy`'s lines ([`strategy::Strategy::overlay`], panes from
+/// `overlay_panes`) on `id` over the bars of `all` opening in `[from, to)`:
+/// each bar valued with the bars up to and including it, at most
+/// `history_len` of them (the history the strategy saw when deciding on
+/// that bar; bars before `from` count, as the backtest's warm-up). Raw
+/// cached bars: a split inside the range isn't rescaled here, as the
+/// engine's history is. `None` past [`MAX_OVERLAY_BARS`].
 pub(super) fn overlay_lines(
     strategy: &dyn strategy::Strategy,
     id: &InstrumentId,
@@ -323,22 +316,13 @@ pub(super) fn overlay_lines(
         return None;
     }
     let refs: Vec<&Candle> = all.iter().collect();
-    let mut lines: Vec<Line> = Vec::new();
-    for t in start..end {
-        let window = &refs[(t + 1).saturating_sub(history_len.max(1))..=t];
-        for (name, value) in strategy.overlay(id, window) {
-            let at = (refs[t].open_time.as_millis(), value.normalize().to_string());
-            match lines.iter_mut().find(|l| l.name == name) {
-                Some(l) => l.points.push(at),
-                None => lines.push(Line {
-                    instrument: id.to_string(),
-                    name,
-                    points: vec![at],
-                }),
-            }
-        }
-    }
-    Some(lines)
+    Some(strategy::chart_lines(
+        strategy,
+        id,
+        &refs,
+        start..end,
+        history_len,
+    ))
 }
 
 #[cfg(test)]

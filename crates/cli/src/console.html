@@ -769,44 +769,63 @@ function chartBacktestLayer(venue, interval, symbol) {
   }
   markers.sort((a, b) => a.time - b.time);
   cmarkers.setMarkers(markers);
-  // The strategy's own lines on this symbol.
+  // The strategy's own lines on this symbol: price lines over the candles, oscillators
+  // (RSI, MACD, ...) each in a pane of its own right under the price, with its levels.
+  const osc = [];
+  for (const line of r.overlays || []) {
+    if (line.pane && line.instrument.toUpperCase() === id.toUpperCase() && !osc.includes(line.pane)) osc.push(line.pane);
+  }
   let k = 0;
+  const leveled = new Set();
   for (const line of r.overlays || []) {
     if (line.instrument.toUpperCase() !== id.toUpperCase()) continue;
     const color = LINE_COLORS[k++ % LINE_COLORS.length];
-    const s = cchart.addSeries(L.LineSeries, { color, lineWidth: 1.5, priceLineVisible: false,
-      lastValueVisible: false, crosshairMarkerVisible: false, title: line.name });
-    s.setData(line.points.map(([t, v]) => ({ time: sec(t), value: +v })));
-    cseries.lines.push(s);
+    const pane = line.pane ? 1 + osc.indexOf(line.pane) : 0;
+    const s = line.histogram
+      ? cchart.addSeries(L.HistogramSeries, { priceLineVisible: false, lastValueVisible: false, title: line.name }, pane)
+      : cchart.addSeries(L.LineSeries, { color, lineWidth: 1.5, priceLineVisible: false,
+          lastValueVisible: false, crosshairMarkerVisible: false, title: line.name }, pane);
+    s.setData(line.points.map(([t, v]) => line.histogram
+      ? { time: sec(t), value: +v, color: (+v >= 0 ? cssVar("--good") : cssVar("--bad")) + "99" }
+      : { time: sec(t), value: +v }));
+    if (line.pane && !leveled.has(line.pane)) {
+      leveled.add(line.pane);
+      for (const lv of line.levels) s.createPriceLine({ price: +lv, color: cssVar("--muted"), lineWidth: 1,
+        lineStyle: L.LineStyle.Dashed, axisLabelVisible: true, title: "" });
+    }
+    (line.pane ? cseries.pane : cseries.lines).push(s);
     for (const [t, v] of line.points) {
       if (!clinesAt.has(sec(t))) clinesAt.set(sec(t), []);
       clinesAt.get(sec(t)).push([line.name, v]);
     }
-    legendItem(color, line.name);
+    legendItem(line.histogram ? cssVar("--muted") : color, line.pane ? `${line.name} (${line.pane})` : line.name);
   }
-  // Equity, benchmark and drawdown under the price: points at close times, drawn on the
-  // bar they close (open = close + 1 ms − interval), so they line up with the candles.
+  // Equity, benchmark and drawdown under the price (and any oscillators): points at close
+  // times, drawn on the bar they close (open = close + 1 ms − interval), so they line up
+  // with the candles.
+  const eqPane = 1 + osc.length;
   const atBar = (pts, f) => pts.map(([t, v]) => ({ time: sec(t + 1 - iv), value: f(+v) }));
-  const eq = cchart.addSeries(L.LineSeries, { color: cssVar("--series-a"), lineWidth: 1.5, priceLineVisible: false, title: "equity" }, 1);
+  const eq = cchart.addSeries(L.LineSeries, { color: cssVar("--series-a"), lineWidth: 1.5, priceLineVisible: false, title: "equity" }, eqPane);
   eq.setData(atBar(r.strategy.curve, (v) => v));
   cseries.pane.push(eq);
   legendItem(cssVar("--series-a"), "equity");
   if (r.benchmark) {
-    const b = cchart.addSeries(L.LineSeries, { color: cssVar("--series-b"), lineWidth: 1.5, priceLineVisible: false, title: "buy & hold" }, 1);
+    const b = cchart.addSeries(L.LineSeries, { color: cssVar("--series-b"), lineWidth: 1.5, priceLineVisible: false, title: "buy & hold" }, eqPane);
     b.setData(atBar(r.benchmark.curve, (v) => v));
     cseries.pane.push(b);
     legendItem(cssVar("--series-b"), "buy & hold " + (lastBt.body.benchmark || ""));
   }
   const dd = cchart.addSeries(L.AreaSeries, { lineColor: cssVar("--bad"), topColor: cssVar("--bad") + "11",
     bottomColor: cssVar("--bad") + "55", lineWidth: 1, priceLineVisible: false, title: "drawdown %",
-    invertFilledArea: true }, 2);
+    invertFilledArea: true }, eqPane + 1);
   dd.setData(atBar(r.strategy.drawdown, (v) => -v));
   cseries.pane.push(dd);
   legendItem(cssVar("--bad"), "drawdown");
   const panes = cchart.panes();
-  panes[0].setStretchFactor(0.62);
-  if (panes[1]) panes[1].setStretchFactor(0.24);
-  if (panes[2]) panes[2].setStretchFactor(0.14);
+  panes[0].setStretchFactor(Math.max(0.3, 0.62 - 0.12 * osc.length));
+  for (let i = 1; i <= osc.length; i++) if (panes[i]) panes[i].setStretchFactor(0.16);
+  if (panes[eqPane]) panes[eqPane].setStretchFactor(0.24);
+  if (panes[eqPane + 1]) panes[eqPane + 1].setStretchFactor(0.14);
 }
 
 function chartHover(param) {

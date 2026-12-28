@@ -983,10 +983,13 @@ installer's copy isn't quarantined).
   close-out), the lines the strategy decides by (SMA and band for
   sma_trend / sma_long_short, both averages for dual_ma_cross, mean and
   lower band for bollinger_reversion, the channel for donchian_breakout,
-  entry and stop levels for atr_breakout, supertrend, ichimoku: computed by
-  the strategy's own code, each bar from bars up to it), and in panes
-  below, time-synced, its equity, the buy-and-hold benchmark and the
-  drawdown. Hover or click a bar for its prices, line values and fills
+  entry and stop levels for atr_breakout, supertrend, ichimoku, the
+  anchored VWAP and its band for avwap: computed by the strategy's own
+  code, each bar from bars up to it), oscillators in their own pane right
+  under the price (RSI with its oversold / overbought levels for
+  rsi_reversion, MACD, signal and histogram for macd_cross, %K and %D with
+  their levels for stochastic), and in panes below, time-synced, its
+  equity, the buy-and-hold benchmark and the drawdown. Hover or click a bar for its prices, line values and fills
   (quantity, price, fee, realized P&L of a closing fill, order kind). A
   multi-symbol run: pick the symbol; equity is the whole account. Read
   only: nothing on the chart places or changes an order.

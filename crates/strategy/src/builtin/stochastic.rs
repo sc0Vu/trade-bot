@@ -102,6 +102,30 @@ impl Strategy for Stochastic {
         super::stateless_restore(NAME, &state)
     }
 
+    /// %K and %D on the newest bar, from the same `k_period + d_period`
+    /// bars the decision reads, in a `stochastic` pane with the oversold
+    /// (crosses up below it buy) and overbought (crosses down above it
+    /// sell) levels.
+    fn overlay(&self, instrument: &InstrumentId, bars: &[&Candle]) -> Vec<(&'static str, Decimal)> {
+        let n = self.p.k_period + self.p.d_period;
+        if instrument != &self.p.coin || bars.len() < n {
+            return Vec::new();
+        }
+        match indicator::stochastic(&bars[bars.len() - n..], self.p.k_period, self.p.d_period) {
+            Some([_, (k, d)]) => vec![("k", k), ("d", d)],
+            None => Vec::new(),
+        }
+    }
+
+    fn overlay_panes(&self) -> Vec<crate::OscillatorPane> {
+        vec![crate::OscillatorPane {
+            name: "stochastic",
+            lines: &["k", "d"],
+            histograms: &[],
+            levels: vec![self.p.oversold, self.p.overbought],
+        }]
+    }
+
     fn on_candle(&mut self, ctx: &mut Context, c: &Candle) -> Vec<Signal> {
         let coin = &self.p.coin;
         if !long_flat::deciding(ctx, coin, c) {
@@ -261,5 +285,34 @@ mod tests {
         assert_eq!(state, serde_json::json!({ "v": 1 }));
         let ctx = driver::new(vec![btcusdt()], levels(), 10);
         assert!(s.restore_state(state, &ctx).is_ok());
+    }
+
+    /// The chart's %K / %D are the decision's: k 2, d 2, flat bars 10,
+    /// 12, 11, 13 → %K over each pair: (10, 12) close at the high 100,
+    /// (12, 11) at the low 0, (11, 13) 100; %D now = mean(0, 100) = 50.
+    /// Three bars (fewer than k + d): none. Pane levels 30 / 70.
+    #[test]
+    fn overlay_is_k_and_d_in_a_pane_with_the_levels() {
+        let s = build(NAME, &levels()).unwrap();
+        let bars: Vec<Candle> = ["10", "12", "11", "13"]
+            .iter()
+            .enumerate()
+            .map(|(i, p)| candle(i as i64, p))
+            .collect();
+        let refs: Vec<&Candle> = bars.iter().collect();
+        let id = btcusdt().id.clone();
+        assert_eq!(
+            s.overlay(&id, &refs),
+            vec![("k", dec!(100)), ("d", dec!(50))]
+        );
+        assert!(s.overlay(&id, &refs[1..]).is_empty());
+        let other: InstrumentId = "binance:ETHUSDT".parse().unwrap();
+        assert!(s.overlay(&other, &refs).is_empty());
+        let panes = s.overlay_panes();
+        assert_eq!(
+            (panes[0].name, panes[0].lines),
+            ("stochastic", &["k", "d"][..])
+        );
+        assert_eq!(panes[0].levels, vec![dec!(30), dec!(70)]);
     }
 }

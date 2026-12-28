@@ -9,6 +9,7 @@ pub mod builtin;
 mod context;
 mod error;
 pub mod indicator;
+pub mod overlay;
 mod params;
 mod registry;
 #[cfg(any(feature = "rhai", feature = "lua"))]
@@ -16,6 +17,7 @@ pub mod script;
 
 pub use context::{Context, FILINGS_KEPT, driver};
 pub use error::StrategyError;
+pub use overlay::{ChartLine, OscillatorPane, chart_lines};
 pub use params::{Params, exact_decimal};
 pub use registry::{StrategyRegistration, build, names};
 
@@ -141,6 +143,15 @@ pub trait Strategy: Send {
         _instrument: &InstrumentId,
         _bars: &[&Candle],
     ) -> Vec<(&'static str, Decimal)> {
+        Vec::new()
+    }
+
+    /// Which of the [`overlay`](Self::overlay) lines a chart draws in a
+    /// pane of their own under the price (an oscillator on its own scale,
+    /// with the fixed levels the decision compares it with) instead of over
+    /// the price. A line named in no pane is a price line. Display only,
+    /// like `overlay`: the engine never calls it. Default: none.
+    fn overlay_panes(&self) -> Vec<OscillatorPane> {
         Vec::new()
     }
 }

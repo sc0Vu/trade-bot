@@ -1576,6 +1576,15 @@ the license asks.
   bar. The engine never calls it. Raw cached bars: a split inside the range
   isn't rescaled as the engine's history is. Over 100,000 bars per symbol,
   no lines (note).
+- **Oscillator panes:** `Strategy::overlay_panes()` (default none) names
+  which of those lines go in a pane of their own under the price
+  (`OscillatorPane { name, lines, histograms, levels }`: rsi_reversion's
+  RSI at oversold / overbought, macd_cross's MACD, signal and histogram,
+  stochastic's %K / %D at its levels); any other line is a price line.
+  `strategy::chart_lines` (shared with the dashboard) values a strategy's
+  lines bar by bar and tags each `ChartLine` with its pane, levels and
+  histogram flag. Display only, like `overlay`. The pages put each
+  oscillator pane right under the price, then equity and drawdown.
 - **Full-window view:** `/chart` (`console/chart.html`, plain JS like the
   console page) uses the same routes (`/api/catalog`, `/api/bars`,
   `/api/examples`, `/api/backtest`) behind the same guard, and nothing

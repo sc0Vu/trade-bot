@@ -113,8 +113,17 @@ impl RsiReversion {
     /// Simple-average RSI over the last `rsi_period` changes, ending at the
     /// current close; `None` until `rsi_period + 1` closes exist.
     fn rsi(&self, ctx: &Context) -> Option<Decimal> {
+        self.rsi_over(ctx.history(&self.p.coin))
+    }
+
+    /// The RSI ending at the newest of `hist` (oldest first); `None` with
+    /// fewer than `rsi_period + 1` bars. What [`rsi`](Self::rsi) and the
+    /// chart line both compute.
+    fn rsi_over<'a>(
+        &self,
+        hist: impl DoubleEndedIterator<Item = &'a Candle> + ExactSizeIterator,
+    ) -> Option<Decimal> {
         let n = self.p.rsi_period;
-        let hist = ctx.history(&self.p.coin);
         if hist.len() < n + 1 {
             return None;
         }
@@ -143,12 +152,7 @@ impl RsiReversion {
         let Some(n) = self.p.trend_period else {
             return true;
         };
-        let hist = ctx.history(&self.p.coin);
-        if hist.len() < n {
-            return false;
-        }
-        let sum: Decimal = hist.rev().take(n).map(|c| c.close.get()).sum();
-        c.close.get() > sum / Decimal::from(n)
+        crate::indicator::sma(ctx.history(&self.p.coin), n).is_some_and(|sma| c.close.get() > sma)
     }
 
     /// Lot-rounded units held, if a sell of them would pass the venue's
@@ -184,6 +188,36 @@ impl Strategy for RsiReversion {
         _ctx: &Context,
     ) -> Result<(), StrategyError> {
         super::stateless_restore(NAME, &state)
+    }
+
+    /// The RSI, in its own pane with the oversold (buy below) and
+    /// overbought (sell above) levels; with a trend filter, its average
+    /// over the price (buys only above it).
+    fn overlay(&self, instrument: &InstrumentId, bars: &[&Candle]) -> Vec<(&'static str, Decimal)> {
+        if instrument != &self.p.coin {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        if let Some(rsi) = self.rsi_over(bars.iter().copied()) {
+            out.push(("rsi", rsi));
+        }
+        if let Some(sma) = self
+            .p
+            .trend_period
+            .and_then(|n| crate::indicator::sma(bars.iter().copied(), n))
+        {
+            out.push(("trend", sma));
+        }
+        out
+    }
+
+    fn overlay_panes(&self) -> Vec<crate::OscillatorPane> {
+        vec![crate::OscillatorPane {
+            name: "rsi",
+            lines: &["rsi"],
+            histograms: &[],
+            levels: vec![self.p.oversold, self.p.overbought],
+        }]
     }
 
     fn on_candle(&mut self, ctx: &mut Context, c: &Candle) -> Vec<Signal> {
@@ -339,6 +373,48 @@ mod tests {
         assert_eq!(rsi_of(&["100", "100", "100"]), Some(dec!(50)));
         // Only the last rsi_period changes count: the old drop to 50 is gone.
         assert_eq!(rsi_of(&["100", "50", "60", "70"]), Some(dec!(100)));
+    }
+
+    /// The chart's RSI is the decision's: rsi_period 2 over closes 100,
+    /// 90, 95 → 100·5/15 = 33.33…; over 100, 110, 120 → 100; two bars →
+    /// none. Pane `rsi` at levels 30 / 70 (the params). trend_period 3
+    /// adds the 3-close mean over the price: (100 + 110 + 120)/3 = 110.
+    #[test]
+    fn overlay_is_the_rsi_in_its_pane_with_the_levels() {
+        let s = build(NAME, &params("")).unwrap();
+        let id = btcusdt().id.clone();
+        let bars = |cs: &[&str]| -> Vec<Candle> {
+            cs.iter()
+                .enumerate()
+                .map(|(i, c)| candle(i as i64, c))
+                .collect()
+        };
+        let down = bars(&["100", "90", "95"]);
+        let refs: Vec<&Candle> = down.iter().collect();
+        let got = s.overlay(&id, &refs);
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].0, "rsi");
+        assert_eq!(got[0].1.round_dp(6), dec!(33.333333));
+        assert!(s.overlay(&id, &refs[..2]).is_empty());
+        let up = bars(&["100", "110", "120"]);
+        let refs: Vec<&Candle> = up.iter().collect();
+        assert_eq!(s.overlay(&id, &refs), vec![("rsi", dec!(100))]);
+        let other: InstrumentId = "binance:ETHUSDT".parse().unwrap();
+        assert!(s.overlay(&other, &refs).is_empty());
+        assert_eq!(
+            s.overlay_panes(),
+            vec![crate::OscillatorPane {
+                name: "rsi",
+                lines: &["rsi"],
+                histograms: &[],
+                levels: vec![dec!(30), dec!(70)],
+            }]
+        );
+        let trend = build(NAME, &params("trend_period = 3")).unwrap();
+        assert_eq!(
+            trend.overlay(&id, &refs),
+            vec![("rsi", dec!(100)), ("trend", dec!(110))]
+        );
     }
 
     /// rsi_period 2 needs 3 closes: two falling bars decide nothing.

@@ -147,16 +147,22 @@ impl Avwap {
     fn avwap(&self, ctx: &Context) -> Option<Price> {
         let inst = ctx.instrument(&self.p.coin)?;
         let hist: Vec<&Candle> = ctx.history(&self.p.coin).collect();
-        let from = self.anchor_index(&hist)?;
+        let (quote, base) = self.traded_since_anchor(&hist)?;
+        inst.price_for(quote, base).ok()
+    }
+
+    /// (Σ quote volume, Σ base volume) from the anchor bar through the
+    /// newest of `hist`; `None` without an anchor in `hist` or with no
+    /// quote volume. What [`avwap`](Self::avwap) and the chart line both
+    /// divide.
+    fn traded_since_anchor(&self, hist: &[&Candle]) -> Option<(Notional, Qty)> {
+        let from = self.anchor_index(hist)?;
         let (quote, base) = hist[from..]
             .iter()
             .fold((Notional::ZERO, Qty::ZERO), |(q, b), c| {
                 (q + c.quote_volume, b + c.volume)
             });
-        if !quote.is_positive() {
-            return None;
-        }
-        inst.price_for(quote, base).ok()
+        quote.is_positive().then_some((quote, base))
     }
 
     /// Lot-rounded units held, if a sell of them would pass the venue's
@@ -191,6 +197,32 @@ impl Strategy for Avwap {
         _ctx: &Context,
     ) -> Result<(), StrategyError> {
         super::stateless_restore(NAME, &state)
+    }
+
+    /// The anchored VWAP over the price and, with a band, its edges: buy
+    /// above `upper`, sell below `lower`. Quote over base volume as a
+    /// spot instrument's `price_for` divides (the chart has no
+    /// `Instrument`; display only).
+    fn overlay(&self, instrument: &InstrumentId, bars: &[&Candle]) -> Vec<(&'static str, Decimal)> {
+        if instrument != &self.p.coin {
+            return Vec::new();
+        }
+        let Some(avwap) = self
+            .traded_since_anchor(bars)
+            .filter(|(_, base)| base.is_positive())
+            .and_then(|(quote, base)| quote.get().checked_div(base.get()))
+        else {
+            return Vec::new();
+        };
+        let band = self.p.band_pct;
+        if band.is_zero() {
+            return vec![("avwap", avwap)];
+        }
+        vec![
+            ("avwap", avwap),
+            ("upper", avwap * (Decimal::ONE + band)),
+            ("lower", avwap * (Decimal::ONE - band)),
+        ]
     }
 
     fn on_candle(&mut self, ctx: &mut Context, c: &Candle) -> Vec<Signal> {
@@ -343,6 +375,41 @@ mod tests {
             ),
             buy()
         );
+    }
+
+    /// The chart's line is the decision's average: 2 BTC for 200 then 1
+    /// for 130 since the day's first bar → 330 / 3 = 110; band 10% →
+    /// upper 121, lower 99. A second day's first bar (24 h) starts over: 1
+    /// for 100 → 100. A swing anchor without `swing_lookback` bars yet, or
+    /// no volume: none.
+    #[test]
+    fn overlay_is_the_anchored_average_and_its_band() {
+        let id = btcusdt().id.clone();
+        let day = build(NAME, &params("anchor = \"day\"\nband_pct = \"0.1\"")).unwrap();
+        let bars = [
+            flat(0, "100", "2", "200"),
+            flat(HOUR, "108", "1", "130"),
+            flat(24 * HOUR, "101", "1", "100"),
+        ];
+        let refs: Vec<&Candle> = bars.iter().collect();
+        assert_eq!(
+            day.overlay(&id, &refs[..2]),
+            vec![
+                ("avwap", dec!(110)),
+                ("upper", dec!(121)),
+                ("lower", dec!(99))
+            ]
+        );
+        assert_eq!(day.overlay(&id, &refs)[0], ("avwap", dec!(100)));
+        let plain = build(NAME, &params("anchor = \"day\"")).unwrap();
+        assert_eq!(plain.overlay(&id, &refs[..2]), vec![("avwap", dec!(110))]);
+        let swing = build(NAME, &params("anchor = \"swing_low\"\nswing_lookback = 3")).unwrap();
+        assert!(swing.overlay(&id, &refs[..2]).is_empty());
+        let silent = [flat(0, "100", "0", "0")];
+        let silent: Vec<&Candle> = silent.iter().collect();
+        assert!(plain.overlay(&id, &silent).is_empty());
+        let other: InstrumentId = "binance:ETHUSDT".parse().unwrap();
+        assert!(plain.overlay(&other, &refs).is_empty());
     }
 
     /// Day 0 trades at 200 (hours 22, 23); day 1's first bar trades 1 BTC

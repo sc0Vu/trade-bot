@@ -72,7 +72,18 @@ decision uses: factor the computation into one function both call (see
 `sma_trend`, `donchian_breakout`, `atr_breakout`). The console draws them
 over the candles of a backtest; the engine never calls it. Done for
 sma_trend, sma_long_short, dual_ma_cross, bollinger_reversion,
-donchian_breakout, atr_breakout, supertrend and ichimoku.
+donchian_breakout, atr_breakout, supertrend, ichimoku and avwap (the
+anchored average and its band).
+
+A line on its own scale (an oscillator) goes in a pane under the price:
+`Strategy::overlay_panes()` returns `OscillatorPane { name, lines,
+histograms, levels }` naming those lines, which to draw as bars around
+zero, and the fixed levels the decision compares with (from params).
+Lines in no pane are price lines. Done for rsi_reversion (`rsi` at
+oversold / overbought; with `trend_period` its average over the price),
+macd_cross (`macd`, `signal`, `histogram`) and stochastic (`k`, `d` at
+oversold / overbought). Test the values by hand, and that too few bars
+give none.
 
 ## 3. Saved state
 

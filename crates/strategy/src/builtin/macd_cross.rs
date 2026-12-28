@@ -98,8 +98,17 @@ impl MacdCross {
     /// (MACD, signal) on the current bar; `None` until `window()` closes
     /// exist.
     fn macd(&self, ctx: &Context) -> Option<(Decimal, Decimal)> {
+        self.macd_over(ctx.history(&self.p.coin))
+    }
+
+    /// (MACD, signal) ending at the newest of `hist` (oldest first); `None`
+    /// with fewer than `window()` bars. What [`macd`](Self::macd) and the
+    /// chart lines both compute.
+    fn macd_over<'a>(
+        &self,
+        hist: impl DoubleEndedIterator<Item = &'a Candle> + ExactSizeIterator,
+    ) -> Option<(Decimal, Decimal)> {
         let n = self.window();
-        let hist = ctx.history(&self.p.coin);
         if hist.len() < n {
             return None;
         }
@@ -151,6 +160,31 @@ impl Strategy for MacdCross {
         _ctx: &Context,
     ) -> Result<(), StrategyError> {
         super::stateless_restore(NAME, &state)
+    }
+
+    /// MACD and its signal line (buy while MACD is above), and their
+    /// difference as a histogram, in a `macd` pane.
+    fn overlay(&self, instrument: &InstrumentId, bars: &[&Candle]) -> Vec<(&'static str, Decimal)> {
+        if instrument != &self.p.coin {
+            return Vec::new();
+        }
+        let Some((macd, signal)) = self.macd_over(bars.iter().copied()) else {
+            return Vec::new();
+        };
+        vec![
+            ("macd", macd),
+            ("signal", signal),
+            ("histogram", macd - signal),
+        ]
+    }
+
+    fn overlay_panes(&self) -> Vec<crate::OscillatorPane> {
+        vec![crate::OscillatorPane {
+            name: "macd",
+            lines: &["macd", "signal", "histogram"],
+            histograms: &["histogram"],
+            levels: Vec::new(),
+        }]
     }
 
     fn on_candle(&mut self, ctx: &mut Context, c: &Candle) -> Vec<Signal> {
@@ -347,5 +381,41 @@ mod tests {
             s.restore_state(serde_json::json!({ "v": 2 }), &ctx)
                 .is_err()
         );
+    }
+
+    /// The chart's lines are the decision's. fast 1, slow 2, signal 2 →
+    /// window 8 closes: 10 ×7 then 16. EMA(1) = the closes; EMA(2)
+    /// (α 2/3) seeds at mean(10, 10) = 10, stays 10, then 10 + 2/3·6 =
+    /// 14. MACD = fast − slow aligned = 0 ×6 then 16 − 14 = 2; signal
+    /// EMA(2) of that seeds at 0, ends 0 + 2/3·2 = 4/3; histogram 2/3.
+    /// Seven bars: none.
+    #[test]
+    fn overlay_is_macd_signal_and_histogram_in_a_pane() {
+        let s = build(NAME, &params_with(1, 2, 2)).unwrap();
+        let bars: Vec<Candle> = (0..8)
+            .map(|i| candle(i, if i == 7 { "16" } else { "10" }))
+            .collect();
+        let refs: Vec<&Candle> = bars.iter().collect();
+        let id = btcusdt().id.clone();
+        let got: Vec<(&str, Decimal)> = s
+            .overlay(&id, &refs)
+            .into_iter()
+            .map(|(k, v)| (k, v.round_dp(10)))
+            .collect();
+        assert_eq!(
+            got,
+            vec![
+                ("macd", dec!(2)),
+                ("signal", dec!(1.3333333333)),
+                ("histogram", dec!(0.6666666667)),
+            ]
+        );
+        assert!(s.overlay(&id, &refs[1..]).is_empty());
+        let other: InstrumentId = "binance:ETHUSDT".parse().unwrap();
+        assert!(s.overlay(&other, &refs).is_empty());
+        let panes = s.overlay_panes();
+        assert_eq!(panes.len(), 1);
+        assert_eq!(panes[0].lines, &["macd", "signal", "histogram"]);
+        assert_eq!(panes[0].histograms, &["histogram"]);
     }
 }
