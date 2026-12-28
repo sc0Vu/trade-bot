@@ -864,7 +864,8 @@ key; a demo key works) must be set even for `fetch-data`. Stock markets
 close over weekends and holidays, so a series is cut as delisted only
 after 120 hours without a bar. eToro publishes no tick or unit step, and
 its bars carry no quote volume (base volume is often missing too), so
-`avwap` makes no decision there.
+`avwap` makes no decision there. The API's observed quirks, dated, are in
+[doc/venues/etoro.md](doc/venues/etoro.md).
 
 Without `--fee`, each symbol pays what eToro says it charges:
 `fetch-data` prices two what-if buys of $1,000 and $10,000 through eToro's
@@ -1702,6 +1703,10 @@ both checked on demo on 12-14. Only USD-priced instruments are
 supported (a London or Tokyo stock is refused). On a real account US
 stocks need a W-8BEN on file with eToro; declare it with `[etoro]
 w8ben_signed = true`, or the bot refuses them at start.
+
+Every eToro API behaviour the bot works around (rate limits, bar stamps,
+the history endpoint's outages, order quirks), each with what the bot
+does and the date it was seen: [doc/venues/etoro.md](doc/venues/etoro.md).
 
 ### MAX (MaiCoin)
 
