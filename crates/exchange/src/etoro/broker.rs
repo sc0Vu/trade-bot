@@ -708,20 +708,31 @@ impl EtoroBroker {
         if self.cap.is_none() || !crate::exposure::opens(inst, held, order) {
             return Ok(());
         }
-        if self.cap.as_ref().is_some_and(|(c, _)| c.due()) {
+        let due = self.cap.as_ref().filter(|(c, _)| c.due());
+        if let Some(started) = due.map(|(c, _)| c.begin_read()) {
             let read = match self.api.get(Pool::Info, &self.paths().pnl()).await {
                 Ok(body) => account_holdings(&body, &self.instruments),
                 Err(e) => Err(e),
             };
             if let Some((cap, universe)) = self.cap.as_mut() {
-                cap.record(read, universe)?;
+                cap.record(started, read, universe)?;
             }
         }
-        let working = self.open.iter().filter_map(|o| {
-            let (i, _) = self.instruments.get(&o.order.instrument)?;
-            Some((i, self.position(&o.order.instrument).qty(), &o.order))
-        });
-        match self.cap.as_ref() {
+        // Not `self.position`: the closure would borrow all of `self`,
+        // and the cap is borrowed mutably below.
+        let positions = &self.positions;
+        let working: Vec<_> = self
+            .open
+            .iter()
+            .filter_map(|o| {
+                let (i, _) = self.instruments.get(&o.order.instrument)?;
+                let held = positions
+                    .get(&o.order.instrument)
+                    .map_or(Qty::ZERO, |p| p.qty());
+                Some((i, held, &o.order))
+            })
+            .collect();
+        match self.cap.as_mut() {
             Some((cap, _)) => cap.check(inst, held, order, working),
             None => Ok(()),
         }
@@ -1722,6 +1733,9 @@ impl Broker for EtoroBroker {
             } else {
                 i += 1;
             }
+        }
+        if let Some((cap, _)) = self.cap.as_mut() {
+            cap.sync(self.open.iter().map(|o| &o.order.id));
         }
         // Idempotent: a split booked at start comes back as `None`.
         let idle: Vec<Split> = self

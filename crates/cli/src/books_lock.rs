@@ -109,6 +109,22 @@ pub(crate) fn instrument_lock_path(
         .join(format!("instrument-{hex}.lock"))
 }
 
+/// `data_dir/locks/account-<hash>/`: the `[limits] account_max`
+/// reservations folder (`exchange::account_share`) of one account, the
+/// hash over account (its keys' values: never on disk), network and venue
+/// (Binance spot and USDⓈ-M share a key but not a wallet). Every bot on
+/// this machine trading that account meets there.
+pub(crate) fn account_share_dir(
+    account: &str,
+    network: &str,
+    venue: &str,
+    data_dir: &Path,
+) -> PathBuf {
+    let digest = Sha256::digest(format!("{account}\n{network}\n{venue}").as_bytes());
+    let hex: String = digest.iter().take(16).map(|b| format!("{b:02x}")).collect();
+    data_dir.join("locks").join(format!("account-{hex}"))
+}
+
 /// Locks `path` (creating it and its folder) and writes this process's id
 /// and start time into it; held by another process → `refused(holder,
 /// path)` as the error.
@@ -225,5 +241,25 @@ mod tests {
         drop(first);
         assert!(acquire_instruments(&[btc], "keyA", "demo", &dir).is_ok());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// One folder per (account, network, venue); the key never in its name.
+    #[test]
+    fn the_account_share_folder_is_per_account_network_and_venue() {
+        let d = Path::new("data");
+        let a = account_share_dir("keyA\nsecretA", "Demo", "binance", d);
+        assert!(a.starts_with("data/locks"));
+        let name = a.file_name().unwrap().to_string_lossy().to_string();
+        assert!(
+            name.starts_with("account-") && !name.contains("keyA"),
+            "{name}"
+        );
+        assert_eq!(a, account_share_dir("keyA\nsecretA", "Demo", "binance", d));
+        assert_ne!(a, account_share_dir("keyB\nsecretB", "Demo", "binance", d));
+        assert_ne!(a, account_share_dir("keyA\nsecretA", "Live", "binance", d));
+        assert_ne!(
+            a,
+            account_share_dir("keyA\nsecretA", "Demo", "binance-usdm", d)
+        );
     }
 }

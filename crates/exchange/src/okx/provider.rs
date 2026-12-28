@@ -47,7 +47,7 @@ pub struct OkxConfig {
     /// never covered.
     pub cancel_after: Option<Duration>,
     /// `[limits] account_max` ([`crate::account_cap`]); `None`: unchecked.
-    pub account_max: Option<bot_core::Notional>,
+    pub account_max: Option<crate::account_cap::AccountMax>,
 }
 
 /// See the module docs.
@@ -229,7 +229,8 @@ impl Provider for OkxProvider {
         let cap = self
             .config
             .account_max
-            .map(|max| crate::account_cap::AccountCap::new(max, &instruments))
+            .as_ref()
+            .map(|cfg| crate::account_cap::AccountCap::configured(cfg, &instruments))
             .transpose()?;
         let mut broker = OkxBroker::open(
             client,

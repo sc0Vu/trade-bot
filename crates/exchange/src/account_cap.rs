@@ -17,9 +17,9 @@
 //! it for free. 5 s because the read is
 //! cheap next to an order (Binance `/api/v3/account` weight 20 of 4 800 a
 //! minute: at most 12 reads a minute = 5%; OKX balance 10 per 2 s; eToro
-//! portfolio 60 a minute) and staleness is what lets two bots overshoot:
+//! portfolio 60 a minute) and a stale read misses what filled since:
 //! several orders of one event share one read, the bot's own just-sent
-//! orders being counted as working.
+//! orders being counted as working (and as reservations once ended).
 //!
 //! **Fail closed.** A read that fails refuses the opening order (warned
 //! once per streak, [`FailureStreak`]); a stale read is never used.
@@ -33,17 +33,32 @@
 //! bot can price. A coin of the whitelist not yet priced (no candle seen)
 //! refuses: it will be priced at the next candle.
 //!
-//! **Concurrency.** Two bots on one account read, then submit, apart: each
-//! can pass a check the other's order is about to fail, so together they
-//! can overshoot the cap by at most one order each (more bots, one order
-//! each). The cap is a guard rail, not a lock.
+//! **Reservations.** Each opening order that passes leaves a
+//! [`Reservation`] of what it could add, kept while it works and, once it
+//! ends, until an account read starts [`SETTLE_MARGIN`](crate::account_share::SETTLE_MARGIN) after the end
+//! (a read begun earlier may predate its fill:
+//! [`crate::account_share`], What counts). The bot's own working orders
+//! are valued afresh from the broker's list, so its own reservations
+//! count only once ended: that also closes the window where an order
+//! filled after the last read and left the working list before the next.
+//!
+//! **Concurrency.** Bots on one machine and one account (same key,
+//! network and venue: [`AccountMax::share_dir`]) share their reservations
+//! through [`AccountShare`]: the check reads the others' reservations and
+//! writes its own under one file lock, so the sum of every bot's orders
+//! stays ≤ the cap. Bots on different machines are not coordinated: each
+//! can overshoot it by one order (more machines, one order each).
 
 use crate::ExchangeError;
+use crate::account_share::{AccountShare, Clock, Reservation};
 use crate::exposure;
 use crate::streak::FailureStreak;
-use bot_core::{Asset, Instrument, InstrumentId, MarketEvent, Notional, Order, Price, Timestamp};
+use bot_core::{
+    Asset, Instrument, InstrumentId, MarketEvent, Notional, Order, OrderId, Price, Timestamp,
+};
 use rust_decimal::Decimal;
 use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 /// How old an account read may be when an opening order is checked
@@ -58,6 +73,37 @@ pub const READ_FAILED: &str =
     "account read failed: opening orders refused while [limits] account_max can't be checked";
 /// The reason when a whitelisted holding or the order has no price yet.
 pub const NO_PRICE: &str = "no price yet to check [limits] account_max against";
+/// The reason when the reservations shared with the account's other bots
+/// can't be read or written (fail closed).
+pub const SHARE_FAILED: &str = "account reservations shared with other bots unreadable: \
+     opening orders refused while [limits] account_max can't be checked";
+
+/// `[limits] account_max` as a run configures it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AccountMax {
+    /// The cap, in the whitelist's quote.
+    pub max: Notional,
+    /// The folder of reservations shared by every bot on this machine
+    /// trading the same account ([`AccountShare`]); `None` = this bot's
+    /// own reservations only.
+    pub share_dir: Option<PathBuf>,
+}
+
+impl AccountMax {
+    /// A cap with no shared folder.
+    pub fn alone(max: Notional) -> Self {
+        Self {
+            max,
+            share_dir: None,
+        }
+    }
+}
+
+/// When an account read was sent (ms since the epoch, [`Clock`]), from
+/// [`AccountCap::begin_read`]: an ended reservation counts against reads
+/// sent before its order's end + [`SETTLE_MARGIN`](crate::account_share::SETTLE_MARGIN).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ReadStart(i64);
 
 /// One holding of an account read, as the broker found it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -84,11 +130,19 @@ pub struct AccountCap {
     /// spot account read skips.
     quote: Asset,
     max_age: Duration,
-    /// Account value at the last successful read, and when.
-    read: Option<(Instant, Notional)>,
+    /// Account value at the last successful read, when it completed (for
+    /// freshness) and when it was sent (for reservations).
+    read: Option<(Instant, ReadStart, Notional)>,
     closes: HashMap<InstrumentId, (Timestamp, Price)>,
     streak: FailureStreak,
     warned: HashSet<String>,
+    clock: Clock,
+    /// This bot's reservations: working, and ended ones not yet pruned.
+    own: Vec<Reservation>,
+    /// Shared with the account's other bots on this machine.
+    share: Option<AccountShare>,
+    /// Failures writing ours to the share outside a check (warned once).
+    publish_streak: FailureStreak,
 }
 
 impl AccountCap {
@@ -116,7 +170,44 @@ impl AccountCap {
             closes: HashMap::new(),
             streak: FailureStreak::default(),
             warned: HashSet::new(),
+            clock: Clock::system(),
+            own: Vec::new(),
+            share: None,
+            publish_streak: FailureStreak::default(),
         })
+    }
+
+    /// The cap `cfg` describes over `instruments` (as [`Self::new`]),
+    /// joined to its shared folder when it names one. The folder can't be
+    /// opened → a config error (the run doesn't start).
+    pub fn configured(cfg: &AccountMax, instruments: &[Instrument]) -> Result<Self, ExchangeError> {
+        let cap = Self::new(cfg.max, instruments)?;
+        match &cfg.share_dir {
+            None => Ok(cap),
+            Some(dir) => {
+                let share = AccountShare::open(dir, cap.quote.as_str(), cap.clock.clone())
+                    .map_err(|e| {
+                        ExchangeError::Config(format!(
+                            "[limits] account_max: reservations folder {}: {e}",
+                            dir.display()
+                        ))
+                    })?;
+                Ok(cap.with_share(share))
+            }
+        }
+    }
+
+    /// Shares reservations with the account's other bots through `share`.
+    pub fn with_share(mut self, share: AccountShare) -> Self {
+        self.share = Some(share);
+        self
+    }
+
+    /// Reads time from `clock` instead of the system's (tests). Set before
+    /// [`Self::with_share`]'s share is opened, with the same clock.
+    pub fn with_clock(mut self, clock: Clock) -> Self {
+        self.clock = clock;
+        self
     }
 
     /// The cap's quote asset.
@@ -184,15 +275,23 @@ impl AccountCap {
 
     /// Whether an opening order needs a fresh read first.
     pub fn due(&self) -> bool {
-        self.read.is_none_or(|(at, _)| at.elapsed() > self.max_age)
+        self.read
+            .is_none_or(|(at, _, _)| at.elapsed() > self.max_age)
     }
 
-    /// Takes the outcome of an account read: values the holdings and keeps
-    /// the total, or (a failed read) forgets the last one and refuses,
-    /// warning once per streak. A whitelisted holding without a close yet
-    /// refuses too.
+    /// Now, to be passed to [`Self::record`]: call just before sending the
+    /// account read.
+    pub fn begin_read(&self) -> ReadStart {
+        ReadStart(self.clock.now())
+    }
+
+    /// Takes the outcome of an account read sent at `started`: values the
+    /// holdings and keeps the total, or (a failed read) forgets the last
+    /// one and refuses, warning once per streak. A whitelisted holding
+    /// without a close yet refuses too.
     pub fn record(
         &mut self,
+        started: ReadStart,
         read: Result<Vec<Held>, ExchangeError>,
         instruments: &HashMap<InstrumentId, Instrument>,
     ) -> Result<(), ExchangeError> {
@@ -235,24 +334,75 @@ impl AccountCap {
                 }
             }
         }
-        self.read = Some((Instant::now(), exposure::sum(parts)));
+        self.read = Some((Instant::now(), started, exposure::sum(parts)));
         Ok(())
     }
 
+    /// Marks ended every reservation of ours whose order is not among
+    /// `working` (the broker's orders that can still fill, cancelling ones
+    /// included) and drops expired ones; returns whether anything changed.
+    fn end_missing<'a>(&mut self, working: impl IntoIterator<Item = &'a OrderId>) -> bool {
+        let working: HashSet<&str> = working.into_iter().map(OrderId::as_str).collect();
+        let now = self.clock.now();
+        let mut changed = false;
+        for r in &mut self.own {
+            if r.ended_at.is_none() && !working.contains(r.order.as_str()) {
+                r.ended_at = Some(now);
+                changed = true;
+            }
+        }
+        let before = self.own.len();
+        self.own.retain(|r| !r.expired(now));
+        changed || self.own.len() != before
+    }
+
+    /// Brings the reservations up to date with the broker's working
+    /// orders (call at the end of each settle): ended orders' reservations
+    /// start ageing out, and the account's other bots see it at once
+    /// rather than at our next order. A failed write is a warning (once
+    /// per streak): the others then count our ended orders a while longer,
+    /// stricter, never looser.
+    pub fn sync<'a>(&mut self, working: impl IntoIterator<Item = &'a OrderId>) {
+        if !self.end_missing(working) {
+            return;
+        }
+        let Some(share) = self.share.as_ref() else {
+            return;
+        };
+        match share.guard().and_then(|g| share.publish(&g, &self.own)) {
+            Ok(()) => {
+                if let Some(n) = self.publish_streak.ok() {
+                    tracing::info!(failures = n, "account reservations written again");
+                }
+            }
+            Err(e) => {
+                if self.publish_streak.fail() {
+                    tracing::warn!(error = %e, "account reservations not written: other bots count our ended orders longer");
+                } else {
+                    tracing::debug!(error = %e, "account reservations not written again");
+                }
+            }
+        }
+    }
+
     /// Checks one opening `order` (on `instrument`, our position `held`
-    /// units) against the last read: account value + what `working` (our
-    /// orders still able to fill, each with its instrument and our
-    /// position there) could add + what `order` adds ≤ the cap. Exactly
-    /// at the cap is allowed (as the bot's budget). Call [`Self::record`]
-    /// first when [`Self::due`].
+    /// units) against the last read and, when it passes, reserves what it
+    /// adds. Account value + what `working` (our orders still able to
+    /// fill, each with its instrument and our position there) could add +
+    /// our ended reservations that still count + the account's other bots'
+    /// reservations that count + what `order` adds ≤ the cap. Exactly at
+    /// the cap is allowed (as the bot's budget). Call [`Self::record`]
+    /// first when [`Self::due`]. The others' reservations are read and
+    /// ours written under the shared folder's lock: no other bot on this
+    /// machine decides between the two.
     pub fn check<'a>(
-        &self,
+        &mut self,
         instrument: &Instrument,
         held: bot_core::Qty,
         order: &Order,
         working: impl IntoIterator<Item = (&'a Instrument, bot_core::Qty, &'a Order)>,
     ) -> Result<(), ExchangeError> {
-        let Some((_, account)) = self.read else {
+        let Some((_, started, account)) = self.read else {
             return Err(ExchangeError::Rejected(READ_FAILED));
         };
         let adding = exposure::added(instrument, held, order, self.close(&instrument.id))
@@ -260,21 +410,85 @@ impl AccountCap {
         if !adding.is_positive() {
             return Ok(());
         }
-        let ours = exposure::sum(working.into_iter().map(|(i, q, o)| {
-            exposure::added(i, q, o, self.close(&i.id)).unwrap_or(Notional::new(Decimal::MAX))
+        let working: Vec<_> = working.into_iter().collect();
+        let ours = exposure::sum(working.iter().map(|(i, q, o)| {
+            exposure::added(i, *q, o, self.close(&i.id)).unwrap_or(Notional::new(Decimal::MAX))
         }));
-        let total = exposure::sum([account, ours, adding]);
+        self.end_missing(working.iter().map(|(_, _, o)| &o.id));
+        let ended = exposure::sum(
+            self.own
+                .iter()
+                .filter(|r| r.ended_at.is_some() && r.counts(started.0))
+                .map(|r| r.amount),
+        );
+        let guard = match self.share.as_ref().map(AccountShare::guard).transpose() {
+            Ok(g) => g,
+            Err(e) => return Err(self.share_failed(&e)),
+        };
+        let others = match (self.share.as_ref(), guard.as_ref()) {
+            (Some(share), Some(g)) => match share.others(g, started.0) {
+                Ok(n) => n,
+                Err(e) => return Err(self.share_failed(&e)),
+            },
+            _ => Notional::ZERO,
+        };
+        let total = exposure::sum([account, ours, ended, others, adding]);
         if total > self.max {
             tracing::debug!(
                 cap = %self.max.get(),
                 account = %account.get(),
                 working = %ours.get(),
+                ended = %ended.get(),
+                others = %others.get(),
                 adding = %adding.get(),
                 "account_max refuses order"
             );
             return Err(ExchangeError::Rejected(OVER_CAP));
         }
+        self.own.retain(|r| r.order != order.id.as_str());
+        self.own.push(Reservation {
+            order: order.id.as_str().to_owned(),
+            amount: adding,
+            created_at: self.clock.now(),
+            ended_at: None,
+        });
+        if let (Some(share), Some(g)) = (self.share.as_ref(), guard.as_ref())
+            && let Err(e) = share.publish(g, &self.own)
+        {
+            self.own.pop();
+            return Err(self.share_failed(&e));
+        }
         Ok(())
+    }
+
+    /// Warns (once per streak, shared with read failures) and refuses.
+    fn share_failed(&mut self, e: &std::io::Error) -> ExchangeError {
+        if self.streak.fail() {
+            tracing::warn!(error = %e, "account reservations unreadable: opening orders refused until they work");
+        } else {
+            tracing::debug!(error = %e, "account reservations unreadable again");
+        }
+        ExchangeError::Rejected(SHARE_FAILED)
+    }
+}
+
+impl Drop for AccountCap {
+    /// The run ends: every reservation of ours marked ended now, so the
+    /// other bots count them only until their next read (the close-out
+    /// cancelled what still worked, and the account holds what filled).
+    fn drop(&mut self) {
+        if self.share.is_none() {
+            return;
+        }
+        let now = self.clock.now();
+        for r in &mut self.own {
+            r.ended_at.get_or_insert(now);
+        }
+        if let Some(share) = self.share.as_ref()
+            && let Err(e) = share.guard().and_then(|g| share.publish(&g, &self.own))
+        {
+            tracing::warn!(error = %e, "account reservations not closed at exit: other bots drop them once they see the run gone");
+        }
     }
 }
 
@@ -332,8 +546,12 @@ pub(crate) mod tests {
     }
 
     fn buy(i: &Instrument, quote: Decimal) -> Order {
+        buy_as("o-1", i, quote)
+    }
+
+    fn buy_as(id: &str, i: &Instrument, quote: Decimal) -> Order {
         Order::new(OrderSpec {
-            id: OrderId::new("o-1").unwrap(),
+            id: OrderId::new(id).unwrap(),
             instrument: i.id.clone(),
             side: Side::Buy,
             size: Size::Quote(Notional::new(quote)),
@@ -345,6 +563,31 @@ pub(crate) mod tests {
 
     fn map(is: &[&Instrument]) -> HashMap<InstrumentId, Instrument> {
         is.iter().map(|i| (i.id.clone(), (*i).clone())).collect()
+    }
+
+    /// A settable clock (ms) and the [`Clock`] reading it.
+    fn clock(at: i64) -> (std::sync::Arc<std::sync::atomic::AtomicI64>, Clock) {
+        let t = std::sync::Arc::new(std::sync::atomic::AtomicI64::new(at));
+        let read = t.clone();
+        (
+            t,
+            Clock::from_fn(move || read.load(std::sync::atomic::Ordering::SeqCst)),
+        )
+    }
+
+    fn set(t: &std::sync::atomic::AtomicI64, at: i64) {
+        t.store(at, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// An account read now holding `value` USDT worth of BTC (close
+    /// 50 000: value / 50 000 BTC).
+    fn read_btc(cap: &mut AccountCap, btc: &Instrument, value: Decimal) {
+        let started = cap.begin_read();
+        let held = vec![Held::Priced {
+            instrument: btc.id.clone(),
+            qty: value / dec!(50000),
+        }];
+        cap.record(started, Ok(held), &map(&[btc])).unwrap();
     }
 
     /// Account: 0.1 BTC (close 50 000 = 5 000), 2 ETH (close 3 000 = 6 000),
@@ -371,27 +614,206 @@ pub(crate) mod tests {
         );
         assert!(held.contains(&Held::Unpriced("BNB".into())));
         assert_eq!(held.len(), 3);
-        cap.record(Ok(held), &all).unwrap();
+        cap.record(cap.begin_read(), Ok(held), &all).unwrap();
         assert!(!cap.due());
-        assert!(
-            cap.check(&btc, Qty::ZERO, &buy(&btc, dec!(1000)), [])
-                .is_ok()
-        );
         assert_eq!(
             refused(cap.check(&btc, Qty::ZERO, &buy(&btc, dec!(1000.01)), [])),
             Some(OVER_CAP)
         );
-        // A working 500 buy of ours counts: 11 000 + 500 + 1 000 > 12 000.
-        let working = buy(&eth, dec!(500));
+        let first = buy(&btc, dec!(1000));
+        assert!(cap.check(&btc, Qty::ZERO, &first, []).is_ok());
+        // That 1 000 buy now works: 11 000 + 1 000 + 0.01 > 12 000.
         assert_eq!(
             refused(cap.check(
-                &btc,
+                &eth,
                 Qty::ZERO,
-                &buy(&btc, dec!(1000)),
-                [(&eth, Qty::ZERO, &working)]
+                &buy_as("o-2", &eth, dec!(0.01)),
+                [(&btc, Qty::ZERO, &first)]
             )),
             Some(OVER_CAP)
         );
+    }
+
+    /// Our own order fills after the last read and leaves the working list
+    /// before the next: its reservation still counts against that read
+    /// (sent at 1 000, before the end at 5 000), and against a read sent
+    /// up to 2 s after the end (7 000), not one sent at 7 001.
+    /// Cap 12 000, account 11 000.
+    #[test]
+    fn an_ended_order_counts_until_a_read_sent_after_it() {
+        let btc = spot("BTCUSDT", "BTC");
+        let (t, c) = clock(1_000);
+        let mut cap = AccountCap::new(Notional::new(dec!(12000)), std::slice::from_ref(&btc))
+            .unwrap()
+            .with_clock(c);
+        cap.observe(&candle(&btc, dec!(50000)));
+        read_btc(&mut cap, &btc, dec!(11000));
+        assert!(
+            cap.check(&btc, Qty::ZERO, &buy(&btc, dec!(1000)), [])
+                .is_ok()
+        );
+        set(&t, 5_000);
+        cap.sync([]);
+        // Stale read (11 000, no fill in it) + ended 1 000 + 500 = 12 500.
+        assert_eq!(
+            refused(cap.check(&btc, Qty::ZERO, &buy_as("o-2", &btc, dec!(500)), [])),
+            Some(OVER_CAP)
+        );
+        // A read sent at 7 000 may still predate the fill: 11 500 + 1 000 + 500.
+        set(&t, 7_000);
+        read_btc(&mut cap, &btc, dec!(11500));
+        assert_eq!(
+            refused(cap.check(&btc, Qty::ZERO, &buy_as("o-2", &btc, dec!(500)), [])),
+            Some(OVER_CAP)
+        );
+        // Sent at 7 001: holds the fill; 11 500 + 500 = 12 000, allowed.
+        set(&t, 7_001);
+        read_btc(&mut cap, &btc, dec!(11500));
+        assert!(
+            cap.check(&btc, Qty::ZERO, &buy_as("o-2", &btc, dec!(500)), [])
+                .is_ok()
+        );
+    }
+
+    /// Bot `cap` on a folder shared through `dir`, at `c`'s time.
+    fn shared(btc: &Instrument, dir: &std::path::Path, c: &Clock) -> AccountCap {
+        let mut cap = AccountCap::new(Notional::new(dec!(12000)), std::slice::from_ref(btc))
+            .unwrap()
+            .with_clock(c.clone())
+            .with_share(AccountShare::open(dir, "USDT", c.clone()).unwrap());
+        cap.observe(&candle(btc, dec!(50000)));
+        cap
+    }
+
+    /// Two bots, one account (10 000 held), cap 12 000. A reserves 1 500;
+    /// B's 1 000 is refused (10 000 + 1 500 + 1 000 = 12 500), its 500
+    /// fits exactly (12 000). A's order is cancelled at 2 000: B still
+    /// counts it against its read of 1 000, and against none sent after
+    /// 4 000 (end + 2 s): then B's 1 500 fits beside its own working 500.
+    #[test]
+    fn two_bots_on_one_account_stay_under_the_cap_together() {
+        let btc = spot("BTCUSDT", "BTC");
+        let dir = crate::account_share::tests::temp_dir("two-bots");
+        let (t, c) = clock(1_000);
+        let mut a = shared(&btc, &dir, &c);
+        let mut b = shared(&btc, &dir, &c);
+        read_btc(&mut a, &btc, dec!(10000));
+        read_btc(&mut b, &btc, dec!(10000));
+        let a1 = buy(&btc, dec!(1500));
+        assert!(a.check(&btc, Qty::ZERO, &a1, []).is_ok());
+        assert_eq!(
+            refused(b.check(&btc, Qty::ZERO, &buy(&btc, dec!(1000)), [])),
+            Some(OVER_CAP)
+        );
+        let b2 = buy_as("o-2", &btc, dec!(500));
+        assert!(b.check(&btc, Qty::ZERO, &b2, []).is_ok());
+        // A, its 1 500 still working, can't add even 0.01 (12 000 reached).
+        assert_eq!(
+            refused(a.check(
+                &btc,
+                Qty::ZERO,
+                &buy_as("o-2", &btc, dec!(0.01)),
+                [(&btc, Qty::ZERO, &a1)]
+            )),
+            Some(OVER_CAP)
+        );
+        set(&t, 2_000);
+        a.sync([]);
+        let b3 = buy_as("o-3", &btc, dec!(1500));
+        assert_eq!(
+            refused(b.check(&btc, Qty::ZERO, &b3, [(&btc, Qty::ZERO, &b2)])),
+            Some(OVER_CAP)
+        );
+        set(&t, 4_001);
+        read_btc(&mut b, &btc, dec!(10000));
+        assert!(
+            b.check(&btc, Qty::ZERO, &b3, [(&btc, Qty::ZERO, &b2)])
+                .is_ok()
+        );
+        // B's own two now fill the cap: 10 000 + 500 + 1 500 = 12 000.
+        assert_eq!(
+            refused(b.check(
+                &btc,
+                Qty::ZERO,
+                &buy_as("o-4", &btc, dec!(0.01)),
+                [(&btc, Qty::ZERO, &b2), (&btc, Qty::ZERO, &b3)]
+            )),
+            Some(OVER_CAP)
+        );
+        // A's exit marks what it still had working as ended, at 4 001.
+        let a2 = buy_as("o-3", &btc, dec!(1));
+        let a_file = dir.join(format!("{}.json", a.share.as_ref().unwrap().owner()));
+        a.own.push(Reservation {
+            order: a2.id.as_str().into(),
+            amount: Notional::new(dec!(1)),
+            created_at: 4_001,
+            ended_at: None,
+        });
+        drop(a);
+        let left = std::fs::read_to_string(&a_file).unwrap();
+        assert!(left.contains(r#""ended_at":4001"#), "{left}");
+        assert!(!left.contains("null"), "{left}");
+        drop(b);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A bot that crashed (its files left, no lock held) with a 1 500
+    /// order still marked working: found dead at 1 000, the order is
+    /// marked ended then and counts against reads sent up to 3 000
+    /// (10 000 + 1 500 + 1 000 > 12 000), not after (10 000 + 1 500 fits
+    /// with room); its files go once the reservation is 600 s old.
+    #[test]
+    fn a_dead_bots_reservation_ages_out() {
+        let btc = spot("BTCUSDT", "BTC");
+        let dir = crate::account_share::tests::temp_dir("dead-bot");
+        let (t, c) = clock(1_000);
+        let mut b = shared(&btc, &dir, &c);
+        let dead = "p999999-5-0";
+        std::fs::write(dir.join(format!("{dead}.live")), "").unwrap();
+        std::fs::write(
+            dir.join(format!("{dead}.json")),
+            r#"{"version":1,"pid":999999,"quote":"USDT","orders":[{"order":"o-7","amount":"1500","created_at":5,"ended_at":null}]}"#,
+        )
+        .unwrap();
+        read_btc(&mut b, &btc, dec!(10000));
+        assert_eq!(
+            refused(b.check(&btc, Qty::ZERO, &buy(&btc, dec!(1000)), [])),
+            Some(OVER_CAP)
+        );
+        set(&t, 3_001);
+        read_btc(&mut b, &btc, dec!(10000));
+        assert!(b.check(&btc, Qty::ZERO, &buy(&btc, dec!(1500)), []).is_ok());
+        assert!(dir.join(format!("{dead}.json")).exists());
+        set(&t, 1_000 + 600_001);
+        read_btc(&mut b, &btc, dec!(10000));
+        assert!(
+            b.check(&btc, Qty::ZERO, &buy_as("o-2", &btc, dec!(1)), [])
+                .is_ok()
+        );
+        assert!(!dir.join(format!("{dead}.json")).exists());
+        assert!(!dir.join(format!("{dead}.live")).exists());
+        drop(b);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A live bot's file that can't be read refuses opening orders (fail
+    /// closed) rather than counting it as nothing.
+    #[test]
+    fn a_live_bots_unreadable_file_refuses() {
+        let btc = spot("BTCUSDT", "BTC");
+        let dir = crate::account_share::tests::temp_dir("unreadable");
+        let (_t, c) = clock(1_000);
+        let a = shared(&btc, &dir, &c);
+        let mut b = shared(&btc, &dir, &c);
+        let path = dir.join(format!("{}.json", a.share.as_ref().unwrap().owner()));
+        std::fs::write(&path, "not json").unwrap();
+        read_btc(&mut b, &btc, dec!(0));
+        assert_eq!(
+            refused(b.check(&btc, Qty::ZERO, &buy(&btc, dec!(1)), [])),
+            Some(SHARE_FAILED)
+        );
+        drop((a, b));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -401,9 +823,13 @@ pub(crate) mod tests {
         let mut cap =
             AccountCap::new(Notional::new(dec!(1000000)), std::slice::from_ref(&btc)).unwrap();
         cap.observe(&candle(&btc, dec!(50000)));
-        cap.record(Ok(vec![]), &all).unwrap();
+        cap.record(cap.begin_read(), Ok(vec![]), &all).unwrap();
         assert_eq!(
-            refused(cap.record(Err(ExchangeError::Http("down".into())), &all)),
+            refused(cap.record(
+                cap.begin_read(),
+                Err(ExchangeError::Http("down".into())),
+                &all
+            )),
             Some(READ_FAILED)
         );
         assert!(cap.due());
@@ -423,7 +849,10 @@ pub(crate) mod tests {
             instrument: btc.id.clone(),
             qty: dec!(1),
         }];
-        assert_eq!(refused(cap.record(Ok(held), &all)), Some(NO_PRICE));
+        assert_eq!(
+            refused(cap.record(cap.begin_read(), Ok(held), &all)),
+            Some(NO_PRICE)
+        );
     }
 
     #[test]

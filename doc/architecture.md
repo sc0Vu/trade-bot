@@ -309,8 +309,36 @@ is older than 5 s (`ACCOUNT_CAP_MAX_AGE`; Binance `/api/v3/account` is
 weight 20, so even 12 reads a minute is 5% of the budget); on Binance
 spot the idle account check, the same read, refreshes it for free. A failed read refuses
 opening orders (fail closed, warned once per streak); a stale read is
-never used. Two bots on one account read and submit apart, so together
-they can overshoot by at most one order each: a guard rail, not a lock.
+never used.
+
+An account read shows an order only once it fills, so two bots that check
+at the same moment would each miss the other's order. Each passing order
+therefore leaves a reservation (what it could add, valued as the check
+valued it), and the bots of one machine on one account (same key values,
+network and venue, hashed into `data/locks/account-<hash>/`: no key on
+disk) share them (`exchange::account_share::AccountShare`). The check reads
+the other bots' reservations and writes its own under one OS file lock
+(`guard.lock`, held for file work only, never across a venue request), so
+the second bot sees the first's order before it decides; the account read
+itself stays outside the lock. Which reservations count is a timing rule,
+not a guess: one counts while its order works, and after the order ends
+(filled, cancelled, refused) until an account read *sent* at least 2 s
+(`SETTLE_MARGIN`) after the end, which holds whatever filled. A read sent
+earlier may predate the fill, so the reservation stands in for it; a fill
+can be counted twice for a few seconds (in the read and as a reservation),
+too strict and never too loose. A bot's own working orders are valued from
+its broker's list, so only its ended reservations count for itself, which
+also closes the gap where its own order filled after the last read and
+left the working list before the next. Brokers bring the reservations up
+to date at the end of each settle, so the others see an order end at once.
+Liveness is an OS lock each bot holds on its own `<owner>.live` file for
+the whole run, dropped by the system however the process ends (no process
+id trusted alone: ids are reused, locks are not); a dead bot's working
+reservations are marked ended when another finds it gone and age out the
+same way, and its files go 10 minutes later. An unreadable file of a live
+bot refuses opening orders (fail closed). Reservations in another quote
+can't be summed and are skipped (warned once). Bots on different machines
+aren't coordinated: each can still overshoot by one order.
 What each broker reads: Binance spot and Binance.US every coin balance
 (`/api/v3/account`), OKX every currency's `cashBal`
 (`/api/v5/account/balance`), Binance USDⓈ-M every open position

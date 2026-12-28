@@ -371,7 +371,7 @@ pub struct EtoroConfig {
     /// real (eToro has no 1x CFD long).
     pub cfd: bool,
     /// `[limits] account_max` ([`crate::account_cap`]); `None`: unchecked.
-    pub account_max: Option<bot_core::Notional>,
+    pub account_max: Option<crate::account_cap::AccountMax>,
 }
 
 /// The universe as eToro instruments with eToro's ids, in one batch:
@@ -618,11 +618,11 @@ impl Provider for EtoroProvider {
         // The private feed: exact close fees and take-profit outcomes.
         let stream =
             super::stream::EtoroStream::start(self.client.keys().clone(), self.client.account());
-        let cap = match self.config.account_max {
-            Some(max) => {
+        let cap = match &self.config.account_max {
+            Some(cfg) => {
                 let universe: Vec<Instrument> =
                     instruments.iter().map(|(i, _)| i.clone()).collect();
-                Some(crate::account_cap::AccountCap::new(max, &universe)?)
+                Some(crate::account_cap::AccountCap::configured(cfg, &universe)?)
             }
             None => None,
         };

@@ -9,6 +9,7 @@
 //! model is plugged in; live's "model" is the real exchange.
 
 pub mod account_cap;
+pub mod account_share;
 pub mod alpaca;
 pub mod audit;
 pub mod binance;

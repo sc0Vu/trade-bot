@@ -102,7 +102,7 @@ pub struct BinanceConfig {
     pub earn: Option<super::earn::EarnConfig>,
     /// `[limits] account_max`: the most the account may hold, in the
     /// whitelist's quote ([`crate::account_cap`]). `None`: unchecked.
-    pub account_max: Option<bot_core::Notional>,
+    pub account_max: Option<crate::account_cap::AccountMax>,
 }
 
 impl BinanceConfig {
@@ -360,10 +360,11 @@ impl Provider for BinanceSpotProvider {
         .await?
         .with_recovered(r.fills)
         .with_account_check(super::broker::ACCOUNT_CHECK_EVERY);
-        let broker = match self.config.account_max {
-            Some(max) => {
-                broker.with_account_cap(crate::account_cap::AccountCap::new(max, &cap_instruments)?)
-            }
+        let broker = match &self.config.account_max {
+            Some(cfg) => broker.with_account_cap(crate::account_cap::AccountCap::configured(
+                cfg,
+                &cap_instruments,
+            )?),
             None => broker,
         };
         let broker = match (self.config.earn, quote) {

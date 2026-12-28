@@ -252,16 +252,12 @@ async fn run_bot(a: RunArgs, cfg: config::Config) -> anyhow::Result<()> {
     }
 }
 
-/// The per-instrument account locks ([`books_lock::acquire_instruments`])
-/// of a run that sends orders to an account; none for local paper runs
-/// (nothing shared: each has its own in-memory broker). The account is
-/// told apart by its keys' values (hashed, never written), so two env
-/// names holding one key still collide; keys unset → no lock here, the
-/// run's own credential check refuses it.
-fn instrument_locks(
-    cfg: &config::Config,
-    route: Route,
-) -> anyhow::Result<Vec<books_lock::BooksLock>> {
+/// The account a run sends orders to: its keys' values (joined, to be
+/// hashed, never written) and its network's name; `None` for local paper
+/// runs (nothing shared: each has its own in-memory broker) and when the
+/// keys are unset (the run's own credential check refuses it). Two env
+/// names holding one key still name one account.
+fn order_account(cfg: &config::Config, route: Route) -> Option<(String, String)> {
     let network = match route {
         Route::Spot(n)
         | Route::UsdmOrders(n)
@@ -276,22 +272,41 @@ fn instrument_locks(
         | Route::AlpacaPaper
         | Route::BybitPaper
         | Route::HyperliquidPaper
-        | Route::EtoroCfdPaper(_) => {
-            return Ok(Vec::new());
-        }
+        | Route::EtoroCfdPaper(_) => return None,
     };
-    let Some((key, secret)) = cfg.exchange.key_vars() else {
-        return Ok(Vec::new());
-    };
+    let (key, secret) = cfg.exchange.key_vars()?;
     let (Ok(key), Ok(secret)) = (std::env::var(key), std::env::var(secret)) else {
+        return None;
+    };
+    Some((format!("{key}\n{secret}"), format!("{network:?}")))
+}
+
+/// The per-instrument account locks ([`books_lock::acquire_instruments`])
+/// of a run that sends orders to an account ([`order_account`]); none
+/// otherwise.
+fn instrument_locks(
+    cfg: &config::Config,
+    route: Route,
+) -> anyhow::Result<Vec<books_lock::BooksLock>> {
+    let Some((account, network)) = order_account(cfg, route) else {
         return Ok(Vec::new());
     };
-    books_lock::acquire_instruments(
-        &cfg.whitelist,
-        &format!("{key}\n{secret}"),
-        &format!("{network:?}"),
-        Path::new("data"),
-    )
+    books_lock::acquire_instruments(&cfg.whitelist, &account, &network, Path::new("data"))
+}
+
+/// `[limits] account_max` for an order route, with the reservations
+/// folder shared by every bot on this machine trading the same account
+/// (keys, network, venue: [`books_lock::account_share_dir`]), so their
+/// orders together stay under the cap.
+fn account_max(cfg: &config::Config, route: Route) -> Option<exchange::account_cap::AccountMax> {
+    let max = cfg.limits.account_max?;
+    let venue = cfg.whitelist.first().map(|id| id.venue().to_string());
+    let share_dir = order_account(cfg, route)
+        .zip(venue)
+        .map(|((account, network), venue)| {
+            books_lock::account_share_dir(&account, &network, &venue, Path::new("data"))
+        });
+    Some(exchange::account_cap::AccountMax { max, share_dir })
 }
 
 /// A Binance spot run on `network` (gated by [`preflight::route`]).
@@ -318,7 +333,7 @@ async fn run_spot(cfg: config::Config, route: Route, cancel_orphans: bool) -> an
             max_outage: std::time::Duration::from_secs(cfg.exchange.max_outage_secs),
             user_stream: cfg.exchange.user_stream,
             earn: cfg.earn.to_exchange(),
-            account_max: cfg.limits.account_max,
+            account_max: account_max(&cfg, route),
         },
         creds,
         cfg.whitelist.clone(),
@@ -421,7 +436,7 @@ async fn run_okx(
             max_outage: std::time::Duration::from_secs(cfg.exchange.max_outage_secs),
             http_timeout: std::time::Duration::from_secs(cfg.exchange.http_timeout_secs),
             cancel_after: preflight::cancel_after(&cfg, route)?,
-            account_max: cfg.limits.account_max,
+            account_max: account_max(&cfg, route),
         },
         creds,
         cfg.whitelist.clone(),
@@ -1141,7 +1156,7 @@ async fn run_usdm_orders(
             mode: perp.margin,
             per_symbol: perp.overrides().clone(),
             cancel_after: preflight::cancel_after(&cfg, Route::UsdmOrders(network))?,
-            account_max: cfg.limits.account_max,
+            account_max: account_max(&cfg, Route::UsdmOrders(network)),
         },
         creds,
         cfg.whitelist.clone(),
@@ -1250,7 +1265,7 @@ async fn run_etoro(cfg: config::Config, network: Network, cfd: bool) -> anyhow::
             splits: etoro_splits(&cfg)?,
             dividends: dividends::for_run(&exchange::etoro::VENUE.parse()?)?,
             cfd,
-            account_max: cfg.limits.account_max,
+            account_max: account_max(&cfg, route),
         },
         cfg.whitelist.clone(),
         books.clone(),

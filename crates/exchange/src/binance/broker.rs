@@ -234,20 +234,31 @@ impl BinanceBroker {
         if self.cap.is_none() || !crate::exposure::opens(inst, held, order) {
             return Ok(());
         }
-        if self.cap.as_ref().is_some_and(AccountCap::due) {
+        let due = self.cap.as_ref().filter(|c| c.due());
+        if let Some(started) = due.map(AccountCap::begin_read) {
             let read = super::reconcile::account_balances(&self.client).await;
             if let Some(cap) = self.cap.as_mut() {
                 let read = read.map(|b| {
                     cap.spot_holdings(b.iter().map(|(a, q)| (a.as_str(), *q)), &self.instruments)
                 });
-                cap.record(read, &self.instruments)?;
+                cap.record(started, read, &self.instruments)?;
             }
         }
-        let working = self.open.iter().filter_map(|o| {
-            let i = self.instruments.get(&o.order.instrument)?;
-            Some((i, self.position(&o.order.instrument).qty(), &o.order))
-        });
-        match self.cap.as_ref() {
+        // Not `self.position`: the closure would borrow all of `self`,
+        // and the cap is borrowed mutably below.
+        let positions = &self.positions;
+        let working: Vec<_> = self
+            .open
+            .iter()
+            .filter_map(|o| {
+                let i = self.instruments.get(&o.order.instrument)?;
+                let held = positions
+                    .get(&o.order.instrument)
+                    .map_or(Qty::ZERO, |p| p.qty());
+                Some((i, held, &o.order))
+            })
+            .collect();
+        match self.cap.as_mut() {
             Some(cap) => cap.check(inst, held, order, working),
             None => Ok(()),
         }
@@ -727,6 +738,9 @@ impl Broker for BinanceBroker {
             }
         }
         fills.sort_by_key(|f| f.ts);
+        if let Some(cap) = self.cap.as_mut() {
+            cap.sync(self.open.iter().map(|o| &o.order.id));
+        }
         if let Some((every, last)) = self.account_check.as_mut()
             && matches!(event, MarketEvent::Candle(_))
             && self.open.is_empty()
@@ -734,18 +748,19 @@ impl Broker for BinanceBroker {
             && last.is_none_or(|t| t.elapsed() >= *every)
         {
             *last = Some(std::time::Instant::now());
+            let started = self.cap.as_ref().map(AccountCap::begin_read);
             let instruments: Vec<Instrument> = self.instruments.values().cloned().collect();
             let balances =
                 super::reconcile::check_balances(&self.client, &instruments, self.books.as_ref())
                     .await?;
             // The same read keeps the account cap's value fresh for free.
-            if let Some(cap) = self.cap.as_mut() {
+            if let (Some(cap), Some(started)) = (self.cap.as_mut(), started) {
                 let held = cap.spot_holdings(
                     balances.iter().map(|(a, q)| (a.as_str(), *q)),
                     &self.instruments,
                 );
                 // A whitelisted coin not yet priced: the next order reads.
-                let _ = cap.record(Ok(held), &self.instruments);
+                let _ = cap.record(started, Ok(held), &self.instruments);
             }
         }
         // The Earn sweep moves quote cash: never while a buy of ours could

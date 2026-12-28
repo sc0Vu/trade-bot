@@ -573,17 +573,28 @@ impl UsdmBroker {
         if !crate::exposure::opens(inst, held, order) {
             return Ok(());
         }
-        if self.cap.as_ref().is_some_and(|c| c.due()) {
+        let due = self.cap.as_ref().filter(|c| c.due());
+        if let Some(started) = due.map(crate::account_cap::AccountCap::begin_read) {
             let read = account_positions(&self.client, &self.instruments, &quote).await;
             if let Some(cap) = self.cap.as_mut() {
-                cap.record(read, &self.instruments)?;
+                cap.record(started, read, &self.instruments)?;
             }
         }
-        let working = self.open.iter().filter_map(|o| {
-            let i = self.instruments.get(&o.order.instrument)?;
-            Some((i, self.position(&o.order.instrument).qty(), &o.order))
-        });
-        match self.cap.as_ref() {
+        // Not `self.position`: the closure would borrow all of `self`,
+        // and the cap is borrowed mutably below.
+        let positions = &self.positions;
+        let working: Vec<_> = self
+            .open
+            .iter()
+            .filter_map(|o| {
+                let i = self.instruments.get(&o.order.instrument)?;
+                let held = positions
+                    .get(&o.order.instrument)
+                    .map_or(Qty::ZERO, |p| p.qty());
+                Some((i, held, &o.order))
+            })
+            .collect();
+        match self.cap.as_mut() {
             Some(cap) => cap.check(inst, held, order, working),
             None => Ok(()),
         }
@@ -1112,6 +1123,9 @@ impl Broker for UsdmBroker {
             }
             _ => {}
         }
+        if let Some(cap) = self.cap.as_mut() {
+            cap.sync(self.open.iter().map(|o| &o.order.id));
+        }
         fills.sort_by_key(|f| f.ts);
         Ok(fills)
     }
@@ -1593,7 +1607,7 @@ pub struct UsdmConfig {
     /// run's stops too when it fires.
     pub cancel_after: Option<Duration>,
     /// `[limits] account_max` ([`crate::account_cap`]); `None`: unchecked.
-    pub account_max: Option<Notional>,
+    pub account_max: Option<crate::account_cap::AccountMax>,
 }
 
 impl UsdmConfig {
@@ -1758,7 +1772,8 @@ impl Provider for UsdmProvider {
         let cap = self
             .config
             .account_max
-            .map(|max| crate::account_cap::AccountCap::new(max, &instruments))
+            .as_ref()
+            .map(|cfg| crate::account_cap::AccountCap::configured(cfg, &instruments))
             .transpose()?;
         let mut broker = UsdmBroker::open(
             client,
