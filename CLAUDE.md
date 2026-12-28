@@ -1079,14 +1079,18 @@ by signed `GET /api/v3/account` + `canTrade`, bad key = error before first candl
    `minPositionExposure`. History `/api/v1/data/instruments/{id}/candles`
    (date range, exact strings, bid side, loaded daily); live-current
    `/api/v1/market-data/.../history/candles/desc/{iv}/{n}` (numbers read
-   raw, forming bar dropped). Volume often null → 0, quote volume 0 (no
+   raw, forming bar dropped; daily bars = history's bars (O/H/L/C equal on every shared bar, SPY AAPL
+   AAPL.RTH BTC 2022–26, checked 2026-12-28) but labelled 00:00 UTC of the day they end vs history's
+   17:00 NY open → `market::daily_open` restamps (US DST rule; label ≠ midnight → decode error),
+   `market::closed_by` = past stamped close AND 17:00 NY (23/25 h bars at a clock change); 1h equal;
+   recent 4h = UTC groupings of its own 1h, history 4h unverified). Volume often null → 0, quote volume 0 (no
    avwap). CLI `fetch-data`/`backtest --venue etoro` (fees in quote; gap
    cut default 120 h: markets close; warm-up = last N bars, not N×interval).
    Run (`etoro::{broker,feed}`): `run --paper` = demo account (network
    testnet/demo), real = live gate's three locks; books
    `data/<network>-etoro.db`, state + API as spot. `EtoroFeed` polls
    (warm-up `recent(history_len)` as Backfill; then `LAG` 5 s after each
-   boundary by the wall clock (sleeps ≤ 30 s at a time: a
+   boundary by the wall clock (daily: every hour, `feed::poll_every`: 17:00 NY is an hour boundary) (sleeps ≤ 30 s at a time: a
    whole-wait timer stalls while a Mac sleeps — 2026-11-20 a daily run got
    no bar for 14 h), newest 5 closed bars, only the newest new one per
    instrument as Candle (older caught-up ones Backfill); closed market = no
@@ -2246,7 +2250,8 @@ Not finished until all hold — per task, not at end:
   `/` (+ `api::app` manifest/icons: installable), outside the token layer (page holds no data; asks for the token on 401,
   sessionStorage), follows `/events` (SSE over the `watch` channel: status now + each
   snapshot, latest only, ends with the run; read via fetch so the token stays in the
-  header), re-reads /trades /orders when fills/working orders change; `/chart` (api/src/chart.html, outside the
+  header), re-reads /trades /orders when fills/working orders change; dashboard chart draws `/overlays` lines (oscillators in 110 px panes) via `api/src/strategy-lines.js`
+(`/strategy-lines.js`, outside the token layer, shared with `/chart`); `/chart` (api/src/chart.html, outside the
 token layer) = full-window live view (instrument picker, chart types, legend, fills, orders + avg entry,
 strategy lines + oscillator panes, side panel P&L / positions / orders / fills); lines from `/overlays`
 (token) = `ApiState.overlay: Option<api::ChartOverlay>` over `CandleHistory`, registered by
