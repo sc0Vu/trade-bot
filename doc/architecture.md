@@ -808,8 +808,20 @@ around the split watch: the committed `config/dividends/etoro.toml`
 the universe, read hourly. eToro adds a dividend only once its ex-date
 has passed, so a run usually learns one after its cut; it is then
 delivered before the next event, stamped with the newest time already
-delivered (the feed never goes back), and booked on the position held
-then. Backtests read the same lists: `fetch-data --venue etoro` caches
+delivered (the feed never goes back). Who books it depends on the run:
+
+| Run | Booked by |
+|---|---|
+| Backtest (`--venue etoro`, `--cfd`, `--venue alpaca`) | `PaperBroker` / `PerpPaperBroker` (position + cash or wallet) and the report's ledger (`Report.dividends`), same `DividendTerms` |
+| eToro CFD local paper (`EtoroCfdPaperProvider`) | `PerpPaperBroker` with `[etoro] dividend_tax`, on the position held when the event arrives |
+| Alpaca local paper (`AlpacaPaperProvider`) | `PaperBroker` with `[alpaca] dividend_tax`; list = committed `config/dividends/alpaca.toml` only |
+| eToro account runs (`EtoroBroker`: real asset or `cfd_fills = "venue"`) | Nobody: the broker ignores the event, the books store no dividend; eToro credits the account, and the account check compares units, not cash |
+
+A long receives `per_unit · qty · (1 − tax)`, a short pays the gross
+(`DividendTerms { long_paid, short_charged }`); the engine refreshes the
+strategy's position afterwards, as for funding. Persisted paper books
+store a booked dividend as a `dividend-<at>` credit row. Backtests read
+the same lists: `fetch-data --venue etoro` caches
 each stock's under `data/dividends/etoro/`, from 2020 only. eToro states
 amounts on today's share count, so each is multiplied back by the splits
 after it, and the split list starts in 2020: an older dividend would be
@@ -959,7 +971,9 @@ day bars open at New York midnight. A run is the backtest model on those
 bars: `AlpacaFeed` polls the bars endpoint 35 s after each boundary (an
 hour grid for 4h and 1d), not the WebSocket (minute bars only, silent while
 the market is closed, one connection on the free plan), behind
-`SplitWatch` and `DividendWatch`, with the local `PaperBroker`. The
+`SplitWatch` and `DividendWatch`, with the local `PaperBroker`, which
+books each listed dividend (long net of `[alpaca] dividend_tax`, short
+gross). The
 backtest provider serves `UsEquity` beside `Spot`; T+1 settlement is not
 modelled (proceeds spendable at once, as in a margin account). No order
 reaches Alpaca; never run against it (no key at hand).
@@ -1823,7 +1837,7 @@ and perpetual futures.
   stay real; books `-etoro-cfd.db`; checked on demo 2026-12-17). Both
   refuse what eToro's short side can't take (`check_cfd_order`: limits,
   stops, an order past flat). No leverage. Dividends reach every eToro
-  run through `DividendWatch` (below); the CFD paper broker books them
+  run through `DividendWatch` (see eToro above); the CFD paper broker books them
   (a long receives its share after `[etoro] dividend_tax`, a short pays
   the gross), the account run's books don't yet (the account check would
   stop the run on a units mismatch, not a cash one).

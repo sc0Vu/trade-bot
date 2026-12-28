@@ -618,6 +618,8 @@ usually a split the history doesn't adjust for (eToro's isn't) or a bad
 print. Nothing is corrected, since real crashes move that much too, so
 check the series or pick a window without it.
 
+### Splits and dividends
+
 Stock splits are replayed from `config/splits/<venue>.toml` (`--splits`
 for another file; eToro's list is committed): at each split the
 position's units multiply by the ratio (cost unchanged), the strategy's
@@ -646,6 +648,20 @@ default 0.3, eToro's rate without a treaty), a short pays it gross. The
 report shows the total. Without the list a short is credited every
 ex-date drop and a long misses every payment, so the run warns; a list
 that starts after `--from` warns too.
+
+Who books a cash dividend, per kind of run (a long receives it net of the
+tax withheld, a short pays it gross):
+
+| Run | Dividends booked? | List used |
+|---|---|---|
+| Backtest (`--venue etoro`, `--venue etoro --cfd`, `--venue alpaca`) | Yes: broker position and cash, and a "dividends" line in the report | `config/dividends/<venue>.toml` + lists `fetch-data` cached (`--dividends` replaces both); tax `--dividend-tax` |
+| eToro CFD local paper (`[etoro] cfd = true` + `[paper]`) | Yes, by the local broker (position and wallet, eToro's "cash available"), once eToro lists it (after the ex-date) | committed file + eToro's list, read hourly; tax `[etoro] dividend_tax` |
+| Alpaca local paper | Yes, by the local broker | `config/dividends/alpaca.toml` (SPY, QQQ; built in); tax `[alpaca] dividend_tax` |
+| eToro account runs (real asset, or `cfd_fills = "venue"`; demo or real) | **No.** The feed delivers the event, but the bot's broker and books ignore it; eToro credits (or charges) the account itself | — |
+| Crypto venues (Binance, OKX, MAX, Bybit, Hyperliquid, …) | Not applicable | — |
+
+A persisted paper run (`[paper] persist = true`) stores each booked
+dividend with its books.
 
 eToro runs use the same list (built into the binary; the source tree's
 file wins when present, and `[etoro] splits_file` adds one announced
@@ -1623,7 +1639,10 @@ running, when the account's units on a symbol differ from its books
 position of the bot's that you closed yourself (in the eToro app, or a
 stop loss) is the exception: the next start finds its close in eToro's
 trade history (the last year) and books the sale, fee unknown (0), with a
-warning. A close made while the bot runs stops it; restart to book it. eToro's own rules for a partial close apply: it
+warning. A close made while the bot runs stops it; restart to book it. Dividends
+eToro pays or charges on the account are not booked in the bot's books
+(it compares units with the account, not cash), so the books' realized
+P&L leaves them out. eToro's own rules for a partial close apply: it
 must take at least eToro's minimum (about $10; smaller is refused before
 sending) and leave at least $1 (a sell that would leave less closes the
 whole position). eToro publishes no unit step; the bot uses the 6 decimals
@@ -2244,7 +2263,10 @@ deploy/       Prometheus, Alertmanager, Loki + Alloy, Grafana (compose) and aler
 - Stock splits are known only from a committed list (`config/splits/`),
   not from the venue: a split missing from it reads as a crash in a
   backtest and stops a live run (the books no longer match the account).
-  Dividends, spin-offs and other corporate actions are not handled. A
+  Cash dividends are replayed in backtests and booked by eToro CFD and
+  Alpaca paper runs, but not in an eToro account run's books (see the
+  table in [Splits and dividends](#splits-and-dividends)). Spin-offs and other
+  corporate actions are not handled. A
   sell sent between a split and eToro applying it to the account would
   use the wrong scale (unmeasured: we expect eToro to adjust before the
   next session).
