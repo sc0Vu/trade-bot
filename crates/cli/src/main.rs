@@ -28,6 +28,7 @@ mod service;
 mod shutdown;
 mod splits;
 mod state;
+mod stats;
 mod sweep;
 mod symbols;
 mod telemetry;
@@ -1701,6 +1702,13 @@ struct StatsArgs {
     /// printed after the strategy's.
     #[arg(long)]
     benchmark: Option<Symbol>,
+    /// Resample the run's per-step returns this many times (stationary
+    /// block bootstrap, fixed seed: reruns print the same) and print 5–95%
+    /// ranges for total return, Sharpe and max drawdown; with
+    /// `--benchmark`, for the difference to it too. 1000 is plenty for
+    /// these percentiles.
+    #[arg(long, value_parser = clap::value_parser!(u32).range(100..=100_000))]
+    bootstrap: Option<u32>,
 }
 
 /// The backtest's filing and depeg gates (`[filings]` / `[depeg]` of a
@@ -1873,16 +1881,17 @@ async fn backtest(a: BacktestArgs) -> anyhow::Result<()> {
         eprintln!("{n}");
     }
     println!("{report}");
+    let mut bench = None;
     if let Some(sym) = &a.stats.benchmark {
         let b = benchmark_args(&a, sym);
-        let (bench, notes) = backtest_report(&b, benchmark_params(&b)?)
+        let (r, notes) = backtest_report(&b, benchmark_params(&b)?)
             .await
             .context("benchmark")?;
         for n in notes {
             eprintln!("benchmark: {n}");
         }
-        println!("\nbenchmark: buy_and_hold {sym}\n{bench}");
-        match report.versus(&bench) {
+        println!("\nbenchmark: buy_and_hold {sym}\n{r}");
+        match report.versus(&r) {
             Some(rel) => println!(
                 "beta             {} (correlation {}, over {} shared steps)",
                 rel.beta.round_dp(2),
@@ -1891,6 +1900,21 @@ async fn backtest(a: BacktestArgs) -> anyhow::Result<()> {
             ),
             None => println!("beta             n/a (too few shared steps, or one side flat)"),
         }
+        bench = Some(r);
+    }
+    if let Some(n) = a.stats.bootstrap {
+        let n = n as usize;
+        let run = stats::Bootstrap::of(&report.equity_curve, n, stats::SEED);
+        let versus = bench.as_ref().and_then(|b| {
+            stats::Bootstrap::versus(&report.equity_curve, &b.equity_curve, n, stats::SEED)
+        });
+        println!(
+            "\n{}",
+            stats::BootstrapLines {
+                run: run.as_ref(),
+                versus: versus.as_ref(),
+            }
+        );
     }
     println!("(model output under the stated fill model; unverified against live)");
     Ok(())

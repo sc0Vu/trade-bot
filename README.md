@@ -747,7 +747,22 @@ from +190% to +194%, so trend still trails holding by a wide margin.
 `--benchmark BTCUSDT` also backtests buy-and-hold of that symbol (cached on
 the same venue) with the same cash, fees, slippage and period, prints its
 report after the strategy's, and the strategy's beta and correlation to it,
-as the console does. The fill model is stated, not hidden; see
+as the console does.
+
+How much of a result is luck of the path? `--bootstrap 1000` resamples
+the run's per-step equity returns 1,000 times in blocks (a stationary
+block bootstrap, Politis & Romano 1994: blocks of random length, √n steps
+on average, so volatile spells and trends stay together) and prints the
+5th to 95th percentile of total return, Sharpe and max drawdown over the
+resamples, as `+2120.71% (5–95%: +149.95% to +20808.14%)` (sma_trend 50 on BTC daily, 2020 to November 2026). With
+`--benchmark` it also resamples the difference to holding, step by step on
+the close times both have, so a market move common to both cancels out:
+a difference whose range straddles zero isn't distinguishable from
+holding. The seed is fixed, so a rerun prints the same ranges. These are
+statistics for reading, computed in floating point, never money or an
+input to a decision; and they only reshuffle returns the run saw, so a
+market it never met is outside every range. The console has the same
+field. The fill model is stated, not hidden; see
 [doc/architecture.md](doc/architecture.md#backtest-fill-model). Two
 approximations to keep in mind: instrument filters are today's, not
 historical (on old, low prices today's coarser tick makes taker fills

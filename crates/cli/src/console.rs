@@ -36,7 +36,7 @@
 //! time. Results are model output, labelled as such on the page.
 
 use crate::config::Venue;
-use crate::{BacktestArgs, MarginArg, backtest_report, date, parse_decimal, parse_interval};
+use crate::{BacktestArgs, MarginArg, backtest_report, date, parse_decimal, parse_interval, stats};
 use axum::extract::{Path as UrlPath, Request, State};
 use axum::http::{HeaderMap, Method, StatusCode, header};
 use axum::middleware::{self, Next};
@@ -636,6 +636,9 @@ struct BacktestRequest {
     /// `--depeg-exit`.
     #[serde(default)]
     depeg_exit: bool,
+    /// `backtest --bootstrap`: resamples (100..=100,000); `None`: none.
+    #[serde(default)]
+    bootstrap: Option<u32>,
 }
 
 impl BacktestRequest {
@@ -708,6 +711,16 @@ struct Outcome {
     /// Against the benchmark run (strategy column only).
     beta: Option<String>,
     correlation: Option<String>,
+    /// Block-bootstrap 5–95% ranges (`lo to hi`), if asked for
+    /// ([`stats::Bootstrap`]).
+    return_range: Option<String>,
+    sharpe_range: Option<String>,
+    max_drawdown_range: Option<String>,
+    /// Strategy minus benchmark, paired steps: `value (5–95%: lo to hi)`
+    /// (strategy column only).
+    minus_benchmark_return: Option<String>,
+    minus_benchmark_sharpe: Option<String>,
+    minus_benchmark_max_drawdown: Option<String>,
     fills: usize,
     closed_trades: usize,
     win_rate_pct: Option<String>,
@@ -803,11 +816,23 @@ async fn run_backtest(
     if r.symbols.is_empty() {
         return Err(bad("pick at least one symbol"));
     }
+    let resamples = match r.bootstrap {
+        None => None,
+        Some(n @ 100..=100_000) => Some(n as usize),
+        Some(_) => return Err(bad("bootstrap resamples must be in 100..=100000")),
+    };
     let main = args(name, &r.symbols, false)?;
     let (report, notes) = backtest_report(&main, params)
         .await
         .map_err(|e| bad(format!("{e:#}")))?;
     let mut strategy = outcome(&report, notes);
+    if let Some(n) = resamples {
+        let b = stats::Bootstrap::of(&report.equity_curve, n, stats::SEED);
+        if let Some(b) = &b {
+            strategy.notes.push(format!("5–95% ranges: {}", b.method()));
+        }
+        with_ranges(&mut strategy, b.as_ref());
+    }
     let overlays = overlays(&c, &r, &mut strategy.notes)?;
     let (benchmark, benchmark_error) = match &r.benchmark {
         None => (None, None),
@@ -821,7 +846,22 @@ async fn run_backtest(
                             strategy.beta = Some(fixed(rel.beta, 2));
                             strategy.correlation = Some(fixed(rel.correlation, 2));
                         }
-                        (Some(outcome(&rep, notes)), None)
+                        let mut bench = outcome(&rep, notes);
+                        if let Some(n) = resamples {
+                            let b = stats::Bootstrap::of(&rep.equity_curve, n, stats::SEED);
+                            with_ranges(&mut bench, b.as_ref());
+                            if let Some(v) = stats::Bootstrap::versus(
+                                &report.equity_curve,
+                                &rep.equity_curve,
+                                n,
+                                stats::SEED,
+                            ) {
+                                strategy.minus_benchmark_return = Some(v.return_text());
+                                strategy.minus_benchmark_sharpe = Some(v.sharpe_text());
+                                strategy.minus_benchmark_max_drawdown = Some(v.drawdown_text(true));
+                            }
+                        }
+                        (Some(bench), None)
                     }
                     Err(e) => (None, Some(format!("{e:#}"))),
                 },
@@ -1104,6 +1144,14 @@ fn fixed(d: Decimal, dp: u32) -> String {
     format!("{r:.prec$}", prec = dp as usize)
 }
 
+/// Sets `o`'s bootstrap ranges from `b` (none: under 2 returns).
+fn with_ranges(o: &mut Outcome, b: Option<&stats::Bootstrap>) {
+    let Some(b) = b else { return };
+    o.return_range = b.total_return.range_text(stats::signed_pct);
+    o.sharpe_range = b.sharpe.range_text(stats::ratio);
+    o.max_drawdown_range = b.max_drawdown.range_text(stats::pct);
+}
+
 fn outcome(r: &backtest::Report, notes: Vec<String>) -> Outcome {
     let hundred = Decimal::ONE_HUNDRED;
     let initial = r.initial_cash.get();
@@ -1144,6 +1192,12 @@ fn outcome(r: &backtest::Report, notes: Vec<String>) -> Outcome {
             .then(|| fixed(r.cash_interest.get(), 2)),
         beta: None,
         correlation: None,
+        return_range: None,
+        sharpe_range: None,
+        max_drawdown_range: None,
+        minus_benchmark_return: None,
+        minus_benchmark_sharpe: None,
+        minus_benchmark_max_drawdown: None,
         fills: r.fills,
         closed_trades: r.closed_trades,
         win_rate_pct: r.win_rate.map(|w| fixed(w * hundred, 1)),
@@ -1684,6 +1738,66 @@ mod tests {
     /// Equity: 1000, 1000, 1000, 880 + 0.999·120 = 999.88,
     /// 880 + 0.999·90 = 969.91, 969.82009; drawdown from 1000: 0, 0, 0,
     /// 0.012% → 0.01, 3.009% → 3.01, 3.017991% → 3.02.
+    /// `bootstrap` on the form: ranges in both columns, and the paired
+    /// difference in the strategy's. The strategy here is the benchmark
+    /// itself (buy-and-hold, 99% of the cash), so every resampled
+    /// difference is exactly 0; out-of-range counts are refused.
+    #[tokio::test]
+    async fn the_backtest_form_bootstraps_ranges() {
+        use chart::tests::write_series;
+        let dir = temp("bootstrap-backtest");
+        write_series(
+            &dir,
+            &[
+                dec!(100),
+                dec!(100),
+                dec!(110),
+                dec!(120),
+                dec!(90),
+                dec!(95),
+            ],
+        );
+        let req = |n: u32| -> BacktestRequest {
+            serde_json::from_value(serde_json::json!({
+                "strategy": "buy_and_hold",
+                "params": "coin = \"BTCUSDT\"\nquote_amount = \"990.00\"\nfee = \"0.001\"\nslippage_bps = \"0\"\n",
+                "venue": "binance", "symbols": ["BTCUSDT"], "interval": "1h",
+                "from": "1970-01-01", "to": "1970-01-02", "initial_cash": "1000",
+                "fee": "0.001", "slippage_bps": "0", "history_len": 2,
+                "benchmark": "BTCUSDT", "bootstrap": n,
+            }))
+            .unwrap()
+        };
+        let reply = match run_backtest(State(console_at_data(&dir)), Json(req(100))).await {
+            Ok(j) => j.0,
+            Err(f) => panic!("{}", f.1),
+        };
+        let s = &reply.strategy;
+        let b = reply.benchmark.as_ref().unwrap();
+        assert!(
+            s.return_range
+                .as_deref()
+                .is_some_and(|r| r.contains(" to "))
+        );
+        assert_eq!(s.return_range, b.return_range);
+        assert!(s.max_drawdown_range.is_some());
+        assert_eq!(
+            s.minus_benchmark_return.as_deref(),
+            Some("+0.00% (5–95%: +0.00% to +0.00%)")
+        );
+        assert!(
+            s.notes
+                .iter()
+                .any(|n| n.contains("stationary block bootstrap"))
+        );
+        assert_eq!(b.minus_benchmark_return, None);
+        let err = run_backtest(State(console_at_data(&dir)), Json(req(99)))
+            .await
+            .err()
+            .unwrap();
+        assert!(err.1.contains("100..=100000"), "{}", err.1);
+    }
+
     #[tokio::test]
     async fn the_backtest_answer_carries_fills_and_curves_for_the_chart() {
         use chart::tests::{HOUR, write_series};

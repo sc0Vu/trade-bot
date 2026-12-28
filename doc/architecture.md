@@ -509,6 +509,24 @@ All figures are exact decimals:
   base fees at the fill price, third-asset fees at their given value.
   Slippage isn't included, because it is already inside the fill prices.
 
+Beyond the report, `crates/cli/src/stats.rs` computes statistics about
+how far a result could be luck, for `backtest` and the console, in `f64`
+(display only, like the DSR below):
+
+- **Bootstrap ranges** (`--bootstrap N`): a stationary block bootstrap
+  (Politis & Romano, "The Stationary Bootstrap", JASA 89(428), 1994) of
+  the per-step equity returns. Each resample is as long as the run: the
+  first index uniform, each next one a fresh uniform start with
+  probability p = 1/L, else the following index (circular), so blocks
+  have geometric lengths of mean L = ⌈√n⌉. Total return (compounded),
+  Sharpe (annualized as the report's) and max drawdown (peak from the
+  path's start) are recomputed per resample; the range is the 5th and
+  95th percentile by nearest rank (⌈q·m⌉-th smallest, no
+  interpolation), a resample without dispersion left out of the Sharpe's.
+  Against `--benchmark`, steps between shared close times are resampled as
+  pairs and each statistic is strategy − benchmark. SplitMix64 with seed
+  1: reruns print the same.
+
 Regression tests (`crates/backtest/tests/ratio_hop*.rs`, `sma_trend.rs`)
 replay small hand-built fixtures and assert values worked out by hand, so a
 refactor can't silently change P&L.
