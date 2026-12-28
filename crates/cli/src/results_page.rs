@@ -10,6 +10,9 @@
 //! - files it points to exist;
 //! - a row's statistics (bootstrap ranges against holding, PSR, MinTRL,
 //!   cost sweep, regimes) are well formed and name the flags behind them.
+//! - a result whose commands take bars from a data source (`--source`)
+//!   names it in `bars`, and only such a result has `bars`: a reader must
+//!   see the bars weren't the venue's.
 //!
 //! Test-only: the page itself is static and reads the JSON in the browser.
 
@@ -50,6 +53,10 @@ struct Entry {
     #[serde(default)]
     setup: Vec<String>,
     source: String,
+    /// The data source of the bars when not the venue's own (`backtest
+    /// --source`), with how it was mapped.
+    #[serde(default)]
+    bars: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -211,6 +218,32 @@ fn check_stats(s: &Stats, r: &Row, page_updated: &str, what: &str) {
     if let Some(n) = &s.note {
         assert!(!n.trim().is_empty());
     }
+}
+
+/// Every `--source <name>` of an entry's commands.
+fn bar_sources(e: &Entry) -> Vec<String> {
+    let mut out = Vec::new();
+    let commands = e
+        .rows
+        .iter()
+        .filter_map(|r| r.command.as_deref())
+        .chain(e.setup.iter().map(String::as_str));
+    for c in commands {
+        let words: Vec<&str> = c.split_whitespace().collect();
+        for (i, w) in words.iter().enumerate() {
+            let name = match w.strip_prefix("--source=") {
+                Some(n) => Some(n),
+                None if *w == "--source" => words.get(i + 1).copied(),
+                None => None,
+            };
+            if let Some(n) = name
+                && !out.iter().any(|o| o == n)
+            {
+                out.push(n.to_owned());
+            }
+        }
+    }
+    out
 }
 
 fn root() -> PathBuf {
@@ -387,6 +420,22 @@ fn every_published_result_is_complete_and_reproducible() {
         for c in &e.setup {
             check_command(c, what);
         }
+        let sources = bar_sources(e);
+        match &e.bars {
+            Some(b) => {
+                assert!(
+                    !sources.is_empty(),
+                    "{what}: bars without a --source command"
+                );
+                for s in &sources {
+                    assert!(b.contains(s.as_str()), "{what}: bars must name {s}");
+                }
+            }
+            None => assert!(
+                sources.is_empty(),
+                "{what}: commands use --source {sources:?}: say so in bars"
+            ),
+        }
 
         let roles: HashSet<&str> = e.rows.iter().map(|r| r.role.as_str()).collect();
         assert!(
@@ -486,4 +535,24 @@ fn the_results_page_is_linked_both_ways() {
     assert!(index.contains("href=\"results.html\""));
     assert!(results.contains("href=\"./\"") || results.contains("href=\"index.html\""));
     assert!(results.contains("results.json"));
+}
+
+#[test]
+fn bar_sources_are_read_from_every_command() {
+    let e: Entry = serde_json::from_value(serde_json::json!({
+        "id": "x", "title": "t", "question": "q", "measured": "2026-12-28",
+        "market": "m", "window": ["2020-01-01", "2021-01-01"], "method": "backtest",
+        "costs": "c", "sizing": "s", "verdict": "no-edge", "finding": "f",
+        "source": "README.md", "bars": "tiingo",
+        "setup": ["trade-bot fetch-data --venue etoro --source=tiingo --symbol SPY"],
+        "rows": [
+            {"name": "a", "role": "strategy", "return_pct": "+1",
+             "command": "trade-bot backtest --venue etoro --source alpaca --symbol SPY"},
+            {"name": "b", "role": "benchmark", "return_pct": "+1",
+             "command": "trade-bot backtest --venue etoro --symbol SPY"}
+        ]
+    }))
+    .unwrap();
+    assert_eq!(bar_sources(&e), vec!["alpaca", "tiingo"]);
+    assert_eq!(e.bars.as_deref(), Some("tiingo"));
 }

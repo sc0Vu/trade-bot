@@ -275,6 +275,7 @@ footer .wrap { display: flex; justify-content: space-between; gap: 16px; flex-wr
       <p class="q">${esc(e.question)}</p>
       <dl class="facts">
         <dt>market</dt><dd>${esc(e.market)}</dd>
+        ${e.bars ? `<dt>bars</dt><dd>${esc(e.bars)}</dd>` : ""}
         <dt>window</dt><dd>${esc(e.window[0])} to ${esc(e.window[1])}</dd>
         <dt>method</dt><dd>${esc(METHOD[e.method] || e.method)}, measured ${esc(e.measured)}</dd>
         <dt>costs</dt><dd>${esc(e.costs)}</dd>
