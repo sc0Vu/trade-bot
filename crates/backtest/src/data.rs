@@ -5,8 +5,13 @@
 //! through the core constructors, so a hand-edited or truncated cache is an
 //! error, not a silently wrong backtest. After the first fetch, backtests
 //! run fully offline.
+//!
+//! Bars may come from a data source other than the venue
+//! ([`crate::source`]): cached under the source's own directory, read in
+//! place of the venue's through [`DataDir::with_sourcing`].
 
 use crate::fees::{FeeKind, VenueFee};
+use crate::source::{BarSourcing, recut};
 use async_trait::async_trait;
 use bot_core::{Candle, Instrument, InstrumentId, Interval, Symbol, Timestamp};
 use exchange::ExchangeError;
@@ -16,6 +21,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use thiserror::Error;
 
 #[derive(Debug, Error)]
@@ -50,11 +56,38 @@ pub(crate) fn io(path: &Path) -> impl FnOnce(std::io::Error) -> DataError + '_ {
 #[derive(Clone, Debug)]
 pub struct DataDir {
     pub(crate) root: PathBuf,
+    /// Bars of these venue instruments read from a source's series.
+    sourcing: Option<Arc<BarSourcing>>,
 }
 
 impl DataDir {
     pub fn new(root: impl Into<PathBuf>) -> Self {
-        Self { root: root.into() }
+        Self {
+            root: root.into(),
+            sourcing: None,
+        }
+    }
+
+    /// This cache, but the bars of every instrument `sourcing` maps are
+    /// read from the source's series (cached by [`fetch_bars`]) and
+    /// [`recut`] to the venue's instrument and day: [`read_klines`] and
+    /// [`load_klines`] (so backtests, warm-up and regimes) see them.
+    /// Filters, fees, funding and the rest stay the venue's. Never use it to
+    /// fetch: writes still go to the venue's own files.
+    ///
+    /// [`read_klines`]: Self::read_klines
+    /// [`load_klines`]: Self::load_klines
+    pub fn with_sourcing(mut self, sourcing: BarSourcing) -> Self {
+        self.sourcing = Some(Arc::new(sourcing));
+        self
+    }
+
+    /// Where `id`'s bars are read from: its source's series when sourced.
+    fn bars_path(&self, id: &InstrumentId, interval: Interval) -> PathBuf {
+        match self.sourcing.as_ref().and_then(|s| s.series.get(id)) {
+            Some(s) => self.klines_path(&s.from, interval),
+            None => self.klines_path(id, interval),
+        }
     }
 
     fn klines_path(&self, id: &InstrumentId, interval: Interval) -> PathBuf {
@@ -74,13 +107,27 @@ impl DataDir {
     /// Every cached candle for `id` at `interval`, oldest first. Empty if
     /// nothing is cached. Errors if a line doesn't decode to a valid candle
     /// of this instrument and interval, or open times don't strictly
-    /// increase.
+    /// increase. A sourced `id` ([`with_sourcing`](Self::with_sourcing)):
+    /// the source's bars as `id`'s.
     pub fn read_klines(
         &self,
         id: &InstrumentId,
         interval: Interval,
     ) -> Result<Vec<Candle>, DataError> {
-        self.read_series(self.klines_path(id, interval), id, interval)
+        let Some((sourcing, series)) = self
+            .sourcing
+            .as_ref()
+            .and_then(|s| s.series.get(id).map(|x| (s, x)))
+        else {
+            return self.read_series(self.klines_path(id, interval), id, interval);
+        };
+        let path = self.klines_path(&series.from, interval);
+        let bars = self.read_series(path.clone(), &series.from, interval)?;
+        recut(bars, id, sourcing.day_cut, series.regular_hours).map_err(|e| DataError::Corrupt {
+            path,
+            line: 0,
+            reason: format!("as {id}: {e}"),
+        })
     }
 
     /// A series file of `id`'s bars at `interval` (klines, mark bars).
@@ -150,7 +197,7 @@ impl DataDir {
     ) -> Result<Vec<Candle>, DataError> {
         let all = self.read_klines(id, interval)?;
         if all.is_empty() {
-            return Err(DataError::Missing(self.klines_path(id, interval)));
+            return Err(DataError::Missing(self.bars_path(id, interval)));
         }
         Ok(all
             .into_iter()
@@ -425,6 +472,47 @@ impl HistorySource for exchange::revolut_x::RevxClient {
     }
 }
 
+/// Where [`fetch_bars`] downloads bars from: a venue ([`HistorySource`])
+/// or a data source that only serves bars (Tiingo).
+#[async_trait]
+pub trait BarSource: Sync {
+    /// Closed candles of the source's `symbol` with `start <= open_time <
+    /// end`, oldest first, as `<source>:<symbol>`.
+    async fn bars(
+        &self,
+        symbol: &Symbol,
+        interval: Interval,
+        start: Timestamp,
+        end: Timestamp,
+    ) -> Result<Vec<Candle>, ExchangeError>;
+}
+
+#[async_trait]
+impl<T: HistorySource + ?Sized> BarSource for T {
+    async fn bars(
+        &self,
+        symbol: &Symbol,
+        interval: Interval,
+        start: Timestamp,
+        end: Timestamp,
+    ) -> Result<Vec<Candle>, ExchangeError> {
+        self.klines(symbol, interval, start, end).await
+    }
+}
+
+#[async_trait]
+impl BarSource for exchange::tiingo::TiingoClient {
+    async fn bars(
+        &self,
+        symbol: &Symbol,
+        interval: Interval,
+        start: Timestamp,
+        end: Timestamp,
+    ) -> Result<Vec<Candle>, ExchangeError> {
+        self.day_bars(symbol, interval, start, end).await
+    }
+}
+
 /// What one `fetch` did.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FetchSummary {
@@ -445,10 +533,37 @@ pub async fn fetch(
     from: Timestamp,
     to: Timestamp,
 ) -> Result<FetchSummary, DataError> {
+    fetch_reference(client, dir, id).await?;
+    fetch_bars(client, dir, id, interval, from, to).await
+}
+
+/// The venue half of [`fetch`]: rewrites `id`'s filters and, where the
+/// venue states it, its fee. A backtest on another source's bars still
+/// trades the venue's instrument.
+pub async fn fetch_reference(
+    client: &dyn HistorySource,
+    dir: &DataDir,
+    id: &InstrumentId,
+) -> Result<(), DataError> {
     dir.write_instrument(&client.instrument(id.symbol()).await?)?;
     if let Some(fee) = client.fee(id.symbol()).await? {
         dir.write_fee(id, &fee)?;
     }
+    Ok(())
+}
+
+/// The bars half of [`fetch`]: brings `id`'s series (a venue's, or a
+/// source's `<source>:<TICKER>`, asked from `source` by `id`'s symbol) up
+/// to `[from, to)`, downloading only before the first or after the last
+/// cached bar.
+pub async fn fetch_bars<S: BarSource + ?Sized>(
+    source: &S,
+    dir: &DataDir,
+    id: &InstrumentId,
+    interval: Interval,
+    from: Timestamp,
+    to: Timestamp,
+) -> Result<FetchSummary, DataError> {
     let mut series: BTreeMap<Timestamp, Candle> = dir
         .read_klines(id, interval)?
         .into_iter()
@@ -472,7 +587,14 @@ pub async fn fetch(
     }
     let mut downloaded = 0;
     for (start, end) in ranges {
-        for c in client.klines(id.symbol(), interval, start, end).await? {
+        for c in source.bars(id.symbol(), interval, start, end).await? {
+            if c.instrument != *id {
+                return Err(DataError::Corrupt {
+                    path: dir.klines_path(id, interval),
+                    line: 0,
+                    reason: format!("the source answered {} for {id}", c.instrument),
+                });
+            }
             downloaded += 1;
             series.insert(c.open_time, c);
         }
@@ -557,6 +679,107 @@ mod tests {
         let dir = DataDir::new(temp_dir("instrument"));
         dir.write_instrument(&btcusdt()).unwrap();
         assert_eq!(dir.read_instrument(&btcusdt().id).unwrap(), btcusdt());
+    }
+
+    /// A sourced instrument reads the source's own series (cached by
+    /// `fetch_bars` under `klines/<source>/`) as its bars, re-cut; the
+    /// venue's file is neither read nor written; a missing source series
+    /// names the source's path.
+    #[tokio::test]
+    async fn sourced_bars_come_from_the_sources_own_cache() {
+        use crate::source::{BarSourcing, DayCut, SourcedSeries};
+        struct Src;
+        #[async_trait]
+        impl BarSource for Src {
+            async fn bars(
+                &self,
+                symbol: &Symbol,
+                _: Interval,
+                _: Timestamp,
+                _: Timestamp,
+            ) -> Result<Vec<Candle>, ExchangeError> {
+                let id = InstrumentId::new("tiingo".parse().unwrap(), symbol.clone());
+                Ok((0..3)
+                    .map(|i| candle(&id, i, ["1", "2", "1", "2"]))
+                    .collect())
+            }
+        }
+        let root = temp_dir("sourced");
+        let plain = DataDir::new(&root);
+        let from: InstrumentId = "tiingo:SPY".parse().unwrap();
+        let venue: InstrumentId = "etoro:SPY.RTH".parse().unwrap();
+        let (t0, t1) = (
+            Timestamp::from_millis(0),
+            Timestamp::from_millis(10 * 3_600_000),
+        );
+        let s = fetch_bars(&Src, &plain, &from, Interval::H1, t0, t1)
+            .await
+            .unwrap();
+        assert_eq!(s.downloaded, 3);
+        assert!(root.join("klines/tiingo/SPY-1h.jsonl").exists());
+        assert!(!root.join("klines/etoro").exists());
+
+        let sourced = plain.clone().with_sourcing(BarSourcing {
+            source: "tiingo".parse().unwrap(),
+            day_cut: DayCut::NewYork17,
+            series: [(
+                venue.clone(),
+                SourcedSeries {
+                    from: from.clone(),
+                    regular_hours: false,
+                },
+            )]
+            .into(),
+        });
+        let bars = sourced.load_klines(&venue, Interval::H1, t0, t1).unwrap();
+        assert_eq!(bars.len(), 3);
+        assert!(bars.iter().all(|c| c.instrument == venue));
+        assert_eq!(bars[1].open_time, Timestamp::from_millis(3_600_000));
+        // Unsourced reads unchanged: the venue has nothing cached.
+        assert!(plain.read_klines(&venue, Interval::H1).unwrap().is_empty());
+        match sourced.load_klines(&venue, Interval::D1, t0, t1) {
+            Err(DataError::Missing(p)) => {
+                assert!(p.ends_with("klines/tiingo/SPY-1d.jsonl"), "{p:?}")
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// A source answering for another series than asked is refused.
+    #[tokio::test]
+    async fn fetch_bars_refuses_bars_of_another_series() {
+        struct Liar;
+        #[async_trait]
+        impl BarSource for Liar {
+            async fn bars(
+                &self,
+                _: &Symbol,
+                _: Interval,
+                _: Timestamp,
+                _: Timestamp,
+            ) -> Result<Vec<Candle>, ExchangeError> {
+                Ok(vec![candle(
+                    &"tiingo:QQQ".parse().unwrap(),
+                    0,
+                    ["1", "1", "1", "1"],
+                )])
+            }
+        }
+        let root = temp_dir("liar");
+        let dir = DataDir::new(&root);
+        let id: InstrumentId = "tiingo:SPY".parse().unwrap();
+        let e = fetch_bars(
+            &Liar,
+            &dir,
+            &id,
+            Interval::H1,
+            Timestamp::from_millis(0),
+            Timestamp::from_millis(3_600_000),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(e, DataError::Corrupt { .. }), "{e}");
+        assert!(!root.join("klines/tiingo/SPY-1h.jsonl").exists());
     }
 
     /// A local HTTP server answering every request with `body`.

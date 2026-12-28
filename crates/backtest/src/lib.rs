@@ -17,9 +17,12 @@ mod quality;
 mod report;
 mod restart;
 mod runner;
+pub mod source;
 mod split;
 
-pub use data::{DataDir, DataError, FetchSummary, HistorySource, fetch};
+pub use data::{
+    BarSource, DataDir, DataError, FetchSummary, HistorySource, fetch, fetch_bars, fetch_reference,
+};
 pub use dividends::{DividendList, parse_dividends, read_dividends};
 pub use feed::KlineFeed;
 pub use fees::{FeeKind, VenueFee};
@@ -37,6 +40,7 @@ pub use report::{
 };
 pub use restart::{RestartError, RestartReport, check_restart};
 pub use runner::{BacktestError, run_backtest};
+pub use source::{BarSourcing, DayCut, SourcedSeries};
 
 #[cfg(test)]
 pub(crate) mod test_support;
