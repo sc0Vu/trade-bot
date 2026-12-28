@@ -22,6 +22,7 @@ that pins it is named.
 - [Bybit](#bybit)
 - [Hyperliquid](#hyperliquid)
 - [Alpaca](#alpaca)
+- [Data sources](#data-sources)
 - [Books: journal, ledger, holdings](#books-journal-ledger-holdings)
 - [Restarts](#restarts)
 - [Paper books on disk](#paper-books-on-disk)
@@ -954,6 +955,40 @@ the market is closed, one connection on the free plan), behind
 backtest provider serves `UsEquity` beside `Spot`; T+1 settlement is not
 modelled (proceeds spendable at once, as in a margin account). No order
 reaches Alpaca; never run against it (no key at hand).
+
+## Data sources
+
+A backtest's bars may come from a data source instead of its venue
+(`--source`, `backtest::source`). The venue keeps everything that decides
+a fill (instrument filters, fees, fill model, asset class); the source
+replaces only the bars. Two seams carry it:
+
+- Fetching: `backtest::fetch` is `fetch_reference` (venue: filters, fee)
+  plus `fetch_bars` over any `BarSource` (every `HistorySource` is one;
+  `exchange::tiingo::TiingoClient` is only one). `fetch-data --source`
+  runs the venue's half with the venue's client and the bars half with the
+  source's, into `klines/<source>/<TICKER>-<iv>.jsonl`, ids
+  `<source>:<TICKER>`. A reply for another series is refused.
+- Reading: `DataDir::with_sourcing(BarSourcing)` maps venue instruments to
+  source series; `read_klines` / `load_klines` read the source file and
+  `recut` each bar to the venue's id and day (`DayCut::NewYork17` for
+  eToro's history bars, `NewYorkMidnight` for Alpaca; trading date = UTC
+  date of the source bar's open + 12 h, which lands Tiingo's 00:00 UTC
+  stamp and Alpaca's New York midnight on the same day). Everything
+  downstream (warm-up, gap cuts, splits, dividends, fill model) sees one
+  series of the venue's instrument. Writes never go through a sourced
+  `DataDir`.
+
+Why re-cut: the engine decides on a bar's close and fills at the next
+open, so a day closing at another hour than the venue's would decide at a
+time no run decides. Why raw prices only: adjusted series embed later
+corporate actions (lookahead in scale), and the backtest replays splits
+and dividends itself, so adjusted bars would double count them.
+
+Runs never take a source (`run` has no flag): a run's fills happen at the
+venue's prices, so it reads the venue's feed. The strategy's code path is
+the same (invariant 3); the bars differ, which a sourced backtest states
+in a warning, and a published result in its `bars` field.
 
 
 ## Books: journal, ledger, holdings

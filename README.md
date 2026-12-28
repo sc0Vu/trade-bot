@@ -33,6 +33,7 @@ only once you upload your config as a Secret File (see
 - [Configuration](#configuration)
 - [Strategies](#strategies)
 - [Backtesting](#backtesting)
+- [Data sources](#data-sources)
 - [Console (web)](#console-web)
 - [Filings and depegs](#filings-and-depegs)
 - [Market indicators](#market-indicators)
@@ -921,6 +922,71 @@ make backtest VENUE=etoro STRATEGY=sma_trend SYMBOL=AAPL.RTH INTERVAL=1d \
 and what to know: eToro charges $1 per stock order (charged as such when
 `--fee` is left out), `.RTH` symbols trade regular hours and start in mid-2023,
 plain symbols (`AAPL`, `SPY`) go back to 2018 daily.
+
+## Data sources
+
+A backtest has a venue and a source for its bars. The venue (`--venue`)
+decides everything about trading: filters, fees, the fill model, the asset
+class. The bars come from the venue too, unless `--source` names another
+provider. Use one when the venue's own history is missing or unreliable
+(eToro's history endpoint has answered with gaps and failures), or to check
+a result on a second set of prices.
+
+```sh
+export TIINGO_API_KEY=...        # free account at tiingo.com
+trade-bot fetch-data --venue etoro --source tiingo --symbol SPY.RTH,QQQ.RTH \
+    --interval 1d --from 2019-01-01
+trade-bot backtest --venue etoro --source tiingo --symbol SPY.RTH --interval 1d \
+    --strategy sma_trend --params p.toml --from 2020-01-01 --to 2026-12-01 \
+    --slippage-bps 1
+```
+
+`fetch-data --source` still reads the venue's filters and fee (so the
+venue's keys are needed: eToro's for eToro symbols), and writes the bars
+to the source's own cache, `data/klines/<source>/<TICKER>-<interval>.jsonl`.
+They never go into the venue's cache: drop `--source` and the backtest runs
+on the venue's bars again, untouched. `backtest`, `sweep` and the console
+(*Bars from*) take the same flag. Symbols map to the source's ticker by
+dropping eToro's `.RTH` (`SPY.RTH` → `SPY`); Tiingo writes share classes
+with a dash (`BRK.B` → `BRK-B`). Anything else: `--source-symbol
+SPY.RTH=SPY,BRK.B=BRK-B` (a mapping for a symbol not in the run is refused,
+so a typo can't fall back silently). Sources serve US stocks and ETFs, so
+only eToro and Alpaca take one. Don't point an eToro crypto symbol at a
+source: Tiingo's `BTC` is an ETF, not bitcoin.
+
+| Source | Bars | History | Key | Licence |
+|---|---|---|---|---|
+| `tiingo` | daily only | 30+ years | `TIINGO_API_KEY` (free account) | free plan: your own personal use only; don't publish the cached bars |
+| `alpaca` | 1m, 5m, 15m, 1h, 1d | from 2016 | `ALPACA_API_KEY_ID` / `ALPACA_API_SECRET_KEY` (free paper account) | Alpaca's market data terms; IEX feed |
+
+Both are asked for raw prices, not adjusted ones. An adjusted series is
+rewritten with every later split and dividend: the backtest replays splits
+and dividends itself (`config/splits/`, `config/dividends/`), so adjusted
+bars would count each dividend twice (once in the price, once paid) and
+rescale a holding the split already rescaled. Tiingo's free plan allows 50
+requests an hour and 1,000 a day (one request per symbol and range here).
+Alpaca's free bars are IEX trades only, a small share of US volume: highs,
+lows and volume can differ from the consolidated tape.
+
+Days are re-cut to the venue's day so a strategy decides when a run would.
+eToro's history bars run 17:00 to 17:00 New York, so a source's day D is
+stamped 17:00 New York the day before to 17:00 on D (Monday's from
+Sunday). The prices inside are the regular session's: the open is the 9:30
+open, where eToro's `.RTH` day opens at the previous close and a plain
+(24/5) symbol at the evening's price. On Alpaca days open at New York
+midnight. Intraday bars keep their hours; for a `.RTH` symbol, bars outside
+9:30–16:00 New York are dropped, and a plain eToro symbol's overnight
+session has no bars from either source.
+
+A backtest on a source prints a warning that its bars aren't the venue's.
+Live and paper runs always read the venue's own feed (`run` has no
+`--source`): orders fill at the venue's prices, so those are the prices a
+run must decide on. Expect small differences between a sourced backtest and
+the same strategy run live: opens, gaps, holidays, bad prints. Published
+results on a source say so (`bars` in `site/results.json`). Neither source
+has been read with a real key from this project yet (none at hand): Tiingo
+answered the keyless and wrong-key requests as documented (403), and every
+test plays both from canned replies.
 
 ## Console (web)
 
