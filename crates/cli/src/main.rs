@@ -27,6 +27,7 @@ mod research;
 mod results_page;
 mod service;
 mod shutdown;
+mod sources;
 mod splits;
 mod state;
 mod stats;
@@ -1690,6 +1691,9 @@ struct BacktestArgs {
     guards: GuardArgs,
     #[command(flatten)]
     stats: StatsArgs,
+    /// Bars from a data source instead of the venue (`--source`).
+    #[command(flatten)]
+    source: sources::SourceArgs,
     /// Every cost × this (fees, flat fees, slippage at every session, the
     /// hedge's futures fee; not the liquidation clearance): 1 = as given.
     /// Set by `--cost-sweep`, never a flag.
@@ -1963,7 +1967,16 @@ fn regimes(a: &BacktestArgs, report: &backtest::Report) -> anyhow::Result<stats:
         .or(a.symbol.first())
         .context("no symbol to judge regimes by")?;
     let id = InstrumentId::new(a.venue.id(), sym.clone());
-    let closes: Vec<(Timestamp, Decimal)> = DataDir::new(a.data_dir.clone())
+    let mut by = a.source.clone();
+    by.source_symbol.retain(|(v, _)| v == sym);
+    let closes: Vec<(Timestamp, Decimal)> = by
+        .data_dir(
+            DataDir::new(a.data_dir.clone()),
+            a.venue,
+            std::slice::from_ref(&id),
+            a.interval,
+            &mut Vec::new(),
+        )?
         .read_klines(&id, a.interval)?
         .iter()
         .map(|c| (c.close_time, c.close.get()))
@@ -1995,6 +2008,8 @@ fn benchmark_args(a: &BacktestArgs, sym: &Symbol) -> BacktestArgs {
             .is_some_and(|s| s.eq_ignore_ascii_case(sym.as_str()))
     });
     b.stats = StatsArgs::default();
+    // The benchmark's universe is its one symbol: other mappings don't apply.
+    b.source.source_symbol.retain(|(v, _)| v == sym);
     b
 }
 
@@ -2094,7 +2109,14 @@ async fn backtest_report(
             )
         })
         .context("slippage must be >= 0")?;
-    let dir = DataDir::new(a.data_dir.clone());
+    // Bars from `--source` when set (the venue's filters and fees kept).
+    let dir = a.source.data_dir(
+        DataDir::new(a.data_dir.clone()),
+        a.venue,
+        &ids,
+        a.interval,
+        &mut notes,
+    )?;
     let provider = BacktestProvider::from_cache(
         &dir,
         &ids,
@@ -2496,6 +2518,11 @@ struct FetchArgs {
     /// assets (filters). Paper and live accounts have separate keys.
     #[arg(long, value_enum, default_value = "paper")]
     alpaca_account: AlpacaAccount,
+    /// Bars from a data source instead of the venue (`--source`): the
+    /// venue's filters and fee are still fetched (its keys needed), the
+    /// bars go to the source's own cache.
+    #[command(flatten)]
+    source: sources::SourceArgs,
 }
 
 /// Whose Alpaca key `fetch-data` holds (see [`exchange::alpaca::Account`]).
@@ -2568,8 +2595,34 @@ async fn fetch_data(a: FetchArgs) -> anyhow::Result<()> {
     let to = a.to.unwrap_or_else(now);
     let venue = a.venue.id();
     let symbols = a.symbol.clone();
+    sources::check_fetch(&a.source, a.venue, &symbols, a.interval)?;
+    let bars = match a.source.source {
+        Some(s) => Some((s, sources::client(s, a.alpaca_account.account())?)),
+        None => None,
+    };
     for symbol in a.symbol {
         let id = InstrumentId::new(venue.clone(), symbol);
+        if let Some((source, bars)) = &bars {
+            let (series, s) = sources::fetch(
+                &a.source,
+                *source,
+                client.as_ref(),
+                bars.as_ref(),
+                &dir,
+                &id,
+                a.interval,
+                a.from,
+                to,
+            )
+            .await?;
+            println!(
+                "{id} {} from {series}: {} downloaded, {} cached",
+                a.interval.code(),
+                s.downloaded,
+                s.cached
+            );
+            continue;
+        }
         let s = fetch(client.as_ref(), &dir, &id, a.interval, a.from, to)
             .await
             .with_context(|| format!("fetching {id}"))?;

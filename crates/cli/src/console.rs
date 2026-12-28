@@ -366,8 +366,20 @@ struct Catalog {
     scripts: Vec<String>,
     /// Whether this build runs scripts (cargo feature `rhai`).
     rhai: bool,
-    /// Cached series a backtest can use.
+    /// Cached series a backtest can use (venues' own bars).
     data: Vec<Series>,
+    /// Cached series of data sources (`backtest --source`; `venue` = the
+    /// source's id).
+    sources: Vec<Series>,
+    /// Cached venue instruments (filters), by venue: what a backtest on a
+    /// source's bars can trade.
+    instruments: Vec<CachedInstrument>,
+}
+
+#[derive(Serialize, PartialEq, Debug)]
+struct CachedInstrument {
+    venue: String,
+    symbol: String,
 }
 
 #[derive(Serialize, PartialEq, Debug)]
@@ -393,7 +405,48 @@ async fn catalog(State(c): State<Console>) -> Json<Catalog> {
         scripts,
         rhai: names.contains(&"rhai"),
         data: cached_series(&c.data_dir),
+        sources: source_series(&c.data_dir),
+        instruments: cached_instruments(&c.data_dir),
     })
+}
+
+/// Whether a cache directory name is a venue (`klines/tiingo` is a data
+/// source's, not a venue's).
+fn is_venue(name: &str) -> bool {
+    serde_json::from_value::<Venue>(serde_json::Value::String(name.to_owned())).is_ok()
+}
+
+/// Every `instruments/<venue>/<SYMBOL>.json` under `data_dir`.
+fn cached_instruments(data_dir: &Path) -> Vec<CachedInstrument> {
+    let root = data_dir.join("instruments");
+    let mut out = Vec::new();
+    for venue in files(&root).into_iter().filter(|v| is_venue(v)) {
+        for f in files(&root.join(&venue)) {
+            if let Some(symbol) = f.strip_suffix(".json") {
+                out.push(CachedInstrument {
+                    venue: venue.clone(),
+                    symbol: symbol.to_owned(),
+                });
+            }
+        }
+    }
+    out.sort_by(|a, b| (&a.venue, &a.symbol).cmp(&(&b.venue, &b.symbol)));
+    out
+}
+
+/// The cached series of every data source ([`crate::sources::Source`]).
+fn source_series(data_dir: &Path) -> Vec<Series> {
+    let names: Vec<String> = [
+        crate::sources::Source::Tiingo,
+        crate::sources::Source::Alpaca,
+    ]
+    .iter()
+    .map(|s| s.id().to_string())
+    .collect();
+    all_series(data_dir)
+        .into_iter()
+        .filter(|s| names.contains(&s.venue))
+        .collect()
 }
 
 /// File names in `dir` (none if it can't be read).
@@ -406,8 +459,17 @@ fn files(dir: &Path) -> Vec<String> {
         .unwrap_or_default()
 }
 
-/// Every `klines/<venue>/<SYMBOL>-<interval>.jsonl` under `data_dir`.
+/// Every `klines/<venue>/<SYMBOL>-<interval>.jsonl` under `data_dir`,
+/// venues only.
 fn cached_series(data_dir: &Path) -> Vec<Series> {
+    all_series(data_dir)
+        .into_iter()
+        .filter(|s| is_venue(&s.venue))
+        .collect()
+}
+
+/// Every `klines/<dir>/<SYMBOL>-<interval>.jsonl` under `data_dir`.
+fn all_series(data_dir: &Path) -> Vec<Series> {
     let root = data_dir.join("klines");
     let mut out = Vec::new();
     for venue in files(&root) {
@@ -645,9 +707,40 @@ struct BacktestRequest {
     /// `backtest --regimes`: by the benchmark symbol, else the first.
     #[serde(default)]
     regimes: bool,
+    /// `backtest --source`: the bars' data source; `None`: the venue's.
+    #[serde(default)]
+    source: Option<crate::sources::Source>,
+    /// `--source-symbol` pairs, `SPY.RTH=SPY`, comma-separated; empty:
+    /// the default tickers.
+    #[serde(default)]
+    source_symbols: String,
 }
 
 impl BacktestRequest {
+    /// The source flags as `backtest` parses them; `only` keeps the
+    /// mapping of that one symbol (the benchmark's universe).
+    fn source(&self, only: Option<&str>) -> Result<crate::sources::SourceArgs, Failure> {
+        let mut pairs = Vec::new();
+        for p in self
+            .source_symbols
+            .split(',')
+            .map(str::trim)
+            .filter(|p| !p.is_empty())
+        {
+            pairs.push(crate::sources::parse_pair(p).map_err(|e| bad(format!("{e:#}")))?);
+        }
+        if let Some(o) = only {
+            pairs.retain(|(v, _)| v.as_str().eq_ignore_ascii_case(o));
+        }
+        if self.source.is_none() && !pairs.is_empty() {
+            return Err(bad("source symbols need a source"));
+        }
+        Ok(crate::sources::SourceArgs {
+            source: self.source,
+            source_symbol: pairs,
+        })
+    }
+
     /// The guard flags as `backtest` parses them. `only` keeps the filings
     /// of that one symbol (the benchmark's universe), else all.
     fn guards(&self, only: Option<&str>) -> Result<crate::GuardArgs, Failure> {
@@ -825,6 +918,7 @@ async fn run_backtest(
                 guards: r.guards(only)?,
                 stats: Default::default(),
                 cost_scale: Decimal::ONE,
+                source: r.source(only)?,
                 indicators: r.indicators.clone(),
                 risk_free: r.risk_free.clone().filter(|k| !k.trim().is_empty()),
                 cash_interest: r.cash_interest.clone().filter(|k| !k.trim().is_empty()),
@@ -1061,8 +1155,18 @@ fn check_input(c: &Console, r: &BacktestRequest) -> Result<CheckInput, Failure> 
             parse_decimal(&r.initial_cash).map_err(|e| bad(format!("{e:#}")))?,
         ),
     };
+    let dir = r
+        .source(None)?
+        .data_dir(
+            backtest::DataDir::new(c.data_dir.clone()),
+            r.venue,
+            &ids,
+            parse_interval(&r.interval).map_err(bad)?,
+            &mut Vec::new(),
+        )
+        .map_err(|e| bad(format!("{e:#}")))?;
     let cached = backtest::BacktestProvider::from_cache(
-        &backtest::DataDir::new(c.data_dir.clone()),
+        &dir,
         &ids,
         parse_interval(&r.interval).map_err(bad)?,
         date::parse(&r.from).map_err(bad)?,
@@ -1667,21 +1771,38 @@ mod tests {
         let k = d.join("data/klines");
         std::fs::create_dir_all(k.join("etoro")).unwrap();
         std::fs::create_dir_all(k.join("binance")).unwrap();
+        std::fs::create_dir_all(k.join("tiingo")).unwrap();
         for f in [
             "etoro/AAPL.RTH-1d.jsonl",
             "binance/BTCUSDT-1h.jsonl",
             "binance/README",
+            "tiingo/AAPL-1d.jsonl",
         ] {
             std::fs::write(k.join(f), "").unwrap();
         }
+        let i = d.join("data/instruments");
+        std::fs::create_dir_all(i.join("etoro")).unwrap();
+        std::fs::write(i.join("etoro/SPY.RTH.json"), "").unwrap();
         let s = |v: &str, sym: &str, iv: &str| Series {
             venue: v.into(),
             symbol: sym.into(),
             interval: iv.into(),
         };
+        // A source's series is not a venue's.
         assert_eq!(
             cached_series(&d.join("data")),
             vec![s("binance", "BTCUSDT", "1h"), s("etoro", "AAPL.RTH", "1d")]
+        );
+        assert_eq!(
+            source_series(&d.join("data")),
+            vec![s("tiingo", "AAPL", "1d")]
+        );
+        assert_eq!(
+            cached_instruments(&d.join("data")),
+            vec![CachedInstrument {
+                venue: "etoro".into(),
+                symbol: "SPY.RTH".into()
+            }]
         );
     }
 

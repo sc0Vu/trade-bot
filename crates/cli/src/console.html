@@ -199,6 +199,10 @@
     <div class="row">
       <div><label for="venue">Venue</label><select id="venue"></select></div>
       <div><label for="interval">Interval</label><select id="interval"></select></div>
+      <div><label for="src" title="Where the bars come from (backtest --source). A source's bars stand in for the venue's: its filters, fees and fill model still apply, and live runs trade the venue's own prices, so expect differences. Fetch first: trade-bot fetch-data --venue etoro --source tiingo --symbol SPY.RTH --interval 1d --from …">Bars from</label>
+        <select id="src"><option value="">venue's own</option><option value="tiingo">tiingo (day bars)</option><option value="alpaca">alpaca (IEX)</option></select></div>
+      <div><label for="srcmap" title="Venue symbol = source ticker, comma-separated (--source-symbol). Blank: .RTH dropped, Tiingo share classes with a dash (BRK.B → BRK-B)">Source tickers</label>
+        <input id="srcmap" placeholder="e.g. SPY.RTH=SPY" spellcheck="false"></div>
     </div>
     <label for="symbols">Symbols (cached by <code>fetch-data</code>; Ctrl/⌘-click for several)</label>
     <select id="symbols" multiple></select>
@@ -430,8 +434,13 @@ async function onPick() {
 function localStorageGet(k) { try { return localStorage.getItem(k); } catch { return null; } }
 function localStorageSet(k, v) { try { localStorage.setItem(k, v); } catch {} }
 
+// With a bar source picked, a venue is listed by its cached instruments
+// (fetch-data --source writes those, the bars go to the source's cache).
+function sourceOn() { return $("src").value; }
 function fillData() {
-  const venues = [...new Set(catalog.data.map((d) => d.venue))];
+  const venues = sourceOn()
+    ? [...new Set(catalog.instruments.map((d) => d.venue))].filter((v) => v === "etoro" || v === "alpaca")
+    : [...new Set(catalog.data.map((d) => d.venue))];
   const keepVenue = $("venue").value;
   $("venue").innerHTML = "";
   for (const v of venues) option($("venue"), v);
@@ -442,7 +451,9 @@ function fillData() {
 
 function fillIntervals() {
   const venue = $("venue").value;
-  const ivs = [...new Set(catalog.data.filter((d) => d.venue === venue).map((d) => d.interval))];
+  const ivs = sourceOn()
+    ? [...new Set(catalog.sources.filter((d) => d.venue === sourceOn()).map((d) => d.interval))]
+    : [...new Set(catalog.data.filter((d) => d.venue === venue).map((d) => d.interval))];
   const keep = $("interval").value;
   $("interval").innerHTML = "";
   for (const i of ivs) option($("interval"), i);
@@ -452,7 +463,9 @@ function fillIntervals() {
 
 function fillSymbols() {
   const venue = $("venue").value, iv = $("interval").value;
-  const syms = catalog.data.filter((d) => d.venue === venue && d.interval === iv).map((d) => d.symbol);
+  const syms = sourceOn()
+    ? catalog.instruments.filter((d) => d.venue === venue).map((d) => d.symbol)
+    : catalog.data.filter((d) => d.venue === venue && d.interval === iv).map((d) => d.symbol);
   $("symbols").innerHTML = ""; $("bench").innerHTML = "";
   option($("bench"), "", "none");
   for (const s of syms) { option($("symbols"), s); option($("bench"), s); }
@@ -507,6 +520,8 @@ async function run() {
     bootstrap: parseInt($("boot_in").value, 10) || null,
     cost_sweep: $("cost_in").checked,
     regimes: $("reg_in").checked,
+    source: sourceOn() || null,
+    source_symbols: $("srcmap").value.trim(),
   }, guards());
   if (!body.slippage_bps) { setStatus($("runstatus"), "Set slippage: a market order never fills at the price it saw.", "err"); return; }
   $("run").disabled = true;
@@ -530,6 +545,8 @@ function checkBody() {
     slippage_bps: $("slip").value.trim() || "0",
     history_len: parseInt($("hist").value, 10) || 500,
     indicators: macroKeys(),
+    source: sourceOn() || null,
+    source_symbols: $("srcmap").value.trim(),
   }, guards());
 }
 
@@ -1310,6 +1327,7 @@ cfgStep();
 $("to").value = new Date().toISOString().slice(0, 10);
 $("pick").addEventListener("change", onPick);
 $("venue").addEventListener("change", fillIntervals);
+$("src").addEventListener("change", fillData);
 $("interval").addEventListener("change", fillSymbols);
 $("create").addEventListener("click", create);
 $("save").addEventListener("click", save);

@@ -782,6 +782,7 @@ mod tests {
                 guards: Default::default(),
                 stats: Default::default(),
                 cost_scale: Decimal::ONE,
+                source: Default::default(),
             },
             train_days: 3,
             test_days: 2,
