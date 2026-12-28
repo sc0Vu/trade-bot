@@ -2149,7 +2149,9 @@ deploy/        service/ (systemd + launchd templates for `trade-bot service`);
                Prometheus + Alertmanager + Loki/Alloy (tails `[log] file`) + Grafana
                compose, alerts.yml (+ promtool unit tests alerts_test.yml), dashboard;
                keep in sync with metric names and log keys (cli test pins alloy keys)
-doc/           architecture.md (human-facing; update with design changes), venues/etoro.md (eToro API
+doc/           architecture.md (human-facing; update with design changes), venues/README.md (capability matrix:
+               implemented / verified on demo / real money, dated; keep in sync with README, site, this file),
+               venues/etoro.md (eToro API
                behaviour, dated; add each new observation),
                scripting.md (Rhai API for script writers; its example
                is run, keep in sync with script/rhai.rs), builtin-strategies.md
