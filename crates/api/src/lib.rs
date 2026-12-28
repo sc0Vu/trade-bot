@@ -10,6 +10,7 @@
 //! | `/orders?limit=N` | the latest journaled orders, newest first |
 //! | `/trades?limit=N` | the latest fills, newest first |
 //! | `/candles` | the run's recent closed bars per instrument ([`CandleHistory`]: up to `history_len` each, oldest first) |
+//! | `/overlays?instrument=ID` | the strategy's chart lines over those bars ([`ChartOverlay`]; all instruments without `instrument`; empty when the run registered none) |
 //! | `/quotes` | the venue's latest bid and ask per instrument ([`LiveQuote`]; empty when the run has no quote poller) |
 //! | `/events` | server-sent events: the `/status` body now, then again after every engine snapshot (event `status`); the quotes now and after each change (event `quotes`, only when the run polls quotes); a slow reader skips to the latest; ends with the run |
 //!
@@ -26,6 +27,13 @@
 //! working orders change. It values a position at the live quote (bid for
 //! a long, ask for a short) when one newer than the last bar is in, else
 //! at the last close.
+//!
+//! `/chart` (with the dashboard) is the same live view in a full window,
+//! laid out like a trading terminal: the run's bars with fills, working
+//! orders, average entry and the strategy's lines (oscillators in panes
+//! under the price), and a side panel with positions, P&L, working orders
+//! and fills (click one to scroll to it). Same token flow as `/`; it holds
+//! no data either.
 //!
 //! The page is installable as an app ([`app`]: `/app.webmanifest` and its
 //! icons, outside the token check like the page). Browsers install only
@@ -94,7 +102,20 @@ pub struct ApiState {
     pub quotes: Option<watch::Receiver<Vec<LiveQuote>>>,
     /// The run's recent bars, for the dashboard's chart (`/candles`).
     pub candles: CandleHistory,
+    /// The strategy's chart lines over those bars (`/overlays`); `None`
+    /// = none drawn.
+    pub overlay: Option<ChartOverlay>,
 }
+
+/// Values a strategy's chart lines over one instrument's kept bars
+/// (oldest first), for `/overlays`. The run registers a pure function of
+/// the bars: a strategy built afresh from the run's name and params, whose
+/// `overlay` reads only the bars it is given (`strategy::chart_lines`),
+/// never the engine's own strategy object or its state, so drawing can't
+/// touch a decision. Each bar is valued from the kept bars up to it: a
+/// line needing more bars than are kept before a bar has no point there.
+pub type ChartOverlay =
+    Arc<dyn Fn(&InstrumentId, &[&bot_core::Candle]) -> Vec<strategy::ChartLine> + Send + Sync>;
 
 /// The last closed bars of each instrument a run has seen, up to `cap`
 /// each, oldest first: what the dashboard's chart starts from. Fed from
@@ -197,6 +218,9 @@ pub struct LiveQuote {
 /// library, served from here too ([`vendor`]), never a CDN.
 const DASHBOARD: &str = include_str!("dashboard.html");
 
+/// The full-window chart page (`/chart`): static, like the dashboard.
+const CHART: &str = include_str!("chart.html");
+
 /// Binds `listen` and serves the API in the background. Returns the bound
 /// address (useful with port 0) once listening.
 pub async fn serve(listen: SocketAddr, state: ApiState) -> std::io::Result<SocketAddr> {
@@ -220,6 +244,7 @@ fn router(state: ApiState) -> Router {
         .route("/trades", get(trades))
         .route("/quotes", get(quotes))
         .route("/candles", get(candles))
+        .route("/overlays", get(overlays))
         .route("/events", get(events))
         .layer(middleware::from_fn_with_state(state.clone(), require_token));
     // The page carries no data (it fetches the routes above, with the
@@ -227,6 +252,7 @@ fn router(state: ApiState) -> Router {
     let page = if state.dashboard {
         Router::new()
             .route("/", get(|| async { Html(DASHBOARD) }))
+            .route("/chart", get(|| async { Html(CHART) }))
             .merge(app::routes("trade-bot dashboard", "dashboard"))
             .merge(vendor::routes())
     } else {
@@ -370,6 +396,36 @@ async fn quotes_changed(quotes: &mut Option<watch::Receiver<Vec<LiveQuote>>>) {
 
 async fn candles(State(s): State<ApiState>) -> Json<Vec<InstrumentBars>> {
     Json(s.candles.all())
+}
+
+#[derive(Deserialize)]
+struct OverlayQuery {
+    /// One instrument's lines (`venue:SYMBOL`, any case); all without.
+    instrument: Option<String>,
+}
+
+/// `/overlays`: the registered [`ChartOverlay`] over each instrument's
+/// kept bars. Work grows with the bars kept (`history_len`) times the
+/// strategy's window, per request; the page asks once per new bar.
+async fn overlays(
+    State(s): State<ApiState>,
+    Query(q): Query<OverlayQuery>,
+) -> Json<Vec<strategy::ChartLine>> {
+    let Some(f) = &s.overlay else {
+        return Json(Vec::new());
+    };
+    let mut out = Vec::new();
+    for b in s.candles.all() {
+        if q.instrument
+            .as_deref()
+            .is_some_and(|i| !b.instrument.to_string().eq_ignore_ascii_case(i))
+        {
+            continue;
+        }
+        let refs: Vec<&bot_core::Candle> = b.candles.iter().collect();
+        out.extend(f(&b.instrument, &refs));
+    }
+    Json(out)
 }
 
 async fn quotes(State(s): State<ApiState>) -> Json<Vec<LiveQuote>> {
@@ -553,6 +609,7 @@ mod tests {
             dashboard: true,
             quotes,
             candles: CandleHistory::new(3),
+            overlay: None,
         };
         let addr = serve("127.0.0.1:0".parse().unwrap(), state).await.unwrap();
         (format!("http://{addr}"), tx)
@@ -777,6 +834,7 @@ mod tests {
             dashboard: false,
             quotes: None,
             candles: CandleHistory::new(3),
+            overlay: None,
         };
         let addr = serve("127.0.0.1:0".parse().unwrap(), state).await.unwrap();
         let r = reqwest::get(format!("http://{addr}/")).await.unwrap();
@@ -1009,6 +1067,7 @@ mod tests {
             dashboard: true,
             quotes: None,
             candles,
+            overlay: None,
         };
         let addr = serve("127.0.0.1:0".parse().unwrap(), state).await.unwrap();
         let url = format!("http://{addr}/candles");
@@ -1030,5 +1089,88 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(lib.status().as_u16(), 200);
+    }
+
+    /// `/overlays` runs the registered function over each instrument's
+    /// kept bars, behind the token: sma_trend SMA 2 over closes 100, 110,
+    /// 130 → 105 at bar 1, 120 at bar 2 (bar 0 has one close: no point).
+    /// `?instrument=` picks one (any case); another instrument → nothing;
+    /// no function registered → `[]`. `/chart` is served like `/`.
+    #[tokio::test]
+    async fn overlays_route_draws_the_registered_lines_behind_the_token() {
+        let db = db().await;
+        let (_tx, rx) = watch::channel(None);
+        let candles = CandleHistory::new(5);
+        for (i, px) in [(0, "100"), (1, "110"), (2, "130")] {
+            candles.record(&with_bars(&[bar(i, px)]));
+        }
+        let s = strategy::build(
+            "sma_trend",
+            &strategy::Params::from_toml(
+                "coin = \"binance:BTCUSDT\"\nsma_period = 2\nquote_amount = \"10\"\nfee = \"0\"\nslippage_bps = \"0\"\n",
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let s = Mutex::new(s);
+        let overlay: ChartOverlay = Arc::new(move |id, bars| {
+            let s = s.lock().unwrap();
+            strategy::chart_lines(s.as_ref(), id, bars, 0..bars.len(), 5)
+        });
+        let state = ApiState {
+            info: RunInfo {
+                network: "demo".into(),
+                strategy: "sma_trend".into(),
+                started_at: Timestamp::from_millis(1_000),
+            },
+            live: rx,
+            books: db.store.clone(),
+            token: Some("t0k".into()),
+            dashboard: true,
+            quotes: None,
+            candles,
+            overlay: Some(overlay),
+        };
+        let addr = serve("127.0.0.1:0".parse().unwrap(), state).await.unwrap();
+        let ask = |q: &str| {
+            let url = format!("http://{addr}/overlays{q}");
+            async move {
+                let r = reqwest::Client::new()
+                    .get(&url)
+                    .bearer_auth("t0k")
+                    .send()
+                    .await
+                    .unwrap();
+                r.json::<Value>().await.unwrap()
+            }
+        };
+        assert_eq!(
+            reqwest::get(format!("http://{addr}/overlays"))
+                .await
+                .unwrap()
+                .status()
+                .as_u16(),
+            401
+        );
+        let all = ask("").await;
+        assert_eq!(all[0]["name"], "sma");
+        assert_eq!(all[0]["instrument"], "binance:BTCUSDT");
+        assert!(all[0]["pane"].is_null());
+        assert_eq!(
+            all[0]["points"],
+            serde_json::json!([[3_600_000, "105"], [7_200_000, "120"]])
+        );
+        assert_eq!(ask("?instrument=BINANCE:btcusdt").await, all);
+        assert_eq!(
+            ask("?instrument=binance:ETHUSDT").await,
+            serde_json::json!([])
+        );
+        let page = reqwest::get(format!("http://{addr}/chart")).await.unwrap();
+        assert_eq!(page.status().as_u16(), 200);
+        assert!(page.text().await.unwrap().contains("/overlays"));
+        // Nothing registered: no lines.
+        let (base, _tx) = start(&db, None).await;
+        let (_, none) = get(&format!("{base}/overlays")).await;
+        assert_eq!(none, serde_json::json!([]));
     }
 }

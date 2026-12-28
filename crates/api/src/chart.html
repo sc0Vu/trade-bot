@@ -1,0 +1,584 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="theme-color" content="#131722">
+<link rel="manifest" href="/app.webmanifest">
+<link rel="icon" href="/icon-192.png">
+<title>chart · trade-bot</title>
+<style>
+  :root {
+    --bg: #0f1216; --panel: #161a20; --raise: #1d222a; --ink: #e6e9ed; --muted: #8b95a1; --line: #262c35;
+    --accent: #3b82f6; --accent-ink: #ffffff; --good: #26a69a; --bad: #ef5350; --warn: #f59e0b;
+    --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    color-scheme: dark;
+  }
+  :root[data-theme="light"] {
+    --bg: #f3f4f6; --panel: #ffffff; --raise: #f6f7f9; --ink: #131722; --muted: #5b6573; --line: #e0e3e8;
+    --accent: #2563eb; --accent-ink: #ffffff; --good: #089981; --bad: #f23645; --warn: #b45309;
+    color-scheme: light;
+  }
+  * { box-sizing: border-box; }
+  html, body { height: 100%; }
+  body { margin: 0; background: var(--bg); color: var(--ink); overflow: hidden;
+         font: 13px/1.4 system-ui, -apple-system, Segoe UI, sans-serif; display: flex; flex-direction: column; }
+  button, input, select { font: inherit; color: var(--ink); }
+  .toolbar { display: flex; align-items: center; gap: 4px; padding: 4px 8px; background: var(--panel);
+             border-bottom: 1px solid var(--line); flex-wrap: wrap; min-height: 40px; }
+  .tb-btn { background: transparent; border: 1px solid transparent; border-radius: 4px; padding: 4px 8px;
+            cursor: pointer; color: var(--ink); white-space: nowrap; text-decoration: none; }
+  .tb-btn:hover { background: var(--raise); }
+  .tb-btn.on { color: var(--accent); background: var(--raise); }
+  .sep { width: 1px; height: 22px; background: var(--line); margin: 0 4px; }
+  #inst { padding: 4px 8px; border: 1px solid var(--line); border-radius: 4px; background: var(--bg); font-weight: 600;
+          min-width: 180px; }
+  .pill { font: 12px var(--mono); padding: 1px 8px; border-radius: 99px; border: 1px solid var(--line); color: var(--muted); }
+  .pill.live { color: var(--bad); border-color: var(--bad); }
+  .menu { position: relative; }
+  .menu .drop { position: absolute; z-index: 20; top: 32px; left: 0; min-width: 180px; padding: 6px 0;
+                background: var(--panel); border: 1px solid var(--line); border-radius: 6px;
+                box-shadow: 0 8px 24px rgba(0,0,0,.35); }
+  .menu .drop label { display: flex; gap: 8px; align-items: center; padding: 4px 12px; cursor: pointer; }
+  .menu .drop .empty { padding: 4px 12px; color: var(--muted); }
+  .grow { flex: 1; }
+  .status { font-size: 12px; color: var(--muted); margin-left: 6px; white-space: nowrap; }
+  .status.err { color: var(--bad); }
+  #auth { display: none; gap: 8px; align-items: center; padding: 8px; background: var(--panel); border-bottom: 1px solid var(--line); }
+  #auth input { padding: 5px 8px; border: 1px solid var(--line); border-radius: 4px; background: var(--bg); flex: 1; max-width: 360px; }
+  #auth button { padding: 5px 12px; border-radius: 4px; border: 0; background: var(--accent); color: var(--accent-ink); cursor: pointer; }
+  .main { flex: 1; display: flex; min-height: 0; }
+  .chartcol { flex: 1; position: relative; min-width: 0; }
+  #chart { position: absolute; inset: 0; }
+  .legend { position: absolute; z-index: 5; top: 6px; left: 10px; pointer-events: none; font-variant-numeric: tabular-nums;
+            text-shadow: 0 0 3px var(--panel); }
+  .legend .title { font-weight: 600; margin-right: 8px; }
+  .legend .k { color: var(--muted); margin-left: 8px; }
+  .legend .up { color: var(--good); } .legend .down { color: var(--bad); }
+  .legend .row2 { margin-top: 2px; font-size: 12px; }
+  aside { width: 420px; flex: none; display: flex; flex-direction: column; background: var(--panel);
+          border-left: 1px solid var(--line); min-height: 0; overflow-y: auto; }
+  aside.hidden { display: none; }
+  aside h2 { font-size: 11.5px; text-transform: uppercase; letter-spacing: .05em; color: var(--muted); margin: 12px 12px 4px; }
+  .pnl { display: grid; grid-template-columns: repeat(3, 1fr); gap: 6px; padding: 0 12px; }
+  .pnl div { background: var(--raise); border-radius: 6px; padding: 6px 8px; min-width: 0; }
+  .pnl b { display: block; font: 600 15px var(--mono); overflow-wrap: anywhere; }
+  .pnl span { font-size: 11px; color: var(--muted); }
+  table { width: 100%; border-collapse: collapse; font-variant-numeric: tabular-nums; }
+  th, td { padding: 4px 5px; border-bottom: 1px solid var(--line); text-align: right; white-space: nowrap; }
+  th:first-child, td:first-child { text-align: left; padding-left: 12px; }
+  th:last-child, td:last-child { padding-right: 12px; }
+  thead th { color: var(--muted); font-weight: 600; font-size: 12px; }
+  td.empty { color: var(--muted); text-align: left; }
+  #fills tbody tr.f { cursor: pointer; }
+  #fills tbody tr.f:hover, #fills tbody tr.sel { background: var(--raise); }
+  .buy, .pos { color: var(--good); } .sell, .neg { color: var(--bad); }
+  .fine { font-size: 11.5px; color: var(--muted); margin: 10px 12px; }
+  .fine a { color: var(--muted); }
+  #detail { margin: 6px 12px; font-size: 12px; white-space: pre-wrap; }
+</style>
+<script>
+  // Dark unless this browser chose light.
+  try { if (localStorage.getItem("trade-bot-theme") === "light") document.documentElement.dataset.theme = "light"; } catch {}
+</script>
+</head>
+<body>
+<div class="toolbar">
+  <select id="inst" aria-label="Instrument"></select>
+  <span class="pill" id="strategy">…</span>
+  <span class="pill" id="network">…</span>
+  <div class="sep"></div>
+  <button class="tb-btn" data-type="candles" title="Candles">Candles</button>
+  <button class="tb-btn" data-type="bars" title="OHLC bars">Bars</button>
+  <button class="tb-btn" data-type="line" title="Line (close)">Line</button>
+  <div class="sep"></div>
+  <div class="menu"><button class="tb-btn" id="indbtn" title="The strategy's lines">Indicators ▾</button>
+    <div class="drop" id="inddrop" hidden></div></div>
+  <div class="sep"></div>
+  <button class="tb-btn" id="fit" title="Fit all bars">Fit</button>
+  <button class="tb-btn" id="reset" title="Reset zoom to the newest bars">Reset</button>
+  <span class="status" id="status">connecting…</span>
+  <div class="grow"></div>
+  <button class="tb-btn" id="panel" title="Show or hide the side panel">Panel</button>
+  <button class="tb-btn" id="theme" title="Light or dark">☀</button>
+  <a class="tb-btn" href="/" title="Back to the dashboard">Dashboard</a>
+</div>
+<div id="auth">
+  <span>This API needs its token (<code>TRADEBOT_API_TOKEN</code>):</span>
+  <input id="token" type="password" autocomplete="off" placeholder="token">
+  <button id="save">Use</button>
+  <span class="status">Kept for this browser tab only.</span>
+</div>
+<div class="main">
+  <div class="chartcol">
+    <div id="chart"></div>
+    <div class="legend" id="legend"></div>
+  </div>
+  <aside id="side">
+    <h2>P&amp;L (≈, at the mark)</h2>
+    <div class="pnl"><div><b id="p-unreal">–</b><span>unrealized</span></div>
+      <div><b id="p-real">–</b><span>realized</span></div><div><b id="p-total">–</b><span>total</span></div></div>
+    <h2>Positions</h2>
+    <table><thead><tr><th>Instrument</th><th>Qty</th><th>Avg</th><th>Mark</th><th>Unreal.</th></tr></thead>
+      <tbody id="positions"></tbody></table>
+    <h2>Working orders</h2>
+    <table><thead><tr><th>Id</th><th>Side</th><th>Kind</th><th>Size</th></tr></thead>
+      <tbody id="orders"></tbody></table>
+    <h2>Recent fills</h2>
+    <table id="fills"><thead><tr><th>Time (UTC)</th><th>Side</th><th>Qty</th><th>Price</th></tr></thead>
+      <tbody></tbody></table>
+    <div id="detail"></div>
+    <p class="fine">The run's recent closed bars (as many as the strategy keeps), updated as the bot handles each
+      event; fills from the books as markers; dashed lines = working orders and the average entry; the strategy's
+      own lines from its code over these bars (oscillators in panes below). P&amp;L at the live bid / ask when a
+      quote is newer than the last bar, else the last close: display only (≈), the books keep exact decimals.
+      Read-only: nothing here places, cancels or changes an order.</p>
+    <p class="fine">Charts: Lightweight Charts™ by
+      <a href="https://www.tradingview.com/" rel="noopener">TradingView</a>, Copyright (с) 2025 TradingView, Inc.
+      (Apache-2.0: <a href="/vendor/lightweight-charts/NOTICE">NOTICE</a>,
+      <a href="/vendor/lightweight-charts/LICENSE">LICENSE</a>).</p>
+  </aside>
+</div>
+<script src="/vendor/lightweight-charts-5.4.0.js"></script>
+<script>
+"use strict";
+// A trading-terminal view of the running bot over the API's read-only routes: /candles once
+// per instrument, then each /events status's newest bar; /trades for fills; /overlays for the
+// strategy's lines. Decimal strings become numbers here for drawing only.
+const $ = (id) => document.getElementById(id);
+const L = LightweightCharts;
+const TOKEN_KEY = "trade-bot-token";
+const LINE_COLORS = ["#f59e0b", "#a855f7", "#14b8a6", "#ec4899", "#84cc16", "#94a3b8"];
+const css = (n) => getComputedStyle(document.documentElement).getPropertyValue(n).trim();
+const sec = (ms) => Math.floor(ms / 1000);
+const num = (s) => (s === null || s === undefined ? NaN : Number(s));
+const utc = (ms) => new Date(ms).toISOString().replace("T", " ").slice(0, 16);
+const store = { get: (k) => { try { return localStorage.getItem(k); } catch { return null; } },
+                set: (k, v) => { try { localStorage.setItem(k, v); } catch {} } };
+const token = () => { try { return sessionStorage.getItem(TOKEN_KEY); } catch { return null; } };
+function fmt(x, dp) {
+  if (!Number.isFinite(x)) return "–";
+  const a = Math.abs(x), d = dp ?? (a >= 1000 ? 2 : a >= 1 ? 4 : 8);
+  return x.toLocaleString(undefined, { minimumFractionDigits: 0, maximumFractionDigits: d });
+}
+function status(text, err) { $("status").textContent = text; $("status").className = "status" + (err ? " err" : ""); }
+
+async function get(path) {
+  const headers = {}, t = token();
+  if (t) headers.Authorization = "Bearer " + t;
+  const r = await fetch(path, { headers, cache: "no-store" });
+  if (r.status === 401) { $("auth").style.display = "flex"; throw new Error("token needed"); }
+  if (!r.ok) throw new Error(path + ": HTTP " + r.status);
+  return r.json();
+}
+
+let chartType = store.get("live-chart:type") || "candles";
+let chart, main, volume, markersApi;
+let inst = null, bars = [], times = [], trades = [], lastStatus = null, quotes = {};
+let lineSeries = new Map(), priceLines = [], loading = false, booksKey = null;
+let hidden = new Set(JSON.parse(store.get("live-chart:hidden") || "[]"));
+
+// --- Chart and theme
+function theme() {
+  chart.applyOptions({
+    layout: { background: { type: "solid", color: css("--panel") }, textColor: css("--muted"),
+              panes: { separatorColor: css("--line"), separatorHoverColor: css("--raise") } },
+    grid: { vertLines: { color: css("--line") }, horzLines: { color: css("--line") } },
+    rightPriceScale: { borderColor: css("--line") }, timeScale: { borderColor: css("--line") },
+  });
+  styleMain();
+  $("theme").textContent = document.documentElement.dataset.theme === "light" ? "☾" : "☀";
+}
+function styleMain() {
+  const up = css("--good"), down = css("--bad");
+  if (chartType === "line") main.applyOptions({ color: css("--accent") });
+  else main.applyOptions({ upColor: up, downColor: down,
+    ...(chartType === "candles" ? { wickUpColor: up, wickDownColor: down, borderVisible: false } : {}) });
+}
+function init() {
+  chart = L.createChart($("chart"), {
+    autoSize: true,
+    layout: { attributionLogo: true, fontFamily: "system-ui, -apple-system, Segoe UI, sans-serif", panes: { enableResize: true } },
+    crosshair: { mode: L.CrosshairMode.Normal },
+    timeScale: { timeVisible: true, secondsVisible: false, rightOffset: 8 },
+  });
+  volume = chart.addSeries(L.HistogramSeries, { priceScaleId: "", priceFormat: { type: "volume" },
+    lastValueVisible: false, priceLineVisible: false });
+  volume.priceScale().applyOptions({ scaleMargins: { top: 0.8, bottom: 0 } });
+  makeMain();
+  theme();
+  chart.subscribeCrosshairMove(legend);
+  chart.subscribeClick((p) => { if (p && p.time !== undefined) showFills(p.time); });
+}
+function makeMain() {
+  if (main) chart.removeSeries(main);
+  const def = { candles: L.CandlestickSeries, bars: L.BarSeries, line: L.LineSeries }[chartType];
+  main = chart.addSeries(def, { priceLineVisible: true });
+  main.priceScale().applyOptions({ scaleMargins: { top: 0.08, bottom: 0.22 } });
+  markersApi = L.createSeriesMarkers(main, []);
+  priceLines = [];
+  styleMain();
+  for (const b of document.querySelectorAll("[data-type]")) b.classList.toggle("on", b.dataset.type === chartType);
+}
+const point = (c) => chartType === "line" ? { time: sec(c.open_time), value: num(c.close) }
+  : { time: sec(c.open_time), open: num(c.open), high: num(c.high), low: num(c.low), close: num(c.close) };
+const volPoint = (c) => ({ time: sec(c.open_time), value: num(c.volume),
+  color: (num(c.close) >= num(c.open) ? css("--good") : css("--bad")) + "66" });
+function precision() {
+  let p = 2;
+  for (const c of bars.slice(-200)) { const s = String(c.close), i = s.indexOf("."); if (i >= 0) p = Math.max(p, s.length - i - 1); }
+  return Math.min(p, 8);
+}
+function setMainData() {
+  const p = precision();
+  main.applyOptions({ priceFormat: { type: "price", precision: p, minMove: Math.pow(10, -p) } });
+  main.setData(bars.map(point));
+  volume.setData(bars.map(volPoint));
+  drawMarkers();
+  drawPriceLines();
+}
+function barAt(s) {
+  let lo = 0, hi = times.length - 1, best = -1;
+  while (lo <= hi) { const m = (lo + hi) >> 1; if (times[m] <= s) { best = m; lo = m + 1; } else hi = m - 1; }
+  return best;
+}
+
+// --- Bars of the picked instrument: all kept ones once, then each status's newest.
+async function load() {
+  if (!inst || loading) return;
+  loading = true;
+  try {
+    const all = await get("/candles");
+    bars = (all.find((x) => x.instrument === inst) || { candles: [] }).candles;
+    times = bars.map((c) => sec(c.open_time));
+    setMainData();
+    await drawOverlays();
+    chart.timeScale().fitContent();
+    legend();
+    status(bars.length ? `${bars.length} bars` : "no bar yet");
+  } catch (e) { status(e.message, true); }
+  finally { loading = false; }
+}
+
+// --- The strategy's lines: price lines over the bars, oscillators each in a pane below.
+async function drawOverlays() {
+  for (const s of lineSeries.values()) chart.removeSeries(s);
+  lineSeries = new Map();
+  while (chart.panes().length > 1) chart.removePane(chart.panes().length - 1);
+  let lines = [];
+  try { lines = await get("/overlays?instrument=" + encodeURIComponent(inst)); } catch {}
+  const osc = [];
+  for (const l of lines) if (l.pane && !osc.includes(l.pane)) osc.push(l.pane);
+  let k = 0;
+  const leveled = new Set();
+  for (const line of lines) {
+    const pane = line.pane ? 1 + osc.indexOf(line.pane) : 0;
+    const color = LINE_COLORS[k++ % LINE_COLORS.length];
+    const s = line.histogram
+      ? chart.addSeries(L.HistogramSeries, { color: css("--muted"), priceLineVisible: false, lastValueVisible: false,
+          visible: !hidden.has(line.name) }, pane)
+      : chart.addSeries(L.LineSeries, { color, lineWidth: 1.5, priceLineVisible: false, lastValueVisible: false,
+          crosshairMarkerVisible: false, visible: !hidden.has(line.name) }, pane);
+    s.setData(line.points.map(([t, v]) => line.histogram
+      ? { time: sec(t), value: +v, color: (+v >= 0 ? css("--good") : css("--bad")) + "99" }
+      : { time: sec(t), value: +v }));
+    if (line.pane && !leveled.has(line.pane)) {
+      leveled.add(line.pane);
+      for (const lv of line.levels) s.createPriceLine({ price: +lv, color: css("--muted"), lineWidth: 1,
+        lineStyle: L.LineStyle.Dashed, axisLabelVisible: true, title: "" });
+    }
+    lineSeries.set(line.name, s);
+  }
+  const panes = chart.panes();
+  if (osc.length) {
+    panes[0].setStretchFactor(Math.max(0.4, 0.75 - 0.15 * osc.length));
+    for (let i = 1; i < panes.length; i++) panes[i].setStretchFactor(0.2);
+  }
+  renderIndicators();
+}
+function renderIndicators() {
+  const d = $("inddrop"); d.innerHTML = "";
+  if (!lineSeries.size) { const e = document.createElement("div"); e.className = "empty";
+    e.textContent = "The strategy draws no lines here"; d.appendChild(e); return; }
+  for (const [name, s] of lineSeries) {
+    const l = document.createElement("label"), c = document.createElement("input");
+    c.type = "checkbox"; c.checked = !hidden.has(name);
+    c.addEventListener("change", () => {
+      if (c.checked) hidden.delete(name); else hidden.add(name);
+      store.set("live-chart:hidden", JSON.stringify([...hidden]));
+      s.applyOptions({ visible: c.checked }); legend();
+    });
+    const sw = document.createElement("i"); sw.style.cssText = `width:12px;height:3px;background:${s.options().color}`;
+    l.append(c, sw, document.createTextNode(name)); d.appendChild(l);
+  }
+}
+
+// --- Fills as markers, working orders and the average entry as dashed price lines
+function drawMarkers() {
+  const m = [];
+  for (const t of trades) {
+    if (t.instrument !== inst) continue;
+    const i = barAt(sec(t.ts)); if (i < 0) continue;
+    const buy = t.side === "buy";
+    m.push({ time: times[i], position: buy ? "belowBar" : "aboveBar", shape: buy ? "arrowUp" : "arrowDown",
+      color: buy ? css("--good") : css("--bad"), text: "" });
+  }
+  m.sort((a, b) => a.time - b.time);
+  markersApi.setMarkers(m);
+}
+function drawPriceLines() {
+  for (const l of priceLines) main.removePriceLine(l);
+  priceLines = [];
+  const live = lastStatus && lastStatus.live;
+  if (!live) return;
+  const line = (price, color, title) => {
+    if (!Number.isFinite(price)) return;
+    priceLines.push(main.createPriceLine({ price, color, lineWidth: 1, lineStyle: L.LineStyle.Dashed, axisLabelVisible: true, title }));
+  };
+  for (const o of live.open_orders) {
+    if (o.instrument !== inst || typeof o.kind === "string") continue;
+    const [name, v] = Object.entries(o.kind)[0];
+    const color = o.side === "buy" ? css("--good") : css("--bad");
+    if (v.price !== undefined) line(num(v.price), color, `${o.side} ${name}`);
+    if (v.stop !== undefined) line(num(v.stop), color, `${o.side} stop`);
+    if (v.limit !== undefined) line(num(v.limit), color, `${o.side} stop limit`);
+  }
+  const p = live.positions.find((x) => x.instrument === inst);
+  if (p && num(p.qty) !== 0) line(num(p.cost_basis) / num(p.qty), css("--accent"), num(p.qty) > 0 ? "avg entry (long)" : "avg entry (short)");
+}
+
+// --- Legend: OHLC + volume and the line values at the crosshair (else the newest bar)
+function legend(param) {
+  let i = bars.length - 1;
+  if (param && param.time !== undefined) { const j = barAt(param.time); if (j >= 0 && times[j] === param.time) i = j; }
+  const el = $("legend"); el.innerHTML = "";
+  if (i < 0) { el.textContent = inst || ""; return; }
+  const b = bars[i], cls = num(b.close) >= num(b.open) ? "up" : "down";
+  const row = document.createElement("div");
+  const add = (text, c) => { const s = document.createElement("span"); s.textContent = text; if (c) s.className = c; row.appendChild(s); };
+  add(`${inst} · ${b.interval}`, "title");
+  for (const [k, v] of [["O", b.open], ["H", b.high], ["L", b.low], ["C", b.close]]) { add(k, "k"); add(" " + v, cls); }
+  add("Vol", "k"); add(" " + b.volume);
+  add(utc(b.open_time) + " UTC", "k");
+  el.appendChild(row);
+  const vals = [];
+  for (const [name, s] of lineSeries) {
+    if (hidden.has(name)) continue;
+    const d = param && param.seriesData ? param.seriesData.get(s) : s.data().at(-1);
+    if (d && d.value !== undefined) vals.push([name, d.value, s.options().color]);
+  }
+  if (vals.length) {
+    const r2 = document.createElement("div"); r2.className = "row2";
+    for (const [n, v, c] of vals) {
+      const s = document.createElement("span"); s.style.color = c; s.style.marginRight = "10px";
+      s.textContent = `${n} ${v.toLocaleString(undefined, { maximumFractionDigits: precision() })}`; r2.appendChild(s);
+    }
+    el.appendChild(r2);
+  }
+}
+
+// --- Side panel
+function rows(tbody, items, cells, empty) {
+  tbody.innerHTML = "";
+  if (!items.length) {
+    const tr = document.createElement("tr"), td = document.createElement("td");
+    td.colSpan = 6; td.className = "empty"; td.textContent = empty; tr.appendChild(td); tbody.appendChild(tr);
+    return [];
+  }
+  return items.map((it) => {
+    const tr = document.createElement("tr");
+    for (const c of cells(it)) {
+      const td = document.createElement("td");
+      if (typeof c === "function") c(td); else td.textContent = c;
+      tr.appendChild(td);
+    }
+    tbody.appendChild(tr);
+    return tr;
+  });
+}
+const signed = (x) => (td) => { td.className = x > 0 ? "pos" : x < 0 ? "neg" : ""; td.textContent = fmt(x); };
+const sideCell = (s) => (td) => { td.className = s; td.textContent = s; };
+function kind(k) {
+  if (typeof k === "string") return k;
+  const [name, v] = Object.entries(k)[0];
+  return `${name} ${v.price ?? v.stop ?? ""}${v.limit ? " → " + v.limit : ""}`;
+}
+const size = (s) => s.base !== undefined ? String(s.base) : s.quote !== undefined ? s.quote + " (quote)" : "–";
+// The price a position is valued at: the side it would close at when that quote is newer
+// than the last bar, else the bar's close.
+function mark(qty, bar, q) {
+  const closeAt = bar ? bar.close_time + 1 : -Infinity;
+  if (q && q.at > closeAt) return num(qty < 0 ? q.ask : q.bid);
+  return bar ? num(bar.close) : NaN;
+}
+function renderSide(live) {
+  const bar = Object.fromEntries((live ? live.last_candles : []).map((c) => [c.instrument, c]));
+  const held = (live ? live.positions : []).filter((p) => num(p.qty) !== 0 || num(p.realized_pnl) !== 0);
+  let unreal = 0, real = 0;
+  const trs = rows($("positions"), held, (p) => {
+    const q = num(p.qty), basis = num(p.cost_basis), m = mark(q, bar[p.instrument], quotes[p.instrument]);
+    const u = q ? q * m - basis : 0;
+    unreal += Number.isFinite(u) ? u : 0; real += num(p.realized_pnl);
+    const name = (td) => { td.textContent = p.instrument.split(":").slice(1).join(":"); td.title = p.instrument; };
+    return [name, fmt(q, 8), q ? fmt(basis / q) : "–", fmt(m), signed(u)];
+  }, "Nothing held.");
+  trs.forEach((tr, i) => { tr.style.cursor = "pointer"; tr.addEventListener("click", () => pick(held[i].instrument)); });
+  for (const [id, x] of [["p-unreal", unreal], ["p-real", real], ["p-total", unreal + real]]) {
+    const r = Math.round(x * 100) / 100 || 0; // to the cent shown, no "-0"
+    $(id).textContent = held.length ? fmt(r, 2) : "–"; $(id).className = r > 0 ? "pos" : r < 0 ? "neg" : "";
+  }
+  rows($("orders"), live ? live.open_orders : [], (o) => [o.id, sideCell(o.side),
+    kind(o.kind) + (o.reduce_only ? " · reduce-only" : "") + (o.instrument !== inst ? " · " + o.instrument : ""), size(o.size)],
+    "No working orders.");
+}
+function renderFills() {
+  const shown = trades.slice(0, 100);
+  const trs = rows($("fills").querySelector("tbody"), shown, (t) => [utc(t.ts), sideCell(t.side), String(t.qty), String(t.price)],
+    "No fills in the books yet.");
+  trs.forEach((tr, i) => {
+    tr.className = "f";
+    if (shown[i].instrument !== inst) tr.title = shown[i].instrument;
+    tr.addEventListener("click", () => goTo(shown[i], tr));
+  });
+}
+function feeText(f) {
+  if (!f) return "–";
+  if (f.quote !== undefined) return f.quote + " (quote)";
+  if (f.base !== undefined) return f.base + " (base)";
+  if (f.other) return `${f.other.amount} ${f.other.asset}`;
+  return "–";
+}
+const detail = (t) => `${t.instrument} · ${utc(t.ts)} UTC\n${t.side} ${t.qty} @ ${t.price}\nfee ${feeText(t.fee)} · ${t.liquidity}` +
+  ` · order ${t.client_order_id ?? t.order_id}`;
+/// Scrolls the chart to a fill (switching to its instrument first) and shows its details.
+async function goTo(t, tr) {
+  for (const r of document.querySelectorAll("#fills tr.sel")) r.classList.remove("sel");
+  tr.classList.add("sel");
+  if (t.instrument !== inst) { await pick(t.instrument); }
+  const i = barAt(sec(t.ts));
+  if (i >= 0) chart.timeScale().setVisibleLogicalRange({ from: i - 60, to: i + 30 });
+  $("detail").textContent = detail(t);
+}
+function showFills(time) {
+  const fs = trades.filter((t) => t.instrument === inst && times[barAt(sec(t.ts))] === time);
+  if (fs.length) $("detail").textContent = fs.map(detail).join("\n\n");
+}
+
+// --- Live state
+async function pick(id) {
+  inst = id; $("inst").value = id; store.set("live-chart:inst", id);
+  await load();
+}
+function onStatus(s) {
+  lastStatus = s;
+  $("auth").style.display = "none";
+  $("strategy").textContent = s.strategy;
+  $("network").textContent = s.network;
+  $("network").className = "pill" + (s.network === "live" ? " live" : "");
+  const live = s.live;
+  if (!live) return;
+  const ids = [...new Set([...live.last_candles.map((c) => c.instrument), ...live.positions.map((p) => p.instrument)])].sort();
+  const sel = $("inst");
+  if (sel.options.length !== ids.length || ids.some((id, i) => sel.options[i].value !== id)) {
+    sel.innerHTML = "";
+    for (const id of ids) { const o = document.createElement("option"); o.value = o.textContent = id; sel.appendChild(o); }
+    if (inst) sel.value = inst;
+  }
+  if (!inst || !ids.includes(inst)) {
+    const saved = store.get("live-chart:inst");
+    if (ids.length) pick(saved && ids.includes(saved) ? saved : ids[0]);
+  } else {
+    const c = live.last_candles.find((x) => x.instrument === inst);
+    if (c && !loading && bars.length && sec(c.open_time) > times[times.length - 1]) {
+      bars.push(c); times.push(sec(c.open_time));
+      main.update(point(c)); volume.update(volPoint(c));
+      drawOverlays().then(() => legend());
+      status(`${bars.length} bars`);
+    }
+    drawPriceLines();
+  }
+  renderSide(live);
+  const key = `${live.fills}|${live.rejections}`;
+  if (key !== booksKey) { booksKey = key; books(); }
+}
+async function books() {
+  try {
+    trades = await get("/trades?limit=500");
+    drawMarkers(); renderFills();
+  } catch { booksKey = null; }
+}
+
+let stream = null, generation = 0;
+async function listen() {
+  const mine = ++generation;
+  let delay = 1000;
+  while (mine === generation) {
+    stream = new AbortController();
+    try {
+      const headers = {}, t = token();
+      if (t) headers.Authorization = "Bearer " + t;
+      const r = await fetch("/events", { headers, cache: "no-store", signal: stream.signal });
+      if (r.status === 401) { $("auth").style.display = "flex"; throw new Error("token needed"); }
+      if (!r.ok || !r.body) throw new Error("/events: HTTP " + r.status);
+      delay = 1000;
+      const reader = r.body.pipeThrough(new TextDecoderStream()).getReader();
+      let buf = "";
+      for (;;) {
+        const { value, done } = await reader.read();
+        if (done) throw new Error("stream ended (the run stopped?)");
+        if (mine !== generation) return;
+        buf += value;
+        let cut;
+        while ((cut = buf.indexOf("\n\n")) >= 0) {
+          const block = buf.slice(0, cut); buf = buf.slice(cut + 2);
+          const lines = block.split("\n");
+          const name = (lines.find((l) => l.startsWith("event:")) || "event: status").slice(6).trim();
+          const data = lines.filter((l) => l.startsWith("data:")).map((l) => l.slice(5).trimStart()).join("\n");
+          if (!data) continue;
+          if (name === "quotes") {
+            quotes = Object.fromEntries(JSON.parse(data).map((q) => [q.instrument, q]));
+            if (lastStatus) renderSide(lastStatus.live);
+          } else if (name === "status") onStatus(JSON.parse(data));
+          if (!loading) status(`${bars.length} bars · live ${new Date().toLocaleTimeString()}`);
+        }
+      }
+    } catch (e) {
+      if (e.name === "AbortError" || mine !== generation) return;
+      status(`not reachable: ${e.message}; retrying in ${delay / 1000} s`, true);
+      await new Promise((ok) => setTimeout(ok, delay));
+      delay = Math.min(delay * 2, 30000);
+    }
+  }
+}
+
+// --- Wiring
+$("inst").addEventListener("change", () => pick($("inst").value));
+for (const b of document.querySelectorAll("[data-type]")) b.addEventListener("click", () => {
+  const range = chart.timeScale().getVisibleLogicalRange();
+  chartType = b.dataset.type; store.set("live-chart:type", chartType); makeMain(); setMainData(); legend();
+  if (range) chart.timeScale().setVisibleLogicalRange(range);
+});
+$("indbtn").addEventListener("click", (e) => { e.stopPropagation(); $("inddrop").hidden = !$("inddrop").hidden; });
+document.addEventListener("click", (e) => { if (!$("inddrop").contains(e.target)) $("inddrop").hidden = true; });
+$("fit").addEventListener("click", () => chart.timeScale().fitContent());
+$("reset").addEventListener("click", () => { chart.timeScale().resetTimeScale(); for (const p of chart.panes()) for (const s of p.getSeries()) s.priceScale().applyOptions({ autoScale: true }); });
+$("panel").addEventListener("click", () => { $("side").classList.toggle("hidden"); store.set("live-chart:panel", $("side").classList.contains("hidden") ? "off" : "on"); });
+$("theme").addEventListener("click", () => {
+  const light = document.documentElement.dataset.theme !== "light";
+  if (light) document.documentElement.dataset.theme = "light"; else delete document.documentElement.dataset.theme;
+  store.set("trade-bot-theme", light ? "light" : "dark");
+  theme(); setMainData(); if (inst) drawOverlays();
+});
+$("save").addEventListener("click", () => {
+  try { sessionStorage.setItem(TOKEN_KEY, $("token").value.trim()); } catch {}
+  $("token").value = "";
+  if (stream) stream.abort();
+  booksKey = null;
+  listen();
+});
+if (store.get("live-chart:panel") === "off") $("side").classList.add("hidden");
+init();
+listen();
+</script>
+</body>
+</html>

@@ -383,7 +383,8 @@ allow_public = false
 
 [api]
 # Read-only JSON API during `run`: /status, /positions, /open-orders,
-# /orders?limit=N, /trades?limit=N, /candles. It can't place or cancel anything.
+# /orders?limit=N, /trades?limit=N, /candles, /overlays (the strategy's chart
+# lines over those bars). It can't place or cancel anything.
 # Off by default; if it can't start, trading goes on.
 enabled = false
 # Loopback only unless allow_public. Off loopback a bearer token is
@@ -394,7 +395,8 @@ allow_public = false
 # A dashboard page at http://<listen>/ (needs enabled): the run, positions
 # with value and P&L, open orders, latest bars, a candlestick chart of the
 # last engine.history_len bars (fills, working orders, average entry),
-# recent trades and orders,
+# recent trades and orders, and a full-window chart at /chart (adds the
+# strategy's own lines and oscillator panes),
 # updated as each event is handled (it follows the /events stream). On
 # eToro the bot polls the live bid/ask every 10 s (display only) to value
 # positions between bars; other venues value at the last close. Read-only, like the API; with a

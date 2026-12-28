@@ -1360,6 +1360,29 @@ entry (cost basis / qty) are dashed price lines, redrawn each status. A
 split rewrites the engine's history but not the bars kept here (old
 scale before it until restart). Display only, like everything on the page.
 
+**The full-window chart** (`/chart`, `api/src/chart.html`, served beside
+`/` outside the token layer: it holds no data) is the same live view laid
+out like the console's `/chart`: instrument picker over the run's bars
+and positions, chart type, crosshair legend, volume, the price lines
+above, and a side panel (P&L, positions, working orders, the latest 100
+fills; a click scrolls the chart to the fill's bar). Same token flow:
+header via `fetch`, `/events` read as a fetch stream.
+
+Its strategy lines come from `/overlays` (behind the token): the API runs
+an `api::ChartOverlay`, a function the CLI registers
+(`main::chart_overlay`), over the bars `CandleHistory` keeps, each bar from
+at most `history_len` kept bars up to it (`strategy::chart_lines`, as in
+the console). The function holds a strategy built afresh from the run's
+name and params and calls only `overlay` / `overlay_panes`, which by
+contract read only the bars passed and the params. Why not the running
+strategy: it lives inside the engine loop, and reaching it from the API
+would put a second reader on decision state (invariant 5 runs the other
+way too: the API sees the engine only through snapshots). A copy built
+from the same params gives the same lines because `overlay` is stateless;
+a script strategy draws none (default). Lines need their window inside
+the kept bars: the oldest kept bars have no value yet. The page asks once
+when an instrument is picked and once per new bar of it.
+
 **How a position is valued** (in the browser, display only):
 
 - Position (qty, cost basis, realized P&L) comes from the snapshot, which

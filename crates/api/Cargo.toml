@@ -14,6 +14,8 @@ futures-util.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 storage.workspace = true
+# `ChartLine` only: the dashboard draws lines a function the run registers computes.
+strategy.workspace = true
 tokio = { workspace = true, features = ["net", "sync"] }
 tracing.workspace = true
 

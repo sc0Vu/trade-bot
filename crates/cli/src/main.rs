@@ -1001,10 +1001,15 @@ async fn serve_api(
         dashboard: cfg.api.dashboard,
         quotes,
         candles: candles.clone(),
+        overlay: if cfg.api.dashboard {
+            chart_overlay(cfg)
+        } else {
+            None
+        },
     };
     match api::serve(cfg.api.listen, state).await {
         Ok(addr) if cfg.api.dashboard => {
-            tracing::info!(%addr, url = %format!("http://{addr}/"), "API listening; dashboard at /")
+            tracing::info!(%addr, url = %format!("http://{addr}/"), chart = %format!("http://{addr}/chart"), "API listening; dashboard at /, full-window chart at /chart")
         }
         Ok(addr) => tracing::info!(%addr, "API listening"),
         Err(e) => {
@@ -1015,6 +1020,27 @@ async fn serve_api(
         snapshot: tx,
         candles,
     })
+}
+
+/// The dashboard's strategy lines ([`api::ChartOverlay`]): a strategy built
+/// afresh from the run's name and params, apart from the one the engine
+/// drives, and asked only for `overlay` / `overlay_panes` (pure functions
+/// of the bars passed and the params), each bar from at most
+/// `history_len` bars up to it, as the engine's history. The running
+/// strategy object and its state are never reached. `None` when it can't
+/// be built (the run's own build reports why).
+fn chart_overlay(cfg: &config::Config) -> Option<api::ChartOverlay> {
+    let s = strategy::build(
+        &cfg.strategy.name,
+        &Params::new(cfg.strategy.params.clone()),
+    )
+    .ok()?;
+    let s = std::sync::Mutex::new(s);
+    let history_len = cfg.engine.history_len;
+    Some(Arc::new(move |id, bars| {
+        let s = s.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        strategy::chart_lines(s.as_ref(), id, bars, 0..bars.len(), history_len)
+    }))
 }
 
 /// The observer of a local paper run without `[paper] persist` (no
@@ -2859,6 +2885,53 @@ fn init_logging(filter: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The dashboard's lines come from a fresh build of the run's
+    /// strategy: the rsi_reversion example (rsi_period 14, levels 30 / 70)
+    /// over 20 rising 1h bars has an RSI from bar 14 on (15 closes), all
+    /// 100 (no losses), in the `rsi` pane. A strategy that doesn't build
+    /// draws nothing.
+    #[test]
+    fn the_dashboard_lines_are_the_run_strategys_own() {
+        use rust_decimal_macros::dec;
+        let mut cfg = config::Config::load(Some(std::path::Path::new(
+            "../../config/examples/rsi_reversion.toml",
+        )))
+        .unwrap();
+        let id: InstrumentId = "binance:BTCUSDT".parse().unwrap();
+        let bars: Vec<bot_core::Candle> = (0..20i64)
+            .map(|i| {
+                let p = bot_core::Price::new(dec!(100) + Decimal::from(i));
+                bot_core::Candle::new(bot_core::CandleSpec {
+                    instrument: id.clone(),
+                    interval: bot_core::Interval::H1,
+                    open_time: Timestamp::from_millis(i * 3_600_000),
+                    close_time: Timestamp::from_millis(i * 3_600_000 + 3_599_999),
+                    open: p,
+                    high: p,
+                    low: p,
+                    close: p,
+                    volume: bot_core::Qty::new(dec!(1)),
+                    quote_volume: Notional::new(p.get()),
+                })
+                .unwrap()
+            })
+            .collect();
+        let refs: Vec<&bot_core::Candle> = bars.iter().collect();
+        let f = chart_overlay(&cfg).unwrap();
+        let lines = f(&id, &refs);
+        assert_eq!(lines.len(), 1);
+        assert_eq!((lines[0].name, lines[0].pane), ("rsi", Some("rsi")));
+        assert_eq!(lines[0].levels, vec!["30".to_owned(), "70".to_owned()]);
+        let pts: Vec<(i64, &str)> = lines[0]
+            .points
+            .iter()
+            .map(|(t, v)| (t / 3_600_000, v.as_str()))
+            .collect();
+        assert_eq!(pts, (14..20).map(|i| (i, "100")).collect::<Vec<_>>());
+        cfg.strategy.name = "no_such_strategy".into();
+        assert!(chart_overlay(&cfg).is_none());
+    }
 
     /// `backtest --filings` / `--depeg` end to end, through the function the
     /// CLI and console share, on cached data only (no download: both caches
