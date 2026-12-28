@@ -1614,8 +1614,11 @@ these large names; it is what the examples use. About 6 extended and 12
 overnight covers the single stocks (overnight p90: AAPL 11.7, MSFT
 13.7). The overnight readings come from five nights (December 8 and 15
 to 18), so treat them as a level, not a precise rate.
-Daily bars of the plain symbol run midnight to midnight UTC (19:00 New
-York), and their volume figures are unreliable. eToro also lists
+Daily history bars (what `fetch-data` caches) run 17:00 to 17:00 New York
+(21:00 or 22:00 UTC), checked on every cached eToro daily file 2026-12-28;
+the recent-bars endpoint a live run polls starts its daily bars at 00:00 UTC,
+so a daily live run and a daily backtest cut the day differently. Volume
+figures are unreliable. eToro also lists
 `AAPL.24-7` with weekend prices; the bot hasn't been checked against it.
 
 eToro's close-position endpoint refused every request on 2026-12-07
