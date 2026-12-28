@@ -2815,6 +2815,275 @@
     "python3 research/vol_managed.py data"
    ],
    "source": "research/vol_managed.py"
+  },
+  {
+   "id": "etf-dual-momentum",
+   "title": "Dual momentum across four ETFs",
+   "question": "Antonacci's dual momentum holds whichever of a few asset-class ETFs rose most over the past months, if it rose at all. Rotating monthly between US stocks (SPY), developed markets ex-US (EFA), 7–10 year Treasuries (IEF) and gold (GLD), does it beat holding them all or SPY alone?",
+   "measured": "2026-12-28",
+   "market": "eToro SPY, EFA, IEF, GLD (24/5 session), daily bars; EFA, IEF, GLD only from November 2022 (history endpoint down, recent-bars fallback: newest 1000 bars)",
+   "window": [
+    "2024-02-20",
+    "2026-12-24"
+   ],
+   "method": "walk-forward",
+   "costs": "no order fee (eToro charges ETFs none, read 2026-12-21), slippage 5 bps regular / 6 extended / 12 overnight (plain eToro daily bars open 21:00 UTC; spreads of EFA, IEF, GLD unmeasured); dividends replayed (longs 70%; GLD pays none)",
+   "sizing": "$9,800 of $10,000 in the one ETF chosen (top_k_momentum k 1, min_momentum 0, ranked and rebalanced at the first bar of each month); 365 days' training, 90 days' test, 7 windows (shortened from the planned 2020 start: the cache reaches back only to November 2022, and 300 bars of it warm up the 252-day lookback)",
+   "rows": [
+    {
+     "name": "dual momentum picks, chained",
+     "role": "strategy",
+     "return_pct": "+22.7",
+     "note": "grid lookback {63, 126, 252}; median combination +32.5%; pick beat the median in 0 of 7 windows; train +38.98% → test +3.45% a window; deflated Sharpe > 0.95 in 2 of 7",
+     "strategy": "top_k_momentum",
+     "params_file": "research/etf_rotation/dm-grid.toml",
+     "command": "trade-bot sweep --venue etoro --strategy top_k_momentum --params research/etf_rotation/dm-grid.toml --symbol SPY,EFA,IEF,GLD --interval 1d --from 2024-02-20 --to 2026-12-24 --initial-cash 10000 --slippage-bps 5 --slippage-extended-bps 6 --slippage-overnight-bps 12 --history-len 300 --train-days 365 --test-days 90 --objective sharpe"
+    },
+    {
+     "name": "with a trend filter (close above its 100 or 200-day mean), picks chained",
+     "role": "strategy",
+     "return_pct": "+37.0",
+     "note": "grid lookback {63, 126, 252} × trend_period {100, 200}; median combination +39.8%; pick beat the median in 1 of 7 windows; train +40.46% → test +4.99% a window; deflated Sharpe > 0.95 in 2 of 7",
+     "strategy": "top_k_momentum",
+     "params_file": "research/etf_rotation/dmt-grid.toml",
+     "command": "trade-bot sweep --venue etoro --strategy top_k_momentum --params research/etf_rotation/dmt-grid.toml --symbol SPY,EFA,IEF,GLD --interval 1d --from 2024-02-20 --to 2026-12-24 --initial-cash 10000 --slippage-bps 5 --slippage-extended-bps 6 --slippage-overnight-bps 12 --history-len 300 --train-days 365 --test-days 90 --objective sharpe"
+    },
+    {
+     "name": "lookback 252, trend 100, whole window (best Sharpe of the grid, picked in hindsight)",
+     "role": "strategy",
+     "final": "19092.36",
+     "start": "10000",
+     "return_pct": "+90.9",
+     "max_drawdown_pct": "18.83",
+     "sharpe": "1.29",
+     "note": "CAGR 25.58%, in the market 82% of the time, 12 fills; the six-combination grid without the trend filter: lookback 252 +70.3% (drawdown 28.8%), 126 +62.7%, 63 +64.7%",
+     "strategy": "top_k_momentum",
+     "params": "coins = [\"SPY\", \"EFA\", \"IEF\", \"GLD\"]\nk = 1\nmin_momentum = \"0\"\nrebalance_every = \"month\"\ncapital = \"9800\"\nband = \"0.05\"\nfee = \"0\"\nslippage_bps = \"6\"\nlookback = 252\ntrend_period = 100\n",
+     "command": "trade-bot backtest --venue etoro --strategy top_k_momentum --symbol SPY,EFA,IEF,GLD --interval 1d --from 2024-02-20 --to 2026-12-24 --initial-cash 10000 --slippage-bps 5 --slippage-extended-bps 6 --slippage-overnight-bps 12 --history-len 300 --params p.toml",
+     "stats": {
+      "measured": "2026-12-28",
+      "benchmark": "buy and hold SPY, 99% of the cash at once, same costs (14,927.12 at the end)",
+      "flags": "--benchmark SPY --bootstrap 1000 --cost-sweep --regimes",
+      "vs_benchmark": {
+       "return_pct": [
+        "-45.38",
+        "+159.79"
+       ],
+       "sharpe": [
+        "-0.89",
+        "+1.46"
+       ]
+      },
+      "psr": "0.9819",
+      "min_track_days": "641",
+      "cost_sweep": "still ahead at ×2",
+      "regimes": [
+       {
+        "regime": "bull",
+        "share_pct": "56.2",
+        "strategy_pct": "+40.28",
+        "hold_pct": "+0.72"
+       },
+       {
+        "regime": "bear",
+        "share_pct": "0.6",
+        "strategy_pct": "+4.33",
+        "hold_pct": "+3.81"
+       },
+       {
+        "regime": "sideways",
+        "share_pct": "43.2",
+        "strategy_pct": "+30.45",
+        "hold_pct": "+42.64"
+       }
+      ],
+      "note": "+41.7 points ahead of holding SPY, but the 5–95% range of the difference runs from −45 to +160 points: one 2.8-year path, most of it gold's rise (GLD +77% over the window, SPY +49%, EFA +32%, IEF −3%)"
+     }
+    },
+    {
+     "name": "lookback 252, no trend filter, whole window (the published rule)",
+     "role": "strategy",
+     "final": "17026.20",
+     "start": "10000",
+     "return_pct": "+70.3",
+     "max_drawdown_pct": "28.83",
+     "sharpe": "0.97",
+     "strategy": "top_k_momentum",
+     "params_file": "research/etf_rotation/dm.toml",
+     "command": "trade-bot backtest --venue etoro --strategy top_k_momentum --symbol SPY,EFA,IEF,GLD --interval 1d --from 2024-02-20 --to 2026-12-24 --initial-cash 10000 --slippage-bps 5 --slippage-extended-bps 6 --slippage-overnight-bps 12 --history-len 300 --params research/etf_rotation/dm.toml"
+    },
+    {
+     "name": "equal-weight hold (25% each, traded back only if a weight drifts 20 points: never did)",
+     "role": "benchmark",
+     "final": "14165.95",
+     "start": "10000",
+     "return_pct": "+41.7",
+     "max_drawdown_pct": "15.14",
+     "sharpe": "1.08",
+     "strategy": "rebalance",
+     "params_file": "research/etf_rotation/ew.toml",
+     "command": "trade-bot backtest --venue etoro --strategy rebalance --symbol SPY,EFA,IEF,GLD --interval 1d --from 2024-02-20 --to 2026-12-24 --initial-cash 10000 --slippage-bps 5 --slippage-extended-bps 6 --slippage-overnight-bps 12 --history-len 300 --params research/etf_rotation/ew.toml"
+    },
+    {
+     "name": "SPY hold",
+     "role": "benchmark",
+     "final": "14877.35",
+     "start": "10000",
+     "return_pct": "+48.8",
+     "max_drawdown_pct": "18.20",
+     "sharpe": "1.01",
+     "strategy": "buy_and_hold",
+     "params_file": "research/etf_rotation/spy.toml",
+     "command": "trade-bot backtest --venue etoro --strategy buy_and_hold --symbol SPY --interval 1d --from 2024-02-20 --to 2026-12-24 --initial-cash 10000 --slippage-bps 5 --slippage-extended-bps 6 --slippage-overnight-bps 12 --history-len 300 --params research/etf_rotation/spy.toml"
+    },
+    {
+     "name": "equal-weight hold, the walk-forward's test windows chained",
+     "role": "benchmark",
+     "return_pct": "+25.9",
+     "strategy": "rebalance",
+     "params": "capital = \"9800\"\nfee = \"0\"\nslippage_bps = \"6\"\n[weights]\nSPY = \"0.25\"\nEFA = \"0.25\"\nIEF = \"0.25\"\nGLD = \"0.25\"\n[sweep]\nband = [\"0.2\"]\n",
+     "command": "trade-bot sweep --venue etoro --strategy rebalance --params grid.toml --symbol SPY,EFA,IEF,GLD --interval 1d --from 2024-02-20 --to 2026-12-24 --initial-cash 10000 --slippage-bps 5 --slippage-extended-bps 6 --slippage-overnight-bps 12 --history-len 300 --train-days 365 --test-days 90 --objective sharpe"
+    },
+    {
+     "name": "SPY hold, the walk-forward's test windows chained",
+     "role": "benchmark",
+     "return_pct": "+29.1",
+     "strategy": "buy_and_hold",
+     "params": "coin = \"SPY\"\nquote_amount = \"9800\"\nfee = \"0\"\nslippage_bps = \"6\"\n[sweep]\nquote_amount = [\"9800\"]\n",
+     "command": "trade-bot sweep --venue etoro --strategy buy_and_hold --params grid.toml --symbol SPY --interval 1d --from 2024-02-20 --to 2026-12-24 --initial-cash 10000 --slippage-bps 5 --slippage-extended-bps 6 --slippage-overnight-bps 12 --history-len 300 --train-days 365 --test-days 90 --objective sharpe"
+    }
+   ],
+   "verdict": "inconclusive",
+   "finding": "In hindsight it looks strong: lookback 252 with a 100-day trend filter made +91% against +49% for holding SPY and +42% for holding all four, with the same drawdown as SPY. But the window is short and one-sided. Gold rose 77% in it, the most of the four, and a rotation that sits in one winner can't be told from luck on one such path; the 5–95% bootstrap range of its lead over SPY runs from −45 to +160 points. Out of sample the picks chained +22.7% (no filter) and +37.0% (filter) against +29.1% for holding SPY and +25.9% for all four over the same seven windows, and the past year's best parameters beat the median combination in 0 and 1 of 7 windows: choosing parameters added nothing. Seven 90-day tests, 1.75 years, are too few to tell; rerun from 2019 once eToro's history endpoint serves the older bars.",
+   "how": "trade-bot sweep and backtest rows as listed. EFA, IEF and GLD were cached through fetch-data's fallback to eToro's recent-bars endpoint (the history endpoint answered 503 on 2026-12-27 and 28), so they start in November 2022; the window starts 300 bars later.",
+   "setup": [
+    "trade-bot fetch-data --venue etoro --symbol SPY,EFA,IEF,GLD --interval 1d --from 2018-06-01"
+   ],
+   "source": "research/etf_rotation/README.md"
+  },
+  {
+   "id": "etf-risk-parity",
+   "title": "Risk parity across four ETFs",
+   "question": "Weighting SPY, EFA, IEF and GLD by the inverse of their recent volatility gives bonds the largest share and each asset a similar risk. Does it beat holding them equally, or SPY alone?",
+   "measured": "2026-12-28",
+   "market": "eToro SPY, EFA, IEF, GLD (24/5 session), daily bars; EFA, IEF, GLD only from November 2022 (history endpoint down, recent-bars fallback: newest 1000 bars)",
+   "window": [
+    "2024-02-20",
+    "2026-12-24"
+   ],
+   "method": "walk-forward",
+   "costs": "no order fee (eToro charges ETFs none, read 2026-12-21), slippage 5 bps regular / 6 extended / 12 overnight (plain eToro daily bars open 21:00 UTC; spreads of EFA, IEF, GLD unmeasured); dividends replayed (longs 70%; GLD pays none)",
+   "sizing": "risk_parity on $9,800 of $10,000, weights 1/volatility normalized, traded back when one drifts past the band; 365 days' training, 90 days' test, 7 windows (shortened: data from November 2022 only)",
+   "rows": [
+    {
+     "name": "risk parity picks, chained",
+     "role": "strategy",
+     "return_pct": "+18.7",
+     "note": "grid vol_period {20, 60, 120} × band {0.05, 0.10}; median combination +18.2%; pick beat the median in 5 of 7 windows; train +15.18% → test +2.52% a window; deflated Sharpe > 0.95 in 4 of 7",
+     "strategy": "risk_parity",
+     "params_file": "research/etf_rotation/rp-grid.toml",
+     "command": "trade-bot sweep --venue etoro --strategy risk_parity --params research/etf_rotation/rp-grid.toml --symbol SPY,EFA,IEF,GLD --interval 1d --from 2024-02-20 --to 2026-12-24 --initial-cash 10000 --slippage-bps 5 --slippage-extended-bps 6 --slippage-overnight-bps 12 --history-len 300 --train-days 365 --test-days 90 --objective sharpe"
+    },
+    {
+     "name": "vol_period 120, band 0.05, whole window (best Sharpe of the grid, picked in hindsight)",
+     "role": "strategy",
+     "final": "13395.31",
+     "start": "10000",
+     "return_pct": "+34.0",
+     "max_drawdown_pct": "7.27",
+     "sharpe": "1.35",
+     "note": "CAGR 10.84%, 44 fills; the grid's six: +30.1% to +34.0%, drawdown 7.3–7.7%",
+     "strategy": "risk_parity",
+     "params": "coins = [\"SPY\", \"EFA\", \"IEF\", \"GLD\"]\ncapital = \"9800\"\nvol_period = 120\nband = \"0.05\"\nfee = \"0\"\nslippage_bps = \"6\"\n",
+     "command": "trade-bot backtest --venue etoro --strategy risk_parity --symbol SPY,EFA,IEF,GLD --interval 1d --from 2024-02-20 --to 2026-12-24 --initial-cash 10000 --slippage-bps 5 --slippage-extended-bps 6 --slippage-overnight-bps 12 --history-len 300 --params p.toml",
+     "stats": {
+      "measured": "2026-12-28",
+      "benchmark": "buy and hold SPY, 99% of the cash at once, same costs (14,927.12 at the end)",
+      "flags": "--benchmark SPY --bootstrap 1000 --cost-sweep --regimes",
+      "vs_benchmark": {
+       "return_pct": [
+        "-63.79",
+        "+22.57"
+       ],
+       "sharpe": [
+        "-0.54",
+        "+1.10"
+       ]
+      },
+      "psr": "0.9874",
+      "min_track_days": "561",
+      "cost_sweep": "behind holding even at 0 cost",
+      "regimes": [
+       {
+        "regime": "bull",
+        "share_pct": "56.2",
+        "strategy_pct": "+8.07",
+        "hold_pct": "+0.72"
+       },
+       {
+        "regime": "bear",
+        "share_pct": "0.6",
+        "strategy_pct": "+0.95",
+        "hold_pct": "+3.81"
+       },
+       {
+        "regime": "sideways",
+        "share_pct": "43.2",
+        "strategy_pct": "+22.78",
+        "hold_pct": "+42.64"
+       }
+      ],
+      "note": "drawdown 11 points below holding SPY's (5–95%: 2 to 17 points below): the one difference the resamples agree on"
+     }
+    },
+    {
+     "name": "equal-weight hold (25% each, traded back only if a weight drifts 20 points: never did)",
+     "role": "benchmark",
+     "final": "14165.95",
+     "start": "10000",
+     "return_pct": "+41.7",
+     "max_drawdown_pct": "15.14",
+     "sharpe": "1.08",
+     "strategy": "rebalance",
+     "params_file": "research/etf_rotation/ew.toml",
+     "command": "trade-bot backtest --venue etoro --strategy rebalance --symbol SPY,EFA,IEF,GLD --interval 1d --from 2024-02-20 --to 2026-12-24 --initial-cash 10000 --slippage-bps 5 --slippage-extended-bps 6 --slippage-overnight-bps 12 --history-len 300 --params research/etf_rotation/ew.toml"
+    },
+    {
+     "name": "SPY hold",
+     "role": "benchmark",
+     "final": "14877.35",
+     "start": "10000",
+     "return_pct": "+48.8",
+     "max_drawdown_pct": "18.20",
+     "sharpe": "1.01",
+     "strategy": "buy_and_hold",
+     "params_file": "research/etf_rotation/spy.toml",
+     "command": "trade-bot backtest --venue etoro --strategy buy_and_hold --symbol SPY --interval 1d --from 2024-02-20 --to 2026-12-24 --initial-cash 10000 --slippage-bps 5 --slippage-extended-bps 6 --slippage-overnight-bps 12 --history-len 300 --params research/etf_rotation/spy.toml"
+    },
+    {
+     "name": "equal-weight hold, the walk-forward's test windows chained",
+     "role": "benchmark",
+     "return_pct": "+25.9",
+     "strategy": "rebalance",
+     "params": "capital = \"9800\"\nfee = \"0\"\nslippage_bps = \"6\"\n[weights]\nSPY = \"0.25\"\nEFA = \"0.25\"\nIEF = \"0.25\"\nGLD = \"0.25\"\n[sweep]\nband = [\"0.2\"]\n",
+     "command": "trade-bot sweep --venue etoro --strategy rebalance --params grid.toml --symbol SPY,EFA,IEF,GLD --interval 1d --from 2024-02-20 --to 2026-12-24 --initial-cash 10000 --slippage-bps 5 --slippage-extended-bps 6 --slippage-overnight-bps 12 --history-len 300 --train-days 365 --test-days 90 --objective sharpe"
+    },
+    {
+     "name": "SPY hold, the walk-forward's test windows chained",
+     "role": "benchmark",
+     "return_pct": "+29.1",
+     "strategy": "buy_and_hold",
+     "params": "coin = \"SPY\"\nquote_amount = \"9800\"\nfee = \"0\"\nslippage_bps = \"6\"\n[sweep]\nquote_amount = [\"9800\"]\n",
+     "command": "trade-bot sweep --venue etoro --strategy buy_and_hold --params grid.toml --symbol SPY --interval 1d --from 2024-02-20 --to 2026-12-24 --initial-cash 10000 --slippage-bps 5 --slippage-extended-bps 6 --slippage-overnight-bps 12 --history-len 300 --train-days 365 --test-days 90 --objective sharpe"
+    }
+   ],
+   "verdict": "risk-only",
+   "finding": "Risk parity did what it is built to do and nothing more: drawdown 7.3% against 15.1% for holding all four and 18.2% for SPY, Sharpe 1.35 against 1.08 and 1.01, but +34% against +42% and +49%, and behind SPY even at zero cost. IEF, the calmest of the four and so the largest weight, lost 3% over a window in which stocks and gold rallied. Out of sample the picks chained +18.7% against +25.9% (all four) and +29.1% (SPY). The parameters barely matter (the grid's six made 30–34%), so the picks beating the median in 5 of 7 windows is a fraction of a point. A lower-risk mix, not a better one; the short window (2024–2026, no bear market) says nothing about the stress years it is meant for.",
+   "how": "trade-bot sweep and backtest rows as listed; data as in etf-dual-momentum (fallback bars from November 2022).",
+   "setup": [
+    "trade-bot fetch-data --venue etoro --symbol SPY,EFA,IEF,GLD --interval 1d --from 2018-06-01"
+   ],
+   "source": "research/etf_rotation/README.md"
   }
  ]
 }

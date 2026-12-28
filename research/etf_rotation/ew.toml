@@ -1,5 +1,5 @@
 capital = "9800"
-band = "0.99"
+band = "0.2"
 fee = "0"
 slippage_bps = "6"
 [weights]
