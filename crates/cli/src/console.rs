@@ -639,6 +639,9 @@ struct BacktestRequest {
     /// `backtest --bootstrap`: resamples (100..=100,000); `None`: none.
     #[serde(default)]
     bootstrap: Option<u32>,
+    /// `backtest --cost-sweep` (needs `benchmark`).
+    #[serde(default)]
+    cost_sweep: bool,
 }
 
 impl BacktestRequest {
@@ -725,6 +728,13 @@ struct Outcome {
     minus_benchmark_return: Option<String>,
     minus_benchmark_sharpe: Option<String>,
     minus_benchmark_max_drawdown: Option<String>,
+    /// Total return with fees and slippage × 0, × 0.5, × 2 (`--cost-sweep`;
+    /// × 1 is `return_pct`).
+    return_cost_0: Option<String>,
+    return_cost_half: Option<String>,
+    return_cost_2: Option<String>,
+    /// Where the edge over the benchmark ends (strategy column only).
+    cost_break_even: Option<String>,
     fills: usize,
     closed_trades: usize,
     win_rate_pct: Option<String>,
@@ -805,6 +815,7 @@ async fn run_backtest(
                 clearance: None,
                 guards: r.guards(only)?,
                 stats: Default::default(),
+                cost_scale: Decimal::ONE,
                 indicators: r.indicators.clone(),
                 risk_free: r.risk_free.clone().filter(|k| !k.trim().is_empty()),
                 cash_interest: r.cash_interest.clone().filter(|k| !k.trim().is_empty()),
@@ -825,8 +836,11 @@ async fn run_backtest(
         Some(n @ 100..=100_000) => Some(n as usize),
         Some(_) => return Err(bad("bootstrap resamples must be in 100..=100000")),
     };
+    if r.cost_sweep && r.benchmark.is_none() {
+        return Err(bad("the cost sweep compares with the benchmark: pick one"));
+    }
     let main = args(name, &r.symbols, false)?;
-    let (report, notes) = backtest_report(&main, params)
+    let (report, notes) = backtest_report(&main, params.clone())
         .await
         .map_err(|e| bad(format!("{e:#}")))?;
     let mut strategy = outcome(&report, notes);
@@ -872,6 +886,35 @@ async fn run_backtest(
             }
         }
     };
+    let mut benchmark = benchmark;
+    if let (true, Some(sym), Some(bench)) = (r.cost_sweep, &r.benchmark, benchmark.as_mut()) {
+        let sym = Symbol::new(sym).map_err(bad)?;
+        let sweep = crate::cost_sweep::run(&main, &params, &sym)
+            .await
+            .map_err(|e| bad(format!("cost sweep: {e:#}")))?;
+        for (k, s, b) in [
+            (
+                Decimal::ZERO,
+                &mut strategy.return_cost_0,
+                &mut bench.return_cost_0,
+            ),
+            (
+                Decimal::new(5, 1),
+                &mut strategy.return_cost_half,
+                &mut bench.return_cost_half,
+            ),
+            (
+                Decimal::TWO,
+                &mut strategy.return_cost_2,
+                &mut bench.return_cost_2,
+            ),
+        ] {
+            if let Some((sr, br)) = sweep.at(k) {
+                (*s, *b) = (Some(sr), Some(br));
+            }
+        }
+        strategy.cost_break_even = Some(sweep.verdict_text());
+    }
     Ok(Json(BacktestReply {
         strategy,
         overlays,
@@ -1207,6 +1250,10 @@ fn outcome(r: &backtest::Report, notes: Vec<String>) -> Outcome {
         minus_benchmark_return: None,
         minus_benchmark_sharpe: None,
         minus_benchmark_max_drawdown: None,
+        return_cost_0: None,
+        return_cost_half: None,
+        return_cost_2: None,
+        cost_break_even: None,
         fills: r.fills,
         closed_trades: r.closed_trades,
         win_rate_pct: r.win_rate.map(|w| fixed(w * hundred, 1)),
@@ -1808,6 +1855,56 @@ mod tests {
             .err()
             .unwrap();
         assert!(err.1.contains("100..=100000"), "{}", err.1);
+    }
+
+    /// `cost_sweep` on the form: returns at × 0, ½, 2 in both columns
+    /// and the verdict. The strategy is the benchmark itself: no edge at
+    /// any cost, "behind holding even at 0 cost"; without a benchmark,
+    /// refused.
+    #[tokio::test]
+    async fn the_backtest_form_sweeps_costs() {
+        use chart::tests::write_series;
+        let dir = temp("cost-sweep-backtest");
+        write_series(
+            &dir,
+            &[
+                dec!(100),
+                dec!(100),
+                dec!(110),
+                dec!(120),
+                dec!(90),
+                dec!(95),
+            ],
+        );
+        let req = |bench: Option<&str>| -> BacktestRequest {
+            serde_json::from_value(serde_json::json!({
+                "strategy": "buy_and_hold",
+                "params": "coin = \"BTCUSDT\"\nquote_amount = \"990.00\"\nfee = \"0.001\"\nslippage_bps = \"0\"\n",
+                "venue": "binance", "symbols": ["BTCUSDT"], "interval": "1h",
+                "from": "1970-01-01", "to": "1970-01-02", "initial_cash": "1000",
+                "fee": "0.001", "slippage_bps": "5", "history_len": 2,
+                "benchmark": bench, "cost_sweep": true,
+            }))
+            .unwrap()
+        };
+        let reply =
+            match run_backtest(State(console_at_data(&dir)), Json(req(Some("BTCUSDT")))).await {
+                Ok(j) => j.0,
+                Err(f) => panic!("{}", f.1),
+            };
+        let (s, b) = (&reply.strategy, reply.benchmark.as_ref().unwrap());
+        assert_eq!(
+            s.cost_break_even.as_deref(),
+            Some("behind holding even at 0 cost")
+        );
+        assert!(s.return_cost_0.is_some() && s.return_cost_half.is_some());
+        assert_eq!(s.return_cost_2, b.return_cost_2);
+        assert_eq!(b.cost_break_even, None);
+        let err = run_backtest(State(console_at_data(&dir)), Json(req(None)))
+            .await
+            .err()
+            .unwrap();
+        assert!(err.1.contains("benchmark"), "{}", err.1);
     }
 
     #[tokio::test]

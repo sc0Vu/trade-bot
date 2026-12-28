@@ -772,7 +772,16 @@ record*, the number of steps (and calendar days at the run's step length)
 the same Sharpe would need for 95% confidence. sma_trend 50 on BTC daily,
 2020 to November 2026: PSR 0.9998, minimum 564 days, the run has 2,525.
 Both treat returns as independent; a trend follower's are not quite, so
-read them as optimistic. The fill model is stated, not hidden; see
+read them as optimistic.
+
+`--cost-sweep` (with `--benchmark`) asks how much cost the edge survives:
+it reruns the strategy and the benchmark with every fee and slippage × 0,
+0.5, 1 and 2, both at the same costs, and where the strategy's total
+return falls to the benchmark's between two of them, bisects six times
+more to find the multiplier: "edge gone at ×1.4375 (still ahead at
+×1.4219)", or "behind holding even at 0 cost", or "still ahead at ×2".
+A rule whose edge is gone at ×1.2 depends on a cost estimate being right
+to 20%. The console has it as a checkbox (about 20 backtests). The fill model is stated, not hidden; see
 [doc/architecture.md](doc/architecture.md#backtest-fill-model). Two
 approximations to keep in mind: instrument filters are today's, not
 historical (on old, low prices today's coarser tick makes taker fills

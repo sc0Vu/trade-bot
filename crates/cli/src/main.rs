@@ -8,6 +8,7 @@ mod books_lock;
 mod config;
 mod configure;
 mod console;
+mod cost_sweep;
 mod date;
 mod depeg;
 mod dividends;
@@ -1689,6 +1690,11 @@ struct BacktestArgs {
     guards: GuardArgs,
     #[command(flatten)]
     stats: StatsArgs,
+    /// Every cost × this (fees, flat fees, slippage at every session, the
+    /// hedge's futures fee; not the liquidation clearance): 1 = as given.
+    /// Set by `--cost-sweep`, never a flag.
+    #[arg(skip = Decimal::ONE)]
+    cost_scale: Decimal,
 }
 
 /// What `backtest` reports beyond the run itself: a benchmark run and
@@ -1709,6 +1715,11 @@ struct StatsArgs {
     /// these percentiles.
     #[arg(long, value_parser = clap::value_parser!(u32).range(100..=100_000))]
     bootstrap: Option<u32>,
+    /// Rerun strategy and `--benchmark` with fees and slippage × 0, 0.5, 1
+    /// and 2, and bisect the multiplier where the strategy's total return
+    /// falls to the benchmark's: how much cost the edge survives.
+    #[arg(long, requires = "benchmark")]
+    cost_sweep: bool,
 }
 
 /// The backtest's filing and depeg gates (`[filings]` / `[depeg]` of a
@@ -1876,7 +1887,7 @@ async fn backtest(a: BacktestArgs) -> anyhow::Result<()> {
         .with_context(|| format!("parsing {}", path.display()))?,
         None => Params::default(),
     };
-    let (report, notes) = backtest_report(&a, params).await?;
+    let (report, notes) = backtest_report(&a, params.clone()).await?;
     for n in notes {
         eprintln!("{n}");
     }
@@ -1918,6 +1929,14 @@ async fn backtest(a: BacktestArgs) -> anyhow::Result<()> {
                 versus: versus.as_ref(),
             }
         );
+    }
+    if a.stats.cost_sweep {
+        let sym = a
+            .stats
+            .benchmark
+            .as_ref()
+            .context("--cost-sweep needs --benchmark")?;
+        println!("\n{}", cost_sweep::run(&a, &params, sym).await?);
     }
     println!("(model output under the stated fill model; unverified against live)");
     Ok(())
@@ -2007,9 +2026,12 @@ async fn backtest_report(
     } else {
         FeeAsset::Received
     };
+    anyhow::ensure!(a.cost_scale >= Decimal::ZERO, "cost scale must be >= 0");
     let (fees, fee_table) = match a.fee {
         Some(f) => (
-            RateFee::new(f, f, fee_asset).context("fee must be in [0, 1)")?,
+            RateFee::new(f * a.cost_scale, f * a.cost_scale, fee_asset).with_context(|| {
+                format!("fee {} × {} must be in [0, 1)", f, a.cost_scale.normalize())
+            })?,
             None,
         ),
         None => {
@@ -2028,8 +2050,14 @@ async fn backtest_report(
             (RateFee::zero(), Some(table))
         }
     };
-    let slippage = BpsSlippage::new(a.slippage_bps)
-        .and_then(|s| s.with_sessions(a.slippage_extended_bps, a.slippage_overnight_bps))
+    let k = a.cost_scale;
+    let slippage = BpsSlippage::new(a.slippage_bps * k)
+        .and_then(|s| {
+            s.with_sessions(
+                a.slippage_extended_bps.map(|b| b * k),
+                a.slippage_overnight_bps.map(|b| b * k),
+            )
+        })
         .context("slippage must be >= 0")?;
     let dir = DataDir::new(a.data_dir.clone());
     let provider = BacktestProvider::from_cache(
@@ -2144,7 +2172,8 @@ async fn backtest_report(
         provider = provider.with_perp(setup).with_events(events);
     } else if !hedged.is_empty() {
         let (setup, events) = perp_setup(&provider, &dir, &hedged, a, &mut notes)?;
-        let fees = RateFee::new(a.perp_fee, a.perp_fee, FeeAsset::Quote)
+        let perp_fee = a.perp_fee * a.cost_scale;
+        let fees = RateFee::new(perp_fee, perp_fee, FeeAsset::Quote)
             .context("--perp-fee must be in [0, 1)")?;
         provider = provider
             .with_hedge(backtest::HedgeSetup {
@@ -2687,6 +2716,9 @@ fn venue_fees(
             },
         };
         notes.push(format!("note: fee {id}: {what}"));
+        let rule = rule
+            .scaled(a.cost_scale)
+            .with_context(|| format!("fee of {id} × {} out of range", a.cost_scale.normalize()))?;
         rules.push((id.clone(), rule));
     }
     let default = rules

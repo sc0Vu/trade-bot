@@ -112,6 +112,21 @@ pub enum FeeRule {
     Flat(FlatFee),
 }
 
+impl FeeRule {
+    /// The same fee × `k` (a rate's maker and taker, a flat amount): what
+    /// a cost-sensitivity backtest charges. `None` if `k` is negative or a
+    /// rate would reach 100%.
+    pub fn scaled(&self, k: Decimal) -> Option<Self> {
+        if k < Decimal::ZERO {
+            return None;
+        }
+        Some(match self {
+            FeeRule::Rate(r) => FeeRule::Rate(RateFee::new(r.maker * k, r.taker * k, r.asset)?),
+            FeeRule::Flat(f) => FeeRule::Flat(FlatFee::new(Notional::new(f.per_fill.get() * k))?),
+        })
+    }
+}
+
 impl FeeModel for FeeRule {
     fn fee(&self, i: &Instrument, side: Side, qty: Qty, price: Price, l: Liquidity) -> Fee {
         match self {
@@ -189,6 +204,38 @@ mod tests {
             f.fee(&i, Side::Buy, q, p, Liquidity::Maker),
             Fee::Quote(Notional::new(dec!(0.202)))
         );
+    }
+
+    /// × 2: 0.02% / 0.1% → 0.04% / 0.2% (asset kept), $1 → $2; × 0 = free;
+    /// a rate scaled to 100% or a negative factor refused.
+    #[test]
+    fn a_fee_scales_by_a_factor() {
+        let (i, q, p) = (btcusdt(), Qty::new(dec!(10)), Price::new(dec!(101)));
+        let r = FeeRule::Rate(RateFee::new(dec!(0.0002), dec!(0.001), FeeAsset::Received).unwrap());
+        let two = r.scaled(dec!(2)).unwrap();
+        assert_eq!(
+            two.fee(&i, Side::Buy, q, p, Liquidity::Maker),
+            Fee::Base(Qty::new(dec!(0.004)))
+        );
+        assert_eq!(
+            two.fee(&i, Side::Sell, q, p, Liquidity::Taker),
+            Fee::Quote(Notional::new(dec!(2.02)))
+        );
+        assert_eq!(
+            r.scaled(dec!(0))
+                .unwrap()
+                .fee(&i, Side::Sell, q, p, Liquidity::Taker),
+            Fee::Quote(Notional::new(dec!(0)))
+        );
+        let flat = FeeRule::Flat(FlatFee::new(Notional::new(dec!(1))).unwrap());
+        assert_eq!(
+            flat.scaled(dec!(2))
+                .unwrap()
+                .fee(&i, Side::Buy, q, p, Liquidity::Taker),
+            Fee::Quote(Notional::new(dec!(2)))
+        );
+        assert!(r.scaled(dec!(1000)).is_none());
+        assert!(r.scaled(dec!(-1)).is_none());
     }
 
     #[test]

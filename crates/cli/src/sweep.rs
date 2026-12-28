@@ -335,7 +335,7 @@ pub async fn run(a: &SweepArgs) -> anyhow::Result<Sweep> {
         toml::from_str(&text).with_context(|| format!("parsing {}", path.display()))?;
     anyhow::ensure!(
         a.backtest.stats == crate::StatsArgs::default(),
-        "--benchmark and --bootstrap are for backtest, not sweep"
+        "--benchmark, --bootstrap and --cost-sweep are for backtest, not sweep"
     );
     let grid = expand(table, a.max_combos)?;
     let windows = windows(a.backtest.from, a.backtest.to, a.train_days, a.test_days)?;
@@ -781,6 +781,7 @@ mod tests {
                 clearance: None,
                 guards: Default::default(),
                 stats: Default::default(),
+                cost_scale: Decimal::ONE,
             },
             train_days: 3,
             test_days: 2,

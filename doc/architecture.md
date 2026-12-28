@@ -534,6 +534,13 @@ how far a result could be luck, for `backtest` and the console, in `f64`
   Efficient Frontier", Journal of Risk 15(2), 2012), in calendar days at
   the curve's mean step; none at SR ≤ 0. Per-step SR: annualizing scales
   SR and √n alike. Independent returns assumed.
+- **Cost sweep** (`--cost-sweep`, `crates/cli/src/cost_sweep.rs`): every
+  cost × k (`BacktestArgs::cost_scale`: `--fee` or each venue fee rule
+  via `FeeRule::scaled`, slippage at every session, the hedge's futures
+  fee; not the liquidation clearance) for strategy and benchmark alike;
+  edge(k) = strategy − benchmark total return (exact decimals) at k ∈
+  {0, 0.5, 1, 2}, then six halvings of the first bracket where it turns
+  ≤ 0 (assumes it falls with cost; the first crossing is reported).
 
 Regression tests (`crates/backtest/tests/ratio_hop*.rs`, `sma_trend.rs`)
 replay small hand-built fixtures and assert values worked out by hand, so a
