@@ -384,6 +384,10 @@ trait Strategy: Send {
     fn on_fill(&mut self, _ctx: &mut Context, _f: &Fill) {}  // signals via ctx.submit
     fn on_order(&mut self, _ctx: &mut Context, _o: &Order) {}  // accepted: learn its id
     fn on_rejected(&mut self, _ctx: &mut Context, _s: &Signal, _reason: &str) {}
+    fn overlay(&self, _id: &InstrumentId, _bars: &[&Candle]) -> Vec<(&'static str, Decimal)> { vec![] }
+    // chart lines the strategy decides by; display only, engine never calls; same window fns as
+    // decisions (indicator::sma, donchian, …): sma_trend, sma_long_short, dual_ma_cross,
+    // donchian_breakout, bollinger_reversion, atr_breakout, supertrend, ichimoku
     // both at routing, end of the emitting event: before any fill of it (an
     // order can fill before it's ever in open_orders); hook signals → next event
 }
@@ -1936,7 +1940,13 @@ crates/
   backtest/    kline loader, BacktestProvider, runner, report
   storage/     SeaORM entities + repositories
   api/         read-only HTTP API (axum): /status /positions /open-orders /orders /trades;
-               no write route ever (orders only from strategy via risk)
+               no write route ever (orders only from strategy via risk; UI read-only, owner 2026-12-28);
+               `vendor/` = TradingView Lightweight Charts 5.4.0 (npm tarball sha512 = dist.integrity, file
+               sha256 pinned by test; LICENSE + NOTICE + SOURCE) served by `api::vendor::routes()` from API
+               and console (no CDN); chart pages keep `attributionLogo` + NOTICE link. `/candles` =
+               `CandleHistory` (last history_len bars per instrument from snapshots' `last_candles`, deduped;
+               split not rescaled until restart); dashboard chart: /candles + SSE newest bar, /trades fills
+               as markers, working orders + avg entry as price lines
   cli/         binary: run | backtest | sweep | fetch-data | fetch-macro | config | migrate | console | audit | research
                (`research`: `trade-bot research --symbol S` = dated note on one stock:
                facts computed here (`Fact` F1..: split-adjusted cached daily bars, isolated
@@ -2017,6 +2027,12 @@ crates/
                optional `cash_interest` + `cash_share` = `--cash-interest`, row "Cash interest (assumed)";
                strategy also `Report::versus` benchmark: beta, correlation over shared close times);
                guard: Host = own loopback addr, Origin same, writes JSON only;
+               chart: `GET /api/bars` (cache only, ≤ 5000 per page, `next`, decimal strings); backtest answer
+               adds `trades` (`Report.trades` TradeLine: kind, realized, order; liquidation = id never placed;
+               from `RunReport.placed`), `drawdown`, `overlays` (`Strategy::overlay` per bar, ≤ history_len bars
+               up to it); `/chart` = full-window terminal view (`console/chart.html`: symbol search, interval
+               buttons, candles/bars/line, crosshair legend, equity/drawdown panes, form/report/fills panel,
+               click → scroll; dark default; only POST /api/backtest);
                installable (PWA: `api::app` manifest + icons, shared with the
                dashboard; no service worker); `--app` = `console::window`
                (Chrome/Edge/Brave/Chromium `--app=`, else default browser) +
