@@ -864,7 +864,12 @@ key; a demo key works) must be set even for `fetch-data`. Stock markets
 close over weekends and holidays, so a series is cut as delisted only
 after 120 hours without a bar. eToro publishes no tick or unit step, and
 its bars carry no quote volume (base volume is often missing too), so
-`avwap` makes no decision there. The API's observed quirks, dated, are in
+`avwap` makes no decision there. When eToro's history endpoint fails
+(it answered 503 for every symbol on 2026-12-27 and 28), `fetch-data`
+takes daily and hourly bars from the recent-bars endpoint instead: the
+newest 1000 (about four years daily), the same bars a live run sees,
+with a note saying how far back they reach; run it again later for the
+older ones. Other intervals keep the error. The API's observed quirks, dated, are in
 [doc/venues/etoro.md](doc/venues/etoro.md).
 
 Without `--fee`, each symbol pays what eToro says it charges:

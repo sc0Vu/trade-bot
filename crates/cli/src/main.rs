@@ -2632,6 +2632,9 @@ async fn fetch_data(a: FetchArgs) -> anyhow::Result<()> {
             s.downloaded,
             s.cached
         );
+        for note in &s.notes {
+            eprintln!("note: {note}");
+        }
         if a.venue == Venue::BinanceUsdm {
             fetch_perp_data(&base, &dir, &id, a.interval, a.from, to, a.brackets_from).await?;
         }

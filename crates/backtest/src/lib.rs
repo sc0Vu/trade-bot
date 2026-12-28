@@ -21,7 +21,8 @@ pub mod source;
 mod split;
 
 pub use data::{
-    BarSource, DataDir, DataError, FetchSummary, HistorySource, fetch, fetch_bars, fetch_reference,
+    BarSource, DataDir, DataError, Fallback, FetchSummary, HistorySource, Klines, fetch, fetch_bars,
+    fetch_reference,
 };
 pub use dividends::{DividendList, parse_dividends, read_dividends};
 pub use feed::KlineFeed;

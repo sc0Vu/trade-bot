@@ -220,10 +220,21 @@ impl EtoroClient {
         path: &str,
         query: &[(&str, String)],
     ) -> Result<String, ExchangeError> {
-        let r = self
-            .send(pool, reqwest::Method::GET, path, query, None, None)
-            .await?;
+        let r = self.get_reply(pool, path, query).await?;
         ok(path, r)
+    }
+
+    /// GET; the reply whatever its status, for a caller that treats some
+    /// statuses apart (a 5xx from the date-range candles: another endpoint
+    /// stands in).
+    pub(crate) async fn get_reply(
+        &self,
+        pool: Pool,
+        path: &str,
+        query: &[(&str, String)],
+    ) -> Result<Reply, ExchangeError> {
+        self.send(pool, reqwest::Method::GET, path, query, None, None)
+            .await
     }
 
     /// POST of a JSON body under `request_id` (an order's idempotency

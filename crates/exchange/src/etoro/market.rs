@@ -26,6 +26,10 @@
 //! from the recent endpoint are UTC 4-hour aggregates of its hourly ones,
 //! the date-range endpoint's 4h not compared (it answered 503).
 //!
+//! [`EtoroClient::history_or_recent`] (what `fetch-data` calls): the
+//! date-range endpoint, or, when it answers 5xx (503 for every symbol on
+//! 2026-12-27/28), the recent endpoint's newest 1000 daily or hourly bars.
+//!
 //! Volume is often null (crypto): candles carry volume 0, quote volume 0.
 
 use super::VENUE;
@@ -231,19 +235,88 @@ impl EtoroClient {
         start: Timestamp,
         end: Timestamp,
     ) -> Result<Vec<Candle>, ExchangeError> {
+        match self
+            .history_pages(id, instrument, interval, start, end)
+            .await?
+        {
+            Pages::Served(bars) => Ok(bars),
+            Pages::Unavailable(e) => Err(e.into_error()),
+        }
+    }
+
+    /// [`history`](Self::history), or, when the date-range endpoint answers
+    /// 5xx (503 `DEPENDENCY_UNAVAILABLE` for every symbol on 2026-12-27 and
+    /// 2026-12-28), the newest [`RECENT_MAX`] bars of the recent endpoint
+    /// cut to the range: daily (restamped onto the date-range open, values
+    /// identical: checked 2026-12-28) and hourly (identical as served)
+    /// only. Other intervals keep the error: the two endpoints' 4h bars
+    /// were never compared. [`HistoryFetch::fallback`] says how far back
+    /// the stand-in reached; older bars wait for the date-range endpoint.
+    pub async fn history_or_recent(
+        &self,
+        id: i64,
+        instrument: &InstrumentId,
+        interval: Interval,
+        start: Timestamp,
+        end: Timestamp,
+    ) -> Result<HistoryFetch, ExchangeError> {
+        let failed = match self
+            .history_pages(id, instrument, interval, start, end)
+            .await?
+        {
+            Pages::Served(candles) => {
+                return Ok(HistoryFetch {
+                    candles,
+                    fallback: None,
+                });
+            }
+            Pages::Unavailable(e) => e,
+        };
+        if !matches!(interval, Interval::D1 | Interval::H1) {
+            return Err(failed.into_error());
+        }
+        let (bars, served) = self
+            .recent_closed(id, instrument, interval, RECENT_MAX)
+            .await?;
+        let fallback = RecentFallback {
+            status: failed.status,
+            oldest: bars.first().map(|c| c.open_time),
+            exhausted: served < RECENT_MAX,
+        };
+        let candles = bars
+            .into_iter()
+            .filter(|c| start <= c.open_time && c.open_time < end)
+            .collect();
+        Ok(HistoryFetch {
+            candles,
+            fallback: Some(fallback),
+        })
+    }
+
+    /// The date-range endpoint's bars for the range, or the 5xx it
+    /// answered (any other non-2xx is an error).
+    async fn history_pages(
+        &self,
+        id: i64,
+        instrument: &InstrumentId,
+        interval: Interval,
+        start: Timestamp,
+        end: Timestamp,
+    ) -> Result<Pages, ExchangeError> {
         let code = interval_code(interval)?;
         let bar = interval.as_millis();
         let now = now_millis();
+        let path = format!("/api/v1/data/instruments/{id}/candles");
         let mut out = Vec::new();
         let mut from = start.as_millis();
         // One request per window of PAGE bars (eToro also caps a slice at
         // 10,080 periods): no cursor needed within it.
         while from < end.as_millis() {
             let to = (from + bar * PAGE as i64).min(end.as_millis());
-            let body = self
-                .get(
+            let reply = self
+                .get_reply(
                     Pool::MarketData,
-                    &format!("/api/v1/data/instruments/{id}/candles"),
+                    &path,
                     &[
                         ("interval", code.to_owned()),
                         ("from", iso(from)),
@@ -253,6 +326,14 @@ impl EtoroClient {
                     ],
                 )
                 .await?;
+            if reply.status >= 500 {
+                return Ok(Pages::Unavailable(Unavailable {
+                    path,
+                    status: reply.status,
+                    body: reply.body,
+                }));
+            }
+            let body = ok(&path, reply)?;
             let mut page = parse_history(&body, instrument, interval)?;
             page.retain(|c| c.close_time.as_millis() < now && c.open_time.as_millis() < to);
             out.extend(page);
@@ -260,7 +341,7 @@ impl EtoroClient {
         }
         out.sort_by_key(|c| c.open_time);
         out.dedup_by_key(|c| c.open_time);
-        Ok(out)
+        Ok(Pages::Served(out))
     }
 
     /// The newest `n` (≤ 1000) closed candles of eToro instrument `id`,
@@ -272,8 +353,24 @@ impl EtoroClient {
         interval: Interval,
         n: usize,
     ) -> Result<Vec<Candle>, ExchangeError> {
+        let (mut bars, _) = self
+            .recent_closed(id, instrument, interval, (n + 1).min(RECENT_MAX))
+            .await?;
+        let drop = bars.len().saturating_sub(n);
+        bars.drain(..drop);
+        Ok(bars)
+    }
+
+    /// The closed bars among the newest `ask` the recent endpoint serves,
+    /// oldest first, and how many rows it served (forming bar included).
+    async fn recent_closed(
+        &self,
+        id: i64,
+        instrument: &InstrumentId,
+        interval: Interval,
+        ask: usize,
+    ) -> Result<(Vec<Candle>, usize), ExchangeError> {
         let code = recent_code(interval)?;
-        let ask = (n + 1).min(1000);
         let body = self
             .get(
                 Pool::MarketData,
@@ -282,12 +379,58 @@ impl EtoroClient {
             )
             .await?;
         let mut bars = parse_recent(&body, instrument, interval)?;
+        let served = bars.len();
         let now = now_millis();
         bars.retain(|c| closed_by(c, now));
         bars.sort_by_key(|c| c.open_time);
-        let drop = bars.len().saturating_sub(n);
-        bars.drain(..drop);
-        Ok(bars)
+        Ok((bars, served))
+    }
+}
+
+/// Most bars the recent endpoint serves in one request.
+pub const RECENT_MAX: usize = 1000;
+
+/// What [`EtoroClient::history_or_recent`] got.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HistoryFetch {
+    /// Closed bars in the range asked, oldest first.
+    pub candles: Vec<Candle>,
+    /// Set when the recent endpoint stood in for the date-range one.
+    pub fallback: Option<RecentFallback>,
+}
+
+/// How far the recent endpoint reached when it stood in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RecentFallback {
+    /// The 5xx status the date-range endpoint answered.
+    pub status: u16,
+    /// Open time of the oldest closed bar served, before the cut to the
+    /// range asked; `None`: none served.
+    pub oldest: Option<Timestamp>,
+    /// Fewer rows served than asked: the instrument has no older bars, so
+    /// nothing before `oldest` is missing.
+    pub exhausted: bool,
+}
+
+/// A date-range reply, or the server error that stopped it.
+enum Pages {
+    Served(Vec<Candle>),
+    Unavailable(Unavailable),
+}
+
+struct Unavailable {
+    path: String,
+    status: u16,
+    body: String,
+}
+
+impl Unavailable {
+    /// The error [`ok`] gives any non-2xx reply.
+    fn into_error(self) -> ExchangeError {
+        ExchangeError::Http(format!(
+            "{}: HTTP {}: {}",
+            self.path, self.status, self.body
+        ))
     }
 }
 
@@ -937,7 +1080,7 @@ pub(crate) fn parse_recent(
 }
 
 /// `YYYY-MM-DDTHH:MM:SSZ` of a UTC millisecond time.
-pub(crate) fn iso(ms: i64) -> String {
+pub fn iso(ms: i64) -> String {
     let secs = ms.div_euclid(1000);
     let (days, rem) = (secs.div_euclid(86_400), secs.rem_euclid(86_400));
     let (y, m, d) = civil(days);
@@ -1370,5 +1513,195 @@ mod tests {
             r#""currency":"GBP","exDate":"2024"#,
         );
         assert!(parse_dividends(&gbp, &ko).is_err());
+    }
+
+    /// A local server: the date-range candles path answers `history`
+    /// (status, body), anything else `recent`; counts the requests to each.
+    fn candle_server(
+        history: (u16, &'static str),
+        recent: &'static str,
+    ) -> (String, std::sync::Arc<[std::sync::atomic::AtomicUsize; 2]>) {
+        use std::io::{Read, Write};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let seen = std::sync::Arc::new([AtomicUsize::new(0), AtomicUsize::new(0)]);
+        let counts = seen.clone();
+        std::thread::spawn(move || {
+            for conn in listener.incoming() {
+                let mut conn = conn.unwrap();
+                let mut req = Vec::new();
+                let mut buf = [0u8; 4096];
+                while !req.windows(4).any(|w| w == b"\r\n\r\n") {
+                    let n = conn.read(&mut buf).unwrap();
+                    if n == 0 {
+                        break;
+                    }
+                    req.extend_from_slice(&buf[..n]);
+                }
+                let line = String::from_utf8_lossy(&req)
+                    .lines()
+                    .next()
+                    .unwrap_or("")
+                    .to_owned();
+                let (status, body) = if line.contains("/api/v1/data/instruments/") {
+                    counts[0].fetch_add(1, Ordering::SeqCst);
+                    history
+                } else {
+                    counts[1].fetch_add(1, Ordering::SeqCst);
+                    (200, recent)
+                };
+                let reply = format!(
+                    "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                conn.write_all(reply.as_bytes()).unwrap();
+            }
+        });
+        (format!("http://{addr}"), seen)
+    }
+
+    fn test_client(base: &str) -> EtoroClient {
+        EtoroClient::new(
+            base,
+            super::super::EtoroKeys::new("k", "u"),
+            super::super::Account::Demo,
+            std::time::Duration::from_secs(5),
+        )
+    }
+
+    const UNAVAILABLE: &str = r#"{"errorCode":"DEPENDENCY_UNAVAILABLE"}"#;
+
+    /// Three daily rows labelled 2020-01-07, -08, -09 (00:00 UTC, newest
+    /// first, as served).
+    const RECENT_DAYS: &str = r#"{"interval":"OneDay","candles":[{"instrumentId":3000,"candles":[
+        {"instrumentID":3000,"fromDate":"2020-01-09T00:00:00Z","open":3.5,"high":4,"low":3,"close":3.75,"volume":null},
+        {"instrumentID":3000,"fromDate":"2020-01-08T00:00:00Z","open":2.5,"high":3,"low":2,"close":2.75,"volume":null},
+        {"instrumentID":3000,"fromDate":"2020-01-07T00:00:00Z","open":1.5,"high":2,"low":1,"close":1.75,"volume":null}]}]}"#;
+
+    /// The date-range endpoint's 503: the recent endpoint's daily bars
+    /// stand in, restamped onto 17:00 New York the day before their label
+    /// (winter: 22:00 UTC), cut to the range asked; the fallback reports
+    /// the oldest bar served and that eToro had no more (3 < 1000).
+    #[tokio::test]
+    async fn a_503_from_history_falls_back_to_recent_daily_bars() {
+        let (base, seen) = candle_server((503, UNAVAILABLE), RECENT_DAYS);
+        let spy: InstrumentId = "etoro:SPY".parse().unwrap();
+        // 2020-01-07T00:00Z: the bar opening 2020-01-06 22:00 UTC is before it.
+        let start = Timestamp::from_millis(1_578_355_200_000);
+        let end = Timestamp::from_millis(1_600_000_000_000);
+        let got = test_client(&base)
+            .history_or_recent(3000, &spy, Interval::D1, start, end)
+            .await
+            .unwrap();
+        let bars: Vec<_> = got
+            .candles
+            .iter()
+            .map(|c| (c.open_time.as_millis(), c.close.get()))
+            .collect();
+        // 2020-01-07 22:00 UTC and 2020-01-08 22:00 UTC.
+        assert_eq!(
+            bars,
+            vec![
+                (1_578_434_400_000, dec!(2.75)),
+                (1_578_520_800_000, dec!(3.75))
+            ]
+        );
+        assert_eq!(
+            got.fallback,
+            Some(RecentFallback {
+                status: 503,
+                // 2020-01-06 22:00 UTC.
+                oldest: Some(Timestamp::from_millis(1_578_348_000_000)),
+                exhausted: true,
+            })
+        );
+        let n = |i: usize| seen[i].load(std::sync::atomic::Ordering::SeqCst);
+        assert_eq!((n(0), n(1)), (1, 1));
+    }
+
+    /// A full reply (1000 rows) is not exhausted: older bars may exist.
+    /// Hourly bars stand in as served (no restamp).
+    #[tokio::test]
+    async fn a_full_recent_reply_may_have_older_bars() {
+        let rows: Vec<String> = (0..1000)
+            .map(|i| {
+                format!(
+                    r#"{{"instrumentID":1001,"fromDate":"{}","open":1,"high":1,"low":1,"close":1,"volume":null}}"#,
+                    iso(1_578_355_200_000 + i * 3_600_000)
+                )
+            })
+            .collect();
+        let body: &'static str = Box::leak(
+            format!(
+                r#"{{"interval":"OneHour","candles":[{{"instrumentId":1001,"candles":[{}]}}]}}"#,
+                rows.join(",")
+            )
+            .into_boxed_str(),
+        );
+        let (base, _) = candle_server((502, "bad gateway"), body);
+        let got = test_client(&base)
+            .history_or_recent(
+                1001,
+                &aapl(),
+                Interval::H1,
+                Timestamp::from_millis(0),
+                Timestamp::from_millis(1_600_000_000_000),
+            )
+            .await
+            .unwrap();
+        assert_eq!(got.candles.len(), 1000);
+        assert_eq!(got.candles[0].open_time.as_millis(), 1_578_355_200_000);
+        let f = got.fallback.unwrap();
+        assert_eq!(
+            (f.status, f.oldest.map(|t| t.as_millis()), f.exhausted),
+            (502, Some(1_578_355_200_000), false)
+        );
+    }
+
+    /// 4h has no fallback (the two endpoints' 4h bars were never
+    /// compared): the 503 is the error, the recent endpoint never asked.
+    /// A 4xx is an error at any interval.
+    #[tokio::test]
+    async fn no_fallback_for_4h_or_a_4xx() {
+        let (base, seen) = candle_server((503, UNAVAILABLE), RECENT_DAYS);
+        let range = (
+            Timestamp::from_millis(0),
+            Timestamp::from_millis(86_400_000),
+        );
+        let err = test_client(&base)
+            .history_or_recent(3000, &aapl(), Interval::H4, range.0, range.1)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("HTTP 503"), "{err}");
+        assert_eq!(seen[1].load(std::sync::atomic::Ordering::SeqCst), 0);
+
+        let (base, seen) = candle_server((404, "{}"), RECENT_DAYS);
+        let err = test_client(&base)
+            .history_or_recent(3000, &aapl(), Interval::D1, range.0, range.1)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("HTTP 404"), "{err}");
+        assert_eq!(seen[1].load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    /// The date-range endpoint answering: its bars, no fallback.
+    #[tokio::test]
+    async fn a_served_history_needs_no_fallback() {
+        let hist = r#"{"instrumentId":1001,"interval":"1h","results":[{"time":"2020-01-07T04:00:00Z","open":"1","high":"2","low":"1","close":"2","volume":null}]}"#;
+        let (base, seen) = candle_server((200, hist), RECENT_DAYS);
+        let got = test_client(&base)
+            .history_or_recent(
+                1001,
+                &aapl(),
+                Interval::H1,
+                Timestamp::from_millis(1_578_355_200_000),
+                Timestamp::from_millis(1_578_355_200_000 + 3_600_000 * 24),
+            )
+            .await
+            .unwrap();
+        assert_eq!(got.fallback, None);
+        assert_eq!(got.candles.len(), 1);
+        assert_eq!(seen[1].load(std::sync::atomic::Ordering::SeqCst), 0);
     }
 }

@@ -43,6 +43,10 @@ pub enum DataError {
     },
     #[error(transparent)]
     Exchange(#[from] ExchangeError),
+    /// A stand-in source would leave a gap between the cache and what it
+    /// served (gaps inside the cache are never filled later).
+    #[error("{0}")]
+    Hole(String),
 }
 
 pub(crate) fn io(path: &Path) -> impl FnOnce(std::io::Error) -> DataError + '_ {
@@ -270,6 +274,43 @@ pub trait HistorySource: Sync {
     async fn fee(&self, _symbol: &Symbol) -> Result<Option<VenueFee>, ExchangeError> {
         Ok(None)
     }
+    /// [`klines`](Self::klines), or what another of the venue's sources
+    /// served when its history failed ([`Klines::fallback`] says so; what
+    /// [`fetch`] calls). Default: `klines`, never a fallback.
+    async fn klines_or_fallback(
+        &self,
+        symbol: &Symbol,
+        interval: Interval,
+        start: Timestamp,
+        end: Timestamp,
+    ) -> Result<Klines, ExchangeError> {
+        Ok(Klines {
+            candles: self.klines(symbol, interval, start, end).await?,
+            fallback: None,
+        })
+    }
+}
+
+/// Candles for one range of [`HistorySource::klines_or_fallback`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Klines {
+    /// Closed bars with `start <= open_time < end`, oldest first.
+    pub candles: Vec<Candle>,
+    /// Set when a stand-in source served them.
+    pub fallback: Option<Fallback>,
+}
+
+/// What a stand-in source reached, for [`fetch`] to judge and the user to
+/// read.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Fallback {
+    /// Which source stood in and why (for the note).
+    pub source: String,
+    /// Open time of its oldest bar, before the cut to the range; `None`:
+    /// it served none.
+    pub oldest: Option<Timestamp>,
+    /// It served everything the venue has: nothing before `oldest` exists.
+    pub exhausted: bool,
 }
 
 #[async_trait]
@@ -309,6 +350,35 @@ impl HistorySource for exchange::etoro::EtoroClient {
             symbol.clone(),
         );
         self.history(id, &ours, interval, start, end).await
+    }
+    async fn klines_or_fallback(
+        &self,
+        symbol: &Symbol,
+        interval: Interval,
+        start: Timestamp,
+        end: Timestamp,
+    ) -> Result<Klines, ExchangeError> {
+        let (id, _, _) = self.lookup(symbol).await?;
+        let ours = InstrumentId::new(
+            bot_core::VenueId::new(exchange::etoro::VENUE)
+                .map_err(|e| ExchangeError::Decode(e.to_string()))?,
+            symbol.clone(),
+        );
+        let got = self
+            .history_or_recent(id, &ours, interval, start, end)
+            .await?;
+        Ok(Klines {
+            candles: got.candles,
+            fallback: got.fallback.map(|f| Fallback {
+                source: format!(
+                    "eToro's history endpoint answered HTTP {}; its recent-bars endpoint stood in (newest {} bars)",
+                    f.status,
+                    exchange::etoro::market::RECENT_MAX
+                ),
+                oldest: f.oldest,
+                exhausted: f.exhausted,
+            }),
+        })
     }
     async fn fee(&self, symbol: &Symbol) -> Result<Option<VenueFee>, ExchangeError> {
         use exchange::etoro::market::EtoroFee;
@@ -485,6 +555,21 @@ pub trait BarSource: Sync {
         start: Timestamp,
         end: Timestamp,
     ) -> Result<Vec<Candle>, ExchangeError>;
+    /// [`BarSource::bars`], or a stand-in's bars when the source's own
+    /// history fails and it has one (eToro's recent endpoint); default:
+    /// no stand-in.
+    async fn bars_or_fallback(
+        &self,
+        symbol: &Symbol,
+        interval: Interval,
+        start: Timestamp,
+        end: Timestamp,
+    ) -> Result<Klines, ExchangeError> {
+        Ok(Klines {
+            candles: self.bars(symbol, interval, start, end).await?,
+            fallback: None,
+        })
+    }
 }
 
 #[async_trait]
@@ -497,6 +582,15 @@ impl<T: HistorySource + ?Sized> BarSource for T {
         end: Timestamp,
     ) -> Result<Vec<Candle>, ExchangeError> {
         self.klines(symbol, interval, start, end).await
+    }
+    async fn bars_or_fallback(
+        &self,
+        symbol: &Symbol,
+        interval: Interval,
+        start: Timestamp,
+        end: Timestamp,
+    ) -> Result<Klines, ExchangeError> {
+        self.klines_or_fallback(symbol, interval, start, end).await
     }
 }
 
@@ -518,6 +612,8 @@ impl BarSource for exchange::tiingo::TiingoClient {
 pub struct FetchSummary {
     pub downloaded: usize,
     pub cached: usize,
+    /// For the user: a stand-in source used, how far back it reached.
+    pub notes: Vec<String>,
 }
 
 /// Brings the cache for `id` up to `[from, to)`: rewrites the instrument's
@@ -525,6 +621,13 @@ pub struct FetchSummary {
 /// price band only reach an old file this way), and downloads only the
 /// candles before the first or after the last cached one. Gaps inside the cached range are left alone (they are
 /// usually real exchange outages).
+///
+/// A stand-in source ([`Klines::fallback`]) is kept, with a note, unless
+/// it would open such a gap: after cached bars, its oldest bar must be at
+/// or before the range's start, or it must have served all the venue has
+/// ([`DataError::Hole`] otherwise, nothing written). Before cached bars or
+/// in an empty cache it may reach less far back: a later fetch fills the
+/// head.
 pub async fn fetch(
     client: &dyn HistorySource,
     dir: &DataDir,
@@ -569,6 +672,7 @@ pub async fn fetch_bars<S: BarSource + ?Sized>(
         .into_iter()
         .map(|c| (c.open_time, c))
         .collect();
+    // (start, end, whether cached bars come before it)
     let mut ranges = Vec::new();
     match (
         series.keys().next().copied(),
@@ -576,18 +680,63 @@ pub async fn fetch_bars<S: BarSource + ?Sized>(
     ) {
         (Some(first), Some(last)) => {
             if from < first {
-                ranges.push((from, first));
+                ranges.push((from, first, false));
             }
             let after = Timestamp::from_millis(last.as_millis() + 1);
             if after < to {
-                ranges.push((after, to));
+                ranges.push((after, to, true));
             }
         }
-        _ => ranges.push((from, to)),
+        _ => ranges.push((from, to, false)),
     }
     let mut downloaded = 0;
-    for (start, end) in ranges {
-        for c in source.bars(id.symbol(), interval, start, end).await? {
+    let mut notes = Vec::new();
+    for (start, end, after_cache) in ranges {
+        let got = source
+            .bars_or_fallback(id.symbol(), interval, start, end)
+            .await?;
+        if let Some(f) = &got.fallback {
+            let reached = f.oldest.is_some_and(|o| o <= start);
+            if after_cache && !reached && !f.exhausted {
+                return Err(DataError::Hole(format!(
+                    "{id} {}: {}, but its oldest bar ({}) is after the cache's last one; \
+                     nothing written: try again once the history endpoint answers",
+                    interval.code(),
+                    f.source,
+                    f.oldest.map_or_else(
+                        || "none".to_owned(),
+                        |t| exchange::etoro::market::iso(t.as_millis())
+                    ),
+                )));
+            }
+            let when = |t: Timestamp| exchange::etoro::market::iso(t.as_millis());
+            notes.push(match f.oldest {
+                Some(o) if reached => format!(
+                    "{id} {}: {}; it covers the whole range asked (oldest bar {})",
+                    interval.code(),
+                    f.source,
+                    when(o)
+                ),
+                Some(o) if f.exhausted => format!(
+                    "{id} {}: {}; it served all the venue has, from {}",
+                    interval.code(),
+                    f.source,
+                    when(o)
+                ),
+                Some(o) => format!(
+                    "{id} {}: {}; it reaches back to {} only, older bars wait for the history endpoint (fetch again later)",
+                    interval.code(),
+                    f.source,
+                    when(o)
+                ),
+                None => format!(
+                    "{id} {}: {}; it served no closed bar",
+                    interval.code(),
+                    f.source
+                ),
+            });
+        }
+        for c in got.candles {
             if c.instrument != *id {
                 return Err(DataError::Corrupt {
                     path: dir.klines_path(id, interval),
@@ -605,11 +754,13 @@ pub async fn fetch_bars<S: BarSource + ?Sized>(
         return Ok(FetchSummary {
             downloaded,
             cached: all.len(),
+            notes,
         });
     }
     Ok(FetchSummary {
         downloaded,
         cached: series.len(),
+        notes,
     })
 }
 
@@ -857,6 +1008,133 @@ mod tests {
         }
     }
 
+    /// A venue whose history fails and whose stand-in serves hours
+    /// `oldest..10` (not all it has), cut to the range asked.
+    struct StandIn {
+        oldest: i64,
+    }
+    #[async_trait]
+    impl HistorySource for StandIn {
+        async fn instrument(&self, _: &Symbol) -> Result<Instrument, ExchangeError> {
+            Ok(btcusdt())
+        }
+        async fn klines(
+            &self,
+            _: &Symbol,
+            _: Interval,
+            _: Timestamp,
+            _: Timestamp,
+        ) -> Result<Vec<Candle>, ExchangeError> {
+            Err(ExchangeError::Http("HTTP 503".into()))
+        }
+        async fn klines_or_fallback(
+            &self,
+            _: &Symbol,
+            _: Interval,
+            start: Timestamp,
+            end: Timestamp,
+        ) -> Result<Klines, ExchangeError> {
+            let id = btcusdt().id.clone();
+            Ok(Klines {
+                candles: (self.oldest..10)
+                    .map(|i| candle(&id, i, ["1", "1", "1", "1"]))
+                    .filter(|c| start <= c.open_time && c.open_time < end)
+                    .collect(),
+                fallback: Some(Fallback {
+                    source: "stand-in".into(),
+                    oldest: Some(Timestamp::from_millis(self.oldest * 3_600_000)),
+                    exhausted: false,
+                }),
+            })
+        }
+    }
+
+    fn hours(dir: &DataDir) -> Vec<i64> {
+        dir.read_klines(&btcusdt().id, Interval::H1)
+            .unwrap()
+            .iter()
+            .map(|c| c.open_time.as_millis() / 3_600_000)
+            .collect()
+    }
+
+    /// Empty cache: a stand-in reaching back to hour 6 of the 0..10 asked
+    /// is kept, with a note that older bars wait. Asked again (history
+    /// still down), nothing new: the same note for the head, and one for
+    /// the (empty) tail the stand-in covers.
+    #[tokio::test]
+    async fn a_stand_in_fills_an_empty_cache_and_says_how_far() {
+        let dir = DataDir::new(temp_dir("standin-empty"));
+        let id = btcusdt().id.clone();
+        let to = Timestamp::from_millis(10 * 3_600_000);
+        let s = fetch(
+            &StandIn { oldest: 6 },
+            &dir,
+            &id,
+            Interval::H1,
+            Timestamp::from_millis(0),
+            to,
+        )
+        .await
+        .unwrap();
+        assert_eq!((s.downloaded, s.cached), (4, 4));
+        assert_eq!(hours(&dir), vec![6, 7, 8, 9]);
+        assert_eq!(s.notes.len(), 1);
+        assert!(
+            s.notes[0].contains("stand-in")
+                && s.notes[0].contains("reaches back to 1970-01-01T06:00:00Z only"),
+            "{:?}",
+            s.notes
+        );
+        let again = fetch(
+            &StandIn { oldest: 6 },
+            &dir,
+            &id,
+            Interval::H1,
+            Timestamp::from_millis(0),
+            to,
+        )
+        .await
+        .unwrap();
+        assert_eq!((again.downloaded, again.cached), (0, 4));
+        // Head (0..6: still short) and tail (after 9: covered).
+        assert_eq!(again.notes.len(), 2, "{:?}", again.notes);
+        assert!(again.notes[0].contains("reaches back to 1970-01-01T06:00:00Z only"));
+        assert!(again.notes[1].contains("covers the whole range"));
+    }
+
+    /// Cache ends at hour 2: a stand-in starting at hour 6 would leave
+    /// hours 3..5 missing for good → refused, cache untouched; one
+    /// reaching back to hour 1 fills the tail.
+    #[tokio::test]
+    async fn a_stand_in_never_leaves_a_hole_after_the_cache() {
+        let dir = DataDir::new(temp_dir("standin-hole"));
+        let id = btcusdt().id.clone();
+        let cs: Vec<Candle> = (0..3)
+            .map(|i| candle(&id, i, ["1", "1", "1", "1"]))
+            .collect();
+        dir.write_klines(&id, Interval::H1, &cs).unwrap();
+        let (from, to) = (
+            Timestamp::from_millis(0),
+            Timestamp::from_millis(10 * 3_600_000),
+        );
+        let err = fetch(&StandIn { oldest: 6 }, &dir, &id, Interval::H1, from, to)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, DataError::Hole(_)), "{err}");
+        assert_eq!(hours(&dir), vec![0, 1, 2]);
+
+        let s = fetch(&StandIn { oldest: 1 }, &dir, &id, Interval::H1, from, to)
+            .await
+            .unwrap();
+        assert_eq!((s.downloaded, s.cached), (7, 10));
+        assert_eq!(hours(&dir), (0..10).collect::<Vec<_>>());
+        assert!(
+            s.notes[0].contains("covers the whole range"),
+            "{:?}",
+            s.notes
+        );
+    }
+
     /// An instrument file from before the price band existed is replaced
     /// by today's filters, even when no candle is missing.
     #[tokio::test]
@@ -895,7 +1173,8 @@ mod tests {
             s,
             FetchSummary {
                 downloaded: 0,
-                cached: 2
+                cached: 2,
+                notes: Vec::new(),
             }
         );
         let now = dir.read_instrument(&id).unwrap();

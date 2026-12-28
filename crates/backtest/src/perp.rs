@@ -228,6 +228,7 @@ pub async fn fetch_funding(
     Ok(FetchSummary {
         downloaded,
         cached: all.len(),
+        notes: Vec::new(),
     })
 }
 
@@ -280,6 +281,7 @@ pub async fn fetch_marks(
     Ok(FetchSummary {
         downloaded,
         cached: all.len(),
+        notes: Vec::new(),
     })
 }
 
