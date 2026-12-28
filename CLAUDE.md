@@ -535,7 +535,15 @@ when older than `ACCOUNT_CAP_MAX_AGE` 5 s (Binance spot's idle check feeds it). 
 unpriceable asset → 0 + warn once; one quote across the whitelist (else `ExchangeError::Config`).
 Reads: Binance spot/US `/api/v3/account`; OKX `/account/balance`; USDⓈ-M `/fapi/v3/positionRisk`
 (no symbol; others' symbols at venue `notional` if `marginAsset` = quote); eToro pnl (universe
-units, signed). Two bots on one account can overshoot by ≤ one order each.
+units, signed). Same machine, same account (sha256(key values, network, venue) → `data/locks/account-<hash>/`, no key on disk):
+`exchange::account_share::AccountShare` — each passing opening order writes a `Reservation { order, amount,
+created_at, ended_at }` to `<owner>.json` under `guard.lock` (file work only; account read outside it,
+`begin_read()` → `record(started, ..)`); check = holdings + own working + own ended that count + others' that
+count + order ≤ cap. Counts while working, after its end until a read SENT ≥ `SETTLE_MARGIN` 2 s later (strict
+double count for seconds; assumption, unmeasured). Brokers `cap.sync(working ids)` after settle; drop marks
+ended. Liveness = OS lock on `<owner>.live`; dead owner's entries ended when found, deleted after `PRUNE_AFTER`
+10 min. Unreadable live file / lock or write failure → `SHARE_FAILED` (fail closed); other quote skipped + warn.
+Different machines: not coordinated (≤ one order each over).
 `Signal::Reduce { instrument, side, qty, kind }` = reduce-only (venue
 `reduceOnly`): risk as Submit + `Order::with_reduce_only` (base size only;
 `Order.reduce_only()`, serde field only when true), never refused as opening
