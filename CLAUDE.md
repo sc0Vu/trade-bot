@@ -1405,6 +1405,20 @@ by signed `GET /api/v3/account` + `canTrade`, bad key = error before first candl
    returns; Φ Hart/West, Φ⁻¹ Acklam + Halley; paper's example 0.9004 pinned) + "DSR > 0.95 in k
    of n"; f64 (statistic, not money, never a decision); combos correlated → N overstated → DSR
    errs low.
+   Backtest statistics (`cli::stats`, f64, display only like `cli::dsr`; `StatsArgs` flattened in
+   `BacktestArgs`, `sweep` refuses them): `--benchmark SYM` = buy_and_hold of SYM, same cash/costs/period
+   (`benchmark_args` / `benchmark_params`, shared with the console), report + beta/correlation. PSR(0) +
+   MinTRL always (Bailey & López de Prado 2012, `dsr::min_track_record`: 1 + (1 − γ₃SR + (γ₄−1)/4·SR²)
+   (Φ⁻¹(0.95)/SR)², per-step SR, days = × mean step; none at SR ≤ 0; independent returns assumed).
+   `--bootstrap N` (100..=100000): stationary block bootstrap (Politis & Romano 1994) of per-step equity
+   returns, mean block ⌈√n⌉, SplitMix64 seed 1, 5–95% nearest rank of total return / Sharpe / max dd; with
+   `--benchmark` paired steps on shared close times → strategy − benchmark. `--cost-sweep` (needs
+   `--benchmark`; `cost_sweep.rs`): `BacktestArgs::cost_scale` (`#[arg(skip)]`) scales fee / venue
+   `FeeRule::scaled` / every slippage rate / perp fee (not clearance) for both runs; edge = strategy −
+   benchmark total return at k ∈ {0, 0.5, 1, 2}, 6 bisections of the first bracket ≤ 0 → "edge gone at ×g"
+   | "behind holding even at 0 cost" | "still ahead at ×2". `--regimes`: step [t₀, t₁] labelled by
+   benchmark's (else first symbol's) c(t₀)/c(t₀ − 200 d) − 1 (> +10% bull, < −10% bear, else sideways; no
+   history → unknown), per regime time share, strategy vs hold compounded. Console: form fields + rows.
    `BacktestProvider` takes `initial_cash` = PaperBroker balance (first
    instrument's quote; other-quoted orders refused) = report start. Closed trade = sell; win = realized
    delta > 0. Sharpe = mean/sample-sd of per-bar equity returns × √(steps/yr
