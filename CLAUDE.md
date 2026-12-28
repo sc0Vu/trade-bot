@@ -388,6 +388,11 @@ trait Strategy: Send {
     // chart lines the strategy decides by; display only, engine never calls; same window fns as
     // decisions (indicator::sma, donchian, …): sma_trend, sma_long_short, dual_ma_cross,
     // donchian_breakout, bollinger_reversion, atr_breakout, supertrend, ichimoku
+    fn overlay_panes(&self) -> Vec<OscillatorPane> { vec![] }
+    // lines on their own scale under the price (OscillatorPane { name, lines, histograms, levels });
+    // `strategy::chart_lines(s, id, bars, range, history_len)` → ChartLine (each bar from ≤ history_len
+    // bars up to it), shared by console + dashboard. Panes: rsi_reversion (rsi + levels; trend_period →
+    // price `trend`), macd_cross (macd, signal, histogram), stochastic (k, d, levels); avwap price + band
     // both at routing, end of the emitting event: before any fill of it (an
     // order can fill before it's ever in open_orders); hook signals → next event
 }
@@ -2033,7 +2038,8 @@ crates/
                from `RunReport.placed`), `drawdown`, `overlays` (`Strategy::overlay` per bar, ≤ history_len bars
                up to it); `/chart` = full-window terminal view (`console/chart.html`: symbol search, interval
                buttons, candles/bars/line, crosshair legend, equity/drawdown panes, form/report/fills panel,
-               click → scroll; dark default; only POST /api/backtest);
+               click → scroll; dark default; only POST /api/backtest); report figures rounded half away from
+               zero (`console::fixed`; Decimal `{:.2}` truncates), curve points too (`chart::cents`);
                installable (PWA: `api::app` manifest + icons, shared with the
                dashboard; no service worker); `--app` = `console::window`
                (Chrome/Edge/Brave/Chromium `--app=`, else default browser) +
@@ -2226,7 +2232,12 @@ Not finished until all hold — per task, not at end:
   `/` (+ `api::app` manifest/icons: installable), outside the token layer (page holds no data; asks for the token on 401,
   sessionStorage), follows `/events` (SSE over the `watch` channel: status now + each
   snapshot, latest only, ends with the run; read via fetch so the token stays in the
-  header), re-reads /trades /orders when fills/working orders change; value / P&L computed in
+  header), re-reads /trades /orders when fills/working orders change; `/chart` (api/src/chart.html, outside the
+token layer) = full-window live view (instrument picker, chart types, legend, fills, orders + avg entry,
+strategy lines + oscillator panes, side panel P&L / positions / orders / fills); lines from `/overlays`
+(token) = `ApiState.overlay: Option<api::ChartOverlay>` over `CandleHistory`, registered by
+`main::chart_overlay`: a SECOND strategy built from the run's name + params, only `overlay` /
+`overlay_panes` called (pure in bars + params), never the engine's object; scripts draw none; value / P&L computed in
   the browser for display only, marked at the live bid (long) / ask (short) when a quote
   newer than the last bar is in, else last close. Quotes: `cli::quotes` poller beside the
   engine (run's `select!`, API on only, every `QUOTE_POLL` 10 s, first after one period,
