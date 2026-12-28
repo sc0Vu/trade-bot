@@ -541,6 +541,14 @@ how far a result could be luck, for `backtest` and the console, in `f64`
   edge(k) = strategy − benchmark total return (exact decimals) at k ∈
   {0, 0.5, 1, 2}, then six halvings of the first bracket where it turns
   ≤ 0 (assumes it falls with cost; the first crossing is reported).
+- **Regimes** (`--regimes`): each equity step [t₀, t₁] is labelled by an
+  asset's (benchmark, else first symbol) trailing return c(t₀) /
+  c(t₀ − 200 d) − 1, c(t) = newest cached close at or before t (closes
+  before `--from` included; none that far back → unknown): > +10% bull,
+  < −10% bear, else sideways. Per regime: share of time (step durations),
+  the strategy's step returns compounded, and holding's c(t₁)/c(t₀)
+  compounded over the same steps (no costs). Calendar days, so 200 days
+  is ~140 trading days on a stock venue.
 
 Regression tests (`crates/backtest/tests/ratio_hop*.rs`, `sma_trend.rs`)
 replay small hand-built fixtures and assert values worked out by hand, so a

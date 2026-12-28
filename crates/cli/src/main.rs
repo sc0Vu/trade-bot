@@ -1720,6 +1720,13 @@ struct StatsArgs {
     /// falls to the benchmark's: how much cost the edge survives.
     #[arg(long, requires = "benchmark")]
     cost_sweep: bool,
+    /// Split the run's returns by market regime: bull / bear / sideways by
+    /// the `--benchmark` symbol's (else the first `--symbol`'s) trailing
+    /// 200-day return at each step's start (above +10% / below −10%), set
+    /// against holding that symbol over the same steps. Needs its cached
+    /// bars 200 days before `--from` to judge the start.
+    #[arg(long)]
+    regimes: bool,
 }
 
 /// The backtest's filing and depeg gates (`[filings]` / `[depeg]` of a
@@ -1930,6 +1937,9 @@ async fn backtest(a: BacktestArgs) -> anyhow::Result<()> {
             }
         );
     }
+    if a.stats.regimes {
+        println!("\n{}", regimes(&a, &report)?);
+    }
     if a.stats.cost_sweep {
         let sym = a
             .stats
@@ -1940,6 +1950,31 @@ async fn backtest(a: BacktestArgs) -> anyhow::Result<()> {
     }
     println!("(model output under the stated fill model; unverified against live)");
     Ok(())
+}
+
+/// `report` split by the regime of `a`'s benchmark symbol, else its first
+/// symbol ([`stats::Regimes`]), from that symbol's cached bars at `a`'s
+/// interval (all of them: the window reaches before `--from`).
+fn regimes(a: &BacktestArgs, report: &backtest::Report) -> anyhow::Result<stats::Regimes> {
+    let sym = a
+        .stats
+        .benchmark
+        .as_ref()
+        .or(a.symbol.first())
+        .context("no symbol to judge regimes by")?;
+    let id = InstrumentId::new(a.venue.id(), sym.clone());
+    let closes: Vec<(Timestamp, Decimal)> = DataDir::new(a.data_dir.clone())
+        .read_klines(&id, a.interval)?
+        .iter()
+        .map(|c| (c.close_time, c.close.get()))
+        .collect();
+    Ok(stats::Regimes::of(
+        &report.equity_curve,
+        sym.as_str(),
+        &closes,
+        stats::REGIME_DAYS,
+        stats::REGIME_BAND,
+    ))
 }
 
 /// The benchmark run beside `a`: buy-and-hold of `sym` with `a`'s venue,

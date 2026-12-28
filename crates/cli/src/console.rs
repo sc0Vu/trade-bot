@@ -642,6 +642,9 @@ struct BacktestRequest {
     /// `backtest --cost-sweep` (needs `benchmark`).
     #[serde(default)]
     cost_sweep: bool,
+    /// `backtest --regimes`: by the benchmark symbol, else the first.
+    #[serde(default)]
+    regimes: bool,
 }
 
 impl BacktestRequest {
@@ -735,6 +738,12 @@ struct Outcome {
     return_cost_2: Option<String>,
     /// Where the edge over the benchmark ends (strategy column only).
     cost_break_even: Option<String>,
+    /// Return per market regime vs holding, share of time
+    /// ([`stats::RegimeRow::text`]; strategy column only).
+    regime_bull: Option<String>,
+    regime_bear: Option<String>,
+    regime_sideways: Option<String>,
+    regime_unknown: Option<String>,
     fills: usize,
     closed_trades: usize,
     win_rate_pct: Option<String>,
@@ -844,6 +853,30 @@ async fn run_backtest(
         .await
         .map_err(|e| bad(format!("{e:#}")))?;
     let mut strategy = outcome(&report, notes);
+    if r.regimes {
+        let mut by = main.clone();
+        if let Some(b) = &r.benchmark {
+            by.stats.benchmark = Some(Symbol::new(b).map_err(bad)?);
+        }
+        let split = crate::regimes(&by, &report).map_err(|e| bad(format!("regimes: {e:#}")))?;
+        for row in &split.rows {
+            let text = Some(row.text());
+            match row.regime {
+                stats::Regime::Bull => strategy.regime_bull = text,
+                stats::Regime::Bear => strategy.regime_bear = text,
+                stats::Regime::Sideways => strategy.regime_sideways = text,
+                stats::Regime::Unknown => strategy.regime_unknown = text,
+            }
+        }
+        strategy.notes.push(format!(
+            "regimes: {}'s trailing {}-day return at each step's start, bull above +{}%, bear \
+             below the negative, else sideways; unknown = under {} days of its history",
+            split.asset,
+            split.days,
+            (split.band * Decimal::ONE_HUNDRED).normalize(),
+            split.days
+        ));
+    }
     if let Some(n) = resamples {
         let b = stats::Bootstrap::of(&report.equity_curve, n, stats::SEED);
         if let Some(b) = &b {
@@ -1254,6 +1287,10 @@ fn outcome(r: &backtest::Report, notes: Vec<String>) -> Outcome {
         return_cost_half: None,
         return_cost_2: None,
         cost_break_even: None,
+        regime_bull: None,
+        regime_bear: None,
+        regime_sideways: None,
+        regime_unknown: None,
         fills: r.fills,
         closed_trades: r.closed_trades,
         win_rate_pct: r.win_rate.map(|w| fixed(w * hundred, 1)),
@@ -1905,6 +1942,50 @@ mod tests {
             .err()
             .unwrap();
         assert!(err.1.contains("benchmark"), "{}", err.1);
+    }
+
+    /// `regimes` on the form: a 6-hour fixture has no 200 days of history,
+    /// so every step is "unknown"; the strategy (buy-and-hold) and holding
+    /// the asset then differ only by the 1% cash it keeps and the fee.
+    #[tokio::test]
+    async fn the_backtest_form_splits_by_regime() {
+        use chart::tests::write_series;
+        let dir = temp("regimes-backtest");
+        write_series(
+            &dir,
+            &[
+                dec!(100),
+                dec!(100),
+                dec!(110),
+                dec!(120),
+                dec!(90),
+                dec!(95),
+            ],
+        );
+        let r: BacktestRequest = serde_json::from_value(serde_json::json!({
+            "strategy": "buy_and_hold",
+            "params": "coin = \"BTCUSDT\"\nquote_amount = \"990.00\"\nfee = \"0.001\"\nslippage_bps = \"0\"\n",
+            "venue": "binance", "symbols": ["BTCUSDT"], "interval": "1h",
+            "from": "1970-01-01", "to": "1970-01-02", "initial_cash": "1000",
+            "fee": "0.001", "slippage_bps": "0", "history_len": 2, "regimes": true,
+        }))
+        .unwrap();
+        let reply = match run_backtest(State(console_at_data(&dir)), Json(r)).await {
+            Ok(j) => j.0,
+            Err(f) => panic!("{}", f.1),
+        };
+        let s = &reply.strategy;
+        assert_eq!(
+            (&s.regime_bull, &s.regime_bear, &s.regime_sideways),
+            (&None, &None, &None)
+        );
+        let unknown = s.regime_unknown.as_deref().unwrap();
+        assert!(unknown.ends_with("100.0% of the time"), "{unknown}");
+        assert!(
+            s.notes
+                .iter()
+                .any(|n| n.starts_with("regimes: BTCUSDT's trailing 200-day"))
+        );
     }
 
     #[tokio::test]

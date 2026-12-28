@@ -781,7 +781,17 @@ return falls to the benchmark's between two of them, bisects six times
 more to find the multiplier: "edge gone at ×1.4375 (still ahead at
 ×1.4219)", or "behind holding even at 0 cost", or "still ahead at ×2".
 A rule whose edge is gone at ×1.2 depends on a cost estimate being right
-to 20%. The console has it as a checkbox (about 20 backtests). The fill model is stated, not hidden; see
+to 20%. The console has it as a checkbox (about 20 backtests).
+
+`--regimes` asks where the result came from: each step is labelled by the
+market it started in, judged by the `--benchmark` symbol's (else the first
+`--symbol`'s) trailing 200-day return from closes known then (above +10%
+bull, below −10% bear, else sideways; under 200 days of cached history
+unknown), and the strategy's returns in each regime are compounded and set
+against holding that symbol over the same steps. sma_trend 50 on BTC
+daily, 2020 to November 2026: bull +737% vs holding +381% (58% of the
+time), bear +19% vs −32% (28%), sideways +123% vs +152% (14%): the trend
+rule's edge was sitting out bear markets. The fill model is stated, not hidden; see
 [doc/architecture.md](doc/architecture.md#backtest-fill-model). Two
 approximations to keep in mind: instrument filters are today's, not
 historical (on old, low prices today's coarser tick makes taker fills

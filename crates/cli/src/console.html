@@ -227,6 +227,7 @@
       <div><label for="boot_in" title="Resample the run's per-step returns in blocks (stationary bootstrap, fixed seed) this many times: 5–95% ranges for return, Sharpe and max drawdown, and for the difference to the benchmark. 100 to 100000">Bootstrap resamples</label>
         <input id="boot_in" placeholder="empty = none, e.g. 1000" spellcheck="false"></div>
       <div><label title="Rerun strategy and benchmark with fees and slippage × 0, 0.5, 1 and 2, and bisect the multiplier where the strategy's return falls to the benchmark's (needs a benchmark; about 20 backtests)"><input id="cost_in" type="checkbox"> cost sweep</label></div>
+      <div><label title="Split the returns by market regime: bull / bear / sideways by the benchmark's (else the first symbol's) trailing 200-day return at each step's start (above +10% / below −10%), against holding it"><input id="reg_in" type="checkbox"> regimes</label></div>
     </div>
     <div class="row">
       <div><label for="fil_in" title="Whitelisted US stocks whose SEC 8-K filings to replay (needs SEC_USER_AGENT in the console's env to download; cached under data/filings). After a bankruptcy filing (item 1.03) opening orders are refused for the window">SEC filings of</label>
@@ -505,6 +506,7 @@ async function run() {
     cash_share: $("cs_in").value.trim() || null,
     bootstrap: parseInt($("boot_in").value, 10) || null,
     cost_sweep: $("cost_in").checked,
+    regimes: $("reg_in").checked,
   }, guards());
   if (!body.slippage_bps) { setStatus($("runstatus"), "Set slippage: a market order never fills at the price it saw.", "err"); return; }
   $("run").disabled = true;
@@ -590,6 +592,8 @@ function show(r) {
     ["Max drawdown − benchmark (5–95%)", "minus_benchmark_max_drawdown"],
     ["Return, costs × 0", "return_cost_0"], ["Return, costs × 0.5", "return_cost_half"],
     ["Return, costs × 2", "return_cost_2"], ["Edge vs costs", "cost_break_even"],
+    ["Bull market", "regime_bull"], ["Bear market", "regime_bear"],
+    ["Sideways market", "regime_sideways"], ["Regime unknown", "regime_unknown"],
     ["Fills", "fills"], ["Closed trades", "closed_trades"],
     ["Win rate", "win_rate_pct", "%"], ["Rejected signals", "rejected_signals"],
   ];

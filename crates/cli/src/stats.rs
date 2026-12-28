@@ -8,6 +8,9 @@
 //!   when both ran on the same close times.
 //! - [`SharpeConfidence`]: the probabilistic Sharpe ratio against zero
 //!   and the minimum track record length at 95% ([`crate::dsr`]).
+//! - [`Regimes`]: the run's returns split by the market it met: bull,
+//!   bear or sideways by an asset's trailing return, against holding that
+//!   asset over the same steps.
 //!
 //! **f64 on purpose**, as [`crate::dsr`]: these are statistics printed for
 //! a person, never money and never an input to an order, a position or the
@@ -487,6 +490,179 @@ impl fmt::Display for SharpeConfidence {
     }
 }
 
+/// Trailing window a regime is judged over, days.
+pub const REGIME_DAYS: i64 = 200;
+/// Trailing return beyond which the market is bull (above +10%) or bear
+/// (below −10%); sideways between, inclusive.
+pub const REGIME_BAND: Decimal = Decimal::from_parts(1, 0, 0, false, 1);
+
+const DAY_MS: i64 = 86_400_000;
+
+/// The market a step started in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Regime {
+    Bull,
+    Bear,
+    Sideways,
+    /// The asset has no close a whole window before the step.
+    Unknown,
+}
+
+impl Regime {
+    pub fn name(self) -> &'static str {
+        match self {
+            Regime::Bull => "bull",
+            Regime::Bear => "bear",
+            Regime::Sideways => "sideways",
+            Regime::Unknown => "unknown",
+        }
+    }
+}
+
+/// One regime's share of the run and what the strategy and holding the
+/// asset made in it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RegimeRow {
+    pub regime: Regime,
+    pub steps: usize,
+    /// Of the run's time (step durations), in [0, 1].
+    pub share: f64,
+    /// The strategy's step returns in this regime, compounded (spells
+    /// chained: as if only these steps had been traded).
+    pub strategy: f64,
+    /// The asset's price return over the same steps, compounded: holding
+    /// it, no costs, no cash.
+    pub hold: f64,
+}
+
+/// A run's returns by market regime ([`Regimes::of`]).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Regimes {
+    pub asset: String,
+    pub days: i64,
+    pub band: Decimal,
+    /// Bull, bear, sideways, unknown: those with steps.
+    pub rows: Vec<RegimeRow>,
+}
+
+impl Regimes {
+    /// Splits `curve`'s steps by the regime of `asset` (`closes`: its
+    /// (close time, close), oldest first, history before the run
+    /// included) at each step's start t₀: the newest close at or before
+    /// t₀ over the newest at or before t₀ − `days` days, − 1; above `band`
+    /// bull, below −`band` bear, else sideways; no close that far back →
+    /// unknown. Only closes known at t₀: no lookahead. Holding's return
+    /// per step = close at or before t₁ over close at or before t₀.
+    pub fn of(
+        curve: &[(Timestamp, Notional)],
+        asset: &str,
+        closes: &[(Timestamp, Decimal)],
+        days: i64,
+        band: Decimal,
+    ) -> Self {
+        let at = |t: i64| -> Option<Decimal> {
+            let i = closes.partition_point(|(c, _)| c.as_millis() <= t);
+            i.checked_sub(1).map(|i| closes[i].1)
+        };
+        let order = [
+            Regime::Bull,
+            Regime::Bear,
+            Regime::Sideways,
+            Regime::Unknown,
+        ];
+        // (steps, duration ms, strategy growth, hold growth) per regime.
+        let mut acc = [(0usize, 0i64, 1.0f64, 1.0f64); 4];
+        let mut total_ms = 0i64;
+        for w in curve.windows(2) {
+            let ((t0, e0), (t1, e1)) = (w[0], w[1]);
+            if !e0.is_positive() {
+                continue;
+            }
+            let (t0, t1) = (t0.as_millis(), t1.as_millis());
+            let now = at(t0);
+            let regime = match (now, at(t0 - days * DAY_MS)) {
+                (Some(c), Some(past)) if past.is_sign_positive() && !past.is_zero() => {
+                    let r = c / past - Decimal::ONE;
+                    if r > band {
+                        Regime::Bull
+                    } else if r < -band {
+                        Regime::Bear
+                    } else {
+                        Regime::Sideways
+                    }
+                }
+                _ => Regime::Unknown,
+            };
+            let hold = match (now, at(t1)) {
+                (Some(a), Some(b)) if !a.is_zero() => (b / a - Decimal::ONE).to_f64(),
+                _ => Some(0.0),
+            };
+            let strategy = (e1.get() / e0.get() - Decimal::ONE).to_f64();
+            let k = order.iter().position(|r| *r == regime).unwrap_or(3);
+            let a = &mut acc[k];
+            a.0 += 1;
+            a.1 += t1 - t0;
+            a.2 *= 1.0 + strategy.unwrap_or(0.0);
+            a.3 *= 1.0 + hold.unwrap_or(0.0);
+            total_ms += t1 - t0;
+        }
+        let rows = order
+            .iter()
+            .zip(acc)
+            .filter(|(_, a)| a.0 > 0)
+            .map(|(r, (steps, ms, s, h))| RegimeRow {
+                regime: *r,
+                steps,
+                share: if total_ms > 0 {
+                    ms as f64 / total_ms as f64
+                } else {
+                    0.0
+                },
+                strategy: s - 1.0,
+                hold: h - 1.0,
+            })
+            .collect();
+        Self {
+            asset: asset.to_owned(),
+            days,
+            band,
+            rows,
+        }
+    }
+}
+
+impl RegimeRow {
+    /// `+80.20% vs holding +150.30%, 45.1% of the time`.
+    pub fn text(&self) -> String {
+        format!(
+            "{} vs holding {}, {:.1}% of the time",
+            signed_pct(self.strategy),
+            signed_pct(self.hold),
+            self.share * 100.0
+        )
+    }
+}
+
+impl fmt::Display for Regimes {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let band = (self.band * Decimal::ONE_HUNDRED).normalize();
+        write!(
+            f,
+            "regimes          by {}'s trailing {}-day return at each step's start (past closes \
+             only): bull > +{band}%, bear < -{band}%, else sideways; returns compounded over \
+             each regime's steps",
+            self.asset, self.days
+        )?;
+        for r in &self.rows {
+            write!(f, "\n  {:<9} {}", r.regime.name(), r.text())?;
+            if r.regime == Regime::Unknown {
+                write!(f, " (under {} days of history)", self.days)?;
+            }
+        }
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -623,6 +799,81 @@ mod tests {
         assert!(down.psr.unwrap() < 0.5);
         assert_eq!(down.min_track_text(), "never: Sharpe not above 0");
         assert_eq!(SharpeConfidence::of(&curve(&[dec!(100), dec!(101)])), None);
+    }
+
+    /// Daily closes 100, 100, 100, 120, 130, 110, 90, 90 (days 0–7),
+    /// window 2 days, band 10%. Regime at step i's start = close i / close
+    /// i−2 − 1: days 0, 1 unknown; 2: 0% sideways; 3: +20% bull; 4: +30%
+    /// bull; 5: 110/120 − 1 = −8.3% sideways; 6: 90/130 − 1 = −30.8% bear.
+    /// Strategy equity 1000, 1000, 1010, 1010, 1111, 1111, 999.9, 1099.89:
+    /// step returns 0, +1%, 0, +10%, 0, −10%, +10%. Per regime:
+    /// unknown (steps 0, 1) +1% vs holding 0; sideways (2, 5) −10% vs
+    /// 1.2·(90/110) − 1 = −1.8182%; bull (3, 4) +10% vs (130/120)·(110/130)
+    /// − 1 = −8.3333%; bear (6) +10% vs 0. Shares 2/7, 2/7, 2/7, 1/7.
+    #[test]
+    fn regimes_split_a_hand_built_path() {
+        let day = |i: i64| Timestamp::from_millis(i * DAY_MS);
+        let closes: Vec<(Timestamp, Decimal)> = [100, 100, 100, 120, 130, 110, 90, 90]
+            .iter()
+            .enumerate()
+            .map(|(i, c)| (day(i as i64), Decimal::from(*c)))
+            .collect();
+        let c = curve(&[
+            dec!(1000),
+            dec!(1000),
+            dec!(1010),
+            dec!(1010),
+            dec!(1111),
+            dec!(1111),
+            dec!(999.9),
+            dec!(1099.89),
+        ]);
+        let r = Regimes::of(&c, "BTCUSDT", &closes, 2, dec!(0.1));
+        let got: Vec<(Regime, usize, f64, f64, f64)> = r
+            .rows
+            .iter()
+            .map(|x| (x.regime, x.steps, x.share, x.strategy, x.hold))
+            .collect();
+        let want = [
+            (Regime::Bull, 2, 2.0 / 7.0, 0.1, 110.0 / 120.0 - 1.0),
+            (Regime::Bear, 1, 1.0 / 7.0, 0.1, 0.0),
+            (
+                Regime::Sideways,
+                2,
+                2.0 / 7.0,
+                -0.1,
+                1.2 * 90.0 / 110.0 - 1.0,
+            ),
+            (Regime::Unknown, 2, 2.0 / 7.0, 0.01, 0.0),
+        ];
+        assert_eq!(got.len(), want.len());
+        for (g, w) in got.iter().zip(want) {
+            assert_eq!((g.0, g.1), (w.0, w.1));
+            for (a, b) in [(g.2, w.2), (g.3, w.3), (g.4, w.4)] {
+                assert!((a - b).abs() < 1e-12, "{g:?} vs {w:?}");
+            }
+        }
+        assert_eq!(
+            r.rows[0].text(),
+            "+10.00% vs holding -8.33%, 28.6% of the time"
+        );
+        // A close at exactly t₀ − window counts (day 2 sees day 0): with a
+        // 3-day window day 2 is unknown, day 3 is 120/100 → bull.
+        let r3 = Regimes::of(&c, "BTCUSDT", &closes, 3, dec!(0.1));
+        let unknown = r3
+            .rows
+            .iter()
+            .find(|x| x.regime == Regime::Unknown)
+            .unwrap();
+        assert_eq!(unknown.steps, 3);
+        // Day 5: 110/100 − 1 = exactly +10%, not above the band: sideways.
+        let side = r3
+            .rows
+            .iter()
+            .find(|x| x.regime == Regime::Sideways)
+            .unwrap();
+        assert_eq!(side.steps, 1);
+        assert!((side.hold - (90.0 / 110.0 - 1.0)).abs() < 1e-12);
     }
 
     #[test]
