@@ -22,7 +22,9 @@
 //! the recent endpoint labels that same bar 00:00 UTC of the day it ends.
 //! [`EtoroClient::recent`] restamps it as the date-range endpoint does
 //! (`daily_open`), so a live run and a backtest on cached history see one
-//! bar with one open time. Hourly bars agree as served (UTC hours); 4h bars
+//! bar with one open time. The forming row is labelled the same way
+//! (2026-12-28); were it not, `parse_recent` drops it rather than fail
+//! the poll. Hourly bars agree as served (UTC hours); 4h bars
 //! from the recent endpoint are UTC 4-hour aggregates of its hourly ones,
 //! the date-range endpoint's 4h not compared (it answered 503).
 //!
@@ -378,9 +380,8 @@ impl EtoroClient {
                 &[],
             )
             .await?;
-        let mut bars = parse_recent(&body, instrument, interval)?;
-        let served = bars.len();
         let now = now_millis();
+        let (mut bars, served) = parse_recent(&body, instrument, interval, now)?;
         bars.retain(|c| closed_by(c, now));
         bars.sort_by_key(|c| c.open_time);
         Ok((bars, served))
@@ -1016,13 +1017,30 @@ pub(crate) fn closed_by(c: &Candle, now: i64) -> bool {
     stamped && new_york_five_pm(c.open_time.as_millis().div_euclid(DAY_MS) + 1) <= now
 }
 
-/// A recent-candles reply (prices JSON numbers, read from the text); a
-/// daily bar restamped by [`daily_open`].
+/// Start of the daily bar forming at `now`: the latest 17:00 New York at
+/// or before it.
+fn forming_daily_open(now: i64) -> i64 {
+    let today = new_york_five_pm(now.div_euclid(DAY_MS));
+    if today <= now {
+        today
+    } else {
+        new_york_five_pm(now.div_euclid(DAY_MS) - 1)
+    }
+}
+
+/// A recent-candles reply (prices JSON numbers, read from the text) as of
+/// `now` (ms), and how many rows it served; a daily bar restamped by
+/// [`daily_open`]. A daily row whose label is not at 00:00 UTC is refused
+/// only if it could be a closed bar: one labelled inside the bar forming at
+/// `now` (or later) is that forming bar, which the caller drops anyway, so
+/// it is dropped here (debug log) rather than failing every poll over a bar
+/// nobody reads. Rows served counts it.
 pub(crate) fn parse_recent(
     body: &str,
     instrument: &InstrumentId,
     interval: Interval,
-) -> Result<Vec<Candle>, ExchangeError> {
+    now: i64,
+) -> Result<(Vec<Candle>, usize), ExchangeError> {
     #[derive(Deserialize)]
     struct Reply<'a> {
         #[serde(borrow)]
@@ -1050,14 +1068,24 @@ pub(crate) fn parse_recent(
     }
     let r: Reply = serde_json::from_str(body).map_err(|e| decode(format!("candles: {e}")))?;
     let mut out = Vec::new();
+    let mut served = 0;
     for g in r.candles {
         for row in g.candles {
+            served += 1;
             let volume = match row.volume {
                 Some(v) if v.get() != "null" => raw_decimal(v, "volume")?,
                 _ => Decimal::ZERO,
             };
             let from = parse_iso(&row.from_date)?;
             let open = if interval == Interval::D1 {
+                if from.rem_euclid(DAY_MS) != 0 && from >= forming_daily_open(now) {
+                    tracing::debug!(
+                        instrument = %instrument,
+                        label = %iso(from),
+                        "forming daily candle not labelled at 00:00 UTC: dropped"
+                    );
+                    continue;
+                }
                 daily_open(from)?
             } else {
                 from
@@ -1076,7 +1104,7 @@ pub(crate) fn parse_recent(
             )?);
         }
     }
-    Ok(out)
+    Ok((out, served))
 }
 
 /// `YYYY-MM-DDTHH:MM:SSZ` of a UTC millisecond time.
@@ -1313,7 +1341,7 @@ mod tests {
         assert_eq!(c.close_time.as_millis(), 1_794_888_000_000 + 3_600_000 - 1);
         assert_eq!(c.volume.get(), dec!(0));
         let recent = r#"{"interval":"OneMinute","candles":[{"instrumentId":1001,"candles":[{"instrumentID":1001,"fromDate":"2026-11-17T18:04:00Z","open":350.67,"high":350.82,"low":350.67,"close":350.82,"volume":15009.0},{"instrumentID":1001,"fromDate":"2026-11-17T18:03:00Z","open":350.74,"high":350.74,"low":350.61,"close":350.67,"volume":null}]}]}"#;
-        let bars = parse_recent(recent, &aapl(), Interval::M1).unwrap();
+        let (bars, _) = parse_recent(recent, &aapl(), Interval::M1, LATER).unwrap();
         assert_eq!(bars[0].close.get(), dec!(350.82));
         assert_eq!(bars[0].volume.get(), dec!(15009.0));
         assert_eq!(bars[1].volume.get(), dec!(0));
@@ -1331,8 +1359,9 @@ mod tests {
             {"instrumentID":3000,"fromDate":"2026-07-15T00:00:00Z","open":751.83,"high":755.57,"low":750.21,"close":754.18,"volume":24983366.0},
             {"instrumentID":3000,"fromDate":"2026-03-09T00:00:00Z","open":661.51,"high":679.8301,"low":656.8,"close":677.49,"volume":50574160.0}]}]}"#;
         let spy: InstrumentId = "etoro:SPY".parse().unwrap();
-        let got: Vec<_> = parse_recent(recent, &spy, Interval::D1)
+        let got: Vec<_> = parse_recent(recent, &spy, Interval::D1, LATER)
             .unwrap()
+            .0
             .iter()
             .map(|c| {
                 (
@@ -1373,11 +1402,56 @@ mod tests {
             ]
         );
         let off = recent.replace("2026-12-22T00:00:00Z", "2026-12-22T05:00:00Z");
-        assert!(parse_recent(&off, &spy, Interval::D1).is_err());
+        assert!(parse_recent(&off, &spy, Interval::D1, LATER).is_err());
         // Other intervals keep eToro's time as served.
         let hourly = recent.replace("OneDay", "OneHour");
-        let h = parse_recent(&hourly, &spy, Interval::H1).unwrap();
+        let (h, _) = parse_recent(&hourly, &spy, Interval::H1, LATER).unwrap();
         assert_eq!(h[0].open_time.as_millis(), 1_797_897_600_000);
+    }
+
+    /// A poll time after every bar of the canned replies (2030-03-17).
+    const LATER: i64 = 1_900_000_000_000;
+
+    /// Real SPY daily reply (2026-12-28 13:31 UTC, Monday): the forming
+    /// bar is labelled 00:00 UTC of the day it ends, like closed ones. Had
+    /// eToro stamped the forming row otherwise (now, or its 17:00 New York
+    /// open), that row is dropped, not a decode error failing every poll;
+    /// a closed row off midnight still is one.
+    #[test]
+    fn an_odd_forming_daily_label_is_dropped_not_fatal() {
+        let now = 1_798_464_703_000; // 2026-12-28T13:31:43Z
+        let reply = r#"{"interval":"OneDay","candles":[{"instrumentId":3000,"candles":[{"instrumentID":3000,"fromDate":"2026-12-28T00:00:00Z","open":738.6699,"high":738.6699,"low":734.9299,"close":735.98,"volume":318460.0},{"instrumentID":3000,"fromDate":"2026-12-24T00:00:00Z","open":735.11,"high":740.45,"low":734.27,"close":740.29,"volume":31028209.0},{"instrumentID":3000,"fromDate":"2026-12-23T00:00:00Z","open":728.89,"high":735.6,"low":725.3601,"close":735.12,"volume":31028209.0}],"rangeOpen":738.6699,"rangeClose":735.12,"rangeHigh":740.45,"rangeLow":725.3601,"volume":62374878.0}]}"#;
+        let spy: InstrumentId = "etoro:SPY".parse().unwrap();
+        let opens = |body: &str| -> (Vec<i64>, usize) {
+            let (bars, served) = parse_recent(body, &spy, Interval::D1, now).unwrap();
+            (
+                bars.iter().map(|c| c.open_time.as_millis()).collect(),
+                served,
+            )
+        };
+        // As served: the forming bar opened Sun 12-27 17:00 EST (22:00 UTC),
+        // the closed ones Wed 12-23 and Tue 12-22 at 22:00 UTC.
+        let (all, served) = opens(reply);
+        assert_eq!(served, 3);
+        assert_eq!(
+            all,
+            vec![1_798_408_800_000, 1_798_063_200_000, 1_797_976_800_000]
+        );
+        let (bars, _) = parse_recent(reply, &spy, Interval::D1, now).unwrap();
+        assert!(!closed_by(&bars[0], now));
+        assert!(closed_by(&bars[1], now));
+        // Forming row stamped with the poll time, or with its own open.
+        for label in ["2026-12-28T13:31:43Z", "2026-12-27T22:00:00Z"] {
+            let odd = reply.replace("2026-12-28T00:00:00Z", label);
+            assert_eq!(
+                opens(&odd),
+                (vec![1_798_063_200_000, 1_797_976_800_000], 3),
+                "{label}"
+            );
+        }
+        // A closed bar's row off midnight: refused, as before.
+        let closed_odd = reply.replace("2026-12-24T00:00:00Z", "2026-12-24T05:00:00Z");
+        assert!(parse_recent(&closed_odd, &spy, Interval::D1, now).is_err());
     }
 
     /// A daily bar is over at 17:00 New York the day after it opened: 25

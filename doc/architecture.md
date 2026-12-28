@@ -766,7 +766,9 @@ endpoint stamps a daily bar 00:00 UTC of the day it ends while the history
 endpoint behind backtests stamps the same bar (same four prices, checked
 on 1000 bars each of four instruments) at its 17:00 New York open:
 `etoro::market::daily_open` restamps live bars to the history's time (US
-daylight-saving rule) and a label not at midnight is refused, so a backtest
+daylight-saving rule) and a label not at midnight is refused on a row that
+could be a closed bar (the forming row, dropped anyway, is dropped with a
+debug log instead of failing every poll), so a backtest
 and a live run see one bar at one time. The same restamp lets
 `fetch-data` stand the recent endpoint in for the history one when that
 answers 5xx (`EtoroClient::history_or_recent`, daily and hourly only: the
