@@ -7,7 +7,9 @@
 //!   target exists, and each `python3` / `bash` script is in `research/`;
 //! - each row's strategy builds with its params (inline or a committed
 //!   file), symbols qualified as `backtest --params` does;
-//! - files it points to exist.
+//! - files it points to exist;
+//! - a row's statistics (bootstrap ranges against holding, PSR, MinTRL,
+//!   cost sweep, regimes) are well formed and name the flags behind them.
 //!
 //! Test-only: the page itself is static and reads the JSON in the browser.
 
@@ -75,6 +77,140 @@ struct Row {
     params_file: Option<String>,
     #[serde(default)]
     command: Option<String>,
+    #[serde(default)]
+    stats: Option<Stats>,
+}
+
+/// What `backtest --benchmark SYM --bootstrap N --cost-sweep --regimes`
+/// printed for a strategy row, copied by hand (the page shows it beside
+/// the row; `site/results.html` explains how to read it).
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Stats {
+    /// When the statistics were run (may be after the entry's `measured`).
+    measured: String,
+    /// The `--benchmark` run, in words: what the ranges are against.
+    benchmark: String,
+    /// The extra flags, appended to the row's own command.
+    flags: String,
+    /// The whole command instead, when the row's is not one `trade-bot
+    /// backtest` (a `make` target running several); it ends with `flags`.
+    #[serde(default)]
+    command: Option<String>,
+    /// 5–95% of the strategy's total return minus the benchmark's, and of
+    /// its annualized Sharpe minus the benchmark's: `[low, high]`.
+    vs_benchmark: Versus,
+    /// PSR(0), `0.9731`.
+    psr: String,
+    /// MinTRL in days; `None` at a Sharpe ≤ 0.
+    #[serde(default)]
+    min_track_days: Option<String>,
+    /// The cost sweep's verdict line.
+    cost_sweep: String,
+    regimes: Vec<RegimeRow>,
+    #[serde(default)]
+    note: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Versus {
+    return_pct: [String; 2],
+    sharpe: [String; 2],
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RegimeRow {
+    regime: String,
+    share_pct: String,
+    strategy_pct: String,
+    hold_pct: String,
+}
+
+/// A row's statistics are well formed: ranges ordered, PSR a probability,
+/// regime shares summing to 100% (each printed to 0.1), the flags those
+/// the statistics come from, the cost verdict one `cost_sweep` prints.
+fn check_stats(s: &Stats, r: &Row, page_updated: &str, what: &str) {
+    assert_eq!(r.role, "strategy", "{what}: stats belong on a strategy row");
+    let command = r.command.as_deref().expect("stats need the row's command");
+    assert!(
+        is_date(&s.measured) && s.measured.len() == 10 && s.measured.as_str() <= page_updated,
+        "{what}: stats measured"
+    );
+    assert!(!s.benchmark.trim().is_empty(), "{what}: stats benchmark");
+    for flag in ["--benchmark", "--bootstrap", "--cost-sweep", "--regimes"] {
+        assert!(s.flags.contains(flag), "{what}: stats flags lack {flag}");
+    }
+    let full = match &s.command {
+        Some(c) => {
+            assert!(
+                c.ends_with(&s.flags),
+                "{what}: stats command ends with its flags"
+            );
+            c.clone()
+        }
+        None => format!("{command} {}", s.flags),
+    };
+    assert!(
+        full.starts_with("trade-bot backtest "),
+        "{what}: stats come from one backtest: {full}"
+    );
+    check_command(&full, what);
+    for (pair, name) in [
+        (&s.vs_benchmark.return_pct, "return"),
+        (&s.vs_benchmark.sharpe, "sharpe"),
+    ] {
+        for v in pair {
+            assert!(
+                v.starts_with(['+', '-']),
+                "{what}: {name} range carries its sign"
+            );
+        }
+        assert!(
+            decimal(&pair[0], name) <= decimal(&pair[1], name),
+            "{what}: {name} range runs backwards"
+        );
+    }
+    let psr = decimal(&s.psr, "psr");
+    assert!(psr >= Decimal::ZERO && psr <= Decimal::ONE, "{what}: psr");
+    if let Some(d) = &s.min_track_days {
+        assert!(decimal(d, "min track") > Decimal::ZERO, "{what}: min track");
+    }
+    assert!(
+        s.cost_sweep.starts_with("edge gone at ×")
+            || s.cost_sweep == "behind holding even at 0 cost"
+            || s.cost_sweep == "still ahead at ×2",
+        "{what}: cost sweep {}",
+        s.cost_sweep
+    );
+    assert!(!s.regimes.is_empty(), "{what}: regimes");
+    let mut share = Decimal::ZERO;
+    let mut seen = HashSet::new();
+    for g in &s.regimes {
+        assert!(
+            ["bull", "sideways", "bear", "unknown"].contains(&g.regime.as_str()),
+            "{what}: regime {}",
+            g.regime
+        );
+        assert!(seen.insert(g.regime.as_str()), "{what}: regime twice");
+        share += decimal(&g.share_pct, "share");
+        for v in [&g.strategy_pct, &g.hold_pct] {
+            assert!(
+                v.starts_with(['+', '-']),
+                "{what}: regime return carries its sign"
+            );
+            decimal(v, "regime return");
+        }
+    }
+    let n = Decimal::from(s.regimes.len()) * Decimal::new(5, 2);
+    assert!(
+        (share - Decimal::ONE_HUNDRED).abs() <= n,
+        "{what}: regime shares sum to {share}"
+    );
+    if let Some(n) = &s.note {
+        assert!(!n.trim().is_empty());
+    }
 }
 
 fn root() -> PathBuf {
@@ -202,6 +338,7 @@ fn every_published_result_is_complete_and_reproducible() {
     assert!(page.results.len() >= 10, "{} results", page.results.len());
     let mut ids = HashSet::new();
     let mut built = 0;
+    let mut with_stats = 0;
     for e in &page.results {
         let what = e.id.as_str();
         assert!(ids.insert(e.id.clone()), "{what}: id used twice");
@@ -292,6 +429,10 @@ fn every_published_result_is_complete_and_reproducible() {
             if let Some(n) = &r.note {
                 assert!(!n.trim().is_empty());
             }
+            if let Some(stats) = &r.stats {
+                check_stats(stats, r, &page.updated, &what);
+                with_stats += 1;
+            }
             if let Some(command) = &r.command {
                 check_command(command, &what);
                 reproducible = true;
@@ -334,6 +475,7 @@ fn every_published_result_is_complete_and_reproducible() {
         }
     }
     assert!(built >= 10, "only {built} rows built");
+    assert!(with_stats >= 8, "only {with_stats} rows with statistics");
 }
 
 /// The Results page and the main page link to each other.

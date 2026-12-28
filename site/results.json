@@ -50,7 +50,52 @@
      "sharpe": "0.99",
      "strategy": "rhai",
      "params": "script = \"research/fng.rhai\"\ncoin = \"BTCUSDT\"\nquote_amount = \"1000\"\nmax_age_days = 3\nbuy_below = 100\nsell_above = 101\nmin_fng = 60\n",
-     "command": "trade-bot backtest --venue binance --strategy rhai --symbol BTCUSDT --interval 4h --from 2018-03-01 --to 2026-12-01 --initial-cash 3000 --fee 0.001 --slippage-bps 5 --history-len 300 --params p.toml --indicators crypto_fng"
+     "command": "trade-bot backtest --venue binance --strategy rhai --symbol BTCUSDT --interval 4h --from 2018-03-01 --to 2026-12-01 --initial-cash 3000 --fee 0.001 --slippage-bps 5 --history-len 300 --params p.toml --indicators crypto_fng",
+     "stats": {
+      "measured": "2026-12-28",
+      "benchmark": "buy and hold BTCUSDT, 99% of the cash at once, same costs (17,100.38 at the end)",
+      "flags": "--benchmark BTCUSDT --bootstrap 1000 --cost-sweep --regimes",
+      "vs_benchmark": {
+       "return_pct": [
+        "-12783.82",
+        "+158.07"
+       ],
+       "sharpe": [
+        "-0.15",
+        "+0.84"
+       ]
+      },
+      "psr": "0.9982",
+      "min_track_days": "1016",
+      "cost_sweep": "behind holding even at 0 cost",
+      "regimes": [
+       {
+        "regime": "bull",
+        "share_pct": "53.9",
+        "strategy_pct": "+86.22",
+        "hold_pct": "+333.20"
+       },
+       {
+        "regime": "bear",
+        "share_pct": "32.4",
+        "strategy_pct": "+7.86",
+        "hold_pct": "-45.67"
+       },
+       {
+        "regime": "sideways",
+        "share_pct": "12.9",
+        "strategy_pct": "+12.65",
+        "hold_pct": "+200.04"
+       },
+       {
+        "regime": "unknown",
+        "share_pct": "0.8",
+        "strategy_pct": "+0.00",
+        "hold_pct": "-18.49"
+       }
+      ],
+      "note": "Holding here is all in, this row $1,000 of $3,000, so the return range compares unequal exposure; the Sharpe range does not depend on size and crosses 0: its Sharpe lead is not distinguishable from luck"
+     }
     },
     {
      "name": "buy ≤ 20, sell ≥ 90 (contrarian)",
@@ -207,7 +252,52 @@
      "sharpe": "1.08",
      "strategy": "rhai",
      "params": "script = \"research/term_hold.rhai\"\ncoin = \"SPY\"\nquote_amount = \"9000\"\nterm_max = \"1.1\"\nmax_age_days = 6\n",
-     "command": "trade-bot backtest --venue etoro --strategy rhai --symbol SPY --interval 1d --from 2019-01-01 --to 2026-12-01 --initial-cash 10000 --slippage-bps 5 --history-len 300 --params p.toml --indicators vix,vix3m"
+     "command": "trade-bot backtest --venue etoro --strategy rhai --symbol SPY --interval 1d --from 2019-01-01 --to 2026-12-01 --initial-cash 10000 --slippage-bps 5 --history-len 300 --params p.toml --indicators vix,vix3m",
+     "stats": {
+      "measured": "2026-12-28",
+      "benchmark": "buy and hold SPY, 99% of the cash at once, same costs (30,940.54 at the end)",
+      "flags": "--benchmark SPY --bootstrap 1000 --cost-sweep --regimes",
+      "vs_benchmark": {
+       "return_pct": [
+        "-246.21",
+        "+50.00"
+       ],
+       "sharpe": [
+        "-0.14",
+        "+0.55"
+       ]
+      },
+      "psr": "0.9987",
+      "min_track_days": "860",
+      "cost_sweep": "behind holding even at 0 cost",
+      "regimes": [
+       {
+        "regime": "bull",
+        "share_pct": "45.3",
+        "strategy_pct": "+19.52",
+        "hold_pct": "+20.50"
+       },
+       {
+        "regime": "bear",
+        "share_pct": "6.4",
+        "strategy_pct": "+13.62",
+        "hold_pct": "+35.53"
+       },
+       {
+        "regime": "sideways",
+        "share_pct": "46.5",
+        "strategy_pct": "+69.04",
+        "hold_pct": "+62.22"
+       },
+       {
+        "regime": "unknown",
+        "share_pct": "1.8",
+        "strategy_pct": "+11.05",
+        "hold_pct": "+11.67"
+       }
+      ],
+      "note": "The Sharpe lead's range crosses 0 (two episodes, best of three thresholds): not distinguishable from luck"
+     }
     },
     {
      "name": "QQQ · buy and hold",
@@ -267,7 +357,52 @@
      "sharpe": "1.00",
      "strategy": "rhai",
      "params": "script = \"research/term_hold.rhai\"\ncoin = \"QQQ\"\nquote_amount = \"9000\"\nterm_max = \"1.1\"\nmax_age_days = 6\n",
-     "command": "trade-bot backtest --venue etoro --strategy rhai --symbol QQQ --interval 1d --from 2019-01-01 --to 2026-12-01 --initial-cash 10000 --slippage-bps 5 --history-len 300 --params p.toml --indicators vix,vix3m"
+     "command": "trade-bot backtest --venue etoro --strategy rhai --symbol QQQ --interval 1d --from 2019-01-01 --to 2026-12-01 --initial-cash 10000 --slippage-bps 5 --history-len 300 --params p.toml --indicators vix,vix3m",
+     "stats": {
+      "measured": "2026-12-28",
+      "benchmark": "buy and hold QQQ, 99% of the cash at once, same costs (44,236.08 at the end)",
+      "flags": "--benchmark QQQ --bootstrap 1000 --cost-sweep --regimes",
+      "vs_benchmark": {
+       "return_pct": [
+        "-551.58",
+        "-3.26"
+       ],
+       "sharpe": [
+        "-0.15",
+        "+0.33"
+       ]
+      },
+      "psr": "0.9973",
+      "min_track_days": "1011",
+      "cost_sweep": "behind holding even at 0 cost",
+      "regimes": [
+       {
+        "regime": "bull",
+        "share_pct": "61.6",
+        "strategy_pct": "+69.05",
+        "hold_pct": "+78.40"
+       },
+       {
+        "regime": "bear",
+        "share_pct": "7.8",
+        "strategy_pct": "+22.98",
+        "hold_pct": "+38.61"
+       },
+       {
+        "regime": "sideways",
+        "share_pct": "28.9",
+        "strategy_pct": "+27.34",
+        "hold_pct": "+56.70"
+       },
+       {
+        "regime": "unknown",
+        "share_pct": "1.8",
+        "strategy_pct": "+11.68",
+        "hold_pct": "+11.71"
+       }
+      ],
+      "note": "Return lag holds in 95% of resamples; the Sharpe lead's range crosses 0"
+     }
     }
    ],
    "verdict": "no-edge",
@@ -378,7 +513,53 @@
      "sharpe": "0.31",
      "strategy": "rhai",
      "params_file": "config/examples/macro/params/rhai-regime_trend.toml",
-     "command": "make macro-backtest"
+     "command": "make macro-backtest",
+     "stats": {
+      "measured": "2026-12-28",
+      "benchmark": "buy and hold BTCUSDT, 99% of the cash at once, same costs (13,188.32 at the end)",
+      "flags": "--benchmark BTCUSDT --bootstrap 1000 --cost-sweep --regimes",
+      "command": "trade-bot backtest --strategy rhai --symbol BTCUSDT --interval 4h --from 2018-01-01 --to 2026-12-01 --initial-cash 3000 --fee 0.001 --slippage-bps 5 --params config/examples/macro/params/rhai-regime_trend.toml --indicators vix,sp500 --benchmark BTCUSDT --bootstrap 1000 --cost-sweep --regimes",
+      "vs_benchmark": {
+       "return_pct": [
+        "-11897.09",
+        "+80.33"
+       ],
+       "sharpe": [
+        "-0.79",
+        "+0.19"
+       ]
+      },
+      "psr": "0.8205",
+      "min_track_days": "10473",
+      "cost_sweep": "behind holding even at 0 cost",
+      "regimes": [
+       {
+        "regime": "bull",
+        "share_pct": "53.0",
+        "strategy_pct": "+7.12",
+        "hold_pct": "+333.20"
+       },
+       {
+        "regime": "bear",
+        "share_pct": "31.8",
+        "strategy_pct": "+18.79",
+        "hold_pct": "-45.67"
+       },
+       {
+        "regime": "sideways",
+        "share_pct": "12.7",
+        "strategy_pct": "+9.69",
+        "hold_pct": "+200.04"
+       },
+       {
+        "regime": "unknown",
+        "share_pct": "2.6",
+        "strategy_pct": "-8.86",
+        "hold_pct": "-37.06"
+       }
+      ],
+      "note": "Holding here is all in, this row $1,000 of $3,000, so the return range compares unequal exposure; the Sharpe range does not depend on size"
+     }
     },
     {
      "name": "regime_trend + VIX/VIX3M ≤ 1",
@@ -675,7 +856,45 @@
      "note": "in the market 16% of the time",
      "strategy": "turn_of_month",
      "params": "coin = \"SPY\"\nenter_days = 2\nhold_bars = 3\nquote_amount = \"9000\"\nfee = \"0.0002\"\nslippage_bps = \"5\"\n",
-     "command": "trade-bot backtest --venue etoro --strategy turn_of_month --symbol SPY --interval 1d --from 2020-01-01 --to 2026-12-01 --initial-cash 10000 --slippage-bps 5 --history-len 100 --params p.toml"
+     "command": "trade-bot backtest --venue etoro --strategy turn_of_month --symbol SPY --interval 1d --from 2020-01-01 --to 2026-12-01 --initial-cash 10000 --slippage-bps 5 --history-len 100 --params p.toml",
+     "stats": {
+      "measured": "2026-12-28",
+      "benchmark": "buy and hold SPY, 99% of the cash at once, same costs (23,847.12 at the end)",
+      "flags": "--benchmark SPY --bootstrap 1000 --cost-sweep --regimes",
+      "vs_benchmark": {
+       "return_pct": [
+        "-343.32",
+        "+13.73"
+       ],
+       "sharpe": [
+        "-0.86",
+        "+0.50"
+       ]
+      },
+      "psr": "0.9537",
+      "min_track_days": "2416",
+      "cost_sweep": "behind holding even at 0 cost",
+      "regimes": [
+       {
+        "regime": "bull",
+        "share_pct": "49.0",
+        "strategy_pct": "+5.69",
+        "hold_pct": "+24.92"
+       },
+       {
+        "regime": "bear",
+        "share_pct": "7.3",
+        "strategy_pct": "+0.81",
+        "hold_pct": "+35.53"
+       },
+       {
+        "regime": "sideways",
+        "share_pct": "43.6",
+        "strategy_pct": "+22.40",
+        "hold_pct": "+34.56"
+       }
+      ]
+     }
     }
    ],
    "verdict": "no-edge",
@@ -721,7 +940,53 @@
      "sharpe": "0.62",
      "strategy": "sma_trend",
      "params_file": "config/examples/etoro/params/sma_trend-aapl.toml",
-     "command": "make etoro-stocks-backtest FROM=2024-01-01 TO=2026-11-01"
+     "command": "make etoro-stocks-backtest FROM=2024-01-01 TO=2026-11-01",
+     "stats": {
+      "measured": "2026-12-28",
+      "benchmark": "buy and hold SPY.RTH, 99% of the cash at once, same costs (16,235.19 at the end)",
+      "flags": "--benchmark SPY.RTH --bootstrap 1000 --cost-sweep --regimes",
+      "command": "trade-bot backtest --venue etoro --strategy sma_trend --symbol AAPL.RTH --interval 1d --from 2024-01-01 --to 2026-11-01 --slippage-bps 5 --fee 0.0002 --initial-cash 10000 --history-len 100 --params config/examples/etoro/params/sma_trend-aapl.toml --benchmark SPY.RTH --bootstrap 1000 --cost-sweep --regimes",
+      "vs_benchmark": {
+       "return_pct": [
+        "-95.19",
+        "+30.20"
+       ],
+       "sharpe": [
+        "-1.69",
+        "+0.31"
+       ]
+      },
+      "psr": "0.8530",
+      "min_track_days": "2534",
+      "cost_sweep": "behind holding even at 0 cost",
+      "regimes": [
+       {
+        "regime": "bull",
+        "share_pct": "57.0",
+        "strategy_pct": "+36.13",
+        "hold_pct": "+1.03"
+       },
+       {
+        "regime": "bear",
+        "share_pct": "0.5",
+        "strategy_pct": "+0.00",
+        "hold_pct": "+7.95"
+       },
+       {
+        "regime": "sideways",
+        "share_pct": "39.2",
+        "strategy_pct": "-4.95",
+        "hold_pct": "+40.96"
+       },
+       {
+        "regime": "unknown",
+        "share_pct": "3.3",
+        "strategy_pct": "-1.87",
+        "hold_pct": "+4.17"
+       }
+      ],
+      "note": "Holding SPY.RTH over AAPL.RTH's trend rule: the Sharpe range mostly below 0"
+     }
     },
     {
      "name": "top_k_momentum on AAPL, MSFT, AMZN, QQQ",
@@ -780,7 +1045,46 @@
      "sharpe": "0.76",
      "strategy": "tsmom_long_short",
      "params": "coins = [\"BTCUSDT\"]\ncapital = \"1000\"\nlookback = 180\nvol_period = 42\ntarget_vol = \"0.5\"\nmax_weight = \"1\"\nband = \"0.2\"\nfee = \"0.0005\"\nslippage_bps = \"2\"\n",
-     "command": "trade-bot backtest --venue binance-usdm --strategy tsmom_long_short --symbol BTCUSDT --interval 4h --from 2022-01-01 --to 2026-07-01 --initial-cash 1000 --fee 0.0005 --slippage-bps 2 --leverage 2 --margin isolated --params p.toml"
+     "command": "trade-bot backtest --venue binance-usdm --strategy tsmom_long_short --symbol BTCUSDT --interval 4h --from 2022-01-01 --to 2026-07-01 --initial-cash 1000 --fee 0.0005 --slippage-bps 2 --leverage 2 --margin isolated --params p.toml",
+     "stats": {
+      "measured": "2026-12-28",
+      "benchmark": "buy and hold BTCUSDT, 99% of the cash at once, same costs (508.12 at the end)",
+      "flags": "--benchmark BTCUSDT --bootstrap 1000 --cost-sweep --regimes",
+      "vs_benchmark": {
+       "return_pct": [
+        "+5.91",
+        "+610.20"
+       ],
+       "sharpe": [
+        "+0.19",
+        "+2.71"
+       ]
+      },
+      "psr": "0.9461",
+      "min_track_days": "1717",
+      "cost_sweep": "still ahead at ×2",
+      "regimes": [
+       {
+        "regime": "bull",
+        "share_pct": "55.6",
+        "strategy_pct": "+34.33",
+        "hold_pct": "+114.09"
+       },
+       {
+        "regime": "bear",
+        "share_pct": "31.8",
+        "strategy_pct": "+43.17",
+        "hold_pct": "-58.91"
+       },
+       {
+        "regime": "sideways",
+        "share_pct": "12.6",
+        "strategy_pct": "+14.07",
+        "hold_pct": "+42.39"
+       }
+      ],
+      "note": "The --benchmark run keeps --leverage 2, so holding here is 2x (−49.2%), not this entry's 1x hold row (−12.5%). The lead over it stays above 0 in 95% of resamples on this one coin and window; the ten-perp entry and the 2023–2026 rows still decide: no edge"
+     }
     },
     {
      "name": "buy and hold, 2022 only",
@@ -1209,7 +1513,52 @@
      "strategy": "sma_trend",
      "params": "coin = \"SPY\"\nsma_period = 50\nband_pct = \"0\"\nquote_amount = \"9000\"\nfee = \"0.0002\"\nslippage_bps = \"5\"\n",
      "command": "trade-bot backtest --venue etoro --strategy sma_trend --symbol SPY --interval 1d --from 2019-01-01 --to 2026-12-01 --initial-cash 10000 --slippage-bps 5 --history-len 300 --params p.toml --cash-interest tbill_3m",
-     "note": "1,626.62 of interest (half the rate: 17,561.74); without it 16,748.43"
+     "note": "1,626.62 of interest (half the rate: 17,561.74); without it 16,748.43",
+     "stats": {
+      "measured": "2026-12-28",
+      "benchmark": "buy and hold SPY, 99% of the cash at once, same costs (31,149.18 at the end)",
+      "flags": "--benchmark SPY --bootstrap 1000 --cost-sweep --regimes",
+      "vs_benchmark": {
+       "return_pct": [
+        "-377.21",
+        "-3.88"
+       ],
+       "sharpe": [
+        "-0.40",
+        "+0.55"
+       ]
+      },
+      "psr": "0.9965",
+      "min_track_days": "1073",
+      "cost_sweep": "behind holding even at 0 cost",
+      "regimes": [
+       {
+        "regime": "bull",
+        "share_pct": "45.3",
+        "strategy_pct": "+13.10",
+        "hold_pct": "+20.50"
+       },
+       {
+        "regime": "bear",
+        "share_pct": "6.4",
+        "strategy_pct": "+2.57",
+        "hold_pct": "+35.53"
+       },
+       {
+        "regime": "sideways",
+        "share_pct": "46.5",
+        "strategy_pct": "+51.04",
+        "hold_pct": "+62.22"
+       },
+       {
+        "regime": "unknown",
+        "share_pct": "1.8",
+        "strategy_pct": "+4.87",
+        "hold_pct": "+11.67"
+       }
+      ],
+      "note": "Return lag holds in 95% of resamples; the Sharpe lead's range crosses 0"
+     }
     }
    ],
    "verdict": "no-edge",
@@ -1333,7 +1682,52 @@
      "sharpe": "0.81",
      "strategy": "sma_trend",
      "params": "coin = \"SPY\"\nsma_period = 50\nband_pct = \"0\"\nquote_amount = \"9000\"\nfee = \"0.0002\"\nslippage_bps = \"5\"\nreinvest = true\n",
-     "command": "trade-bot backtest --venue etoro --strategy sma_trend --symbol SPY --interval 1d --from 2019-01-01 --to 2026-12-01 --initial-cash 10000 --slippage-bps 5 --history-len 300 --params p.toml"
+     "command": "trade-bot backtest --venue etoro --strategy sma_trend --symbol SPY --interval 1d --from 2019-01-01 --to 2026-12-01 --initial-cash 10000 --slippage-bps 5 --history-len 300 --params p.toml",
+     "stats": {
+      "measured": "2026-12-28",
+      "benchmark": "buy and hold SPY, 99% of the cash at once, same costs (30,940.54 at the end)",
+      "flags": "--benchmark SPY --bootstrap 1000 --cost-sweep --regimes",
+      "vs_benchmark": {
+       "return_pct": [
+        "-356.47",
+        "-2.08"
+       ],
+       "sharpe": [
+        "-0.58",
+        "+0.37"
+       ]
+      },
+      "psr": "0.9867",
+      "min_track_days": "1594",
+      "cost_sweep": "behind holding even at 0 cost",
+      "regimes": [
+       {
+        "regime": "bull",
+        "share_pct": "45.3",
+        "strategy_pct": "+11.63",
+        "hold_pct": "+20.50"
+       },
+       {
+        "regime": "bear",
+        "share_pct": "6.4",
+        "strategy_pct": "+2.13",
+        "hold_pct": "+35.53"
+       },
+       {
+        "regime": "sideways",
+        "share_pct": "46.5",
+        "strategy_pct": "+57.41",
+        "hold_pct": "+62.22"
+       },
+       {
+        "regime": "unknown",
+        "share_pct": "1.8",
+        "strategy_pct": "+4.74",
+        "hold_pct": "+11.67"
+       }
+      ],
+      "note": "Return lag holds in 95% of resamples"
+     }
     },
     {
      "name": "QQQ · buy and hold",
@@ -1369,7 +1763,51 @@
      "sharpe": "0.90",
      "strategy": "sma_trend",
      "params": "coin = \"QQQ\"\nsma_period = 50\nband_pct = \"0\"\nquote_amount = \"9000\"\nfee = \"0.0002\"\nslippage_bps = \"5\"\nreinvest = true\n",
-     "command": "trade-bot backtest --venue etoro --strategy sma_trend --symbol QQQ --interval 1d --from 2019-01-01 --to 2026-12-01 --initial-cash 10000 --slippage-bps 5 --history-len 300 --params p.toml"
+     "command": "trade-bot backtest --venue etoro --strategy sma_trend --symbol QQQ --interval 1d --from 2019-01-01 --to 2026-12-01 --initial-cash 10000 --slippage-bps 5 --history-len 300 --params p.toml",
+     "stats": {
+      "measured": "2026-12-28",
+      "benchmark": "buy and hold QQQ, 99% of the cash at once, same costs (44,236.08 at the end)",
+      "flags": "--benchmark QQQ --bootstrap 1000 --cost-sweep --regimes",
+      "vs_benchmark": {
+       "return_pct": [
+        "-660.19",
+        "+3.91"
+       ],
+       "sharpe": [
+        "-0.41",
+        "+0.36"
+       ]
+      },
+      "psr": "0.9936",
+      "min_track_days": "1263",
+      "cost_sweep": "behind holding even at 0 cost",
+      "regimes": [
+       {
+        "regime": "bull",
+        "share_pct": "61.6",
+        "strategy_pct": "+62.12",
+        "hold_pct": "+78.40"
+       },
+       {
+        "regime": "bear",
+        "share_pct": "7.8",
+        "strategy_pct": "+10.61",
+        "hold_pct": "+38.61"
+       },
+       {
+        "regime": "sideways",
+        "share_pct": "28.9",
+        "strategy_pct": "+33.92",
+        "hold_pct": "+56.70"
+       },
+       {
+        "regime": "unknown",
+        "share_pct": "1.8",
+        "strategy_pct": "+5.65",
+        "hold_pct": "+11.71"
+       }
+      ]
+     }
     }
    ]
   },
@@ -1427,7 +1865,52 @@
      "sharpe": "0.81",
      "strategy": "sma_trend",
      "params": "coin = \"BTCUSDT\"\nsma_period = 120\nband_pct = \"0\"\nquote_amount = \"1000\"\nfee = \"0.001\"\nslippage_bps = \"5\"\nreinvest = true\n",
-     "command": "trade-bot backtest --venue binance --strategy sma_trend --symbol BTCUSDT --interval 4h --from 2018-03-01 --to 2026-12-01 --initial-cash 3000 --fee 0.001 --slippage-bps 5 --history-len 600 --params p.toml"
+     "command": "trade-bot backtest --venue binance --strategy sma_trend --symbol BTCUSDT --interval 4h --from 2018-03-01 --to 2026-12-01 --initial-cash 3000 --fee 0.001 --slippage-bps 5 --history-len 600 --params p.toml",
+     "stats": {
+      "measured": "2026-12-28",
+      "benchmark": "buy and hold BTCUSDT, 99% of the cash at once, same costs (17,100.38 at the end)",
+      "flags": "--benchmark BTCUSDT --bootstrap 1000 --cost-sweep --regimes",
+      "vs_benchmark": {
+       "return_pct": [
+        "-11188.04",
+        "+696.74"
+       ],
+       "sharpe": [
+        "-0.30",
+        "+0.60"
+       ]
+      },
+      "psr": "0.9918",
+      "min_track_days": "1503",
+      "cost_sweep": "edge gone at ×0.9297 (still ahead at ×0.9219)",
+      "regimes": [
+       {
+        "regime": "bull",
+        "share_pct": "53.9",
+        "strategy_pct": "+163.56",
+        "hold_pct": "+333.20"
+       },
+       {
+        "regime": "bear",
+        "share_pct": "32.4",
+        "strategy_pct": "+21.87",
+        "hold_pct": "-45.67"
+       },
+       {
+        "regime": "sideways",
+        "share_pct": "12.9",
+        "strategy_pct": "+69.35",
+        "hold_pct": "+200.04"
+       },
+       {
+        "regime": "unknown",
+        "share_pct": "0.8",
+        "strategy_pct": "-2.23",
+        "hold_pct": "-18.49"
+       }
+      ],
+      "note": "Behind holding at the row's own costs; ahead only below ×0.93 of them"
+     }
     },
     {
      "name": "BTC · sma_trend 300, reinvest",
@@ -1439,7 +1922,52 @@
      "sharpe": "0.96",
      "strategy": "sma_trend",
      "params": "coin = \"BTCUSDT\"\nsma_period = 300\nband_pct = \"0\"\nquote_amount = \"1000\"\nfee = \"0.001\"\nslippage_bps = \"5\"\nreinvest = true\n",
-     "command": "trade-bot backtest --venue binance --strategy sma_trend --symbol BTCUSDT --interval 4h --from 2018-03-01 --to 2026-12-01 --initial-cash 3000 --fee 0.001 --slippage-bps 5 --history-len 600 --params p.toml"
+     "command": "trade-bot backtest --venue binance --strategy sma_trend --symbol BTCUSDT --interval 4h --from 2018-03-01 --to 2026-12-01 --initial-cash 3000 --fee 0.001 --slippage-bps 5 --history-len 600 --params p.toml",
+     "stats": {
+      "measured": "2026-12-28",
+      "benchmark": "buy and hold BTCUSDT, 99% of the cash at once, same costs (17,100.38 at the end)",
+      "flags": "--benchmark BTCUSDT --bootstrap 1000 --cost-sweep --regimes",
+      "vs_benchmark": {
+       "return_pct": [
+        "-10152.26",
+        "+1300.65"
+       ],
+       "sharpe": [
+        "-0.12",
+        "+0.77"
+       ]
+      },
+      "psr": "0.9978",
+      "min_track_days": "1065",
+      "cost_sweep": "edge gone at ×1.6719 (still ahead at ×1.6562)",
+      "regimes": [
+       {
+        "regime": "bull",
+        "share_pct": "53.9",
+        "strategy_pct": "+250.96",
+        "hold_pct": "+333.20"
+       },
+       {
+        "regime": "bear",
+        "share_pct": "32.4",
+        "strategy_pct": "+4.26",
+        "hold_pct": "-45.67"
+       },
+       {
+        "regime": "sideways",
+        "share_pct": "12.9",
+        "strategy_pct": "+124.09",
+        "hold_pct": "+200.04"
+       },
+       {
+        "regime": "unknown",
+        "share_pct": "0.8",
+        "strategy_pct": "-2.70",
+        "hold_pct": "-18.49"
+       }
+      ],
+      "note": "The lead over holding (+227.8 points) has a 5–95% range from far behind to far ahead, and Sharpe's crosses 0: not distinguishable from luck on this one path, and 300 bars was picked from four periods on this data"
+     }
     },
     {
      "name": "BTC · sma_trend 600, reinvest",
@@ -1451,7 +1979,52 @@
      "sharpe": "0.84",
      "strategy": "sma_trend",
      "params": "coin = \"BTCUSDT\"\nsma_period = 600\nband_pct = \"0\"\nquote_amount = \"1000\"\nfee = \"0.001\"\nslippage_bps = \"5\"\nreinvest = true\n",
-     "command": "trade-bot backtest --venue binance --strategy sma_trend --symbol BTCUSDT --interval 4h --from 2018-03-01 --to 2026-12-01 --initial-cash 3000 --fee 0.001 --slippage-bps 5 --history-len 600 --params p.toml"
+     "command": "trade-bot backtest --venue binance --strategy sma_trend --symbol BTCUSDT --interval 4h --from 2018-03-01 --to 2026-12-01 --initial-cash 3000 --fee 0.001 --slippage-bps 5 --history-len 600 --params p.toml",
+     "stats": {
+      "measured": "2026-12-28",
+      "benchmark": "buy and hold BTCUSDT, 99% of the cash at once, same costs (17,100.38 at the end)",
+      "flags": "--benchmark BTCUSDT --bootstrap 1000 --cost-sweep --regimes",
+      "vs_benchmark": {
+       "return_pct": [
+        "-11207.50",
+        "+855.44"
+       ],
+       "sharpe": [
+        "-0.24",
+        "+0.66"
+       ]
+      },
+      "psr": "0.9938",
+      "min_track_days": "1385",
+      "cost_sweep": "edge gone at ×1.2031 (still ahead at ×1.1875)",
+      "regimes": [
+       {
+        "regime": "bull",
+        "share_pct": "53.9",
+        "strategy_pct": "+226.90",
+        "hold_pct": "+333.20"
+       },
+       {
+        "regime": "bear",
+        "share_pct": "32.4",
+        "strategy_pct": "+13.67",
+        "hold_pct": "-45.67"
+       },
+       {
+        "regime": "sideways",
+        "share_pct": "12.9",
+        "strategy_pct": "+64.35",
+        "hold_pct": "+200.04"
+       },
+       {
+        "regime": "unknown",
+        "share_pct": "0.8",
+        "strategy_pct": "+0.00",
+        "hold_pct": "-18.49"
+       }
+      ],
+      "note": "Lead of +40.7 points, gone at ×1.2 costs; ranges cross 0"
+     }
     }
    ]
   },
@@ -2065,7 +2638,52 @@
      "note": "62 announcements, in the market 2.9% of the time; per event +21.1 bps before costs (t 2.34), hit rate 61%; 2019–2021 +11.7 bps (t 0.75, 23 events), 2022–Nov 2026 +26.7 bps (t 2.42, 39 events); selling at the 14:00 open instead: +20.0 bps",
      "strategy": "rhai",
      "params_file": "research/fomc/params.toml",
-     "command": "trade-bot backtest --venue etoro --strategy rhai --symbol SPY --interval 1h --from 2019-01-01 --to 2026-12-01 --initial-cash 10000 --slippage-bps 1 --history-len 10 --params research/fomc/params.toml"
+     "command": "trade-bot backtest --venue etoro --strategy rhai --symbol SPY --interval 1h --from 2019-01-01 --to 2026-12-01 --initial-cash 10000 --slippage-bps 1 --history-len 10 --params research/fomc/params.toml",
+     "stats": {
+      "measured": "2026-12-28",
+      "benchmark": "buy and hold SPY, 99% of the cash at once, same costs (30,939.50 at the end)",
+      "flags": "--benchmark SPY --bootstrap 1000 --cost-sweep --regimes",
+      "vs_benchmark": {
+       "return_pct": [
+        "-535.88",
+        "-25.13"
+       ],
+       "sharpe": [
+        "-1.14",
+        "+0.50"
+       ]
+      },
+      "psr": "0.9755",
+      "min_track_days": "2017",
+      "cost_sweep": "behind holding even at 0 cost",
+      "regimes": [
+       {
+        "regime": "bull",
+        "share_pct": "44.6",
+        "strategy_pct": "+2.54",
+        "hold_pct": "+21.13"
+       },
+       {
+        "regime": "bear",
+        "share_pct": "6.3",
+        "strategy_pct": "+2.09",
+        "hold_pct": "+42.57"
+       },
+       {
+        "regime": "sideways",
+        "share_pct": "42.1",
+        "strategy_pct": "+5.92",
+        "hold_pct": "+42.80"
+       },
+       {
+        "regime": "unknown",
+        "share_pct": "7.0",
+        "strategy_pct": "-0.17",
+        "hold_pct": "+20.59"
+       }
+      ],
+      "note": "Holding is run on the same 1h bars (30,939.50); the return lag holds in 95% of resamples"
+     }
     },
     {
      "name": "same, no costs",

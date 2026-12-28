@@ -151,6 +151,26 @@ footer .wrap { display: flex; justify-content: space-between; gap: 16px; flex-wr
       <li>Returns are on the starting cash. Positions are often sized below it so that losses never block the next entry.</li>
     </ul>
   </div>
+  <div class="note" id="ranges">
+    <strong>How to read the ranges.</strong> Some runs carry a <em>statistics</em> table under their rows.
+    <ul>
+      <li><em>Strategy − hold, 5–95%</em>: the run's per-bar returns and holding's, resampled together in blocks
+        1,000 times (stationary bootstrap). The range is where 90% of those reshuffled histories put the strategy's
+        lead over holding. A range that crosses 0 means the lead, or the lag, could be luck of the order things happened in.
+        It only reshuffles this history: a market it never met is not in it. The return range is in percentage
+        points of the starting cash; on BTC, where reshuffled holding can end thousands of percent up, it is very wide,
+        and the Sharpe range says more.</li>
+      <li><em>PSR</em>: the probability that the true Sharpe is above 0, given how many returns there are and their
+        shape. <em>Min. track</em>: how long a record at this Sharpe must run before PSR reaches 95%. Both assume
+        independent returns, so a trend rule's look better than they are.</li>
+      <li><em>Costs</em>: fees and slippage scaled 0× to 2× for both runs; says at what multiple a lead over holding
+        disappears, or that the strategy trails holding even at zero cost.</li>
+      <li><em>Regimes</em>: each bar labelled by the asset's trailing 200-day return (bull above +10%, bear below −10%,
+        else sideways); the strategy and holding compounded over each kind of bar.</li>
+      <li>One backtest, ranges included, never turns a verdict into an edge: settings chosen on the same data flatter it,
+        and only a walk-forward test decides.</li>
+    </ul>
+  </div>
 
   <div class="toolbar" role="group" aria-label="Filter results">
     <span class="label">verdict</span>
@@ -219,6 +239,30 @@ footer .wrap { display: flex; justify-content: space-between; gap: 16px; flex-wr
     return out;
   }
 
+  // The statistics a row carries (backtest --benchmark --bootstrap
+  // --cost-sweep --regimes), one table per result; "#ranges" explains them.
+  function stats(e) {
+    const rows = e.rows.filter((r) => r.stats);
+    if (!rows.length) return "";
+    const range = (r) => `${esc(r[0])} to ${esc(r[1])}`;
+    const body = rows.map((r) => {
+      const s = r.stats;
+      const reg = (s.regimes || []).map((g) => `${esc(g.regime)} ${esc(g.share_pct)}%: ${esc(g.strategy_pct)}% vs ${esc(g.hold_pct)}%`).join("<br>");
+      return `<tr>
+        <td class="name">${esc(r.name)}<span class="rownote">vs ${esc(s.benchmark)}; run ${esc(s.measured)}${s.note ? ". " + esc(s.note) + "." : ""}</span></td>
+        <td class="num">${range(s.vs_benchmark.return_pct)} pts</td>
+        <td class="num">${range(s.vs_benchmark.sharpe)}</td>
+        <td class="num">${esc(s.psr)}</td>
+        <td class="num">${s.min_track_days != null ? esc(s.min_track_days) + " d" : "never"}</td>
+        <td>${esc(s.cost_sweep)}</td>
+        <td style="white-space:nowrap">${reg}</td></tr>`;
+    }).join("");
+    return `<div class="table-wrap" style="margin-top:12px"><table>
+      <thead><tr><th>Statistics <a href="#ranges">(how to read)</a></th><th class="num">Return − hold, 5–95%</th><th class="num">Sharpe − hold, 5–95%</th>
+        <th class="num">PSR</th><th class="num">Min. track</th><th>Costs</th><th>Regimes: strategy vs hold</th></tr></thead>
+      <tbody>${body}</tbody></table></div>`;
+  }
+
   function card(e) {
     const rows = e.rows.map((r) => `<tr class="${r.role === "benchmark" ? "bench" : ""}">
         <td class="name">${esc(r.name)}${r.role === "benchmark" ? '<span class="role">benchmark</span>' : ""}${r.note ? `<span class="rownote">${esc(r.note)}</span>` : ""}</td>
@@ -239,6 +283,7 @@ footer .wrap { display: flex; justify-content: space-between; gap: 16px; flex-wr
       <div class="table-wrap"><table>
         <thead><tr><th>Run</th><th class="num">Equity</th><th class="num">Return</th><th class="num">Max drawdown</th><th class="num">Sharpe</th></tr></thead>
         <tbody>${rows}</tbody></table></div>
+      ${stats(e)}
       <p class="finding">${esc(e.finding)}</p>
       <details><summary>How to reproduce</summary>${reproduce(e)}</details>
     </article>`;
