@@ -1614,10 +1614,17 @@ these large names; it is what the examples use. About 6 extended and 12
 overnight covers the single stocks (overnight p90: AAPL 11.7, MSFT
 13.7). The overnight readings come from five nights (December 8 and 15
 to 18), so treat them as a level, not a precise rate.
-Daily history bars (what `fetch-data` caches) run 17:00 to 17:00 New York
-(21:00 or 22:00 UTC), checked on every cached eToro daily file 2026-12-28;
-the recent-bars endpoint a live run polls starts its daily bars at 00:00 UTC,
-so a daily live run and a daily backtest cut the day differently. Volume
+Daily bars run 17:00 to 17:00 New York (21:00 UTC in summer, 22:00 in
+winter). Both eToro endpoints serve the same daily bars but stamp them
+differently: the history endpoint (what `fetch-data` caches) at the 17:00
+open, the recent-bars endpoint a live run polls at 00:00 UTC of the day
+the bar ends. Checked 2026-12-28 on SPY, AAPL, AAPL.RTH and BTC: 1000
+daily bars each (back to 2022, both clock changes every year), all four
+prices equal once restamped. The live feed restamps each daily bar to the
+history's open time and polls hourly, so it takes a bar a few seconds
+after 17:00 New York, and a backtest and a daily live run see the same
+bars at the same times. Hourly bars match as served (UTC hours); 4h bars
+were not compared (the history endpoint answered 503). Volume
 figures are unreliable. eToro also lists
 `AAPL.24-7` with weekend prices; the bot hasn't been checked against it.
 

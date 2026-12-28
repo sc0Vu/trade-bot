@@ -4,7 +4,9 @@
 //! WebSocket's undocumented interval choice, so the feed polls: once at
 //! start, the last `warmup` closed bars per instrument as `Backfill`; then
 //! `lag` after every interval boundary, the newest closed bars, each new
-//! one as `Candle`, in (close time, id) order. A closed market just
+//! one as `Candle`, in (close time, id) order. Daily bars end at 17:00 New
+//! York, not at a UTC day boundary (`market` module docs): they are polled
+//! every hour, which 17:00 New York always falls on (21:00 or 22:00 UTC). A closed market just
 //! produces no bar (a stock over the weekend): not a stall. A bar that
 //! shows up after a newer one was already delivered can't be delivered
 //! without time running backwards: dropped with a warning. A poll that
@@ -122,6 +124,17 @@ impl EtoroFeed {
     }
 }
 
+/// How often (ms) to poll for bars of `interval`: once per bar, except
+/// daily bars, which end at 17:00 New York (`market::closed_by`; 23 or
+/// 25 hours apart across a clock change): every hour, so each is taken at
+/// the first hour boundary past its end, as with any other interval.
+fn poll_every(interval: Interval) -> i64 {
+    match interval {
+        Interval::D1 => Interval::H1.as_millis(),
+        other => other.as_millis(),
+    }
+}
+
 /// Longest single sleep while waiting for a boundary: the wall clock is
 /// re-read at least this often.
 const WAIT_STEP: Duration = Duration::from_secs(30);
@@ -186,7 +199,7 @@ impl MarketData for EtoroFeed {
             // awake (macOS), so a laptop asleep overnight polled hours or
             // days late (2026-11-20: a daily run saw no bar for 14 h). After
             // a sleep this polls at once and catches up.
-            let target = poll_target(now_ms(), self.interval.as_millis(), self.lag, self.failures);
+            let target = poll_target(now_ms(), poll_every(self.interval), self.lag, self.failures);
             while let Some(step) = wait_step(now_ms(), target) {
                 tokio::time::sleep(step).await;
             }
@@ -786,6 +799,20 @@ mod tests {
             10,
             Duration::from_secs(600),
         )
+    }
+
+    /// Daily bars end at 17:00 New York, an hour boundary in UTC: polled
+    /// hourly, a bar ending 22:00 UTC is asked for 5 s after it.
+    #[test]
+    fn daily_bars_are_polled_every_hour() {
+        assert_eq!(poll_every(Interval::D1), 3_600_000);
+        assert_eq!(poll_every(Interval::H4), 4 * 3_600_000);
+        // Mon 2026-12-21 21:59:00 UTC → 22:00:05.
+        let now = 1_797_890_340_000;
+        assert_eq!(
+            poll_target(now, poll_every(Interval::D1), LAG, 0),
+            1_797_890_405_000
+        );
     }
 
     fn ts(e: &MarketEvent) -> (String, i64) {

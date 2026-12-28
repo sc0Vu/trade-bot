@@ -86,7 +86,7 @@ fn nth_sunday(y: i64, m: i64, n: i64) -> i64 {
 /// Whether New York is on daylight time at UTC millisecond `ms`: from
 /// 7:00 UTC on the second Sunday of March (2:00 EST) to 6:00 UTC on the
 /// first Sunday of November (2:00 EDT).
-fn us_daylight_saving(ms: i64) -> bool {
+pub(crate) fn us_daylight_saving(ms: i64) -> bool {
     let year = year_of(ms.div_euclid(86_400_000));
     let start = nth_sunday(year, 3, 2) * 86_400_000 + 7 * 3_600_000;
     let end = nth_sunday(year, 11, 1) * 86_400_000 + 6 * 3_600_000;

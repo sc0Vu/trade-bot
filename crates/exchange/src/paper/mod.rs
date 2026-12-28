@@ -21,6 +21,7 @@ pub use fill_model::{
     Decision, Execution, FillModel, NextOpenFillModel, OrderState, TouchFillModel, VolumeFillModel,
 };
 pub use perp::{PerpPaperBroker, PerpTerms};
+pub(crate) use slippage::us_daylight_saving;
 pub use slippage::{BpsSlippage, SlippageModel, UsSession};
 
 #[cfg(test)]

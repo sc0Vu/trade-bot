@@ -760,7 +760,16 @@ every position eToro opened carried.
 Fills are polled over REST. Close fees come from eToro's private
 WebSocket, the only place it reports them. A triggered MIT runs under a
 new order id, so its fill is found through the position it opened. Bars
-are polled over REST (eToro's candle channel is refused). A closed market
+are polled over REST (eToro's candle channel is refused). The recent-bars
+endpoint stamps a daily bar 00:00 UTC of the day it ends while the history
+endpoint behind backtests stamps the same bar (same four prices, checked
+on 1000 bars each of four instruments) at its 17:00 New York open:
+`etoro::market::daily_open` restamps live bars to the history's time (US
+daylight-saving rule) and a label not at midnight is refused, so a backtest
+and a live run see one bar at one time. A daily bar is taken once past both
+its stamped close and 17:00 New York (`closed_by`: across a clock change it
+lasts 23 or 25 hours), polled hourly since 17:00 New York is an hour
+boundary in UTC. A closed market
 is reported as a session (`MarketSession`), not a halt: eToro takes
 orders while closed and fills them at the open, where a backtest fills
 them too, so strategies keep deciding (a daily stock bar closes after the

@@ -15,6 +15,17 @@
 //!   still-forming bar included (dropped here), prices JSON numbers read
 //!   from the text. The live feed's source.
 //!
+//! Both endpoints serve the same bars, but stamp a daily one differently
+//! (checked 2026-12-28 on SPY, AAPL, AAPL.RTH, BTC: 1000 bars each, every
+//! one equal in all four prices): the date-range bar opens 17:00 New York
+//! (21:00 UTC in summer, 22:00 in winter) and runs to 17:00 the next day;
+//! the recent endpoint labels that same bar 00:00 UTC of the day it ends.
+//! [`EtoroClient::recent`] restamps it as the date-range endpoint does
+//! (`daily_open`), so a live run and a backtest on cached history see one
+//! bar with one open time. Hourly bars agree as served (UTC hours); 4h bars
+//! from the recent endpoint are UTC 4-hour aggregates of its hourly ones,
+//! the date-range endpoint's 4h not compared (it answered 503).
+//!
 //! Volume is often null (crypto): candles carry volume 0, quote volume 0.
 
 use super::VENUE;
@@ -272,7 +283,7 @@ impl EtoroClient {
             .await?;
         let mut bars = parse_recent(&body, instrument, interval)?;
         let now = now_millis();
-        bars.retain(|c| c.close_time.as_millis() < now);
+        bars.retain(|c| closed_by(c, now));
         bars.sort_by_key(|c| c.open_time);
         let drop = bars.len().saturating_sub(n);
         bars.drain(..drop);
@@ -819,7 +830,51 @@ pub(crate) fn parse_history(
         .collect()
 }
 
-/// A recent-candles reply (prices JSON numbers, read from the text).
+const HOUR_MS: i64 = 3_600_000;
+const DAY_MS: i64 = 86_400_000;
+
+/// UTC ms of 17:00 New York on UTC day number `day` (days since
+/// 1970-01-01): 21:00 UTC on daylight time, else 22:00. The clocks change
+/// at 2:00 local, so 17:00 on a switch day is already on the new time.
+fn new_york_five_pm(day: i64) -> i64 {
+    let summer = day * DAY_MS + 21 * HOUR_MS;
+    if crate::paper::us_daylight_saving(summer) {
+        summer
+    } else {
+        summer + HOUR_MS
+    }
+}
+
+/// Open time, as the date-range endpoint stamps it, of the daily bar the
+/// recent endpoint labels `label` (00:00 UTC of the day the bar ends):
+/// 17:00 New York the day before (module docs). A label not at midnight
+/// is refused: eToro changed its stamping, and a guess would put live and
+/// backtest bars apart again.
+pub(crate) fn daily_open(label: i64) -> Result<i64, ExchangeError> {
+    if label.rem_euclid(DAY_MS) != 0 {
+        return Err(decode(format!(
+            "daily candle at {} is not at 00:00 UTC",
+            iso(label)
+        )));
+    }
+    Ok(new_york_five_pm(label.div_euclid(DAY_MS) - 1))
+}
+
+/// Whether `c` is over at `now` (ms). A daily bar ends at 17:00 New York,
+/// which across a clock change is 23 or 25 hours after it opened while
+/// its `close_time` is open + 1 day − 1 ms, as the date-range endpoint's
+/// bars are stamped: it must be past both, else a 25-hour bar (BTC, the
+/// Sunday clocks go back) would be taken an hour before its last trade.
+pub(crate) fn closed_by(c: &Candle, now: i64) -> bool {
+    let stamped = c.close_time.as_millis() < now;
+    if c.interval != Interval::D1 {
+        return stamped;
+    }
+    stamped && new_york_five_pm(c.open_time.as_millis().div_euclid(DAY_MS) + 1) <= now
+}
+
+/// A recent-candles reply (prices JSON numbers, read from the text); a
+/// daily bar restamped by [`daily_open`].
 pub(crate) fn parse_recent(
     body: &str,
     instrument: &InstrumentId,
@@ -858,10 +913,16 @@ pub(crate) fn parse_recent(
                 Some(v) if v.get() != "null" => raw_decimal(v, "volume")?,
                 _ => Decimal::ZERO,
             };
+            let from = parse_iso(&row.from_date)?;
+            let open = if interval == Interval::D1 {
+                daily_open(from)?
+            } else {
+                from
+            };
             out.push(candle(
                 instrument,
                 interval,
-                parse_iso(&row.from_date)?,
+                open,
                 [
                     raw_decimal(row.open, "open")?,
                     raw_decimal(row.high, "high")?,
@@ -1113,6 +1174,92 @@ mod tests {
         assert_eq!(bars[0].close.get(), dec!(350.82));
         assert_eq!(bars[0].volume.get(), dec!(15009.0));
         assert_eq!(bars[1].volume.get(), dec!(0));
+    }
+
+    /// Real recent-endpoint SPY daily rows (2026-12-28) restamp onto the
+    /// date-range endpoint's bars, read from fetch-data's cache of it:
+    /// same open time, same prices. Winter (22:00 UTC), summer (21:00),
+    /// and the Sunday-evening bars right after both clock changes.
+    #[test]
+    fn recent_daily_bars_take_the_history_open_time() {
+        let recent = r#"{"interval":"OneDay","candles":[{"instrumentId":3000,"candles":[
+            {"instrumentID":3000,"fromDate":"2026-12-22T00:00:00Z","open":731.5,"high":732.99,"low":724.53,"close":728.89,"volume":31028209.0},
+            {"instrumentID":3000,"fromDate":"2026-11-02T00:00:00Z","open":758.45,"high":763.85,"low":751.61,"close":753.2,"volume":29142288.0},
+            {"instrumentID":3000,"fromDate":"2026-07-15T00:00:00Z","open":751.83,"high":755.57,"low":750.21,"close":754.18,"volume":24983366.0},
+            {"instrumentID":3000,"fromDate":"2026-03-09T00:00:00Z","open":661.51,"high":679.8301,"low":656.8,"close":677.49,"volume":50574160.0}]}]}"#;
+        let spy: InstrumentId = "etoro:SPY".parse().unwrap();
+        let got: Vec<_> = parse_recent(recent, &spy, Interval::D1)
+            .unwrap()
+            .iter()
+            .map(|c| {
+                (
+                    c.open_time.as_millis(),
+                    c.close_time.as_millis(),
+                    [c.open, c.high, c.low, c.close].map(|p| p.get()),
+                )
+            })
+            .collect();
+        // data/klines/etoro/SPY-1d.jsonl, written by fetch-data.
+        assert_eq!(
+            got,
+            vec![
+                // Mon 2026-12-21 17:00 EST.
+                (
+                    1_797_890_400_000,
+                    1_797_976_799_999,
+                    [dec!(731.5), dec!(732.99), dec!(724.53), dec!(728.89)]
+                ),
+                // Sun 2026-11-01 17:00 EST (clocks went back that morning).
+                (
+                    1_793_570_400_000,
+                    1_793_656_799_999,
+                    [dec!(758.45), dec!(763.85), dec!(751.61), dec!(753.2)]
+                ),
+                // Tue 2026-07-14 17:00 EDT.
+                (
+                    1_784_062_800_000,
+                    1_784_149_199_999,
+                    [dec!(751.83), dec!(755.57), dec!(750.21), dec!(754.18)]
+                ),
+                // Sun 2026-03-08 17:00 EDT (clocks went forward that morning).
+                (
+                    1_773_003_600_000,
+                    1_773_089_999_999,
+                    [dec!(661.51), dec!(679.8301), dec!(656.8), dec!(677.49)]
+                ),
+            ]
+        );
+        let off = recent.replace("2026-12-22T00:00:00Z", "2026-12-22T05:00:00Z");
+        assert!(parse_recent(&off, &spy, Interval::D1).is_err());
+        // Other intervals keep eToro's time as served.
+        let hourly = recent.replace("OneDay", "OneHour");
+        let h = parse_recent(&hourly, &spy, Interval::H1).unwrap();
+        assert_eq!(h[0].open_time.as_millis(), 1_797_897_600_000);
+    }
+
+    /// A daily bar is over at 17:00 New York the day after it opened: 25
+    /// hours after a Saturday 17:00 EDT open (BTC; clocks back on Sunday),
+    /// so not at its stamped close; 23 hours after a Saturday 17:00 EST
+    /// open, taken at its stamped close, an hour after its last trade.
+    #[test]
+    fn a_daily_bar_closes_at_five_pm_new_york() {
+        let btc: InstrumentId = "etoro:BTC".parse().unwrap();
+        let p = [dec!(1); 4];
+        // Sat 2026-10-31 21:00 UTC = 17:00 EDT; ends Sun 22:00 UTC (17:00 EST).
+        let long = candle(&btc, Interval::D1, 1_793_480_400_000, p, dec!(0)).unwrap();
+        let stamped = long.close_time.as_millis() + 1;
+        assert_eq!(stamped, 1_793_566_800_000); // Sun 21:00 UTC
+        assert!(!closed_by(&long, stamped));
+        assert!(!closed_by(&long, 1_793_570_399_999));
+        assert!(closed_by(&long, 1_793_570_400_000));
+        // Sat 2026-03-07 22:00 UTC = 17:00 EST; ends Sun 21:00 UTC (17:00 EDT).
+        let short = candle(&btc, Interval::D1, 1_772_920_800_000, p, dec!(0)).unwrap();
+        assert!(!closed_by(&short, 1_773_003_600_000));
+        assert!(closed_by(&short, 1_773_007_200_000));
+        // Hourly: the stamp alone.
+        let h = candle(&btc, Interval::H1, 1_773_003_600_000, p, dec!(0)).unwrap();
+        assert!(!closed_by(&h, 1_773_007_199_999));
+        assert!(closed_by(&h, 1_773_007_200_000));
     }
 
     /// Real replies (2026-11-18, 18:39 UTC): BARC.L closed, AAPL open.
