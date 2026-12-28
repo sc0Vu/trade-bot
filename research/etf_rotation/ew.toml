@@ -1,0 +1,9 @@
+capital = "9800"
+band = "0.99"
+fee = "0"
+slippage_bps = "6"
+[weights]
+SPY = "0.25"
+EFA = "0.25"
+IEF = "0.25"
+GLD = "0.25"

@@ -1,0 +1,7 @@
+coins = ["SPY", "EFA", "IEF", "GLD"]
+capital = "9800"
+fee = "0"
+slippage_bps = "6"
+[sweep]
+vol_period = [20, 60, 120]
+band = ["0.05", "0.10"]

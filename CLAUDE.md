@@ -1372,7 +1372,8 @@ by signed `GET /api/v3/account` + `canTrade`, bad key = error before first candl
    `EtoroBroker` ignores it (account books: not yet). Committed `config/dividends/etoro.toml` = ETFs
    (eToro lists none): SPY (State Street distributions xlsx, 6 dp) + QQQ
    (Nasdaq API), 2019-01-01 (eToro's cache start) → 2026-09, = stockanalysis.com on every shared
-   row; eToro SPY.RTH vs Nasdaq unadjusted closes: ratio flat 0.9984
+   row; TLT, IEF, EFA (iShares distributions table, Total Distribution = income only 2019–26; =
+   stockanalysis.com to 5 dp on shared rows; read 2026-12-28) and GLD (bullion trust: empty list) from 2019-01-01; eToro SPY.RTH vs Nasdaq unadjusted closes: ratio flat 0.9984
    2023–25 (unadjusted, as MSFT). Test `cli::dividends::
    the_committed_list_loads`. New distribution → add a row.
    Never inferred early from where data ends. `--delist-exit-hours`

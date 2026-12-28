@@ -1,0 +1,9 @@
+coins = ["SPY", "EFA", "IEF", "GLD"]
+k = 1
+lookback = 252
+min_momentum = "0"
+rebalance_every = "month"
+capital = "9800"
+band = "0.05"
+fee = "0"
+slippage_bps = "6"

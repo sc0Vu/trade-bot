@@ -1,0 +1,4 @@
+coin = "SPY"
+quote_amount = "9800"
+fee = "0"
+slippage_bps = "6"
