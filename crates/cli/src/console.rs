@@ -657,6 +657,14 @@ struct BacktestRequest {
     /// yardstick; `None`: no benchmark.
     #[serde(default)]
     benchmark: Option<String>,
+    /// Quote the benchmark buys with (`backtest --benchmark-amount`,
+    /// decimal text); `None` or empty: 99% of the cash.
+    #[serde(default)]
+    benchmark_amount: Option<String>,
+    /// The benchmark's leverage on a perpetual venue
+    /// (`--benchmark-leverage`); `None`: the run's.
+    #[serde(default)]
+    benchmark_leverage: Option<u32>,
     /// `binance-usdm` only.
     #[serde(default)]
     leverage: Option<u32>,
@@ -953,6 +961,13 @@ async fn run_backtest(
     if r.cost_sweep && r.benchmark.is_none() {
         return Err(bad("the cost sweep compares with the benchmark: pick one"));
     }
+    let amount = r
+        .benchmark_amount
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| parse_decimal(s).map_err(|e| bad(format!("benchmark amount: {e:#}"))))
+        .transpose()?;
     let main = args(name, &r.symbols, false)?;
     let (report, notes) = backtest_report(&main, params.clone())
         .await
@@ -993,8 +1008,10 @@ async fn run_backtest(
     let (benchmark, benchmark_error) = match &r.benchmark {
         None => (None, None),
         Some(sym) => {
-            let b = args("buy_and_hold".into(), std::slice::from_ref(sym), true)?;
-            match crate::benchmark_params(&b) {
+            let mut b = args("buy_and_hold".into(), std::slice::from_ref(sym), true)?;
+            crate::with_benchmark_leverage(&mut b, r.benchmark_leverage)
+                .map_err(|e| bad(format!("{e:#}")))?;
+            match crate::benchmark_params(&b, amount) {
                 Err(e) => (None, Some(format!("{e:#}"))),
                 Ok(p) => match backtest_report(&b, p).await {
                     Ok((rep, notes)) => {
@@ -1027,7 +1044,12 @@ async fn run_backtest(
     let mut benchmark = benchmark;
     if let (true, Some(sym), Some(bench)) = (r.cost_sweep, &r.benchmark, benchmark.as_mut()) {
         let sym = Symbol::new(sym).map_err(bad)?;
-        let sweep = crate::cost_sweep::run(&main, &params, &sym)
+        // The sweep's benchmark is sized as the one above.
+        let mut swept = main.clone();
+        swept.stats.benchmark = Some(sym.clone());
+        swept.stats.benchmark_amount = amount;
+        swept.stats.benchmark_leverage = r.benchmark_leverage;
+        let sweep = crate::cost_sweep::run(&swept, &params, &sym)
             .await
             .map_err(|e| bad(format!("cost sweep: {e:#}")))?;
         for (k, s, b) in [

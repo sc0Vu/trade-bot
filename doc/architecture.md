@@ -1648,6 +1648,13 @@ strategies and backtesting them. It adds no second backtester: requests
 become the same arguments the `backtest` command takes and run through
 the same function, and the benchmark is the `buy_and_hold` strategy on
 the same dates and costs. So a result on the page is the CLI's result.
+The benchmark buys once with 99% of the cash unless its amount field
+says otherwise (`--benchmark-amount`): a strategy that deploys $1,000 of
+$3,000 is compared with holding $1,000, not $2,970. Bootstrap ranges of
+the difference, the cost sweep and beta all compare whatever two curves
+they get, so unequal exposure shows up in them as edge or lag. On a
+perpetual venue `--benchmark-leverage` sets the benchmark's own leverage
+(default the run's): a 2x hold is liquidated where a 1x hold is not.
 Both columns also show Sortino, time in market, CAGR, Calmar, longest
 drawdown, profit factor, expectancy, turnover, one-day VaR / CVaR at
 95%, fees paid and Sharpe

@@ -250,8 +250,12 @@
         <input id="dpb_in" placeholder="2" spellcheck="false"></div>
       <div><label title="Close positions priced in a depegged coin at market (paid in that coin)"><input id="dpx_in" type="checkbox"> exit on depeg</label></div>
     </div>
-    <label for="bench">Benchmark: buy and hold</label>
-    <select id="bench"></select>
+    <div class="row">
+      <div><label for="bench">Benchmark: buy and hold</label>
+        <select id="bench"></select></div>
+      <div><label for="bamt_in" title="Quote the benchmark buys with, once: set it to what the strategy deploys (its quote_amount, notional or capital) to compare at equal exposure; the rest of the cash idles. At most the starting cash">with</label>
+        <input id="bamt_in" placeholder="empty = 99% of the cash" spellcheck="false"></div>
+    </div>
     <div class="bar"><button id="run" class="primary">Run backtest</button>
       <button id="peek" title="Rewrite the future at 10 cut points; the past must not change">Check lookahead</button>
       <button id="restart" title="Stop and restart from saved state at 10 points; the fills must not change">Check restart</button>
@@ -513,6 +517,7 @@ async function run() {
     slippage_bps: $("slip").value.trim(),
     history_len: parseInt($("hist").value, 10) || 500,
     benchmark: $("bench").value || null,
+    benchmark_amount: $("bamt_in").value.trim() || null,
     indicators: macroKeys(),
     risk_free: $("rf_in").value.trim() || null,
     cash_interest: $("ci_in").value.trim() || null,

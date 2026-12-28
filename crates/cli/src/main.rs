@@ -1712,6 +1712,18 @@ struct StatsArgs {
     /// printed after the strategy's.
     #[arg(long)]
     benchmark: Option<Symbol>,
+    /// Quote the benchmark buys with, once (`--benchmark-amount 1000`):
+    /// set it to what the strategy deploys (its `quote_amount`,
+    /// `notional`, `capital`) so the comparison is at equal exposure; the
+    /// rest of the cash idles, as the strategy's does. Omitted: 99% of
+    /// `--initial-cash` (room for the buy's fee). At most the cash.
+    #[arg(long, requires = "benchmark", value_parser = parse_positive_decimal)]
+    benchmark_amount: Option<Decimal>,
+    /// The benchmark's leverage on a perpetual venue (`--benchmark-leverage
+    /// 1`: holding the perp unleveraged beside a 2x strategy). Omitted: the
+    /// run's `--leverage`.
+    #[arg(long, requires = "benchmark")]
+    benchmark_leverage: Option<u32>,
     /// Resample the run's per-step returns this many times (stationary
     /// block bootstrap, fixed seed: reruns print the same) and print 5–95%
     /// ranges for total return, Sharpe and max drawdown; with
@@ -1908,14 +1920,17 @@ async fn backtest(a: BacktestArgs) -> anyhow::Result<()> {
     }
     let mut bench = None;
     if let Some(sym) = &a.stats.benchmark {
-        let b = benchmark_args(&a, sym);
-        let (r, notes) = backtest_report(&b, benchmark_params(&b)?)
+        let b = benchmark_args(&a, sym)?;
+        let (r, notes) = backtest_report(&b, benchmark_params(&b, a.stats.benchmark_amount)?)
             .await
             .context("benchmark")?;
         for n in notes {
             eprintln!("benchmark: {n}");
         }
-        println!("\nbenchmark: buy_and_hold {sym}\n{r}");
+        println!(
+            "\nbenchmark: buy_and_hold {sym}{}\n{r}",
+            benchmark_sizing(&a.stats)
+        );
         match report.versus(&r) {
             Some(rel) => println!(
                 "beta             {} (correlation {}, over {} shared steps)",
@@ -1993,7 +2008,10 @@ fn regimes(a: &BacktestArgs, report: &backtest::Report) -> anyhow::Result<stats:
 /// The benchmark run beside `a`: buy-and-hold of `sym` with `a`'s venue,
 /// period, cash, costs and history; only `sym`'s filings gate it (its
 /// universe); no kill switch, exposure cap or hedge (plain holding).
-fn benchmark_args(a: &BacktestArgs, sym: &Symbol) -> BacktestArgs {
+///
+/// Its leverage is `--benchmark-leverage` when given (perpetual venues
+/// only), else the run's; its amount is [`benchmark_params`]'s.
+fn benchmark_args(a: &BacktestArgs, sym: &Symbol) -> anyhow::Result<BacktestArgs> {
     let mut b = a.clone();
     b.strategy = "buy_and_hold".into();
     b.params = None;
@@ -2016,15 +2034,54 @@ fn benchmark_args(a: &BacktestArgs, sym: &Symbol) -> BacktestArgs {
     b.stats = StatsArgs::default();
     // The benchmark's universe is its one symbol: other mappings don't apply.
     b.source.source_symbol.retain(|(v, _)| v == sym);
-    b
+    with_benchmark_leverage(&mut b, a.stats.benchmark_leverage)?;
+    Ok(b)
 }
 
-/// buy_and_hold's params for the benchmark run `b` (its one symbol): 99%
-/// of the cash, so a quote-budget buy plus its fee fits (as the examples
-/// do); fee and slippage stated, unused in its decision.
-fn benchmark_params(b: &BacktestArgs) -> anyhow::Result<Params> {
+/// `--benchmark-leverage` on the benchmark run `b`: replaces the run's
+/// leverage on a perpetual venue; refused elsewhere (spot has none).
+fn with_benchmark_leverage(b: &mut BacktestArgs, leverage: Option<u32>) -> anyhow::Result<()> {
+    if let Some(l) = leverage {
+        anyhow::ensure!(
+            matches!(b.venue, Venue::BinanceUsdm | Venue::Hyperliquid),
+            "--benchmark-leverage is for --venue binance-usdm or hyperliquid"
+        );
+        anyhow::ensure!(l >= 1, "--benchmark-leverage must be >= 1");
+        b.leverage = Some(l);
+    }
+    Ok(())
+}
+
+/// How the benchmark is sized beyond the default, for its report's
+/// heading: ` with 1000 at 1x`, empty when neither flag is given.
+fn benchmark_sizing(s: &StatsArgs) -> String {
+    let mut t = String::new();
+    if let Some(x) = s.benchmark_amount {
+        t.push_str(&format!(" with {x}"));
+    }
+    if let Some(l) = s.benchmark_leverage {
+        t.push_str(&format!(" at {l}x"));
+    }
+    t
+}
+
+/// buy_and_hold's params for the benchmark run `b` (its one symbol):
+/// `amount` (`--benchmark-amount`, at most the cash), else 99% of the
+/// cash, so a quote-budget buy plus its fee fits (as the examples do); fee
+/// and slippage stated, unused in its decision.
+fn benchmark_params(b: &BacktestArgs, amount: Option<Decimal>) -> anyhow::Result<Params> {
     let sym = b.symbol.first().context("benchmark needs a symbol")?;
-    let budget = (b.initial_cash * Decimal::new(99, 2)).round_dp(2);
+    let budget = match amount {
+        Some(x) => {
+            anyhow::ensure!(
+                x > Decimal::ZERO && x <= b.initial_cash,
+                "--benchmark-amount {x} must be positive and at most --initial-cash {}",
+                b.initial_cash
+            );
+            x
+        }
+        None => (b.initial_cash * Decimal::new(99, 2)).round_dp(2),
+    };
     let text = format!(
         "coin = {coin}\nquote_amount = \"{budget}\"\nfee = \"{fee}\"\nslippage_bps = \"{slip}\"\n",
         coin = toml::Value::String(format!("{}:{sym}", b.venue.id())),
@@ -3346,18 +3403,195 @@ mod tests {
             panic!("not backtest");
         };
         let sym = a.stats.benchmark.clone().unwrap();
-        let b = benchmark_args(&a, &sym);
+        let b = benchmark_args(&a, &sym).unwrap();
         assert_eq!(b.strategy, "buy_and_hold");
         assert_eq!(b.symbol, vec![Symbol::new("ETHUSDT").unwrap()]);
         assert_eq!(b.guards.filings, vec!["ethusdt".to_owned()]);
         assert_eq!(b.kill_drawdown, None);
         assert_eq!(b.stats, StatsArgs::default());
-        let t: toml::Table = benchmark_params(&b).unwrap().parse("params").unwrap();
+        let t: toml::Table = benchmark_params(&b, None).unwrap().parse("params").unwrap();
         assert_eq!(t["coin"].as_str(), Some("binance:ETHUSDT"));
         assert_eq!(t["quote_amount"].as_str(), Some("990.00"));
         assert_eq!(t["fee"].as_str(), Some("0.001"));
         assert_eq!(t["slippage_bps"].as_str(), Some("5"));
-        strategy::build("buy_and_hold", &benchmark_params(&b).unwrap()).unwrap();
+        strategy::build("buy_and_hold", &benchmark_params(&b, None).unwrap()).unwrap();
+        let t: toml::Table = benchmark_params(&b, Some(Decimal::new(250, 0)))
+            .unwrap()
+            .parse("params")
+            .unwrap();
+        assert_eq!(t["quote_amount"].as_str(), Some("250"));
+        // More than the cash would only be refused at the buy: refused here.
+        let err = benchmark_params(&b, Some(Decimal::new(1001, 0))).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("at most --initial-cash"),
+            "{err:#}"
+        );
+    }
+
+    /// `--benchmark-leverage` replaces the run's leverage on a perpetual
+    /// venue only; spot has none to replace (refused, not ignored). The
+    /// sizing flags need `--benchmark`.
+    #[test]
+    fn the_benchmark_leverage_is_its_own_on_perps_only() {
+        let parse = |venue: &str, extra: &[&str]| {
+            let mut v = vec![
+                "cli",
+                "backtest",
+                "--venue",
+                venue,
+                "--strategy",
+                "sma_long_short",
+                "--symbol",
+                "BTCUSDT",
+                "--from",
+                "2024-01-01",
+                "--to",
+                "2024-02-01",
+                "--slippage-bps",
+                "5",
+            ];
+            v.extend_from_slice(extra);
+            Cli::try_parse_from(v).map(|c| match c.command {
+                Command::Backtest(a) => a,
+                _ => panic!("not backtest"),
+            })
+        };
+        let bench = |a: &BacktestArgs| benchmark_args(a, a.stats.benchmark.as_ref().unwrap());
+        let a = parse(
+            "binance-usdm",
+            &[
+                "--leverage",
+                "2",
+                "--benchmark",
+                "BTCUSDT",
+                "--benchmark-leverage",
+                "1",
+            ],
+        )
+        .unwrap();
+        assert_eq!(bench(&a).unwrap().leverage, Some(1));
+        let a = parse(
+            "binance-usdm",
+            &["--leverage", "2", "--benchmark", "BTCUSDT"],
+        )
+        .unwrap();
+        assert_eq!(bench(&a).unwrap().leverage, Some(2));
+        let a = parse(
+            "binance",
+            &["--benchmark", "BTCUSDT", "--benchmark-leverage", "1"],
+        )
+        .unwrap();
+        let err = bench(&a).err().unwrap();
+        assert!(format!("{err:#}").contains("binance-usdm"), "{err:#}");
+        assert!(parse("binance", &["--benchmark-amount", "100"]).is_err());
+        assert!(parse("binance-usdm", &["--benchmark-leverage", "1"]).is_err());
+        assert!(
+            parse(
+                "binance",
+                &["--benchmark", "BTCUSDT", "--benchmark-amount", "0"]
+            )
+            .is_err()
+        );
+    }
+
+    /// `--benchmark-amount` sizes the benchmark's one buy; the rest of the
+    /// cash idles. 1h bars at 100 (bars 0–4) then 200 (5–9), cash 1000, fee
+    /// 0.1% in the received asset (base on a buy), no slippage: decided at
+    /// bar 0's close, filled at bar 1's open 100. With 300: 3 BTC bought,
+    /// 2.997 kept, equity 700 + 2.997·200 = 1299.4. Default 99% (990): 9.9
+    /// bought, 9.8901 kept, 10 + 9.8901·200 = 1988.02.
+    #[tokio::test]
+    async fn the_benchmark_amount_sizes_its_buy() {
+        use bot_core::{
+            Asset, AssetClass, Candle, CandleSpec, Instrument, InstrumentSpec, Price, Qty,
+        };
+        use rust_decimal_macros::dec;
+        const HOUR: i64 = 3_600_000;
+        let dir = std::env::temp_dir().join(format!("bt-bench-amount-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let data = DataDir::new(dir.clone());
+        let id: InstrumentId = "binance:BTCUSDT".parse().unwrap();
+        data.write_instrument(
+            &Instrument::new(InstrumentSpec {
+                id: id.clone(),
+                class: AssetClass::Spot,
+                base: Asset::new("BTC").unwrap(),
+                quote: Asset::new("USDT").unwrap(),
+                tick_size: Price::new(dec!(0.01)),
+                lot_size: Qty::new(dec!(0.00001)),
+                min_qty: Qty::new(dec!(0.00001)),
+                min_notional: Notional::new(dec!(5)),
+                max_open_orders: None,
+                max_open_stops: None,
+                price_band: None,
+            })
+            .unwrap(),
+        )
+        .unwrap();
+        let bars: Vec<Candle> = (0..10)
+            .map(|i: i64| {
+                let p = Price::new(if i < 5 { dec!(100) } else { dec!(200) });
+                Candle::new(CandleSpec {
+                    instrument: id.clone(),
+                    interval: Interval::H1,
+                    open_time: Timestamp::from_millis(i * HOUR),
+                    close_time: Timestamp::from_millis(i * HOUR + HOUR - 1),
+                    open: p,
+                    high: p,
+                    low: p,
+                    close: p,
+                    volume: Qty::new(dec!(1)),
+                    quote_volume: Notional::new(p.get()),
+                })
+                .unwrap()
+            })
+            .collect();
+        data.write_klines(&id, Interval::H1, &bars).unwrap();
+        let equity = |extra: &[&str]| {
+            let mut v: Vec<String> = [
+                "cli",
+                "backtest",
+                "--strategy",
+                "sma_trend",
+                "--symbol",
+                "BTCUSDT",
+                "--interval",
+                "1h",
+                "--from",
+                "1970-01-01",
+                "--to",
+                "1970-01-02",
+                "--initial-cash",
+                "1000",
+                "--fee",
+                "0.001",
+                "--slippage-bps",
+                "0",
+                "--history-len",
+                "1",
+                "--benchmark",
+                "BTCUSDT",
+            ]
+            .map(String::from)
+            .to_vec();
+            v.extend(extra.iter().map(|s| s.to_string()));
+            v.push("--data-dir".into());
+            v.push(dir.display().to_string());
+            let Command::Backtest(a) = Cli::parse_from(v).command else {
+                panic!("not backtest");
+            };
+            async move {
+                let b = benchmark_args(&a, a.stats.benchmark.as_ref().unwrap()).unwrap();
+                let p = benchmark_params(&b, a.stats.benchmark_amount).unwrap();
+                let (r, notes) = backtest_report(&b, p).await.unwrap();
+                (r.final_equity.get(), notes)
+            }
+        };
+        let (e, notes) = equity(&["--benchmark-amount", "300"]).await;
+        assert_eq!(e, dec!(1299.4), "{notes:?}");
+        let (e, notes) = equity(&[]).await;
+        assert_eq!(e, dec!(1988.02), "{notes:?}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A spot + futures hedge (`--perp-symbol`) with `--benchmark`: the
@@ -3399,11 +3633,11 @@ mod tests {
             "binance",
             &["--perp-symbol", "BTCUSDT", "--perp-cash", "500"],
         );
-        let b = benchmark_args(&a, a.stats.benchmark.as_ref().unwrap());
+        let b = benchmark_args(&a, a.stats.benchmark.as_ref().unwrap()).unwrap();
         assert_eq!((b.leverage, b.clearance), (None, None));
         assert!(b.perp_symbol.is_empty() && b.perp_cash.is_none());
         let a = parse("binance-usdm", &[]);
-        let b = benchmark_args(&a, a.stats.benchmark.as_ref().unwrap());
+        let b = benchmark_args(&a, a.stats.benchmark.as_ref().unwrap()).unwrap();
         assert_eq!(b.leverage, Some(2));
         assert_eq!(b.clearance, Some(Decimal::new(1, 2)));
     }

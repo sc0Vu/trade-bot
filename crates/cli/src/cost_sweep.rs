@@ -136,14 +136,16 @@ pub async fn run(a: &BacktestArgs, params: &Params, sym: &Symbol) -> anyhow::Res
         let mut s = a.clone();
         s.cost_scale = k;
         s.stats = Default::default();
-        let mut b = benchmark_args(a, sym);
-        b.cost_scale = k;
+        let b = benchmark_args(a, sym);
+        let amount = a.stats.benchmark_amount;
         let params = params.clone();
         async move {
+            let mut b = b?;
+            b.cost_scale = k;
             let (rs, _) = backtest_report(&s, params)
                 .await
                 .with_context(|| format!("costs × {}", k.normalize()))?;
-            let (rb, _) = backtest_report(&b, benchmark_params(&b)?)
+            let (rb, _) = backtest_report(&b, benchmark_params(&b, amount)?)
                 .await
                 .with_context(|| format!("benchmark at costs × {}", k.normalize()))?;
             Ok((total(&rs), total(&rb)))

@@ -748,7 +748,13 @@ from +190% to +194%, so trend still trails holding by a wide margin.
 `--benchmark BTCUSDT` also backtests buy-and-hold of that symbol (cached on
 the same venue) with the same cash, fees, slippage and period, prints its
 report after the strategy's, and the strategy's beta and correlation to it,
-as the console does.
+as the console does. It buys once with 99% of the cash; a strategy that
+deploys only part of it (`quote_amount = "1000"` of 3,000) should be
+compared at the same exposure: `--benchmark-amount 1000`. On a perpetual
+venue the benchmark keeps the run's `--leverage` unless
+`--benchmark-leverage 1` holds it unleveraged (a 2x hold can be
+liquidated in a crash a 1x hold rides out). The console's benchmark row
+has the amount field.
 
 How much of a result is luck of the path? `--bootstrap 1000` resamples
 the run's per-step equity returns 1,000 times in blocks (a stationary
