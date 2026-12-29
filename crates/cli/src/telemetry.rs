@@ -7,7 +7,6 @@
 //! on without it. Money values (positions, cost basis, realized P&L) are
 //! exported only with `metrics.include_money`.
 
-use crate::config::MetricsSection;
 use bot_core::Decimal;
 use engine::{Observer, Snapshot};
 use rust_decimal::prelude::ToPrimitive;
@@ -26,20 +25,45 @@ pub const REALIZED_PNL: &str = "tradebot_realized_pnl";
 /// How often process metrics (memory, CPU, open files) are sampled.
 const PROCESS_EVERY: std::time::Duration = std::time::Duration::from_secs(15);
 
-/// Starts the exporter and the process sampler if enabled. Never fails the
-/// run.
-pub fn start(cfg: &MetricsSection) {
+/// Buckets of the fill slippage histogram, basis points (negative =
+/// better than the reference). Fills are few, so the engine's histograms
+/// are exported as buckets, not the exporter's default rolling summary: a
+/// quantile over hours of fills stays computable in Prometheus.
+const SLIPPAGE_BUCKETS: &[f64] = &[
+    -50.0, -20.0, -10.0, -5.0, -2.0, 0.0, 2.0, 5.0, 10.0, 20.0, 50.0, 100.0, 200.0,
+];
+/// Buckets of the order acknowledgement histogram, seconds.
+const ACK_BUCKETS: &[f64] = &[0.05, 0.1, 0.25, 0.5, 1.0, 2.0, 5.0, 10.0, 30.0];
+
+/// Starts the exporter and the process sampler if enabled, and publishes
+/// the run's assumed slippage ([`assumed_slippage`]). Never fails the run.
+pub fn start(config: &crate::config::Config) {
+    let cfg = &config.metrics;
     if !cfg.enabled {
         return;
     }
-    let installed = metrics_exporter_prometheus::PrometheusBuilder::new()
+    use metrics_exporter_prometheus::{Matcher, PrometheusBuilder};
+    let installed = PrometheusBuilder::new()
         .with_http_listener(cfg.listen)
-        .install();
+        .set_buckets_for_metric(
+            Matcher::Full(engine::metrics::FILL_SLIPPAGE.to_owned()),
+            SLIPPAGE_BUCKETS,
+        )
+        .and_then(|b| {
+            b.set_buckets_for_metric(
+                Matcher::Full(engine::metrics::ORDER_ACK.to_owned()),
+                ACK_BUCKETS,
+            )
+        })
+        .and_then(PrometheusBuilder::install);
     if let Err(e) = installed {
         tracing::warn!(error = %e, listen = %cfg.listen, "metrics exporter not started; trading continues");
         return;
     }
     tracing::info!(listen = %cfg.listen, "metrics at /metrics");
+    for (venue, bps) in assumed_slippage(config) {
+        metrics::gauge!(engine::metrics::ASSUMED_SLIPPAGE, "venue" => venue).set(shown(bps));
+    }
     tokio::spawn(async {
         let process = metrics_process::Collector::default();
         process.describe();
@@ -48,6 +72,33 @@ pub fn start(cfg: &MetricsSection) {
             tokio::time::sleep(PROCESS_EVERY).await;
         }
     });
+}
+
+/// The slippage the run assumes, per whitelisted venue, basis points: the
+/// paper model's `[paper] slippage_bps` (what a local paper broker
+/// applies), else the strategy's `slippage_bps` param (the estimate its
+/// backtest ran with); none when neither is set. Not money: a rate.
+pub fn assumed_slippage(config: &crate::config::Config) -> Vec<(String, Decimal)> {
+    let bps = match &config.paper {
+        Some(p) => Some(p.slippage_bps),
+        None => config
+            .strategy
+            .params
+            .get("slippage_bps")
+            .and_then(|v| v.as_str())
+            .and_then(|s| s.parse::<Decimal>().ok()),
+    };
+    let Some(bps) = bps else {
+        return Vec::new();
+    };
+    let mut venues: Vec<String> = config
+        .whitelist
+        .iter()
+        .map(|id| id.venue().to_string())
+        .collect();
+    venues.sort();
+    venues.dedup();
+    venues.into_iter().map(|v| (v, bps)).collect()
 }
 
 /// Feeds the live-state gauges, and the API's live view, from each engine
@@ -157,6 +208,48 @@ mod tests {
             .on_snapshot(&snapshot());
         });
         handle.render()
+    }
+
+    /// The paper model's rate wins (it is what the broker applies); else
+    /// the strategy's estimate; else nothing to compare against.
+    #[test]
+    fn the_assumed_slippage_is_the_paper_models_else_the_strategys() {
+        let paper = crate::config::Config::parse_str(
+            r#"
+            whitelist = ["max:BTCTWD"]
+            [exchange]
+            venue = "max"
+            [paper]
+            initial_cash = "30000"
+            fee = "0.0015"
+            slippage_bps = "20"
+            [strategy]
+            name = "dca"
+            params = { coin = "max:BTCTWD", quote_amount = "1000", every = "day", fee = "0.0015", slippage_bps = "7" }
+            "#,
+        )
+        .unwrap();
+        assert_eq!(assumed_slippage(&paper), vec![("max".to_owned(), dec!(20))]);
+        let strategy_only = |params: &str| {
+            crate::config::Config::parse_str(&format!(
+                r#"
+                whitelist = ["binance:BTCUSDT"]
+                [exchange]
+                [strategy]
+                name = "buy_and_hold"
+                params = {{ coin = "binance:BTCUSDT", quote_amount = "100", fee = "0.001"{params} }}
+                "#
+            ))
+        };
+        let own = strategy_only(r#", slippage_bps = "5""#).unwrap();
+        assert_eq!(
+            assumed_slippage(&own),
+            vec![("binance".to_owned(), dec!(5))]
+        );
+        // buy_and_hold requires the param; the rule needs only the table.
+        let mut none = own;
+        none.strategy.params.remove("slippage_bps");
+        assert!(assumed_slippage(&none).is_empty());
     }
 
     #[test]

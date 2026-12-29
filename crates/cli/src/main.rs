@@ -937,7 +937,7 @@ async fn run_local_paper<P: exchange::Provider + Sync>(
     if !cfg.paper.as_ref().is_some_and(|p| p.persist) {
         let fed = macro_live::WithIndicators::new(provider, indicators);
         let fed = guard_live::WithGuards::new(&fed, guard_live::sources(cfg)?);
-        telemetry::start(&cfg.metrics);
+        telemetry::start(cfg);
         let mut observer = paper_observer(cfg).await?;
         tracing::info!(
             provider = provider.id(),
@@ -1176,7 +1176,7 @@ async fn observe_run(
         }
         None => (None, None),
     };
-    telemetry::start(&cfg.metrics);
+    telemetry::start(cfg);
     let live = serve_api(cfg, books, network, api_token, quotes).await;
     Ok((
         telemetry::RunObserver {
