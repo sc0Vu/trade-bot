@@ -785,6 +785,11 @@ by signed `GET /api/v3/account` + `canTrade`, bad key = error before first candl
    `/api/v3/account` (weight 20), more in books → run stops. Others' open orders (manual, other
    software) only warned: books count own fills only; worst case bot order
    gets `-2010` (non-fatal rejection).
+   Fault matrix (`doc/fault-matrix.md`, 2026-12-29): crash before submit, timeout after accept, duplicate
+   fill, partial fill + restart, cancel/fill race, DB failure after a venue fill, stream loss, orphan `tb…` ×
+   Binance spot / USDⓈ-M / OKX / eToro / paper books, each cell = tests or n/a + reason; DB failure via
+   `test_db::FailingBooks` → run stops, next start's reconcile books the fill → `on_fill`. New broker /
+   reconcile rule → add its cases to the page.
    `run --paper` = testnet or demo only; `run --live` needs `mode = "live"` +
    `exchange.network = "live"` + `--i-understand` (`cli::gate`, all combos
    tested); fake-money run refuses `*.binance.com` URL overrides except the
@@ -2174,7 +2179,9 @@ deploy/        service/ (systemd + launchd templates for `trade-bot service`);
                Prometheus + Alertmanager + Loki/Alloy (tails `[log] file`) + Grafana
                compose, alerts.yml (+ promtool unit tests alerts_test.yml), dashboard;
                keep in sync with metric names and log keys (cli test pins alloy keys)
-doc/           architecture.md (human-facing; update with design changes), venues/README.md (capability matrix:
+doc/           architecture.md (human-facing; update with design changes), fault-matrix.md (fault-injection matrix:
+               case × venue → test names, each checked by `exchange::fault_matrix::every_listed_test_exists`:
+               rename a test → update the page), venues/README.md (capability matrix:
                implemented / verified on demo / real money, dated; keep in sync with README, site, this file),
                venues/etoro.md (eToro API
                behaviour, dated; add each new observation),
