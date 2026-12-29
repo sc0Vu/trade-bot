@@ -519,7 +519,8 @@ basis); peak from capital; equity ≤ peak·(1 − dd) → tripped: strategy mut
 `KillSwitchTripped` error (exit non-zero) + marker
 `data/kill-switch/<venue>-<network>-<name or strategy>.txt` (config `name`); marker present →
 start refused unless `--clear-kill-switch` (supervisor can't resume).
-`EngineConfig { .. }` literals end `..Default::default()` (new fields break no caller).
+`EngineConfig { .. }` literals end `..Default::default()` (new fields break no caller) unless every field is
+listed (cli run routes: clippy `needless_update`).
 `[limits] max_exposure` (`EngineConfig::max_exposure: Option<Notional>`, backtest `--max-exposure`):
 `engine::risk::check_exposure` after `to_order`, non-reduce-only Submits: bot exposure
 (`exchange::exposure`: Σ whitelist |notional(qty, last close)| (no close → |basis|) + what each
@@ -527,6 +528,18 @@ working/cancelling order could add, counted whole; order at last close else own 
 buy = budget, perps by |notional|, flip = growth of |qty|; unvaluable → budget full) + order's
 addition ≤ limit (exactly at = allowed); adds nothing (sale, cover, reduce-only) → passes; refused
 not clipped (`RiskRejection::OverExposure`, metric code `exposure`). Same in backtest.
+`[engine] daily_loss` (`EngineConfig::daily_loss: Option<DailyLoss { limit: Notional, flatten }>`, backtest
+`--daily-loss` [`--daily-loss-flatten`]): quote amount (P&L difference → no capital). P&L as the kill switch
+(`Run::pnl`) at each Candle BEFORE `on_event`; baseline = P&L at the last candle before the UTC day began (first
+candle: its own); P&L ≤ baseline − limit → Submits that `opens` refused until the next UTC day
+(`RiskRejection::DailyLoss`, code `daily_loss`; reductions pass, working orders kept; not a stop); `flatten` =
+`close_instrument` all, once per tripped day (not when killed). Metric `tradebot_daily_loss_total`, alert
+`DailyLossLimitHit`. `DayMark { day, baseline, tripped }` in `Snapshot.daily_loss` → books' `strategy_state` row
+`engine:daily_loss` (`day-mark-v1`) → `EngineConfig::daily_resume`, same UTC day only. Replay doesn't model it.
+`[engine] stale_after_bars` (`Option<u32>` ≥ 1, backtest `--stale-after-bars`): Submit that `opens` on an
+instrument whose newest close is > N × its interval before the event ts refused (`risk::is_stale`; no bar =
+stale; `RiskRejection::Stale`, code `stale`); event time, never the clock (parity). Catches decisions on another
+instrument whose bars stopped or on non-bar events; closed market (eToro weekend) counts as stale once N old.
 `[limits] account_max` (`exchange::account_cap::AccountCap`): order routes only
 (`Route::checks_account_max`; local paper refused at preflight); broker `submit`, orders that
 `exposure::opens`: account holdings + every open order on the account (anyone's: what it could add,
@@ -2232,6 +2245,7 @@ Layered; each source overrides one above:
   → `rate_limit::set_headroom` before any client: process-wide share of
   every venue's limits (Binance per IP, eToro per key, MAX); runs sharing
   an IP split it.
+- `[engine] daily_loss`, `daily_loss_flatten`, `stale_after_bars` (see engine risk).
 - `[limits] max_exposure`, `account_max` (positive strings; see engine risk); `[exchange]
   cancel_after_secs` (see Cancel-after).
 - Money fields TOML strings (`fee = "0.001"`); bare number errors
