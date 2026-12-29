@@ -157,6 +157,18 @@
     </section>
   </div>
 
+  <section id="peg-section" hidden>
+    <h2>Quote off its peg</h2>
+    <div class="scroll"><table>
+      <thead><tr><th class="l">Quote</th><th class="l">Peg</th><th>Cash held</th><th>Positions quoted in it</th></tr></thead>
+      <tbody id="pegs"></tbody>
+    </table></div>
+    <p class="fine">Shown while a quote stablecoin is off its USD peg (<code>[depeg]</code>): the cash the
+      run holds in it moves with the coin. A run can't leave its quote on its own except through
+      <code>[depeg] exit_to</code> (local paper); on a venue, convert by hand. Cash is blank when the broker
+      doesn't track it (a venue's books hold the bot's fills, not the account's balance).</p>
+  </section>
+
   <section id="ind-section" hidden>
     <h2>Market indicators</h2>
     <div class="scroll"><table>
@@ -348,6 +360,10 @@ function render(status) {
      size(o.size), utc(o.created_at)], "No working orders.");
   rows($("bars"), bars, (c) => [c.instrument, utc(c.close_time + 1), raw(c.open), raw(c.high), raw(c.low), raw(c.close)],
     "No bar yet.");
+  const quotes = live && live.quote_exposure ? live.quote_exposure : [];
+  $("peg-section").hidden = !quotes.some((q) => q.depegged);
+  rows($("pegs"), quotes, (q) => [left(q.asset), left(q.depegged ? "off its peg" : "on its peg"),
+    q.cash == null ? "–" : raw(q.cash), raw(q.quoted_positions)], "No quote asset.");
   const inds = live && live.indicators ? live.indicators : [];
   $("ind-section").hidden = !inds.length;
   rows($("indicators"), inds, (v) => [series(v.series), utc(v.day).slice(0, 10), raw(v.value), utc(v.known_at),

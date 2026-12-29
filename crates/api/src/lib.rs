@@ -674,6 +674,23 @@ mod tests {
             body["live"]["indicators"],
             serde_json::json!([{ "series": "vix", "day": 0, "value": "21.67", "known_at": 172_800_000 }])
         );
+
+        // The dashboard's depeg panel: cash an exact string, null when the
+        // broker doesn't track it.
+        tx.send_replace(Some(Snapshot {
+            quote_exposure: vec![engine::QuoteExposure {
+                asset: bot_core::Asset::new("USDT").unwrap(),
+                depegged: true,
+                cash: None,
+                quoted_positions: bot_core::Notional::new(dec!(1010)),
+            }],
+            ..Snapshot::default()
+        }));
+        let (_, body) = get(&format!("{base}/status")).await;
+        assert_eq!(
+            body["live"]["quote_exposure"],
+            serde_json::json!([{ "asset": "USDT", "depegged": true, "cash": null, "quoted_positions": "1010" }])
+        );
     }
 
     /// Money comes back as exact decimal strings, never JSON numbers.
