@@ -2114,6 +2114,48 @@ async fn backtest_report(
     a: &BacktestArgs,
     params: Params,
 ) -> anyhow::Result<(backtest::Report, Vec<String>)> {
+    let PreparedBacktest {
+        provider,
+        params,
+        config,
+        mut notes,
+    } = prepare_backtest(a, params).await?;
+    let mut strategy = strategy::build(&a.strategy, &params)?;
+    let mut report = run_backtest(&provider, strategy.as_mut(), params, &config).await?;
+    if let Some(key) = &a.risk_free {
+        notes.extend(
+            macro_data::fetch_missing(
+                &macro_data::Sources::default(),
+                &a.data_dir,
+                std::slice::from_ref(key),
+            )
+            .await?,
+        );
+        let rf = macro_data::risk_free(&a.data_dir, key)?;
+        report = report.with_risk_free(&rf);
+        if report.excess_sharpe.is_none() {
+            notes.push(format!(
+                "note: {key}: no rate at the run's start (or too few returns): \
+                 no Sharpe over it"
+            ));
+        }
+    }
+    Ok((report, notes))
+}
+
+/// The backtest `a` describes, built and not yet run: the provider (cached
+/// feed, paper broker, every replayed event), the params with bare symbols
+/// qualified, the engine config, and the notes about the data. `backtest`
+/// runs it for a report; `replay` runs it to explain decisions.
+struct PreparedBacktest {
+    provider: BacktestProvider,
+    params: Params,
+    config: EngineConfig,
+    notes: Vec<String>,
+}
+
+/// Builds the backtest `a` describes ([`PreparedBacktest`]).
+async fn prepare_backtest(a: &BacktestArgs, params: Params) -> anyhow::Result<PreparedBacktest> {
     let mut notes = Vec::new();
     let venue = a.venue.id();
     let mut ids: Vec<InstrumentId> = a
@@ -2416,7 +2458,6 @@ async fn backtest_report(
         }
     }
     notes.extend(suspect_notes(&provider));
-    let mut strategy = strategy::build(&a.strategy, &params)?;
     let config = EngineConfig {
         whitelist: ids,
         history_len: a.history_len,
@@ -2429,26 +2470,12 @@ async fn backtest_report(
         depeg: a.guards.depeg_gate(),
         max_exposure: a.max_exposure.map(Notional::new),
     };
-    let mut report = run_backtest(&provider, strategy.as_mut(), params, &config).await?;
-    if let Some(key) = &a.risk_free {
-        notes.extend(
-            macro_data::fetch_missing(
-                &macro_data::Sources::default(),
-                &a.data_dir,
-                std::slice::from_ref(key),
-            )
-            .await?,
-        );
-        let rf = macro_data::risk_free(&a.data_dir, key)?;
-        report = report.with_risk_free(&rf);
-        if report.excess_sharpe.is_none() {
-            notes.push(format!(
-                "note: {key}: no rate at the run's start (or too few returns): \
-                 no Sharpe over it"
-            ));
-        }
-    }
-    Ok((report, notes))
+    Ok(PreparedBacktest {
+        provider,
+        params,
+        config,
+        notes,
+    })
 }
 
 /// Moves above this between bars are reported before a backtest.
