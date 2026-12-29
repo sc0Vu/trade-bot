@@ -347,8 +347,9 @@ enum MarketEvent { Candle(Candle), Quote(Quote),
 // ratio_hop holding it waits, grid idles. Live-only (backtest gaps → cut).
 // Delisting: venue scheduled `instrument` to stop trading at `at` (None =
 // schedule withdrawn); ctx.delisting(id) / ctx.delisted(id) (now ≥ at). From
-// announcement risk refuses orders that could open/add (buy unless short;
-// sell when flat/short on a shortable class: spot = no buys); from at − EngineConfig.delist_exit
+// announcement risk refuses orders that could open/add (`exchange::exposure::opens_by`: buy unless
+// it only covers a short; sell unless it only reduces a long, shortable class only: spot = no buys; an order past
+// the position flips → opens; unknown size = opens; same rule for filing, depeg, daily-loss, stale, account_max); from at − EngineConfig.delist_exit
 // (`[engine] delist_exit_hours`, default 24) engine::exit_delisting each event
 // cancels working orders on it (once each), then once none working/cancelling
 // closes the lot-rounded position at market, reduce-only (sell long, buy short; dust stays); engine-own orders: no
@@ -552,7 +553,9 @@ instrument whose bars stopped or on non-bar events; closed market (eToro weekend
 `exposure` rules, stops whole, reduce-only 0; Binance spot `/api/v3/openOrders` no symbol, weight 80;
 USDⓈ-M `openOrders` + `openAlgoOrders` (weight 40 assumed); OKX `orders-pending` + algo, ≤ 10 pages; eToro
 pnl `orders` + `ordersForOpen`) + own working + other bots' reservations + order ≤ cap, else
-`Rejected(OVER_CAP)`; own orders and reservations the read already shows skipped by client / venue id
+`Rejected(OVER_CAP)`; foreign margined orders per instrument together: max(|held + Σbuys|, |held + Σsells|) − |held|;
+OKX foreign market buy without `tgtCcy` = quote budget; own orders and reservations the read already shows
+skipped by client / venue id
 (`AccountCap::placed`). Read at each check when older than `ACCOUNT_CAP_MAX_AGE` 5 s. Fail closed
 (`READ_FAILED`, FailureStreak); whitelisted coin without a close → refused (`NO_PRICE`); unpriceable
 asset → 0 + warn once; one quote across the whitelist (else `ExchangeError::Config`). Reservations shared
@@ -1350,11 +1353,11 @@ by signed `GET /api/v3/account` + `canTrade`, bad key = error before first candl
    initial + Σ(realized − basis)), `--fee` / `--slippage-bps` (default `[paper]`; no silent 0), `--db`, `--all`,
    `--json`. Books read-only (network stamp checked), cache only (no fetch). `cli::prepare_backtest` (split from
    `backtest_report`) builds the provider for [at − window, at + 3 bars) + warm-up; positions folded from books →
-   `BacktestProvider::with_opening(Opening { positions, cash })` (margined run with an open position refused).
+   `BacktestProvider::with_opening(Opening { positions, cash })` (margined run with an open position refused; a flat one's cash = the perp wallet / a hedge's spot cash).
    `backtest::explain::explain` = `engine::run` + recorder (hooks forwarded) → `Step` per event ts (events, fills,
    positions, open orders, indicators, overlay lines, routed signals, `Decided` with last close / market reference /
-   budget units, `Refusal`). `explain::compare`: replay order ↔ journal row (instrument, side, created_at), fills
-   totals + time gap; paper books by (instrument, side, ts); reproduced / differs / only in replay / only in books.
+   budget units, `Refusal`). `explain::compare`: replay order ↔ journal row (instrument, side, created_at; eToro `<id>.c<k>` /
+   `<id>.t<k>` legs grouped under `<id>`, fees per asset), fills totals + time gap; paper books by (instrument, side, ts); reproduced / differs / only in replay / only in books.
    Limits printed: model fills, fresh strategy state, cache ≠ live feed, working orders not carried, guards / kill
    switch / earn / engine-own exits not replayed. `replay backtest` = backtest flags + `--at`, trace only.
    Any error → exit 1. Checked on demo 2026-12-03 (5 spot dbs, eToro, USDⓈ-M after an 8-min
@@ -1485,7 +1488,8 @@ by signed `GET /api/v3/account` + `canTrade`, bad key = error before first candl
    quote-budget buy, set to the strategy's deployed amount for equal exposure; `--benchmark-leverage N`
    binance-usdm / hyperliquid only, default the run's; both need `--benchmark`; console `benchmark_amount`;
    a hedge's benchmark holds spot: `benchmark_args` drops `--leverage`/`--clearance` off perp venues)
-   (`benchmark_args` / `benchmark_params`, shared with the console), report + beta/correlation. PSR(0) +
+   (`benchmark_args` / `benchmark_params`, shared with the console; drops kill switch, daily loss,
+   `--depeg-exit`, `--depeg-exit-to`; keeps the depeg refusal and its symbol's filings), report + beta/correlation. PSR(0) +
    MinTRL always (Bailey & López de Prado 2012, `dsr::min_track_record`: 1 + (1 − γ₃SR + (γ₄−1)/4·SR²)
    (Φ⁻¹(0.95)/SR)², per-step SR, days = × mean step; none at SR ≤ 0; independent returns assumed).
    `--bootstrap N` (100..=100000): stationary block bootstrap (Politis & Romano 1994) of per-step equity
@@ -2331,7 +2335,10 @@ Not finished until all hold — per task, not at end:
   an accepted `Broker::submit`; fill latency not measured (= bar interval). Both bucketed (`SLIPPAGE_BUCKETS`,
   `ACK_BUCKETS`) + gauge `tradebot_assumed_slippage_bps` {venue}. `tradebot_reconcile_mismatch_total` {venue,
   kind balance|position|orphan|adopted|outside_close}. Alerts `SlippageAboveAssumed`, `OrderAckSlow`,
-  `BooksVenueMismatch` (promtool 3.5.0 passes).
+  `BooksVenueMismatch` (promtool 3.5.0 passes). `cli::telemetry::register_alerted_counters` registers alerted
+  counters at 0 on exporter start (kill switch, daily loss, rate limited, fills recovered, mismatch per venue ×
+  `MISMATCH_KINDS`); any-rise alerts = `increase(x[w]) > 0 or (x > 0 unless x offset w)`; a trip that ends the
+  process before a scrape → TradeBotDown + log line is the record.
   `run` exports via `[metrics]` (`cli::telemetry`): off by default, loopback
   unless `allow_public`, money gauges (position qty, cost basis, realized
   P&L) only with `include_money`; exporter failure = warning, never stops
