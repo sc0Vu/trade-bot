@@ -117,7 +117,9 @@ impl BacktestProvider {
     /// along, so a strategy that sizes from it (`reinvest`) sees what the
     /// live one saw. Spot only: a margined broker's isolated margins and
     /// wallet aren't in the books, so `broker()` refuses an opening with an
-    /// open position on a perpetual or hedge run.
+    /// open position on a perpetual or hedge run; a flat one's `cash`
+    /// becomes the perpetual wallet (a hedge: its spot cash; the futures
+    /// wallet stays `HedgeSetup::wallet`).
     pub fn with_opening(mut self, opening: Opening) -> Self {
         self.opening = Some(opening);
         self
@@ -142,6 +144,18 @@ impl BacktestProvider {
             positions: o.positions.clone(),
             last_close: Default::default(),
         }
+    }
+
+    /// The cash a margined broker starts with: the opening's (a replay
+    /// seeded flat from the books mid-run) if any, else
+    /// `PaperConfig::initial_cash`. The perpetual wallet (and a hedge's
+    /// spot cash) take it: dropping it started a replay at the configured
+    /// cash, not the books' (0 when the run's config held none → every
+    /// opening refused).
+    fn start_cash(&self) -> Notional {
+        self.opening
+            .as_ref()
+            .map_or(self.paper.initial_cash, |o| o.cash)
     }
 
     /// Refuses an opening with an open position on a margined run (see
@@ -532,7 +546,7 @@ impl Provider for BacktestProvider {
             )
             .with_dividend_terms(self.dividend_terms);
             let spot = match spots.first() {
-                Some(i) => spot.with_cash(i.quote.clone(), self.paper.initial_cash),
+                Some(i) => spot.with_cash(i.quote.clone(), self.start_cash()),
                 None => spot,
             };
             return Ok(Box::new(crate::split::SplitBroker {
@@ -551,7 +565,7 @@ impl Provider for BacktestProvider {
                     self.fill_model(),
                     Box::new(self.paper.slippage),
                     self.fees(),
-                    self.paper.initial_cash,
+                    self.start_cash(),
                     perp.clearance,
                 )?
                 .with_dividend_terms(self.dividend_terms),
@@ -669,6 +683,88 @@ mod tests {
             panic!("spot account expected");
         };
         assert_eq!(a.cash.unwrap().balance, Notional::new(dec!(50)));
+    }
+
+    /// A perpetual run with `initial_cash` 0 (a venue run's config holds
+    /// none) seeded flat from the books with 500 USDT: one 2x isolated BTC
+    /// perp. Before the fix the wallet stayed at `initial_cash` (0) and
+    /// every opening was refused for margin.
+    fn perp_setup() -> (Instrument, PerpSetup) {
+        use bot_core::margin::{Bracket, Brackets, MarginMode};
+        use bot_core::{AssetClass, InstrumentSpec};
+        use exchange::paper::PerpTerms;
+        let perp = Instrument::new(InstrumentSpec {
+            class: AssetClass::Perpetual,
+            ..(*btcusdt()).clone()
+        })
+        .unwrap();
+        let brackets = Brackets::new(vec![Bracket {
+            floor: Notional::ZERO,
+            cap: Notional::new(dec!(1000000)),
+            max_leverage: 20,
+            rate: dec!(0.004),
+            cum: dec!(0),
+        }])
+        .unwrap();
+        let setup = PerpSetup {
+            terms: HashMap::from([(
+                perp.id.clone(),
+                PerpTerms {
+                    leverage: 2,
+                    mode: MarginMode::Isolated,
+                    brackets,
+                    close_out: None,
+                },
+            )]),
+            clearance: dec!(0.0125),
+        };
+        (perp, setup)
+    }
+
+    fn flat_500() -> Opening {
+        Opening {
+            positions: vec![],
+            cash: Notional::new(dec!(500)),
+        }
+    }
+
+    fn no_cash() -> PaperConfig {
+        PaperConfig {
+            initial_cash: Notional::ZERO,
+            ..sma_paper()
+        }
+    }
+
+    #[tokio::test]
+    async fn a_flat_opening_seeds_the_perpetual_wallet() {
+        let (perp, setup) = perp_setup();
+        let p = BacktestProvider::new(vec![perp], vec![], no_cash())
+            .with_perp(setup)
+            .with_opening(flat_500());
+        let b = p.broker().await.unwrap();
+        let Some(exchange::paper::PaperAccount::Margin(a)) = b.paper_account() else {
+            panic!("margin account expected");
+        };
+        assert_eq!(a.wallet, Notional::new(dec!(500)));
+    }
+
+    /// Hedge run, same opening: the spot side starts with the 500 (the
+    /// futures wallet is the hedge's own, 300). Before the fix: spot 0.
+    #[tokio::test]
+    async fn a_flat_opening_seeds_a_hedges_spot_cash() {
+        let (perp, setup) = perp_setup();
+        let p = BacktestProvider::new(vec![btcusdt(), perp], vec![], no_cash())
+            .with_hedge(HedgeSetup {
+                perp: setup,
+                wallet: Notional::new(dec!(300)),
+                fees: RateFee::new(dec!(0), dec!(0), FeeAsset::Quote).unwrap(),
+            })
+            .with_opening(flat_500());
+        let b = p.broker().await.unwrap();
+        let c = b.quote_cash(&btcusdt().quote).unwrap();
+        // Spendable = the spot side alone; held = spot 500 + wallet 300.
+        assert_eq!(c.spendable, Notional::new(dec!(500)));
+        assert_eq!(c.held, Notional::new(dec!(800)));
     }
 
     /// sma_trend from t4 of the sma_trend fixture (closes 100, 100, 100,

@@ -1436,7 +1436,8 @@ offline.
   and handed to the spot paper broker through `BacktestProvider::
   with_opening` (`PaperBroker::restore_account`; the cash identity holds
   by construction). Margined accounts start flat only: their wallet and
-  isolated margins aren't in the books. Cash is `--cash` (a venue run) or,
+  isolated margins aren't in the books; the cash becomes the perpetual
+  wallet (a hedge: its spot cash). Cash is `--cash` (a venue run) or,
   for paper books, initial cash plus what the folded positions moved.
   Strategy state is fresh: only the latest state is stored.
 - **Compared, never hidden.** `explain::compare` matches each replayed
