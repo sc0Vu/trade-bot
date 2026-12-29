@@ -50,6 +50,10 @@ pub fn weight(method: Method, path: &str, query: &str) -> u64 {
         // "Auto-Cancel All Open Orders" (read 2026-12-27): 10.
         (Method::Post, "/fapi/v1/countdownCancelAll") => 10,
         (_, "/fapi/v1/income") => 30,
+        // "Current All Open Orders": 1 with a symbol, 40 without (Binance's
+        // USDⓈ-M docs; not re-read here); the algo list assumed the same.
+        (_, "/fapi/v1/openOrders" | "/fapi/v1/openAlgoOrders") if has("symbol") => 1,
+        (_, "/fapi/v1/openOrders" | "/fapi/v1/openAlgoOrders") => 40,
         _ => 20,
     }
 }

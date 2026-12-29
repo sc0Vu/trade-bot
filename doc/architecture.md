@@ -303,12 +303,28 @@ checked there, at submit, beside the open-order caps
 refuse the setting. Before an order that could open or grow a position the
 broker values the account's holdings at its last closes (a coin with no
 whitelisted pair in the run's quote counts 0, warned once per asset:
-refusing would block every order for good over fee dust), adds what its
-own working orders could add and the order itself, and refuses past the
-cap with an order rejection. The account is read again when the last read
-is older than 5 s (`ACCOUNT_CAP_MAX_AGE`; Binance `/api/v3/account` is
-weight 20, so even 12 reads a minute is 5% of the budget); on Binance
-spot the idle account check, the same read, refreshes it for free. A failed read refuses
+refusing would block every order for good over fee dust), adds what every
+other order open on the account could add, what its own working orders
+could add and the order itself, and refuses past the cap with an order
+rejection. Other orders (`exchange::account_cap::VenueOrder`, the same
+read: anyone's, minus the bot's own matched by venue or client order id)
+count what they could add if filled whole, by the rules its own follow: a
+spot order what it would bring in (a buy its base, a sell its quote at its
+own price; the cap's quote is cash; an asset without a whitelisted pair
+counts 0 like a holding), a futures order how much it grows |position|
+against the account's position there (another symbol in the run's quote
+at its own price × quantity), stops whole, reduce-only nothing. So an
+order counts once it is on the venue, not only once filled. The account is
+read again when the last read is older than 5 s (`ACCOUNT_CAP_MAX_AGE`):
+Binance spot `/api/v3/account` 20 + `/api/v3/openOrders` without a symbol
+80 = 100 of the 4 800 weight a minute budgeted, 25% at 12 reads a minute,
+only while opening orders keep coming (per-symbol lists would be cheaper
+but miss a pair outside the whitelist whose asset the cap prices: an
+ETHBTC sell brings BTC; a pair outside the whitelist has its assets read
+once from `exchangeInfo`); USDⓈ-M positionRisk + `openOrders` +
+`openAlgoOrders`; OKX balance + `orders-pending` + `orders-algo-pending`
+(conditional, oco, trigger; ≤ 10 pages of 100, more refuses); eToro one
+portfolio read (`orders`, `ordersForOpen`). A failed read refuses
 opening orders (fail closed, warned once per streak); a stale read is
 never used.
 
@@ -338,8 +354,13 @@ id trusted alone: ids are reused, locks are not); a dead bot's working
 reservations are marked ended when another finds it gone and age out the
 same way, and its files go 10 minutes later. An unreadable file of a live
 bot refuses opening orders (fail closed). Reservations in another quote
-can't be summed and are skipped (warned once). Bots on different machines
-aren't coordinated: each can still overshoot by one order.
+can't be summed and are skipped (warned once). A reservation whose order
+the account read already shows open (its client order id, or the venue
+id the owner noted once placed: eToro has no client ids) is counted
+there, not again. Bots on different machines see each other only through
+the venue: an order counts for the other once it shows in the other's
+account read, so both can still overshoot by one order when they decide
+within one read's age (≤ 5 s) of each other.
 What each broker reads: Binance spot and Binance.US every coin balance
 (`/api/v3/account`), OKX every currency's `cashBal`
 (`/api/v5/account/balance`), Binance USDⓈ-M every open position

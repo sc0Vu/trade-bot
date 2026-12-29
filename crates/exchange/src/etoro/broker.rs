@@ -589,6 +589,97 @@ pub(crate) fn account_holdings(
     Ok(out)
 }
 
+/// Every order of the account's portfolio still waiting to open a
+/// position (the pnl read's `orders`: a `mit` not yet triggered; and
+/// `ordersForOpen`: queued opens, e.g. while the market is closed),
+/// whoever placed it, as [`VenueOrder`](crate::account_cap::VenueOrder)s
+/// for `[limits] account_max`. Field names per eToro's OpenAPI reference
+/// (v1.471.0, read 2026-12-29: `orderId`, `instrumentId`, `isBuy`,
+/// `amount` USD, `units` / `amountInUnits`, `leverage`), read
+/// case-tolerantly (the reference mixes `orderID` and `orderId`). By units
+/// on a universe instrument → its signed units (judged against the
+/// account's position, at our last close); by amount → amount ×
+/// leverage (the position's notional); by units elsewhere → unpriced.
+/// `ordersForClose` only reduce: not read.
+pub(crate) fn account_orders(
+    body: &str,
+    universe: &HashMap<InstrumentId, (Instrument, i64)>,
+) -> Result<Vec<crate::account_cap::VenueOrder>, ExchangeError> {
+    use crate::account_cap::{Adds, Held, VenueOrder};
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Reply<'a> {
+        #[serde(borrow)]
+        client_portfolio: Lists<'a>,
+    }
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Lists<'a> {
+        #[serde(borrow, default)]
+        orders: Vec<Waiting<'a>>,
+        #[serde(borrow, default)]
+        orders_for_open: Vec<Waiting<'a>>,
+    }
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Waiting<'a> {
+        #[serde(alias = "orderID")]
+        order_id: i64,
+        #[serde(alias = "instrumentID", default)]
+        instrument_id: i64,
+        #[serde(default = "default_true")]
+        is_buy: bool,
+        #[serde(borrow, default)]
+        amount: Option<&'a RawValue>,
+        #[serde(borrow, default, alias = "amountInUnits")]
+        units: Option<&'a RawValue>,
+        #[serde(borrow, default)]
+        leverage: Option<&'a RawValue>,
+    }
+    let r: Reply = serde_json::from_str(body).map_err(|e| decode(format!("pnl: {e}")))?;
+    let num = |v: Option<&RawValue>, what: &str| -> Result<Decimal, ExchangeError> {
+        match v {
+            None => Ok(Decimal::ZERO),
+            Some(v) if v.get() == "null" => Ok(Decimal::ZERO),
+            Some(v) => raw_decimal(v, what),
+        }
+    };
+    let lists = r.client_portfolio;
+    let mut out = Vec::new();
+    for o in lists.orders.into_iter().chain(lists.orders_for_open) {
+        let units = num(o.units, "units")?;
+        let amount = num(o.amount, "amount")?;
+        let leverage = num(o.leverage, "leverage")?.max(Decimal::ONE);
+        let ours = universe
+            .iter()
+            .find(|(_, (_, etoro_id))| *etoro_id == o.instrument_id);
+        let adds = if units > Decimal::ZERO {
+            match ours {
+                Some((id, _)) => Adds::Position {
+                    instrument: id.clone(),
+                    qty: if o.is_buy { units } else { -units },
+                },
+                None => Adds::Holding(Held::Unpriced(format!(
+                    "eToro instrument {}",
+                    o.instrument_id
+                ))),
+            }
+        } else if amount > Decimal::ZERO {
+            Adds::Holding(Held::Valued(Notional::new(
+                amount.checked_mul(leverage).unwrap_or(Decimal::MAX),
+            )))
+        } else {
+            Adds::Nothing
+        };
+        out.push(VenueOrder {
+            venue_id: o.order_id.to_string(),
+            client_id: None,
+            adds,
+        });
+    }
+    Ok(out)
+}
+
 /// Settles a triggered `mit` may go unmatched before it counts as ended
 /// unfilled (the position can show a moment after the order leaves the
 /// waiting list).
@@ -686,8 +777,9 @@ impl EtoroBroker {
 
     /// Refuses an order that would take the account past `cap` (`[limits]
     /// account_max`): before each order that could open or grow a
-    /// position, every portfolio position (`account_holdings`, the pnl
-    /// read, again when older than the cap's max age) + what our working
+    /// position, every portfolio position (`account_holdings`) + every
+    /// other waiting order (`account_orders`; one pnl read holds both,
+    /// again when older than the cap's max age) + what our working
     /// orders could add + this one. See [`crate::account_cap`].
     pub fn with_account_cap(mut self, cap: crate::account_cap::AccountCap) -> Self {
         let universe = self
@@ -711,11 +803,19 @@ impl EtoroBroker {
         let due = self.cap.as_ref().filter(|(c, _)| c.due());
         if let Some(started) = due.map(|(c, _)| c.begin_read()) {
             let read = match self.api.get(Pool::Info, &self.paths().pnl()).await {
-                Ok(body) => account_holdings(&body, &self.instruments),
+                Ok(body) => account_holdings(&body, &self.instruments).and_then(|held| {
+                    account_orders(&body, &self.instruments)
+                        .map(|orders| crate::account_cap::AccountRead { held, orders })
+                }),
                 Err(e) => Err(e),
             };
+            let own: std::collections::HashSet<String> = self
+                .open
+                .iter()
+                .flat_map(|o| o.legs.iter().map(|l| l.order_id.to_string()))
+                .collect();
             if let Some((cap, universe)) = self.cap.as_mut() {
-                cap.record(started, read, universe)?;
+                cap.record(started, read, universe, &own)?;
             }
         }
         // Not `self.position`: the closure would borrow all of `self`,
@@ -733,7 +833,7 @@ impl EtoroBroker {
             })
             .collect();
         match self.cap.as_mut() {
-            Some((cap, _)) => cap.check(inst, held, order, working),
+            Some((cap, _)) => cap.check(inst, held, order, None, working),
             None => Ok(()),
         }
     }
@@ -914,6 +1014,11 @@ impl EtoroBroker {
         }
         .ok_or_else(|| decode("order ack without an order id"))?;
         self.books.mark_open(client_id, order_id).await?;
+        if kind == LegKind::Open
+            && let Some((cap, _)) = self.cap.as_mut()
+        {
+            cap.placed(&order.id, &order_id.to_string());
+        }
         Ok(VenueOrder {
             client_id: client_id.to_owned(),
             order_id,
@@ -3894,6 +3999,49 @@ mod tests {
             .collect();
         assert_eq!(after.len(), 1);
         assert!(after[0].contains("pnl"), "{after:?}");
+    }
+
+    /// eToro's waiting orders, BTC close 50 000, the account long
+    /// 0.000314 BTC (15.7). A mit buying 0.001 BTC by units = 50; one by
+    /// amount 250 at 2x on another instrument = its notional 500 (field
+    /// names in `orderID` casing too); one by units on another instrument
+    /// is unpriced (0); ours (order 503) is skipped; a queued open by
+    /// amount 40 = 40. 15.7 + 50 + 500 + 40 = 605.7: a 4.3 buy fits a 610
+    /// cap exactly, 4.31 doesn't.
+    #[test]
+    fn the_account_cap_counts_the_portfolios_waiting_orders() {
+        use crate::account_cap::{AccountCap, AccountRead, OVER_CAP, tests::refused};
+        let pnl = r#"{"clientPortfolio":{"positions":[{"positionID":1,"instrumentID":100000,"isBuy":true,"leverage":1,"units":0.000314,"settlementTypeID":1}],
+            "orders":[{"orderId":500,"instrumentId":100000,"isBuy":true,"amount":0,"units":0.001,"leverage":1,"rate":60000},
+                      {"orderID":501,"instrumentID":2000,"isBuy":true,"amount":250,"units":0,"leverage":2,"rate":10},
+                      {"orderId":502,"instrumentId":3000,"isBuy":true,"amount":0,"units":5,"leverage":1,"rate":1},
+                      {"orderId":503,"instrumentId":100000,"isBuy":true,"amount":1000,"units":0,"leverage":1,"rate":1}],
+            "ordersForOpen":[{"orderId":600,"instrumentId":100000,"isBuy":true,"amount":40,"amountInUnits":0,"leverage":1}],
+            "credit":1}}"#;
+        let universe: HashMap<InstrumentId, (Instrument, i64)> =
+            [(btc().id.clone(), (btc(), 100000))].into();
+        let all: HashMap<InstrumentId, Instrument> = [(btc().id.clone(), btc())].into();
+        let read = AccountRead {
+            held: account_holdings(pnl, &universe).unwrap(),
+            orders: account_orders(pnl, &universe).unwrap(),
+        };
+        assert_eq!(read.orders.len(), 5);
+        let mut cap = AccountCap::new(Notional::new(dec!(610)), &[btc()])
+            .unwrap()
+            .with_max_age(std::time::Duration::ZERO);
+        cap.observe(&crate::account_cap::tests::candle(&btc(), dec!(50000)));
+        let own = ["503".to_owned()].into();
+        cap.record(cap.begin_read(), Ok(read), &all, &own).unwrap();
+        let buy = |id: &str, q| order(id, Side::Buy, Size::Quote(Notional::new(q)));
+        let i = btc();
+        assert_eq!(
+            refused(cap.check(&i, Qty::ZERO, &buy("o-2", dec!(4.31)), None, [])),
+            Some(OVER_CAP)
+        );
+        assert!(
+            cap.check(&i, Qty::ZERO, &buy("o-1", dec!(4.3)), None, [])
+                .is_ok()
+        );
     }
 
     /// The demo buy (0.000314 BTC) in the books, then a 2-for-1 split

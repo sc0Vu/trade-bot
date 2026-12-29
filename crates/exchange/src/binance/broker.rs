@@ -112,6 +112,9 @@ pub struct BinanceBroker {
     /// `[limits] account_max`, checked before opening orders
     /// ([`crate::account_cap`]).
     cap: Option<AccountCap>,
+    /// Base and quote asset of pairs outside the whitelist that the
+    /// account had open orders on (`exchangeInfo`, read once per pair).
+    pair_assets: HashMap<String, (String, String)>,
 }
 
 /// How often a run compares its holdings with the account
@@ -164,6 +167,7 @@ impl BinanceBroker {
             earn: None,
             account_check: None,
             cap: None,
+            pair_assets: HashMap::new(),
         })
     }
 
@@ -180,9 +184,11 @@ impl BinanceBroker {
 
     /// Refuses an order that would take the account's holdings past `cap`
     /// (`[limits] account_max`): before each buy, the account's coins
-    /// (`/api/v3/account`, read again when the last read is older than the
-    /// cap's max age; the idle account check refreshes it) valued at last
-    /// close + our working buys + this one. See [`crate::account_cap`].
+    /// (`/api/v3/account`) + what every other open order on the account
+    /// could bring in (`/api/v3/openOrders`, every pair: weight 80; both
+    /// read again when the last read is older than the cap's max age),
+    /// valued at last close, + our working buys + this one. See
+    /// [`crate::account_cap`].
     pub fn with_account_cap(mut self, cap: AccountCap) -> Self {
         self.cap = Some(cap);
         self
@@ -227,21 +233,24 @@ impl BinanceBroker {
     /// `[limits] account_max` on one order (see [`Self::with_account_cap`]):
     /// only an order that could open or grow a position is checked.
     async fn check_cap(&mut self, order: &Order) -> Result<(), ExchangeError> {
-        let Some(inst) = self.instruments.get(&order.instrument) else {
+        let Some(inst) = self.instruments.get(&order.instrument).cloned() else {
             return Err(ExchangeError::UnknownInstrument(order.instrument.clone()));
         };
+        let inst = &inst;
         let held = self.position(&order.instrument).qty();
         if self.cap.is_none() || !crate::exposure::opens(inst, held, order) {
             return Ok(());
         }
         let due = self.cap.as_ref().filter(|c| c.due());
         if let Some(started) = due.map(AccountCap::begin_read) {
-            let read = super::reconcile::account_balances(&self.client).await;
+            let read = self.account_read().await;
+            let own: HashSet<String> = self
+                .open
+                .iter()
+                .flat_map(|o| [o.venue_id.to_string(), o.client_id.clone()])
+                .collect();
             if let Some(cap) = self.cap.as_mut() {
-                let read = read.map(|b| {
-                    cap.spot_holdings(b.iter().map(|(a, q)| (a.as_str(), *q)), &self.instruments)
-                });
-                cap.record(started, read, &self.instruments)?;
+                cap.record(started, read, &self.instruments, &own)?;
             }
         }
         // Not `self.position`: the closure would borrow all of `self`,
@@ -258,10 +267,91 @@ impl BinanceBroker {
                 Some((i, held, &o.order))
             })
             .collect();
+        let client_id = self.client_order_id(&order.id);
         match self.cap.as_mut() {
-            Some(cap) => cap.check(inst, held, order, working),
+            Some(cap) => cap.check(inst, held, order, Some(&client_id), working),
             None => Ok(()),
         }
+    }
+
+    /// The account read `[limits] account_max` checks against: balances
+    /// and every open order on the account (module docs of
+    /// [`crate::account_cap`]).
+    async fn account_read(&mut self) -> Result<crate::account_cap::AccountRead, ExchangeError> {
+        let Some(cap) = self.cap.as_ref() else {
+            return Ok(Default::default());
+        };
+        let balances = super::reconcile::account_balances(&self.client).await?;
+        let held = cap.spot_holdings(
+            balances.iter().map(|(a, q)| (a.as_str(), *q)),
+            &self.instruments,
+        );
+        let listed = self
+            .client
+            .signed(Method::Get, "/api/v3/openOrders", &[])
+            .await?;
+        let raw = parse_open_orders(&listed)?;
+        for o in &raw {
+            let known = self
+                .instruments
+                .values()
+                .any(|i| i.id.symbol().as_str() == o.symbol)
+                || self.pair_assets.contains_key(&o.symbol);
+            if !known {
+                let info = self
+                    .client
+                    .public(
+                        Method::Get,
+                        "/api/v3/exchangeInfo",
+                        &[("symbol", o.symbol.clone())],
+                    )
+                    .await?;
+                let pair = &info["symbols"][0];
+                let (Some(base), Some(quote)) =
+                    (pair["baseAsset"].as_str(), pair["quoteAsset"].as_str())
+                else {
+                    return Err(ExchangeError::Decode(format!(
+                        "exchangeInfo {}: no base/quote asset",
+                        o.symbol
+                    )));
+                };
+                self.pair_assets
+                    .insert(o.symbol.clone(), (base.to_owned(), quote.to_owned()));
+            }
+        }
+        let Some(cap) = self.cap.as_ref() else {
+            return Ok(Default::default());
+        };
+        let orders = raw
+            .into_iter()
+            .map(|o| {
+                let (base, quote) = match self
+                    .instruments
+                    .values()
+                    .find(|i| i.id.symbol().as_str() == o.symbol)
+                {
+                    Some(i) => (i.base.as_str().to_owned(), i.quote.as_str().to_owned()),
+                    None => self.pair_assets[&o.symbol].clone(),
+                };
+                let adds = cap.spot_order(
+                    crate::account_cap::SpotOrder {
+                        base: &base,
+                        quote: &quote,
+                        side: o.side,
+                        qty: o.qty,
+                        price: o.price,
+                        budget: o.budget,
+                    },
+                    &self.instruments,
+                );
+                crate::account_cap::VenueOrder {
+                    venue_id: o.venue_id,
+                    client_id: Some(o.client_id),
+                    adds,
+                }
+            })
+            .collect();
+        Ok(crate::account_cap::AccountRead { held, orders })
     }
 
     async fn poll(&mut self, idx: usize) -> Result<(Vec<Fill>, Polled), ExchangeError> {
@@ -354,6 +444,80 @@ pub(super) fn is_terminal(status: &Value) -> bool {
         status["status"].as_str(),
         Some("FILLED" | "CANCELED" | "EXPIRED" | "REJECTED" | "EXPIRED_IN_MATCH")
     )
+}
+
+/// One spot order of an `/api/v3/openOrders` reply, as `[limits]
+/// account_max` values it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct OpenSpotOrder {
+    pub symbol: String,
+    pub venue_id: String,
+    pub client_id: String,
+    pub side: Side,
+    /// Base units still to fill (`origQty` − `executedQty`); 0 for an
+    /// order sized in the quote.
+    pub qty: Decimal,
+    /// Its limit price, else its stop price; `None` when neither is set.
+    pub price: Option<Decimal>,
+    /// Quote still to spend (`origQuoteOrderQty` − `cummulativeQuoteQty`)
+    /// for an order sized in the quote.
+    pub budget: Option<Decimal>,
+}
+
+/// The orders of an `/api/v3/openOrders` reply (numbers read from text).
+pub(crate) fn parse_open_orders(v: &Value) -> Result<Vec<OpenSpotOrder>, ExchangeError> {
+    let rows = v
+        .as_array()
+        .ok_or_else(|| ExchangeError::Decode("openOrders".into()))?;
+    let num = |r: &Value, k: &str| -> Result<Decimal, ExchangeError> {
+        match &r[k] {
+            Value::Null => Ok(Decimal::ZERO),
+            x => x
+                .as_str()
+                .and_then(|s| Decimal::from_str(s).ok())
+                .ok_or_else(|| ExchangeError::Decode(format!("openOrders {k}"))),
+        }
+    };
+    rows.iter()
+        .map(|r| {
+            let text = |k: &str| {
+                r[k].as_str()
+                    .map(str::to_owned)
+                    .ok_or_else(|| ExchangeError::Decode(format!("openOrders {k}")))
+            };
+            let side = match r["side"].as_str() {
+                Some("BUY") => Side::Buy,
+                Some("SELL") => Side::Sell,
+                _ => return Err(ExchangeError::Decode("openOrders side".into())),
+            };
+            let venue_id = r["orderId"]
+                .as_i64()
+                .ok_or_else(|| ExchangeError::Decode("openOrders orderId".into()))?;
+            let quote_size = num(r, "origQuoteOrderQty")?;
+            let (qty, budget) = if quote_size.is_sign_positive() && !quote_size.is_zero() {
+                (
+                    Decimal::ZERO,
+                    Some((quote_size - num(r, "cummulativeQuoteQty")?).max(Decimal::ZERO)),
+                )
+            } else {
+                (
+                    (num(r, "origQty")? - num(r, "executedQty")?).max(Decimal::ZERO),
+                    None,
+                )
+            };
+            let positive = |d: Decimal| (d > Decimal::ZERO).then_some(d);
+            let price = positive(num(r, "price")?).or(positive(num(r, "stopPrice")?));
+            Ok(OpenSpotOrder {
+                symbol: text("symbol")?,
+                venue_id: venue_id.to_string(),
+                client_id: text("clientOrderId")?,
+                side,
+                qty,
+                price,
+                budget,
+            })
+        })
+        .collect()
 }
 
 /// Base units executed so far, from an order status reply.
@@ -748,20 +912,9 @@ impl Broker for BinanceBroker {
             && last.is_none_or(|t| t.elapsed() >= *every)
         {
             *last = Some(std::time::Instant::now());
-            let started = self.cap.as_ref().map(AccountCap::begin_read);
             let instruments: Vec<Instrument> = self.instruments.values().cloned().collect();
-            let balances =
-                super::reconcile::check_balances(&self.client, &instruments, self.books.as_ref())
-                    .await?;
-            // The same read keeps the account cap's value fresh for free.
-            if let (Some(cap), Some(started)) = (self.cap.as_mut(), started) {
-                let held = cap.spot_holdings(
-                    balances.iter().map(|(a, q)| (a.as_str(), *q)),
-                    &self.instruments,
-                );
-                // A whitelisted coin not yet priced: the next order reads.
-                let _ = cap.record(started, Ok(held), &self.instruments);
-            }
+            super::reconcile::check_balances(&self.client, &instruments, self.books.as_ref())
+                .await?;
         }
         // The Earn sweep moves quote cash: never while a buy of ours could
         // be spending it. A failure is a warning: the cash is safe either
@@ -1887,16 +2040,18 @@ mod tests {
             )
         };
         t.reply(200, account);
+        t.reply(200, "[]");
         t.reply(200, r#"{"symbol":"BTCUSDT","orderId":28,"orderListId":-1,"clientOrderId":"x","transactTime":1700000000000}"#);
         b.submit(buy("o-1", dec!(400))).await.unwrap();
         let sent = t.sent().len();
         t.reply(200, account);
+        t.reply(200, "[]");
         assert_eq!(
             crate::account_cap::tests::refused(b.submit(buy("o-2", dec!(1))).await),
             Some(crate::account_cap::OVER_CAP)
         );
         let paths: Vec<String> = t.sent()[sent..].iter().map(|r| r.path.clone()).collect();
-        assert_eq!(paths, ["/api/v3/account"]);
+        assert_eq!(paths, ["/api/v3/account", "/api/v3/openOrders"]);
         t.reply(500, r#"{"code":-1001,"msg":"down"}"#);
         assert_eq!(
             crate::account_cap::tests::refused(b.submit(buy("o-3", dec!(1))).await),
@@ -1908,6 +2063,90 @@ mod tests {
                 .filter(|r| r.path == "/api/v3/order")
                 .count()
                 == 1
+        );
+    }
+
+    /// Cap 1 100 USDT, close 100, account 6 BTC (600). Our 400 buy works
+    /// (orderId 28). The account's open orders at the next read: ours
+    /// (skipped: its venue id), a foreign BTCUSDT buy of 1 with 0.5 filled
+    /// (0.5 BTC more = 50), a foreign ETHBTC sell of 2 at 0.05 (brings
+    /// 0.1 BTC = 10), a SOLUSDT buy (SOL has no whitelisted pair: 0), a
+    /// BTCUSDT sell (brings cash: 0). 600 + 50 + 10 + our 400 + 40 = 1 100:
+    /// a 40 buy fits exactly; then 0.01 more is refused. The two foreign
+    /// pairs' assets are read once (exchangeInfo), not at the next read.
+    #[tokio::test]
+    async fn the_account_cap_counts_every_open_order_on_the_account() {
+        let (b, t, _db) = broker().await;
+        let cap = AccountCap::new(Notional::new(dec!(1100)), &[btcusdt()])
+            .unwrap()
+            .with_max_age(std::time::Duration::ZERO);
+        let mut b = b.with_account_cap(cap);
+        b.settle(&closed_bar()).await.unwrap();
+        let account = r#"{"balances":[{"asset":"BTC","free":"6","locked":"0"},{"asset":"USDT","free":"10000","locked":"0"}]}"#;
+        let buy = |id: &str, q| {
+            order(
+                id,
+                Side::Buy,
+                Size::Quote(Notional::new(q)),
+                OrderKind::Market,
+            )
+        };
+        let ack = |id: u32| {
+            format!(
+                r#"{{"symbol":"BTCUSDT","orderId":{id},"orderListId":-1,"clientOrderId":"x","transactTime":1700000000000}}"#
+            )
+        };
+        t.reply(200, account);
+        t.reply(200, "[]");
+        t.reply(200, &ack(28));
+        b.submit(buy("o-1", dec!(400))).await.unwrap();
+        let open = r#"[
+            {"symbol":"BTCUSDT","orderId":28,"clientOrderId":"tbours-o-1","side":"BUY","type":"MARKET","price":"0","stopPrice":"0","origQty":"0","executedQty":"0","origQuoteOrderQty":"400","cummulativeQuoteQty":"0"},
+            {"symbol":"BTCUSDT","orderId":40,"clientOrderId":"web_a","side":"BUY","type":"LIMIT","price":"90","stopPrice":"0","origQty":"1","executedQty":"0.5","origQuoteOrderQty":"0","cummulativeQuoteQty":"45"},
+            {"symbol":"ETHBTC","orderId":41,"clientOrderId":"web_b","side":"SELL","type":"LIMIT","price":"0.05","stopPrice":"0","origQty":"2","executedQty":"0","origQuoteOrderQty":"0","cummulativeQuoteQty":"0"},
+            {"symbol":"SOLUSDT","orderId":42,"clientOrderId":"web_c","side":"BUY","type":"LIMIT","price":"150","stopPrice":"0","origQty":"3","executedQty":"0","origQuoteOrderQty":"0","cummulativeQuoteQty":"0"},
+            {"symbol":"BTCUSDT","orderId":43,"clientOrderId":"web_d","side":"SELL","type":"LIMIT","price":"120","stopPrice":"0","origQty":"1","executedQty":"0","origQuoteOrderQty":"0","cummulativeQuoteQty":"0"}
+        ]"#;
+        t.reply(200, account);
+        t.reply(200, open);
+        t.reply(
+            200,
+            r#"{"symbols":[{"symbol":"ETHBTC","baseAsset":"ETH","quoteAsset":"BTC"}]}"#,
+        );
+        t.reply(
+            200,
+            r#"{"symbols":[{"symbol":"SOLUSDT","baseAsset":"SOL","quoteAsset":"USDT"}]}"#,
+        );
+        t.reply(200, &ack(29));
+        b.submit(buy("o-2", dec!(40))).await.unwrap();
+        let sent = t.sent().len();
+        t.reply(200, account);
+        t.reply(200, open);
+        assert_eq!(
+            crate::account_cap::tests::refused(b.submit(buy("o-3", dec!(0.01))).await),
+            Some(crate::account_cap::OVER_CAP)
+        );
+        let paths: Vec<String> = t.sent()[sent..].iter().map(|r| r.path.clone()).collect();
+        assert_eq!(paths, ["/api/v3/account", "/api/v3/openOrders"]);
+    }
+
+    #[test]
+    fn open_orders_parse_what_is_left_to_fill() {
+        let v: Value = serde_json::from_str(
+            r#"[{"symbol":"BTCUSDT","orderId":7,"clientOrderId":"c","side":"BUY","type":"STOP_LOSS","price":"0.00000000","stopPrice":"95.5","origQty":"2","executedQty":"0.25","origQuoteOrderQty":"0.00000000","cummulativeQuoteQty":"0"}]"#,
+        )
+        .unwrap();
+        assert_eq!(
+            parse_open_orders(&v).unwrap(),
+            [OpenSpotOrder {
+                symbol: "BTCUSDT".into(),
+                venue_id: "7".into(),
+                client_id: "c".into(),
+                side: Side::Buy,
+                qty: dec!(1.75),
+                price: Some(dec!(95.5)),
+                budget: None,
+            }]
         );
     }
 }

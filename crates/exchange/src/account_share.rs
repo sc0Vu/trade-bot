@@ -34,9 +34,14 @@
 //! Ended reservations older than [`PRUNE_AFTER`] are deleted, and a dead
 //! owner's files with them.
 //!
+//! **Visible orders.** A reservation whose order the reader's account
+//! read already shows open (same client order id, or the venue id its
+//! owner noted once placed) is not counted: the read counts the order.
+//!
 //! **Scope.** One machine: the lock is a local file lock. Bots on two
-//! machines sharing one account are not coordinated (each can still
-//! overshoot by one order). Amounts are in the writer's quote; a
+//! machines sharing one account see each other only through the venue's
+//! open orders (each can still overshoot by one order when both decide
+//! within one read's age). Amounts are in the writer's quote; a
 //! reservation in another quote can't be summed and is skipped with one
 //! warning.
 
@@ -104,6 +109,12 @@ pub struct Reservation {
     pub created_at: i64,
     /// When its order stopped working, as its bot saw it; `None` = working.
     pub ended_at: Option<i64>,
+    /// The client order id the order carries on the venue, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_id: Option<String>,
+    /// The venue's order id, once known (`AccountCap::placed`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub venue_id: Option<String>,
 }
 
 impl Reservation {
@@ -113,6 +124,14 @@ impl Reservation {
         let margin = i64::try_from(SETTLE_MARGIN.as_millis()).unwrap_or(i64::MAX);
         self.ended_at
             .is_none_or(|end| end.saturating_add(margin) >= read_started)
+    }
+
+    /// Whether an account read already shows its order open: `visible`
+    /// holds the ids (venue and client) of the orders it found. Then the
+    /// read counts the order and the reservation must not count again.
+    pub fn visible_in(&self, visible: &HashSet<String>) -> bool {
+        self.client_id.as_ref().is_some_and(|c| visible.contains(c))
+            || self.venue_id.as_ref().is_some_and(|v| visible.contains(v))
     }
 
     /// Whether it ended longer ago than [`PRUNE_AFTER`].
@@ -210,12 +229,18 @@ impl AccountShare {
     }
 
     /// What the other bots' reservations add against an account read
-    /// started at `read_started` (ms). Tidies on the way: a dead owner's
+    /// started at `read_started` (ms), less those whose order that read
+    /// already shows open (`visible`: its orders' venue and client ids). Tidies on the way: a dead owner's
     /// working reservations are marked ended now, expired ones dropped, a
     /// dead owner with none left deleted. An unreadable file of a live
     /// owner is an error (the caller refuses: fail closed); a dead one's
     /// is deleted.
-    pub fn others(&self, _guard: &Guard, read_started: i64) -> io::Result<Notional> {
+    pub fn others(
+        &self,
+        _guard: &Guard,
+        read_started: i64,
+        visible: &HashSet<String>,
+    ) -> io::Result<Notional> {
         let now = self.clock.now();
         let mut total = Notional::ZERO;
         for entry in std::fs::read_dir(&self.dir)? {
@@ -278,7 +303,7 @@ impl AccountShare {
             let counted = file
                 .orders
                 .iter()
-                .filter(|r| r.counts(read_started))
+                .filter(|r| r.counts(read_started) && !r.visible_in(visible))
                 .map(|r| r.amount);
             total = crate::exposure::sum([total, crate::exposure::sum(counted)]);
         }
@@ -374,6 +399,8 @@ pub(crate) mod tests {
             amount: Notional::new(amount),
             created_at: 0,
             ended_at,
+            client_id: None,
+            venue_id: None,
         }
     }
 
@@ -409,9 +436,18 @@ pub(crate) mod tests {
         .unwrap();
         c.publish(&g, &[r("o-9", dec!(7), None)]).unwrap();
         // b's o-2 ended at 0: out of a read started at 3 000.
-        assert_eq!(a.others(&g, 3_000).unwrap(), Notional::new(dec!(200)));
-        assert_eq!(a.others(&g, 2_000).unwrap(), Notional::new(dec!(250)));
-        assert_eq!(b.others(&g, 3_000).unwrap(), Notional::new(dec!(300)));
+        assert_eq!(
+            a.others(&g, 3_000, &HashSet::new()).unwrap(),
+            Notional::new(dec!(200))
+        );
+        assert_eq!(
+            a.others(&g, 2_000, &HashSet::new()).unwrap(),
+            Notional::new(dec!(250))
+        );
+        assert_eq!(
+            b.others(&g, 3_000, &HashSet::new()).unwrap(),
+            Notional::new(dec!(300))
+        );
         drop(g);
         let _ = std::fs::remove_dir_all(&dir);
     }

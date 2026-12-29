@@ -5,21 +5,40 @@
 //!
 //! A broker holding an [`AccountCap`] checks it at submit, before any
 //! order that could open or grow a position ([`exposure::opens`]): the
-//! account's holdings (from the venue's own account read) + what the
-//! bot's working orders could add + what this order adds, valued like the
-//! bot's budget ([`exposure`]: at the last close), must stay ≤ the cap.
+//! account's holdings (from the venue's own account read) + what every
+//! other order open on the account could add (same read: [`VenueOrder`]),
+//! what the bot's working orders could add and what this order adds,
+//! valued like the bot's budget ([`exposure`]: at the last close), must
+//! stay ≤ the cap.
 //! Over it → [`ExchangeError::Rejected`], an order rejection the strategy
 //! hears (`on_rejected`) and the run goes on.
 //!
 //! **Freshness.** The account is read again before an opening order when
-//! the last read is older than [`ACCOUNT_CAP_MAX_AGE`] (5 s); Binance
-//! spot's idle account check (the same `/api/v3/account` read) refreshes
-//! it for free. 5 s because the read is
-//! cheap next to an order (Binance `/api/v3/account` weight 20 of 4 800 a
-//! minute: at most 12 reads a minute = 5%; OKX balance 10 per 2 s; eToro
-//! portfolio 60 a minute) and a stale read misses what filled since:
-//! several orders of one event share one read, the bot's own just-sent
-//! orders being counted as working (and as reservations once ended).
+//! the last read is older than [`ACCOUNT_CAP_MAX_AGE`] (5 s). A read is
+//! the holdings and the account's open orders together (Binance spot
+//! `/api/v3/account` 20 + `/api/v3/openOrders` without a symbol 80 = 100
+//! of the 4 800 weight a minute budgeted: at most 12 reads a minute = 25%,
+//! and only while opening orders keep coming; USDⓈ-M positionRisk 5 +
+//! openOrders 40 + openAlgoOrders 40; OKX balance + orders-pending +
+//! algo pending; eToro one portfolio read holds both, 60 a minute). 5 s
+//! because a stale read misses what filled or was placed since: several
+//! orders of one event share one read, the bot's own just-sent orders
+//! being counted as working (and as reservations once ended).
+//!
+//! **Other orders on the account.** Every order the read finds open that
+//! is not one of ours (matched by venue order id or client order id) adds
+//! what it could add if it filled whole, valued like ours: a spot order by
+//! what it would bring in (a buy its base, a sell its quote at its own
+//! price; cash in the cap's quote = 0; an asset without a whitelisted pair
+//! = unpriced, 0 + warning, as a holding), a margined order on a
+//! whitelisted instrument by how much it grows |position| against the
+//! account's position there ([`exposure::added`]'s rule), on another
+//! symbol by its own price × quantity when quoted in the cap's quote;
+//! reduce-only orders nothing. Stops count whole (as if triggered). So
+//! another bot's or a person's order already on the venue counts as soon
+//! as it is placed, not only once filled: the race between bots on
+//! different machines shrinks to the time between one's order and the
+//! other's read.
 //!
 //! **Fail closed.** A read that fails refuses the opening order (warned
 //! once per streak, [`FailureStreak`]); a stale read is never used.
@@ -46,8 +65,12 @@
 //! network and venue: [`AccountMax::share_dir`]) share their reservations
 //! through [`AccountShare`]: the check reads the others' reservations and
 //! writes its own under one file lock, so the sum of every bot's orders
-//! stays ≤ the cap. Bots on different machines are not coordinated: each
-//! can overshoot it by one order (more machines, one order each).
+//! stays ≤ the cap. Another bot's reservation whose order the account read
+//! already shows open (same client or venue order id) is not counted
+//! again. Bots on different machines are coordinated only through the
+//! venue: each counts the other's orders once they show in its account
+//! read, so both can still overshoot when they decide within one read's
+//! age of each other (one order each).
 
 use crate::ExchangeError;
 use crate::account_share::{AccountShare, Clock, Reservation};
@@ -121,6 +144,73 @@ pub enum Held {
     Unpriced(String),
 }
 
+/// An order open on the venue account as an account read found it,
+/// whoever placed it. The broker passes every one; [`AccountCap::record`]
+/// skips the bot's own (matched by either id) and counts the rest.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VenueOrder {
+    /// The venue's order id (a stop's algo id while untriggered).
+    pub venue_id: String,
+    /// The client order id it carries, where the venue has them.
+    pub client_id: Option<String>,
+    /// What it could add if it filled whole.
+    pub adds: Adds,
+}
+
+/// What a [`VenueOrder`] could add to the account (module docs, Other
+/// orders on the account).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Adds {
+    /// What it would bring in, valued as a holding: a spot buy's base, a
+    /// spot sell's quote, or an amount the venue's numbers value directly.
+    Holding(Held),
+    /// A signed quantity (+ buy, − sell) of a whitelisted margined
+    /// instrument: what it grows |position| by against the account's
+    /// position there, at the last close.
+    Position {
+        instrument: InstrumentId,
+        qty: Decimal,
+    },
+    /// Nothing: a sale into the cap's quote, a reduce-only order.
+    Nothing,
+}
+
+/// One account read: what the account holds and the orders open on it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AccountRead {
+    pub held: Vec<Held>,
+    pub orders: Vec<VenueOrder>,
+}
+
+/// A spot order as a venue lists it, for [`AccountCap::spot_order`].
+#[derive(Clone, Copy, Debug)]
+pub struct SpotOrder<'a> {
+    /// The pair's base and quote assets.
+    pub base: &'a str,
+    pub quote: &'a str,
+    pub side: bot_core::Side,
+    /// Base units still to fill.
+    pub qty: Decimal,
+    /// Its own price (limit, or a stop's trigger when it has no limit).
+    pub price: Option<Decimal>,
+    /// Quote still to spend, for an order sized in the quote.
+    pub budget: Option<Decimal>,
+}
+
+/// The last successful account read.
+#[derive(Debug)]
+struct LastRead {
+    /// When it completed (freshness).
+    at: Instant,
+    /// When it was sent (reservations).
+    started: ReadStart,
+    /// Holdings + other orders, valued.
+    value: Notional,
+    /// Ids (venue and client) of the orders it found open that are not
+    /// ours: another bot's reservation for one of them is already counted.
+    visible: HashSet<String>,
+}
+
 /// The cap and what it knows: last closes seen, the last account value
 /// read, and when.
 #[derive(Debug)]
@@ -130,9 +220,8 @@ pub struct AccountCap {
     /// spot account read skips.
     quote: Asset,
     max_age: Duration,
-    /// Account value at the last successful read, when it completed (for
-    /// freshness) and when it was sent (for reservations).
-    read: Option<(Instant, ReadStart, Notional)>,
+    /// The last successful read.
+    read: Option<LastRead>,
     closes: HashMap<InstrumentId, (Timestamp, Price)>,
     streak: FailureStreak,
     warned: HashSet<String>,
@@ -224,27 +313,74 @@ impl AccountCap {
         balances: impl IntoIterator<Item = (&'a str, Decimal)>,
         instruments: &HashMap<InstrumentId, Instrument>,
     ) -> Vec<Held> {
+        balances
+            .into_iter()
+            .filter(|(asset, qty)| !qty.is_zero() && *asset != self.quote.as_str())
+            .map(|(asset, qty)| self.spot_asset(asset, qty, instruments))
+            .collect()
+    }
+
+    /// `qty` units of spot `asset` (not the quote) as [`Held`]: priced by a
+    /// whitelisted `<asset><quote>` pair, else unpriced.
+    fn spot_asset(
+        &self,
+        asset: &str,
+        qty: Decimal,
+        instruments: &HashMap<InstrumentId, Instrument>,
+    ) -> Held {
         let quote = self.quote.as_str();
-        let mut out = Vec::new();
-        for (asset, qty) in balances {
-            if qty.is_zero() || asset == quote {
-                continue;
-            }
-            // Two pairs of one coin in one quote on one venue don't
-            // exist; pick deterministically anyway.
-            let pair = instruments
-                .values()
-                .filter(|i| i.base.as_str() == asset && i.quote.as_str() == quote)
-                .min_by_key(|i| i.id.to_string());
-            out.push(match pair {
-                Some(i) => Held::Priced {
-                    instrument: i.id.clone(),
-                    qty,
-                },
-                None => Held::Unpriced(asset.to_owned()),
-            });
+        // Two pairs of one coin in one quote on one venue don't
+        // exist; pick deterministically anyway.
+        let pair = instruments
+            .values()
+            .filter(|i| i.base.as_str() == asset && i.quote.as_str() == quote)
+            .min_by_key(|i| i.id.to_string());
+        match pair {
+            Some(i) => Held::Priced {
+                instrument: i.id.clone(),
+                qty,
+            },
+            None => Held::Unpriced(asset.to_owned()),
         }
-        out
+    }
+
+    /// What open spot order `o` could add: what it would bring in (module
+    /// docs). A buy brings its base (`qty`, or for a quote-sized one its
+    /// budget: what it spends, when that is the cap's quote, else budget ÷
+    /// its price); a sell brings `qty` × its price of the pair's quote. The
+    /// cap's quote itself is cash (nothing); an amount that can't be
+    /// worked out is unpriced (counted 0, warned, as a holding).
+    pub fn spot_order(
+        &self,
+        o: SpotOrder<'_>,
+        instruments: &HashMap<InstrumentId, Instrument>,
+    ) -> Adds {
+        let cap_quote = self.quote.as_str();
+        let pair = format!("{}{}", o.base, o.quote);
+        let (asset, qty) = match o.side {
+            bot_core::Side::Buy => match o
+                .budget
+                .filter(|b| b.is_sign_positive() && o.qty.is_zero())
+            {
+                Some(budget) if o.quote == cap_quote => {
+                    return Adds::Holding(Held::Valued(Notional::new(budget)));
+                }
+                Some(budget) => match o.price.filter(|p| p.is_sign_positive() && !p.is_zero()) {
+                    Some(px) => (o.base, budget.checked_div(px).unwrap_or(Decimal::MAX)),
+                    None => return Adds::Holding(Held::Unpriced(pair)),
+                },
+                None => (o.base, o.qty),
+            },
+            bot_core::Side::Sell => match o.price {
+                Some(px) => (o.quote, o.qty.checked_mul(px).unwrap_or(Decimal::MAX)),
+                None if o.quote == cap_quote => return Adds::Nothing,
+                None => return Adds::Holding(Held::Unpriced(pair)),
+            },
+        };
+        if asset == cap_quote || qty.is_zero() {
+            return Adds::Nothing;
+        }
+        Adds::Holding(self.spot_asset(asset, qty, instruments))
     }
 
     /// Trusts a read for `age` instead (tests: zero = read every time).
@@ -276,7 +412,8 @@ impl AccountCap {
     /// Whether an opening order needs a fresh read first.
     pub fn due(&self) -> bool {
         self.read
-            .is_none_or(|(at, _, _)| at.elapsed() > self.max_age)
+            .as_ref()
+            .is_none_or(|r| r.at.elapsed() > self.max_age)
     }
 
     /// Now, to be passed to [`Self::record`]: call just before sending the
@@ -286,17 +423,19 @@ impl AccountCap {
     }
 
     /// Takes the outcome of an account read sent at `started`: values the
-    /// holdings and keeps the total, or (a failed read) forgets the last
-    /// one and refuses, warning once per streak. A whitelisted holding
-    /// without a close yet refuses too.
+    /// holdings and every open order not in `own` (the bot's working
+    /// orders' venue and client ids), keeps the total, or (a failed read)
+    /// forgets the last one and refuses, warning once per streak. A
+    /// whitelisted holding or order without a close yet refuses too.
     pub fn record(
         &mut self,
         started: ReadStart,
-        read: Result<Vec<Held>, ExchangeError>,
+        read: Result<AccountRead, ExchangeError>,
         instruments: &HashMap<InstrumentId, Instrument>,
+        own: &HashSet<String>,
     ) -> Result<(), ExchangeError> {
-        let held = match read {
-            Ok(h) => h,
+        let read = match read {
+            Ok(r) => r,
             Err(e) => {
                 self.read = None;
                 if self.streak.fail() {
@@ -310,32 +449,94 @@ impl AccountCap {
         if let Some(n) = self.streak.ok() {
             tracing::info!(failures = n, "account read for account_max works again");
         }
-        let mut parts = Vec::with_capacity(held.len());
-        for h in held {
-            match h {
-                Held::Priced { instrument, qty } => {
-                    let (Some(i), Some(close)) =
-                        (instruments.get(&instrument), self.close(&instrument))
-                    else {
-                        self.read = None;
-                        return Err(ExchangeError::Rejected(NO_PRICE));
-                    };
-                    parts.push(
-                        i.checked_notional(bot_core::Qty::new(qty), close)
-                            .map(Notional::abs)
-                            .unwrap_or(Notional::new(Decimal::MAX)),
-                    );
-                }
-                Held::Valued(n) => parts.push(n.abs()),
-                Held::Unpriced(name) => {
-                    if self.warned.insert(name.clone()) {
-                        tracing::warn!(asset = %name, "account holds something the bot can't price: counted 0 against account_max");
-                    }
+        // The account's position per whitelisted instrument: what a
+        // margined order grows (or reduces) |position| from.
+        let mut positions: HashMap<&InstrumentId, Decimal> = HashMap::new();
+        for h in &read.held {
+            if let Held::Priced { instrument, qty } = h {
+                let p = positions.entry(instrument).or_default();
+                *p = p.saturating_add(*qty);
+            }
+        }
+        let mut parts = Vec::with_capacity(read.held.len() + read.orders.len());
+        for h in &read.held {
+            match self.value_held(h, instruments) {
+                Ok(n) => parts.push(n),
+                Err(e) => {
+                    self.read = None;
+                    return Err(e);
                 }
             }
         }
-        self.read = Some((Instant::now(), started, exposure::sum(parts)));
+        let mut visible = HashSet::new();
+        for o in &read.orders {
+            let ours =
+                own.contains(&o.venue_id) || o.client_id.as_ref().is_some_and(|c| own.contains(c));
+            if ours {
+                continue;
+            }
+            visible.insert(o.venue_id.clone());
+            visible.extend(o.client_id.iter().cloned());
+            let value = match &o.adds {
+                Adds::Nothing => Ok(Notional::ZERO),
+                Adds::Holding(h) => self.value_held(h, instruments),
+                Adds::Position { instrument, qty } => {
+                    match (instruments.get(instrument), self.close(instrument)) {
+                        (Some(i), Some(close)) => {
+                            let held = positions.get(instrument).copied().unwrap_or_default();
+                            let grown =
+                                (held.saturating_add(*qty).abs() - held.abs()).max(Decimal::ZERO);
+                            Ok(i.checked_notional(bot_core::Qty::new(grown), close)
+                                .map(Notional::abs)
+                                .unwrap_or(Notional::new(Decimal::MAX)))
+                        }
+                        _ => Err(ExchangeError::Rejected(NO_PRICE)),
+                    }
+                }
+            };
+            match value {
+                Ok(n) => parts.push(n),
+                Err(e) => {
+                    self.read = None;
+                    return Err(e);
+                }
+            }
+        }
+        self.read = Some(LastRead {
+            at: Instant::now(),
+            started,
+            value: exposure::sum(parts),
+            visible,
+        });
         Ok(())
+    }
+
+    /// One holding's |value| in the quote: a whitelisted one at its last
+    /// close (none yet → [`NO_PRICE`]), a venue-valued one as is, an
+    /// unpriced one 0 (warned once per name).
+    fn value_held(
+        &mut self,
+        h: &Held,
+        instruments: &HashMap<InstrumentId, Instrument>,
+    ) -> Result<Notional, ExchangeError> {
+        match h {
+            Held::Priced { instrument, qty } => {
+                let (Some(i), Some(close)) = (instruments.get(instrument), self.close(instrument))
+                else {
+                    return Err(ExchangeError::Rejected(NO_PRICE));
+                };
+                Ok(i.checked_notional(bot_core::Qty::new(*qty), close)
+                    .map(Notional::abs)
+                    .unwrap_or(Notional::new(Decimal::MAX)))
+            }
+            Held::Valued(n) => Ok(n.abs()),
+            Held::Unpriced(name) => {
+                if self.warned.insert(name.clone()) {
+                    tracing::warn!(asset = %name, "account holds or has an order for something the bot can't price: counted 0 against account_max");
+                }
+                Ok(Notional::ZERO)
+            }
+        }
     }
 
     /// Marks ended every reservation of ours whose order is not among
@@ -386,8 +587,9 @@ impl AccountCap {
     }
 
     /// Checks one opening `order` (on `instrument`, our position `held`
-    /// units) against the last read and, when it passes, reserves what it
-    /// adds. Account value + what `working` (our orders still able to
+    /// units; `client_id` = the client order id it will carry on the
+    /// venue, if any) against the last read and, when it passes, reserves
+    /// what it adds. Account value + what `working` (our orders still able to
     /// fill, each with its instrument and our position there) could add +
     /// our ended reservations that still count + the account's other bots'
     /// reservations that count + what `order` adds ≤ the cap. Exactly at
@@ -400,9 +602,10 @@ impl AccountCap {
         instrument: &Instrument,
         held: bot_core::Qty,
         order: &Order,
+        client_id: Option<&str>,
         working: impl IntoIterator<Item = (&'a Instrument, bot_core::Qty, &'a Order)>,
     ) -> Result<(), ExchangeError> {
-        let Some((_, started, account)) = self.read else {
+        let Some((started, account)) = self.read.as_ref().map(|r| (r.started, r.value)) else {
             return Err(ExchangeError::Rejected(READ_FAILED));
         };
         let adding = exposure::added(instrument, held, order, self.close(&instrument.id))
@@ -425,8 +628,9 @@ impl AccountCap {
             Ok(g) => g,
             Err(e) => return Err(self.share_failed(&e)),
         };
-        let others = match (self.share.as_ref(), guard.as_ref()) {
-            (Some(share), Some(g)) => match share.others(g, started.0) {
+        let visible = self.read.as_ref().map(|r| &r.visible);
+        let others = match (self.share.as_ref(), guard.as_ref(), visible) {
+            (Some(share), Some(g), Some(visible)) => match share.others(g, started.0, visible) {
                 Ok(n) => n,
                 Err(e) => return Err(self.share_failed(&e)),
             },
@@ -451,6 +655,8 @@ impl AccountCap {
             amount: adding,
             created_at: self.clock.now(),
             ended_at: None,
+            client_id: client_id.map(str::to_owned),
+            venue_id: None,
         });
         if let (Some(share), Some(g)) = (self.share.as_ref(), guard.as_ref())
             && let Err(e) = share.publish(g, &self.own)
@@ -459,6 +665,24 @@ impl AccountCap {
             return Err(self.share_failed(&e));
         }
         Ok(())
+    }
+
+    /// Notes the venue's id for our order `order` once the venue took it,
+    /// so the account's other bots match our reservation to the order
+    /// their account read shows (for a venue without client order ids:
+    /// eToro). A failed write is a warning: the others then count the
+    /// order twice a while, stricter, never looser.
+    pub fn placed(&mut self, order: &OrderId, venue_id: &str) {
+        let Some(r) = self.own.iter_mut().find(|r| r.order == order.as_str()) else {
+            return;
+        };
+        r.venue_id = Some(venue_id.to_owned());
+        let Some(share) = self.share.as_ref() else {
+            return;
+        };
+        if let Err(e) = share.guard().and_then(|g| share.publish(&g, &self.own)) {
+            tracing::warn!(error = %e, "account reservations not written: other bots count this order twice a while");
+        }
     }
 
     /// Warns (once per streak, shared with read failures) and refuses.
@@ -561,6 +785,14 @@ pub(crate) mod tests {
         .unwrap()
     }
 
+    /// A read of `held` and no open orders.
+    pub(crate) fn holdings(held: Vec<Held>) -> AccountRead {
+        AccountRead {
+            held,
+            orders: vec![],
+        }
+    }
+
     fn map(is: &[&Instrument]) -> HashMap<InstrumentId, Instrument> {
         is.iter().map(|i| (i.id.clone(), (*i).clone())).collect()
     }
@@ -587,7 +819,8 @@ pub(crate) mod tests {
             instrument: btc.id.clone(),
             qty: value / dec!(50000),
         }];
-        cap.record(started, Ok(held), &map(&[btc])).unwrap();
+        cap.record(started, Ok(holdings(held)), &map(&[btc]), &HashSet::new())
+            .unwrap();
     }
 
     /// Account: 0.1 BTC (close 50 000 = 5 000), 2 ETH (close 3 000 = 6 000),
@@ -614,20 +847,22 @@ pub(crate) mod tests {
         );
         assert!(held.contains(&Held::Unpriced("BNB".into())));
         assert_eq!(held.len(), 3);
-        cap.record(cap.begin_read(), Ok(held), &all).unwrap();
+        cap.record(cap.begin_read(), Ok(holdings(held)), &all, &HashSet::new())
+            .unwrap();
         assert!(!cap.due());
         assert_eq!(
-            refused(cap.check(&btc, Qty::ZERO, &buy(&btc, dec!(1000.01)), [])),
+            refused(cap.check(&btc, Qty::ZERO, &buy(&btc, dec!(1000.01)), None, [])),
             Some(OVER_CAP)
         );
         let first = buy(&btc, dec!(1000));
-        assert!(cap.check(&btc, Qty::ZERO, &first, []).is_ok());
+        assert!(cap.check(&btc, Qty::ZERO, &first, None, []).is_ok());
         // That 1 000 buy now works: 11 000 + 1 000 + 0.01 > 12 000.
         assert_eq!(
             refused(cap.check(
                 &eth,
                 Qty::ZERO,
                 &buy_as("o-2", &eth, dec!(0.01)),
+                None,
                 [(&btc, Qty::ZERO, &first)]
             )),
             Some(OVER_CAP)
@@ -649,28 +884,28 @@ pub(crate) mod tests {
         cap.observe(&candle(&btc, dec!(50000)));
         read_btc(&mut cap, &btc, dec!(11000));
         assert!(
-            cap.check(&btc, Qty::ZERO, &buy(&btc, dec!(1000)), [])
+            cap.check(&btc, Qty::ZERO, &buy(&btc, dec!(1000)), None, [])
                 .is_ok()
         );
         set(&t, 5_000);
         cap.sync([]);
         // Stale read (11 000, no fill in it) + ended 1 000 + 500 = 12 500.
         assert_eq!(
-            refused(cap.check(&btc, Qty::ZERO, &buy_as("o-2", &btc, dec!(500)), [])),
+            refused(cap.check(&btc, Qty::ZERO, &buy_as("o-2", &btc, dec!(500)), None, [])),
             Some(OVER_CAP)
         );
         // A read sent at 7 000 may still predate the fill: 11 500 + 1 000 + 500.
         set(&t, 7_000);
         read_btc(&mut cap, &btc, dec!(11500));
         assert_eq!(
-            refused(cap.check(&btc, Qty::ZERO, &buy_as("o-2", &btc, dec!(500)), [])),
+            refused(cap.check(&btc, Qty::ZERO, &buy_as("o-2", &btc, dec!(500)), None, [])),
             Some(OVER_CAP)
         );
         // Sent at 7 001: holds the fill; 11 500 + 500 = 12 000, allowed.
         set(&t, 7_001);
         read_btc(&mut cap, &btc, dec!(11500));
         assert!(
-            cap.check(&btc, Qty::ZERO, &buy_as("o-2", &btc, dec!(500)), [])
+            cap.check(&btc, Qty::ZERO, &buy_as("o-2", &btc, dec!(500)), None, [])
                 .is_ok()
         );
     }
@@ -700,19 +935,20 @@ pub(crate) mod tests {
         read_btc(&mut a, &btc, dec!(10000));
         read_btc(&mut b, &btc, dec!(10000));
         let a1 = buy(&btc, dec!(1500));
-        assert!(a.check(&btc, Qty::ZERO, &a1, []).is_ok());
+        assert!(a.check(&btc, Qty::ZERO, &a1, None, []).is_ok());
         assert_eq!(
-            refused(b.check(&btc, Qty::ZERO, &buy(&btc, dec!(1000)), [])),
+            refused(b.check(&btc, Qty::ZERO, &buy(&btc, dec!(1000)), None, [])),
             Some(OVER_CAP)
         );
         let b2 = buy_as("o-2", &btc, dec!(500));
-        assert!(b.check(&btc, Qty::ZERO, &b2, []).is_ok());
+        assert!(b.check(&btc, Qty::ZERO, &b2, None, []).is_ok());
         // A, its 1 500 still working, can't add even 0.01 (12 000 reached).
         assert_eq!(
             refused(a.check(
                 &btc,
                 Qty::ZERO,
                 &buy_as("o-2", &btc, dec!(0.01)),
+                None,
                 [(&btc, Qty::ZERO, &a1)]
             )),
             Some(OVER_CAP)
@@ -721,13 +957,13 @@ pub(crate) mod tests {
         a.sync([]);
         let b3 = buy_as("o-3", &btc, dec!(1500));
         assert_eq!(
-            refused(b.check(&btc, Qty::ZERO, &b3, [(&btc, Qty::ZERO, &b2)])),
+            refused(b.check(&btc, Qty::ZERO, &b3, None, [(&btc, Qty::ZERO, &b2)])),
             Some(OVER_CAP)
         );
         set(&t, 4_001);
         read_btc(&mut b, &btc, dec!(10000));
         assert!(
-            b.check(&btc, Qty::ZERO, &b3, [(&btc, Qty::ZERO, &b2)])
+            b.check(&btc, Qty::ZERO, &b3, None, [(&btc, Qty::ZERO, &b2)])
                 .is_ok()
         );
         // B's own two now fill the cap: 10 000 + 500 + 1 500 = 12 000.
@@ -736,6 +972,7 @@ pub(crate) mod tests {
                 &btc,
                 Qty::ZERO,
                 &buy_as("o-4", &btc, dec!(0.01)),
+                None,
                 [(&btc, Qty::ZERO, &b2), (&btc, Qty::ZERO, &b3)]
             )),
             Some(OVER_CAP)
@@ -748,6 +985,8 @@ pub(crate) mod tests {
             amount: Notional::new(dec!(1)),
             created_at: 4_001,
             ended_at: None,
+            client_id: None,
+            venue_id: None,
         });
         drop(a);
         let left = std::fs::read_to_string(&a_file).unwrap();
@@ -755,6 +994,158 @@ pub(crate) mod tests {
         assert!(!left.contains("null"), "{left}");
         drop(b);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Two bots, one account (10 000 held), cap 13 000. A reserves 1 500
+    /// (client id `tbA-o-1`) and 1 000 (no client id; eToro-like: venue
+    /// id 77 noted once placed). B's read shows both open (0.03 BTC = 1 500
+    /// and 0.02 BTC = 1 000 at close 50 000): they count there, A's
+    /// reservations for them don't count again: 12 500 + 500 = 13 000 fits;
+    /// counted twice it would be 15 500.
+    #[test]
+    fn a_reservation_whose_order_the_read_shows_counts_once() {
+        let btc = spot("BTCUSDT", "BTC");
+        let dir = crate::account_share::tests::temp_dir("visible");
+        let (_t, c) = clock(1_000);
+        let mut a = shared(&btc, &dir, &c);
+        let mut b = shared(&btc, &dir, &c);
+        a.max = Notional::new(dec!(13000));
+        b.max = Notional::new(dec!(13000));
+        read_btc(&mut a, &btc, dec!(10000));
+        let a1 = buy(&btc, dec!(1500));
+        assert!(a.check(&btc, Qty::ZERO, &a1, Some("tbA-o-1"), []).is_ok());
+        let a2 = buy_as("o-2", &btc, dec!(1000));
+        assert!(
+            a.check(&btc, Qty::ZERO, &a2, None, [(&btc, Qty::ZERO, &a1)])
+                .is_ok()
+        );
+        a.placed(&a2.id, "77");
+        let open = |venue: &str, client: Option<&str>, qty| VenueOrder {
+            venue_id: venue.into(),
+            client_id: client.map(str::to_owned),
+            adds: Adds::Holding(Held::Priced {
+                instrument: btc.id.clone(),
+                qty,
+            }),
+        };
+        let read = AccountRead {
+            held: vec![Held::Priced {
+                instrument: btc.id.clone(),
+                qty: dec!(0.2),
+            }],
+            orders: vec![
+                open("9", Some("tbA-o-1"), dec!(0.03)),
+                open("77", None, dec!(0.02)),
+            ],
+        };
+        b.record(b.begin_read(), Ok(read), &map(&[&btc]), &HashSet::new())
+            .unwrap();
+        assert_eq!(
+            refused(b.check(&btc, Qty::ZERO, &buy(&btc, dec!(500.01)), None, [])),
+            Some(OVER_CAP)
+        );
+        assert!(
+            b.check(&btc, Qty::ZERO, &buy(&btc, dec!(500)), None, [])
+                .is_ok()
+        );
+        drop((a, b));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The bot's own orders in the read (by venue or client id) are
+    /// skipped: the broker's working list counts them.
+    #[test]
+    fn the_bots_own_open_orders_are_not_counted_from_the_read() {
+        let btc = spot("BTCUSDT", "BTC");
+        let mut cap =
+            AccountCap::new(Notional::new(dec!(1000)), std::slice::from_ref(&btc)).unwrap();
+        cap.observe(&candle(&btc, dec!(100)));
+        let o = |venue: &str, client: Option<&str>| VenueOrder {
+            venue_id: venue.into(),
+            client_id: client.map(str::to_owned),
+            adds: Adds::Holding(Held::Priced {
+                instrument: btc.id.clone(),
+                qty: dec!(5),
+            }),
+        };
+        let read = AccountRead {
+            held: vec![],
+            orders: vec![o("1", None), o("2", Some("tbme-o-2")), o("3", Some("web"))],
+        };
+        let own: HashSet<String> = ["1".to_owned(), "tbme-o-2".to_owned()].into();
+        cap.record(cap.begin_read(), Ok(read), &map(&[&btc]), &own)
+            .unwrap();
+        // Only order 3 counts: 500; 500 more fits, 500.01 doesn't.
+        assert_eq!(
+            refused(cap.check(&btc, Qty::ZERO, &buy(&btc, dec!(500.01)), None, [])),
+            Some(OVER_CAP)
+        );
+        assert!(
+            cap.check(&btc, Qty::ZERO, &buy(&btc, dec!(500)), None, [])
+                .is_ok()
+        );
+    }
+
+    /// Spot orders by what they bring in, cap quote USDT, BTC and ETH
+    /// whitelisted: a BTC-USDT buy of 2 → 2 BTC; an ETH-BTC sell of 3 at
+    /// 0.05 → 0.15 BTC; an ETH-BTC buy of 1 → 1 ETH; a BTC-USDT sell →
+    /// cash (nothing); a SOL-USDT buy → SOL unpriced; a quote-sized
+    /// BTC-USDT buy of 40 left → 40; a quote-sized SOL-BTC buy without a
+    /// price → unpriced.
+    #[test]
+    fn a_spot_order_counts_what_it_brings_in() {
+        use bot_core::Side::{Buy, Sell};
+        let btc = spot("BTCUSDT", "BTC");
+        let eth = spot("ETHUSDT", "ETH");
+        let all = map(&[&btc, &eth]);
+        let cap = AccountCap::new(Notional::new(dec!(1)), &[btc.clone(), eth.clone()]).unwrap();
+        let o = |base, quote, side, qty, price, budget| {
+            cap.spot_order(
+                SpotOrder {
+                    base,
+                    quote,
+                    side,
+                    qty,
+                    price,
+                    budget,
+                },
+                &all,
+            )
+        };
+        let priced = |i: &Instrument, qty| {
+            Adds::Holding(Held::Priced {
+                instrument: i.id.clone(),
+                qty,
+            })
+        };
+        assert_eq!(
+            o("BTC", "USDT", Buy, dec!(2), Some(dec!(90)), None),
+            priced(&btc, dec!(2))
+        );
+        assert_eq!(
+            o("ETH", "BTC", Sell, dec!(3), Some(dec!(0.05)), None),
+            priced(&btc, dec!(0.15))
+        );
+        assert_eq!(
+            o("ETH", "BTC", Buy, dec!(1), Some(dec!(0.05)), None),
+            priced(&eth, dec!(1))
+        );
+        assert_eq!(
+            o("BTC", "USDT", Sell, dec!(1), Some(dec!(120)), None),
+            Adds::Nothing
+        );
+        assert_eq!(
+            o("SOL", "USDT", Buy, dec!(3), Some(dec!(150)), None),
+            Adds::Holding(Held::Unpriced("SOL".into()))
+        );
+        assert_eq!(
+            o("BTC", "USDT", Buy, dec!(0), None, Some(dec!(40))),
+            Adds::Holding(Held::Valued(Notional::new(dec!(40))))
+        );
+        assert_eq!(
+            o("SOL", "BTC", Buy, dec!(0), None, Some(dec!(1))),
+            Adds::Holding(Held::Unpriced("SOLBTC".into()))
+        );
     }
 
     /// A bot that crashed (its files left, no lock held) with a 1 500
@@ -777,17 +1168,20 @@ pub(crate) mod tests {
         .unwrap();
         read_btc(&mut b, &btc, dec!(10000));
         assert_eq!(
-            refused(b.check(&btc, Qty::ZERO, &buy(&btc, dec!(1000)), [])),
+            refused(b.check(&btc, Qty::ZERO, &buy(&btc, dec!(1000)), None, [])),
             Some(OVER_CAP)
         );
         set(&t, 3_001);
         read_btc(&mut b, &btc, dec!(10000));
-        assert!(b.check(&btc, Qty::ZERO, &buy(&btc, dec!(1500)), []).is_ok());
+        assert!(
+            b.check(&btc, Qty::ZERO, &buy(&btc, dec!(1500)), None, [])
+                .is_ok()
+        );
         assert!(dir.join(format!("{dead}.json")).exists());
         set(&t, 1_000 + 600_001);
         read_btc(&mut b, &btc, dec!(10000));
         assert!(
-            b.check(&btc, Qty::ZERO, &buy_as("o-2", &btc, dec!(1)), [])
+            b.check(&btc, Qty::ZERO, &buy_as("o-2", &btc, dec!(1)), None, [])
                 .is_ok()
         );
         assert!(!dir.join(format!("{dead}.json")).exists());
@@ -809,7 +1203,7 @@ pub(crate) mod tests {
         std::fs::write(&path, "not json").unwrap();
         read_btc(&mut b, &btc, dec!(0));
         assert_eq!(
-            refused(b.check(&btc, Qty::ZERO, &buy(&btc, dec!(1)), [])),
+            refused(b.check(&btc, Qty::ZERO, &buy(&btc, dec!(1)), None, [])),
             Some(SHARE_FAILED)
         );
         drop((a, b));
@@ -823,18 +1217,25 @@ pub(crate) mod tests {
         let mut cap =
             AccountCap::new(Notional::new(dec!(1000000)), std::slice::from_ref(&btc)).unwrap();
         cap.observe(&candle(&btc, dec!(50000)));
-        cap.record(cap.begin_read(), Ok(vec![]), &all).unwrap();
+        cap.record(
+            cap.begin_read(),
+            Ok(holdings(vec![])),
+            &all,
+            &HashSet::new(),
+        )
+        .unwrap();
         assert_eq!(
             refused(cap.record(
                 cap.begin_read(),
                 Err(ExchangeError::Http("down".into())),
-                &all
+                &all,
+                &HashSet::new()
             )),
             Some(READ_FAILED)
         );
         assert!(cap.due());
         assert_eq!(
-            refused(cap.check(&btc, Qty::ZERO, &buy(&btc, dec!(10)), [])),
+            refused(cap.check(&btc, Qty::ZERO, &buy(&btc, dec!(10)), None, [])),
             Some(READ_FAILED)
         );
     }
@@ -850,7 +1251,7 @@ pub(crate) mod tests {
             qty: dec!(1),
         }];
         assert_eq!(
-            refused(cap.record(cap.begin_read(), Ok(held), &all)),
+            refused(cap.record(cap.begin_read(), Ok(holdings(held)), &all, &HashSet::new())),
             Some(NO_PRICE)
         );
     }

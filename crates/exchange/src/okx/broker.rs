@@ -199,6 +199,176 @@ pub struct OkxBroker {
     heartbeat: Option<crate::cancel_after::Heartbeat>,
 }
 
+/// Most pages of open orders one account read follows (100 per page): an
+/// account with more refuses opening orders rather than counting part.
+const OPEN_ORDER_PAGES: usize = 10;
+
+/// Every list of `path` (`query` + `limit` 100, paged back by `after` =
+/// the last row's `id_key`), for `[limits] account_max`.
+async fn pending_pages(
+    client: &OkxSignedClient,
+    path: &str,
+    query: &[(&str, String)],
+    id_key: &str,
+) -> Result<Vec<Value>, ExchangeError> {
+    let mut out = Vec::new();
+    let mut after: Option<String> = None;
+    for _ in 0..OPEN_ORDER_PAGES {
+        let mut q = query.to_vec();
+        q.push(("limit", "100".to_owned()));
+        if let Some(a) = &after {
+            q.push(("after", a.clone()));
+        }
+        let page = client.get(path, &q).await?;
+        let rows = page
+            .as_array()
+            .ok_or_else(|| ExchangeError::Decode(format!("{path}: not a list")))?;
+        out.extend(rows.iter().cloned());
+        if rows.len() < 100 {
+            return Ok(out);
+        }
+        after = rows
+            .last()
+            .and_then(|r| r[id_key].as_str())
+            .map(str::to_owned);
+    }
+    Err(ExchangeError::Decode(format!(
+        "{path}: more than {} open orders",
+        100 * OPEN_ORDER_PAGES
+    )))
+}
+
+/// Every spot order open on the account, regular (`orders-pending`) and
+/// algo (`orders-algo-pending`, `conditional,oco` and `trigger`), as
+/// `instId` (`BASE-QUOTE`), its ids and a [`SpotOrder`](crate::account_cap::SpotOrder)'s
+/// numbers, for `[limits] account_max`.
+pub(crate) async fn account_orders(
+    client: &OkxSignedClient,
+) -> Result<Vec<OpenOkxOrder>, ExchangeError> {
+    let spot = ("instType", "SPOT".to_owned());
+    let mut out = parse_open_orders(
+        &pending_pages(
+            client,
+            "/api/v5/trade/orders-pending",
+            std::slice::from_ref(&spot),
+            "ordId",
+        )
+        .await?,
+        false,
+    )?;
+    for kind in ["conditional,oco", "trigger"] {
+        let rows = pending_pages(
+            client,
+            "/api/v5/trade/orders-algo-pending",
+            &[("ordType", kind.to_owned()), spot.clone()],
+            "algoId",
+        )
+        .await?;
+        out.extend(parse_open_orders(&rows, true)?);
+    }
+    Ok(out)
+}
+
+/// One open OKX spot order (regular or algo) as `[limits] account_max`
+/// values it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct OpenOkxOrder {
+    pub base: String,
+    pub quote: String,
+    /// `ordId`, or an algo order's `algoId`.
+    pub venue_id: String,
+    /// `clOrdId` / `algoClOrdId`, when set.
+    pub client_id: Option<String>,
+    pub side: Side,
+    /// Base units still to fill (`sz` − `accFillSz`); 0 when sized in the
+    /// quote (`tgtCcy` `quote_ccy`).
+    pub qty: Decimal,
+    /// Its own price: `px`, or an algo order's first set order price, else
+    /// trigger price (`-1` = market: none).
+    pub price: Option<Decimal>,
+    /// Quote still to spend when sized in the quote.
+    pub budget: Option<Decimal>,
+}
+
+/// Rows of `orders-pending` (`algo` false) or `orders-algo-pending`.
+pub(crate) fn parse_open_orders(
+    rows: &[Value],
+    algo: bool,
+) -> Result<Vec<OpenOkxOrder>, ExchangeError> {
+    let num = |r: &Value, k: &str| -> Result<Option<Decimal>, ExchangeError> {
+        match r[k].as_str() {
+            None | Some("") => Ok(None),
+            Some(t) => super::public::dec(t, k).map(Some),
+        }
+    };
+    rows.iter()
+        .map(|r| {
+            let inst = r["instId"]
+                .as_str()
+                .ok_or_else(|| ExchangeError::Decode("open order instId".into()))?;
+            let (base, quote) = inst
+                .split_once('-')
+                .ok_or_else(|| ExchangeError::Decode(format!("open order instId {inst}")))?;
+            let side = match r["side"].as_str() {
+                Some("buy") => Side::Buy,
+                Some("sell") => Side::Sell,
+                _ => return Err(ExchangeError::Decode("open order side".into())),
+            };
+            let (id_key, client_key) = if algo {
+                ("algoId", "algoClOrdId")
+            } else {
+                ("ordId", "clOrdId")
+            };
+            let venue_id = r[id_key]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| ExchangeError::Decode(format!("open order {id_key}")))?
+                .to_owned();
+            let client_id = r[client_key]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            let left = (num(r, "sz")?.unwrap_or_default()
+                - num(r, "accFillSz")?.unwrap_or_default())
+            .max(Decimal::ZERO);
+            let (qty, budget) = if r["tgtCcy"].as_str() == Some("quote_ccy") {
+                (Decimal::ZERO, Some(left))
+            } else {
+                (left, None)
+            };
+            let keys: &[&str] = if algo {
+                &[
+                    "slOrdPx",
+                    "tpOrdPx",
+                    "orderPx",
+                    "slTriggerPx",
+                    "tpTriggerPx",
+                    "triggerPx",
+                ]
+            } else {
+                &["px"]
+            };
+            let mut price = None;
+            for k in keys {
+                if let Some(p) = num(r, k)?.filter(|p| *p > Decimal::ZERO) {
+                    price = Some(p);
+                    break;
+                }
+            }
+            Ok(OpenOkxOrder {
+                base: base.to_owned(),
+                quote: quote.to_owned(),
+                venue_id,
+                client_id,
+                side,
+                qty,
+                price,
+                budget,
+            })
+        })
+        .collect()
+}
+
 impl OkxBroker {
     /// Starts from the holdings `books` has for `instruments`.
     pub async fn open(
@@ -262,8 +432,10 @@ impl OkxBroker {
 
     /// Refuses an order that would take the account's holdings past `cap`
     /// (`[limits] account_max`): before each buy, every currency's
-    /// `cashBal` (`/api/v5/account/balance`, read again when older than the
-    /// cap's max age) valued at last close + our working buys + this one.
+    /// `cashBal` (`/api/v5/account/balance`) + what every other open order
+    /// could bring in (`account_orders`; both read again when older than
+    /// the cap's max age) valued at last close + our working buys + this
+    /// one.
     /// See [`crate::account_cap`].
     pub fn with_account_cap(mut self, cap: crate::account_cap::AccountCap) -> Self {
         self.cap = Some(cap);
@@ -279,12 +451,44 @@ impl OkxBroker {
         }
         let due = self.cap.as_ref().filter(|c| c.due());
         if let Some(started) = due.map(crate::account_cap::AccountCap::begin_read) {
-            let read = super::reconcile::all_cash_balances(&self.client).await;
+            let read = match super::reconcile::all_cash_balances(&self.client).await {
+                Ok(b) => account_orders(&self.client).await.map(|o| (b, o)),
+                Err(e) => Err(e),
+            };
+            let own: HashSet<String> = self
+                .open
+                .iter()
+                .flat_map(|o| {
+                    let ids = [o.venue_id, o.algo_id].into_iter().flatten();
+                    ids.map(|i| i.to_string())
+                        .chain([o.client_id.clone()])
+                        .collect::<Vec<_>>()
+                })
+                .collect();
             if let Some(cap) = self.cap.as_mut() {
-                let read = read.map(|b| {
-                    cap.spot_holdings(b.iter().map(|(a, q)| (a.as_str(), *q)), &self.instruments)
+                let read = read.map(|(b, orders)| crate::account_cap::AccountRead {
+                    held: cap
+                        .spot_holdings(b.iter().map(|(a, q)| (a.as_str(), *q)), &self.instruments),
+                    orders: orders
+                        .into_iter()
+                        .map(|o| crate::account_cap::VenueOrder {
+                            adds: cap.spot_order(
+                                crate::account_cap::SpotOrder {
+                                    base: &o.base,
+                                    quote: &o.quote,
+                                    side: o.side,
+                                    qty: o.qty,
+                                    price: o.price,
+                                    budget: o.budget,
+                                },
+                                &self.instruments,
+                            ),
+                            venue_id: o.venue_id,
+                            client_id: o.client_id,
+                        })
+                        .collect(),
                 });
-                cap.record(started, read, &self.instruments)?;
+                cap.record(started, read, &self.instruments, &own)?;
             }
         }
         // Not `self.position`: the closure would borrow all of `self`,
@@ -301,8 +505,13 @@ impl OkxBroker {
                 Some((i, held, &o.order))
             })
             .collect();
+        let client_id = if is_stop(order) {
+            stop_client_id(&self.run_tag, &order.id)
+        } else {
+            client_id(&self.run_tag, &order.id)
+        };
         match self.cap.as_mut() {
-            Some(cap) => cap.check(inst, held, order, working),
+            Some(cap) => cap.check(inst, held, order, Some(&client_id), working),
             None => Ok(()),
         }
     }
@@ -1843,16 +2052,112 @@ pub(crate) mod tests {
             )
         };
         t.ok(balance);
+        t.ok("[]");
+        t.ok("[]");
+        t.ok("[]");
         t.ok(r#"[{"ordId":"5","clOrdId":"tbruno1","sCode":"0","sMsg":""}]"#);
         b.submit(buy("o-1", dec!(600))).await.unwrap();
         let before = t.paths().len();
         t.ok(balance);
+        t.ok("[]");
+        t.ok("[]");
+        t.ok("[]");
         assert_eq!(refused(b.submit(buy("o-2", dec!(1))).await), Some(OVER_CAP));
-        assert_eq!(t.paths()[before..], ["/api/v5/account/balance".to_owned()]);
+        assert_eq!(
+            t.paths()[before..],
+            [
+                "/api/v5/account/balance",
+                "/api/v5/trade/orders-pending?instType=SPOT&limit=100",
+                "/api/v5/trade/orders-algo-pending?ordType=conditional,oco&instType=SPOT&limit=100",
+                "/api/v5/trade/orders-algo-pending?ordType=trigger&instType=SPOT&limit=100",
+            ]
+            .map(str::to_owned)
+        );
         t.reply(503, "unavailable");
         assert_eq!(
             refused(b.submit(buy("o-3", dec!(1))).await),
             Some(READ_FAILED)
+        );
+    }
+
+    /// Cap 1 400 USDT, close 100, OKX holds 4 BTC (400); our 600 buy
+    /// (ordId 5) works. Open on the account then: ours (skipped), an
+    /// ETH-BTC buy of 10 with 4 filled (6 ETH: no ETH pair, 0), a BTC-USDT
+    /// buy of 2 with 0.5 filled (1.5 BTC = 150), an ETH-BTC sell of 3 at
+    /// 0.05 (0.15 BTC = 15), a stop buying 1 BTC at market (100), a
+    /// stop buying 50 USDT worth (quote-sized: 50). 400 + 150 + 15 + 100 +
+    /// 50 + our 600 = 1 315: an 85 buy fits exactly, 0.01 more doesn't.
+    #[tokio::test]
+    async fn the_account_cap_counts_every_open_order_on_the_account() {
+        use crate::account_cap::{AccountCap, OVER_CAP, tests::refused};
+        let (b, t, _db) = broker().await;
+        let cap = AccountCap::new(Notional::new(dec!(1400)), &[btcusdt()])
+            .unwrap()
+            .with_max_age(Duration::ZERO);
+        let mut b = b.with_account_cap(cap);
+        b.settle(&crate::account_cap::tests::candle(&btcusdt(), dec!(100)))
+            .await
+            .unwrap();
+        let balance =
+            r#"[{"details":[{"ccy":"BTC","cashBal":"4"},{"ccy":"USDT","cashBal":"9000"}]}]"#;
+        let buy = |id: &str, q| {
+            order(
+                id,
+                Side::Buy,
+                Size::Quote(Notional::new(q)),
+                OrderKind::Market,
+            )
+        };
+        t.ok(balance);
+        t.ok("[]");
+        t.ok("[]");
+        t.ok("[]");
+        t.ok(r#"[{"ordId":"5","clOrdId":"tbruno1","sCode":"0","sMsg":""}]"#);
+        b.submit(buy("o-1", dec!(600))).await.unwrap();
+        let pending = r#"[
+            {"instId":"BTC-USDT","ordId":"5","clOrdId":"tbruno1","side":"buy","sz":"600","accFillSz":"0","px":"","tgtCcy":"quote_ccy"},
+            {"instId":"ETH-BTC","ordId":"60","clOrdId":"","side":"buy","sz":"10","accFillSz":"4","px":"0.03","tgtCcy":""},
+            {"instId":"BTC-USDT","ordId":"61","clOrdId":"app1","side":"buy","sz":"2","accFillSz":"0.5","px":"95","tgtCcy":""},
+            {"instId":"ETH-BTC","ordId":"62","clOrdId":"","side":"sell","sz":"3","accFillSz":"0","px":"0.05","tgtCcy":""}
+        ]"#;
+        let algos = r#"[
+            {"instId":"BTC-USDT","algoId":"70","algoClOrdId":"","side":"buy","sz":"1","slTriggerPx":"90","slOrdPx":"-1","tgtCcy":"base_ccy"},
+            {"instId":"BTC-USDT","algoId":"71","algoClOrdId":"","side":"buy","sz":"50","slTriggerPx":"110","slOrdPx":"-1","tgtCcy":"quote_ccy"}
+        ]"#;
+        t.ok(balance);
+        t.ok(pending);
+        t.ok(algos);
+        t.ok("[]");
+        t.ok(r#"[{"ordId":"6","clOrdId":"tbruno2","sCode":"0","sMsg":""}]"#);
+        b.submit(buy("o-2", dec!(85))).await.unwrap();
+        t.ok(balance);
+        t.ok(pending);
+        t.ok(algos);
+        t.ok("[]");
+        assert_eq!(
+            refused(b.submit(buy("o-3", dec!(0.01))).await),
+            Some(OVER_CAP)
+        );
+    }
+
+    #[test]
+    fn open_orders_read_what_is_left_and_the_first_set_price() {
+        let rows: Vec<Value> = serde_json::from_str(
+            r#"[{"instId":"ETH-BTC","algoId":"7","algoClOrdId":"x","side":"sell","sz":"3","slTriggerPx":"0.04","slOrdPx":"0.039","tgtCcy":""}]"#,
+        )
+        .unwrap();
+        assert_eq!(
+            parse_open_orders(&rows, true).unwrap(),
+            [OpenOkxOrder {
+                base: "ETH".into(),
+                quote: "BTC".into(),
+                venue_id: "7".into(),
+                client_id: Some("x".into()),
+                side: Side::Sell,
+                qty: dec!(3),
+                price: Some(dec!(0.039)),
+                budget: None,
+            }]
         );
     }
 }

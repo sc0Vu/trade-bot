@@ -279,14 +279,17 @@ delist_exit_hours = 24
 # grow a position, the broker reads the account (again if its last read is
 # older than 5 s), values every coin it can price at its last close (a coin
 # without a whitelisted pair in this quote, like BNB kept for fees, counts
-# 0 with one warning), adds its own working orders and this one, and
-# refuses past the cap. A failed read refuses opening orders until it works
+# 0 with one warning), adds what every order open on the account could add
+# (anyone's: a spot order what it brings in, a futures order how much it
+# grows the position, stops whole, reduce-only nothing), its own working
+# orders and this one, and refuses past the cap. A failed read refuses opening orders until it works
 # (fail closed); sales always pass. Bots on this machine trading one
 # account (same key values, network and venue) share their pending orders
 # through data/locks/account-<hash>/ (no key on disk): each counts the
 # others' orders not yet in the account read, checked and written under
 # one file lock, so together they stay under the cap. Bots on different
-# machines aren't coordinated: each can overshoot by one order. Runs with orders
+# machines see each other's orders once on the venue: both can still
+# overshoot by one order when they decide within one read (5 s). Runs with orders
 # only: Binance spot and Binance.US (coin balances), Binance USDⓈ-M (every
 # position's |notional|; another bot's symbol at the venue's own notional),
 # OKX spot (cashBal), eToro (portfolio units; instruments outside the

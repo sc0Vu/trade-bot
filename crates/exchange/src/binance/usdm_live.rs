@@ -498,6 +498,133 @@ pub(crate) async fn account_positions(
     Ok(out)
 }
 
+/// Every order open on the futures account (`GET /fapi/v1/openOrders` and
+/// `/fapi/v1/openAlgoOrders` without a symbol: untriggered stops live in
+/// the algo service) as [`VenueOrder`](crate::account_cap::VenueOrder)s,
+/// for `[limits] account_max`.
+pub(crate) async fn account_orders(
+    client: &SignedClient,
+    instruments: &HashMap<InstrumentId, Instrument>,
+    quote: &str,
+) -> Result<Vec<crate::account_cap::VenueOrder>, ExchangeError> {
+    let regular = client
+        .signed(Method::Get, "/fapi/v1/openOrders", &[])
+        .await?;
+    let algos = client
+        .signed(Method::Get, "/fapi/v1/openAlgoOrders", &[])
+        .await?;
+    parse_account_orders(&regular, &algos, instruments, quote)
+}
+
+/// The orders of an `openOrders` and an `openAlgoOrders` reply (module
+/// docs of [`crate::account_cap`], Other orders on the account): a
+/// reduce-only or close-position order adds nothing; on a whitelisted
+/// symbol the signed quantity left (`origQty` − `executedQty`; an algo
+/// order's `quantity`) is judged against the account's position; on
+/// another symbol quoted in `quote` (`BTCUSDT`, a dated `BTCUSDT_261225`)
+/// it is valued at its own price (limit, else trigger) × quantity; else
+/// unpriced.
+pub(crate) fn parse_account_orders(
+    regular: &Value,
+    algos: &Value,
+    instruments: &HashMap<InstrumentId, Instrument>,
+    quote: &str,
+) -> Result<Vec<crate::account_cap::VenueOrder>, ExchangeError> {
+    use crate::account_cap::{Adds, Held, VenueOrder};
+    let num = |r: &Value, k: &str| -> Result<Decimal, ExchangeError> {
+        match &r[k] {
+            Value::Null => Ok(Decimal::ZERO),
+            x => x
+                .as_str()
+                .and_then(|s| Decimal::from_str(s).ok())
+                .ok_or_else(|| ExchangeError::Decode(format!("open orders {k}"))),
+        }
+    };
+    let id = |v: &Value| match v {
+        Value::Number(n) => Some(n.to_string()),
+        Value::String(s) if !s.is_empty() => Some(s.clone()),
+        _ => None,
+    };
+    let list = |v: &'_ Value, what: &str| {
+        v.as_array()
+            .cloned()
+            .ok_or_else(|| ExchangeError::Decode(what.into()))
+    };
+    let rows = list(regular, "openOrders")?
+        .into_iter()
+        .map(|r| (r, false))
+        .chain(
+            list(algos, "openAlgoOrders")?
+                .into_iter()
+                .map(|r| (r, true)),
+        );
+    let mut out = Vec::new();
+    for (r, algo) in rows {
+        let (id_key, client_key, qty, price, trigger) = if algo {
+            (
+                "algoId",
+                "clientAlgoId",
+                num(&r, "quantity")?,
+                num(&r, "price")?,
+                num(&r, "triggerPrice")?,
+            )
+        } else {
+            (
+                "orderId",
+                "clientOrderId",
+                num(&r, "origQty")? - num(&r, "executedQty")?,
+                num(&r, "price")?,
+                num(&r, "stopPrice")?,
+            )
+        };
+        let venue_id =
+            id(&r[id_key]).ok_or_else(|| ExchangeError::Decode(format!("open orders {id_key}")))?;
+        let client_id = r[client_key].as_str().map(str::to_owned);
+        let symbol = r["symbol"]
+            .as_str()
+            .ok_or_else(|| ExchangeError::Decode("open orders symbol".into()))?;
+        let sign = match r["side"].as_str() {
+            Some("BUY") => Decimal::ONE,
+            Some("SELL") => -Decimal::ONE,
+            _ => return Err(ExchangeError::Decode("open orders side".into())),
+        };
+        let reduces =
+            r["reduceOnly"].as_bool() == Some(true) || r["closePosition"].as_bool() == Some(true);
+        let qty = qty.max(Decimal::ZERO);
+        let adds = if reduces || qty.is_zero() {
+            Adds::Nothing
+        } else if let Some(i) = instruments
+            .values()
+            .find(|i| i.id.symbol().as_str() == symbol)
+        {
+            Adds::Position {
+                instrument: i.id.clone(),
+                qty: qty * sign,
+            }
+        } else {
+            let pair = symbol.split('_').next().unwrap_or(symbol);
+            let px = if price > Decimal::ZERO {
+                price
+            } else {
+                trigger
+            };
+            if pair.ends_with(quote) && px > Decimal::ZERO {
+                Adds::Holding(Held::Valued(Notional::new(
+                    qty.checked_mul(px).unwrap_or(Decimal::MAX),
+                )))
+            } else {
+                Adds::Holding(Held::Unpriced(symbol.to_owned()))
+            }
+        };
+        out.push(VenueOrder {
+            venue_id,
+            client_id,
+            adds,
+        });
+    }
+    Ok(out)
+}
+
 impl UsdmBroker {
     /// Starts from the books' holdings for `instruments` (already
     /// reconciled and aligned).
@@ -556,7 +683,8 @@ impl UsdmBroker {
     /// Refuses an order that would take the futures account past `cap`
     /// (`[limits] account_max`): before each order that could open or
     /// grow a position, every position's |notional| (whoever opened it:
-    /// `account_positions`, read again when older than the cap's max
+    /// `account_positions`) + what every other open order could add
+    /// (`account_orders`; both read again when older than the cap's max
     /// age) + what our working orders could add + this one. See
     /// [`crate::account_cap`].
     pub fn with_account_cap(mut self, cap: crate::account_cap::AccountCap) -> Self {
@@ -575,9 +703,24 @@ impl UsdmBroker {
         }
         let due = self.cap.as_ref().filter(|c| c.due());
         if let Some(started) = due.map(crate::account_cap::AccountCap::begin_read) {
-            let read = account_positions(&self.client, &self.instruments, &quote).await;
+            let read = match account_positions(&self.client, &self.instruments, &quote).await {
+                Ok(held) => account_orders(&self.client, &self.instruments, &quote)
+                    .await
+                    .map(|orders| crate::account_cap::AccountRead { held, orders }),
+                Err(e) => Err(e),
+            };
+            let own: HashSet<String> = self
+                .open
+                .iter()
+                .flat_map(|o| {
+                    let ids = [o.venue_id, o.algo_id].into_iter().flatten();
+                    ids.map(|i| i.to_string())
+                        .chain([o.client_id.clone()])
+                        .collect::<Vec<_>>()
+                })
+                .collect();
             if let Some(cap) = self.cap.as_mut() {
-                cap.record(started, read, &self.instruments)?;
+                cap.record(started, read, &self.instruments, &own)?;
             }
         }
         // Not `self.position`: the closure would borrow all of `self`,
@@ -594,8 +737,9 @@ impl UsdmBroker {
                 Some((i, held, &o.order))
             })
             .collect();
+        let client_id = self.client_order_id(&order.id);
         match self.cap.as_mut() {
-            Some(cap) => cap.check(inst, held, order, working),
+            Some(cap) => cap.check(inst, held, order, Some(&client_id), working),
             None => Ok(()),
         }
     }
@@ -2955,15 +3099,80 @@ mod tests {
         let risk = r#"[{"symbol":"BTCUSDT","positionAmt":"-0.500","notional":"-20010","marginAsset":"USDT"},{"symbol":"ETHUSDT","positionAmt":"2","notional":"6000.5","marginAsset":"USDT"},{"symbol":"XYZUSDC","positionAmt":"1","notional":"99","marginAsset":"USDC"},{"symbol":"SOLUSDT","positionAmt":"0.000","notional":"0","marginAsset":"USDT"}]"#;
         let short = |id: &str, q| order(id, Side::Sell, Size::Base(Qty::new(q)), OrderKind::Market);
         t.reply(200, risk);
+        t.reply(200, "[]");
+        t.reply(200, "[]");
         t.reply(200, r#"{"orderId":77}"#);
         b.submit(short("o-1", dec!(0.09))).await.unwrap();
         let before = t.sent().len();
         t.reply(200, risk);
+        t.reply(200, r#"[{"symbol":"BTCUSDT","orderId":77,"clientOrderId":"tbx-o-1","side":"SELL","origQty":"0.09","executedQty":"0","price":"0","stopPrice":"0","reduceOnly":false,"closePosition":false}]"#);
+        t.reply(200, "[]");
         assert_eq!(
             refused(b.submit(short("o-2", dec!(0.01))).await),
             Some(OVER_CAP)
         );
         let paths: Vec<String> = t.sent()[before..].iter().map(|r| r.path.clone()).collect();
-        assert_eq!(paths, ["/fapi/v3/positionRisk"]);
+        assert_eq!(
+            paths,
+            [
+                "/fapi/v3/positionRisk",
+                "/fapi/v1/openOrders",
+                "/fapi/v1/openAlgoOrders"
+            ]
+        );
+    }
+
+    /// Futures open orders, BTC close 40 000, the account short 0.5 BTC
+    /// (20 000). A foreign buy of 1.5 BTC turns it 1 long: |1| − |−0.5| =
+    /// 0.5 more = 20 000; a reduce-only sell and a close-position stop add
+    /// nothing; an ETHUSDT buy of 1 at 3 000 (not whitelisted, quoted in
+    /// USDT) = 3 000; an untriggered algo sell of 0.1 grows the short
+    /// to 0.6 = 4 000; an XYZUSDC buy (another quote) is unpriced (0); our
+    /// own order (venue id 77) is skipped. 20 000 + 20 000 + 3 000 + 4 000
+    /// = 47 000: a 0.05 short (2 000) fits a 49 000 cap exactly, 0.051
+    /// doesn't.
+    #[test]
+    fn every_open_futures_order_counts_by_what_it_grows() {
+        use crate::account_cap::{AccountCap, AccountRead, Held, OVER_CAP, tests::refused};
+        let regular: Value = serde_json::from_str(r#"[
+            {"symbol":"BTCUSDT","orderId":77,"clientOrderId":"tbx-o-1","side":"SELL","origQty":"9","executedQty":"0","price":"0","stopPrice":"0","reduceOnly":false,"closePosition":false},
+            {"symbol":"BTCUSDT","orderId":80,"clientOrderId":"web1","side":"BUY","origQty":"2","executedQty":"0.5","price":"39000","stopPrice":"0","reduceOnly":false,"closePosition":false},
+            {"symbol":"BTCUSDT","orderId":81,"clientOrderId":"web2","side":"SELL","origQty":"0.2","executedQty":"0","price":"41000","stopPrice":"0","reduceOnly":true,"closePosition":false},
+            {"symbol":"ETHUSDT","orderId":82,"clientOrderId":"web3","side":"BUY","origQty":"1","executedQty":"0","price":"3000","stopPrice":"0","reduceOnly":false,"closePosition":false},
+            {"symbol":"XYZUSDC","orderId":83,"clientOrderId":"web4","side":"BUY","origQty":"2","executedQty":"0","price":"5","stopPrice":"0","reduceOnly":false,"closePosition":false}
+        ]"#).unwrap();
+        let algos: Value = serde_json::from_str(r#"[
+            {"symbol":"BTCUSDT","algoId":9001,"clientAlgoId":"web5","side":"SELL","quantity":"0.1","price":"0","triggerPrice":"39000","reduceOnly":false,"closePosition":false},
+            {"symbol":"BTCUSDT","algoId":9002,"clientAlgoId":"web6","side":"BUY","quantity":"0","price":"0","triggerPrice":"45000","reduceOnly":false,"closePosition":true}
+        ]"#).unwrap();
+        let i = btc();
+        let all: HashMap<InstrumentId, Instrument> = [(i.id.clone(), i.clone())].into();
+        let orders = parse_account_orders(&regular, &algos, &all, "USDT").unwrap();
+        assert_eq!(orders.len(), 7);
+        assert_eq!(orders[5].venue_id, "9001");
+        assert_eq!(orders[5].client_id.as_deref(), Some("web5"));
+        let mut cap = AccountCap::new(Notional::new(dec!(49000)), std::slice::from_ref(&i))
+            .unwrap()
+            .with_max_age(Duration::ZERO);
+        cap.observe(&candle("40000"));
+        let read = AccountRead {
+            held: vec![Held::Priced {
+                instrument: i.id.clone(),
+                qty: dec!(-0.5),
+            }],
+            orders,
+        };
+        let own = ["77".to_owned()].into();
+        cap.record(cap.begin_read(), Ok(read), &all, &own).unwrap();
+        let short = |id: &str, q| order(id, Side::Sell, Size::Base(Qty::new(q)), OrderKind::Market);
+        let held = Qty::ZERO;
+        assert_eq!(
+            refused(cap.check(&i, held, &short("o-3", dec!(0.051)), None, [])),
+            Some(OVER_CAP)
+        );
+        assert!(
+            cap.check(&i, held, &short("o-2", dec!(0.05)), None, [])
+                .is_ok()
+        );
     }
 }

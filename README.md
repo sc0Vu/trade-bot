@@ -97,12 +97,14 @@ These rules are invariants in the code, not just conventions:
   Backtests apply the same rule (`--max-exposure`).
 - **A cap per venue account.** With `[limits] account_max` set on a run
   with orders, the broker reads the account before any order that could
-  open or grow a position and refuses it if the account's holdings (other
-  bots and manual trades included) would pass the cap. Bots on the same
-  machine sharing the account also count each other's pending orders, so
-  together they stay under it (bots on other machines can't be seen until
-  their orders fill). If the account can't be read, opening orders are
-  refused until it can.
+  open or grow a position and refuses it if the account's holdings plus
+  every order open on it (other bots and manual trades included) would
+  pass the cap. Bots on the same machine sharing the account also count
+  each other's orders not yet on the venue, so together they stay under
+  it; bots on other machines are seen once their orders are on the venue
+  (both can still overshoot when they decide within one read, ≤ 5 s, of
+  each other). If the account can't be read, opening orders are refused
+  until it can.
 - **Bankruptcy filings and broken stablecoin pegs gate new positions.**
   With `[filings]` (US stocks) the engine refuses orders that open or add
   on a stock for a year after its issuer files an SEC 8-K with item 1.03
@@ -244,7 +246,7 @@ are errors, so a typo fails loudly instead of falling back to a default.
 | `[engine]` | `history_len` | Candles of history kept per instrument (default 500) |
 | `[engine]` | `delist_exit_hours` | Hours before a scheduled delisting when the engine closes the position (default 24) |
 | `[engine]` | `kill_drawdown`, `kill_capital` | Kill switch, off unless both are set: once equity (`kill_capital` plus the run's P&L) falls `kill_drawdown` below its peak, the engine closes everything and stops; the next start is refused until `run --clear-kill-switch`. Backtests: `--kill-drawdown` |
-| `[limits]` | `account_max` | Runs with orders only (Binance spot, Binance.US, Binance USDⓈ-M, OKX, eToro): the most the venue account may hold, whoever traded (string, quote). Read before each opening order (at most 5 s old); coins without a whitelisted pair count 0 (warned once); a failed read refuses opening orders; bots on this machine sharing the account count each other's pending orders (`data/locks/account-<hash>/`, checked and written under one file lock: together under the cap); bots on different machines can still overshoot by one order each. Refused on local paper runs |
+| `[limits]` | `account_max` | Runs with orders only (Binance spot, Binance.US, Binance USDⓈ-M, OKX, eToro): the most the venue account may hold, whoever traded (string, quote). Read before each opening order (at most 5 s old): holdings plus every order open on the account, anyone's (what it could add if filled: a spot order what it brings in, a futures order how much it grows the position, stops whole, reduce-only nothing; Binance spot `/api/v3/openOrders` weight 80 per read); coins without a whitelisted pair count 0 (warned once); a failed read refuses opening orders; bots on this machine sharing the account count each other's orders not yet on the venue (`data/locks/account-<hash>/`, checked and written under one file lock: together under the cap); bots on different machines see each other's orders once on the venue, and can still overshoot by one order each when both decide within one read (≤ 5 s). Refused on local paper runs |
 | `[limits]` | `max_exposure` | The most this bot may hold, in the quote (string): Σ \|qty · last close\| over its books (perps by notional, long or short) plus its working orders; an order that would add past it is refused, exactly at it allowed, sales never refused. Backtests: `--max-exposure` |
 | `[filings]` | `symbols`, `poll_minutes`, `listing_notice`, `exit_on_bankruptcy`, `window_days`, `data_dir` | Whitelisted US stocks whose SEC 8-Ks gate opening orders (item 1.03 bankruptcy; 3.01 listing notice only with `listing_notice = true`) for `window_days` (default 365); needs env `SEC_USER_AGENT` to download ([Filings and depegs](#filings-and-depegs)) |
 | `[depeg]` | `assets`, `threshold`, `bars`, `exit`, `poll_minutes`, `data_dir` | Quote stablecoins (`USDT`, `USDC`) whose broken USD peg (default 2 hourly closes more than `"0.02"` from $1) refuses opening orders on what they quote |
