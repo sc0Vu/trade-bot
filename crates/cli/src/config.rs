@@ -286,6 +286,7 @@ impl DepegSection {
         engine::DepegGate {
             refuse: true,
             exit: self.exit,
+            exit_to: None,
         }
     }
 }

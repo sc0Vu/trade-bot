@@ -51,6 +51,25 @@ pub fn ethusdt() -> Instrument {
     .unwrap()
 }
 
+/// USDCUSDT spot (tick 0.0001, lot 0.1, min notional 5): a stablecoin
+/// pair quoted in the run's quote, the depeg exit's way out of USDT.
+pub fn usdcusdt() -> Instrument {
+    Instrument::new(InstrumentSpec {
+        id: "binance:USDCUSDT".parse().unwrap(),
+        class: AssetClass::Spot,
+        base: Asset::new("USDC").unwrap(),
+        quote: Asset::new("USDT").unwrap(),
+        tick_size: Price::new(dec!(0.0001)),
+        lot_size: Qty::new(dec!(0.1)),
+        min_qty: Qty::new(dec!(0.1)),
+        min_notional: Notional::new(dec!(5)),
+        max_open_orders: None,
+        max_open_stops: None,
+        price_band: None,
+    })
+    .unwrap()
+}
+
 /// The `i`th 1h BTCUSDT candle, prices `[open, high, low, close]`.
 pub fn candle(i: i64, ohlc: [&str; 4]) -> Candle {
     candle_of(&btcusdt().id, i, ohlc)
@@ -102,6 +121,9 @@ pub struct TestProvider {
     /// When set, every submit blocks this long before reaching the paper
     /// broker, as a venue's acknowledgement takes time.
     pub submit_delay: Option<std::time::Duration>,
+    /// When set, the paper broker keeps this much USDT and refuses what it
+    /// can't afford (`PaperBroker::with_cash`).
+    pub cash: Option<Decimal>,
 }
 
 impl TestProvider {
@@ -119,6 +141,7 @@ impl TestProvider {
             instrument: btcusdt(),
             extra: Vec::new(),
             submit_delay: None,
+            cash: None,
         }
     }
 }
@@ -311,12 +334,15 @@ impl Provider for TestProvider {
     async fn broker(&self) -> Result<Box<dyn Broker>, ExchangeError> {
         let mut served = vec![self.instrument.clone()];
         served.extend(self.extra.iter().cloned());
-        let paper = PaperBroker::new(
+        let mut paper = PaperBroker::new(
             served,
             Box::new(NextOpenFillModel),
             Box::new(BpsSlippage::new(self.slippage_bps).unwrap()),
             Box::new(RateFee::new(self.fee_rate, self.fee_rate, FeeAsset::Received).unwrap()),
         );
+        if let Some(cash) = self.cash {
+            paper = paper.with_cash(Asset::new("USDT").unwrap(), Notional::new(cash));
+        }
         Ok(match (self.submit_error, &self.prior) {
             (Some(code), _) => Box::new(FailingSubmit(paper, code)),
             (None, Some(p)) => Box::new(Holding(paper, p.clone())),

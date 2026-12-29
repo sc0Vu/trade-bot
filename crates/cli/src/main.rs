@@ -1907,6 +1907,7 @@ impl GuardArgs {
         engine::DepegGate {
             refuse: true,
             exit: self.depeg_exit,
+            exit_to: None,
         }
     }
 

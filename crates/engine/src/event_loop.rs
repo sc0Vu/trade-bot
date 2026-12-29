@@ -2,7 +2,7 @@ use crate::EngineError;
 use crate::metrics as m;
 use crate::risk;
 use bot_core::{
-    Candle, CorpAction, Decimal, Fill, InstrumentId, MarketEvent, Notional, Order, OrderId,
+    Asset, Candle, CorpAction, Decimal, Fill, InstrumentId, MarketEvent, Notional, Order, OrderId,
     OrderKind, Position, Price, Side, Signal, Size, Split, Timestamp,
 };
 use exchange::{Broker, ExchangeError, InstrumentQuery, Provider};
@@ -108,7 +108,7 @@ impl Default for FilingGate {
 /// (`MarketEvent::Depeg`), whatever the strategy does. While the peg is
 /// broken a price quoted in the coin moves with the coin: a strategy
 /// reading a rise of BTCUSDC as BTC's rise would buy on the quote's fall.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DepegGate {
     /// Refuse orders that would open or add on instruments quoted in a
     /// depegged asset.
@@ -117,6 +117,18 @@ pub struct DepegGate {
     /// is paid in the depegged coin itself: this flattens price exposure,
     /// it doesn't get out of the coin.
     pub exit: bool,
+    /// With `exit`, a whitelisted pair whose base is another stablecoin
+    /// quoted in the run's quote (`binance:USDCUSDT` in a USDT run): once
+    /// the quote depegs and every other position quoted in it is closed
+    /// (nothing working), the engine buys it at market with what the
+    /// broker can spend in the quote ([`exchange::Broker::quote_cash`]),
+    /// once per depeg: an ordinary buy of a whitelisted instrument, so
+    /// one-quote rules hold. Not bought (a rejection recorded) when its
+    /// base is depegged too, or the broker doesn't track quote cash (venue
+    /// brokers). Held after the peg returns: converting back is the
+    /// owner's call. The depeg exit never sells it. `None`: the quote
+    /// stays where it is.
+    pub exit_to: Option<InstrumentId>,
 }
 
 impl Default for DepegGate {
@@ -124,6 +136,7 @@ impl Default for DepegGate {
         Self {
             refuse: true,
             exit: false,
+            exit_to: None,
         }
     }
 }
@@ -265,6 +278,44 @@ pub struct RunReport {
     pub forgiven: Vec<exchange::Forgiven>,
     /// Every order the broker accepted, in submit order ([`Placed`]).
     pub placed: Vec<Placed>,
+    /// Each stretch a quote asset of the whitelist spent off its peg, with
+    /// the quote cash held then ([`DepegSpell`]), in order.
+    pub depegs: Vec<DepegSpell>,
+}
+
+/// A stretch a quote asset of the whitelist spent off its USD peg
+/// (`MarketEvent::Depeg`), and what the broker held in it: how much of
+/// the run's money sat in the broken coin.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DepegSpell {
+    pub asset: Asset,
+    /// Time of the event that reported the depeg.
+    pub from: Timestamp,
+    /// Time of the event that reported the peg back; `None`: still off at
+    /// the end of the run.
+    pub to: Option<Timestamp>,
+    /// [`exchange::QuoteCash::held`] after the depeg event's fills;
+    /// `None` when the broker doesn't track cash (venue brokers).
+    pub held_at_start: Option<Notional>,
+    /// The same when the peg came back (or the run ended).
+    pub held_at_end: Option<Notional>,
+}
+
+/// The run's exposure to one quote asset of the whitelist, after an
+/// event (`Snapshot::quote_exposure`): what an API or dashboard shows as
+/// "holding X USDT while USDT is depegged".
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+pub struct QuoteExposure {
+    pub asset: Asset,
+    /// Off its USD peg now (`MarketEvent::Depeg`).
+    pub depegged: bool,
+    /// Quote cash the broker holds in it ([`exchange::QuoteCash::held`]);
+    /// `None` when it doesn't track cash (venue brokers: the account's
+    /// balance isn't the bot's books).
+    pub cash: Option<Notional>,
+    /// Σ |notional| at the last close (else |cost basis|) of the
+    /// positions quoted in it: what selling them would turn into the coin.
+    pub quoted_positions: Notional,
 }
 
 /// What a live run looks like after one event: enough for a status page,
@@ -303,6 +354,9 @@ pub struct Snapshot {
     /// bookkeeping, saved by the binary.
     #[serde(skip)]
     pub daily_loss: Option<DayMark>,
+    /// Exposure to each quote asset of the whitelist ([`QuoteExposure`]),
+    /// in whitelist order of first appearance.
+    pub quote_exposure: Vec<QuoteExposure>,
 }
 
 /// Watches a run from outside. Called after every event has been fully
@@ -391,13 +445,14 @@ async fn run_inner<P: Provider + ?Sized>(
         peak: config.kill_switch.map(|k| k.capital),
         killed: None,
         filings: config.filings,
-        depeg: config.depeg,
+        depeg: config.depeg.clone(),
         max_exposure: config.max_exposure,
         day: config.daily_loss.and(config.daily_resume),
         last_pnl: None,
         flattened: None,
         stale_after_bars: config.stale_after_bars,
         tracked: HashMap::new(),
+        exit_into_done: false,
     };
 
     strategy.on_start(&mut ctx);
@@ -547,6 +602,9 @@ async fn run_inner<P: Provider + ?Sized>(
                 tracing::info!(%asset, "quote asset back on its peg");
             }
             driver::set_depegged(&mut ctx, asset.clone(), *depegged);
+            if ctx.instruments().any(|i| i.quote == *asset) {
+                run.depeg_spell(asset, *depegged, ts);
+            }
         }
         driver::set_now(&mut ctx, ts);
         // A backfilled candle is history like any other; whether it is a
@@ -609,6 +667,7 @@ async fn run_inner<P: Provider + ?Sized>(
                 indicators: ctx.latest_indicators().into_iter().cloned().collect(),
                 new_fills: run.report.fills[first_fill..].to_vec(),
                 daily_loss: run.day,
+                quote_exposure: run.quote_exposure(&ctx),
             });
         }
         if finished {
@@ -622,6 +681,15 @@ async fn run_inner<P: Provider + ?Sized>(
         .map(|id| run.broker.position(id))
         .collect();
     run.report.forgiven = run.broker.forgiven();
+    for i in 0..run.report.depegs.len() {
+        if run.report.depegs[i].to.is_none() {
+            let held = run
+                .broker
+                .quote_cash(&run.report.depegs[i].asset)
+                .map(|c| c.held);
+            run.report.depegs[i].held_at_end = held;
+        }
+    }
     Ok(run.report)
 }
 
@@ -686,6 +754,9 @@ struct Run<'a> {
     /// Accepted market and stop-market orders still working, with what
     /// their fills' slippage is measured against ([`Tracked`]).
     tracked: HashMap<OrderId, Tracked>,
+    /// The depeg exit's buy of [`DepegGate::exit_to`] was tried in the
+    /// current depeg (reset when the peg is back).
+    exit_into_done: bool,
 }
 
 /// What an accepted market or stop-market order's fills are measured
@@ -784,7 +855,7 @@ fn filed_within(ctx: &Context, id: &InstrumentId, item: &str, window: Duration) 
 fn guarded(
     ctx: &Context,
     filings: FilingGate,
-    depeg: DepegGate,
+    depeg: &DepegGate,
     id: &InstrumentId,
 ) -> Option<(&'static str, &'static str)> {
     if filings.bankruptcy && filed_within(ctx, id, bot_core::ITEM_BANKRUPTCY, filings.window) {
@@ -947,19 +1018,177 @@ impl Run<'_> {
         let Some(now) = ctx.now() else {
             return Ok(());
         };
+        let exit_to = self.depeg.exit_to.clone();
+        // Some position in a depegged quote not closed yet: the buy of
+        // `exit_to` waits for its proceeds.
+        let mut closing = false;
         for id in &config.whitelist {
+            let depeg_exit =
+                self.depeg.exit && ctx.quote_depegged(id) && exit_to.as_ref() != Some(id);
             let why = if self.filings.exit_on_bankruptcy
                 && filed_within(ctx, id, bot_core::ITEM_BANKRUPTCY, self.filings.window)
             {
                 "bankruptcy exit"
-            } else if self.depeg.exit && ctx.quote_depegged(id) {
+            } else if depeg_exit {
                 "depeg exit"
             } else {
                 continue;
             };
-            self.close_instrument(ctx, id, now, why).await?;
+            let done = self.close_instrument(ctx, id, now, why).await?;
+            closing |= !done && depeg_exit;
+        }
+        let quote = exit_to
+            .as_ref()
+            .and_then(|id| ctx.instrument(id))
+            .map(|i| i.quote.clone());
+        if let (Some(to), Some(quote)) = (exit_to, quote)
+            && self.depeg.exit
+        {
+            if !ctx.depegged(&quote) {
+                self.exit_into_done = false;
+            } else if !closing && !self.exit_into_done {
+                self.exit_into(ctx, &to, now).await?;
+            }
         }
         Ok(())
+    }
+
+    /// The depeg exit's way out of the run's quote ([`DepegGate::exit_to`]):
+    /// a market buy of `to` for all the broker can spend in its quote,
+    /// tried once per depeg once it has a last close and nothing is
+    /// working on it. Engine-own, like the other exits (no `on_order` /
+    /// `on_rejected`); a refusal is recorded in the report.
+    async fn exit_into(
+        &mut self,
+        ctx: &Context,
+        to: &InstrumentId,
+        now: Timestamp,
+    ) -> Result<(), EngineError> {
+        const WHY: &str = "depeg exit";
+        let (Some(inst), Some(last)) = (ctx.instrument(to), ctx.last_candle(to)) else {
+            return Ok(()); // no price to send a market order against yet
+        };
+        if ctx.halted(to)
+            || self
+                .broker
+                .open_orders()
+                .iter()
+                .chain(&self.broker.cancelling_orders())
+                .any(|o| o.instrument == *to)
+        {
+            return Ok(());
+        }
+        self.exit_into_done = true;
+        let spendable = self.broker.quote_cash(&inst.quote).map(|c| c.spendable);
+        let signal = Signal::Submit {
+            instrument: to.clone(),
+            side: Side::Buy,
+            size: Size::Quote(spendable.unwrap_or(Notional::ZERO)),
+            kind: OrderKind::Market,
+        };
+        if ctx.depegged(&inst.base) {
+            let reason = format!("{WHY}: {} is off its peg too: not bought", inst.base);
+            self.reject(now, signal, reason);
+            return Ok(());
+        }
+        let Some(budget) = spendable else {
+            let reason = format!(
+                "{WHY}: this broker doesn't track {} cash, so the buy of {to} can't be sized",
+                inst.quote
+            );
+            self.reject(now, signal, reason);
+            return Ok(());
+        };
+        if !budget.is_positive() {
+            return Ok(()); // nothing left in the coin
+        }
+        let market = risk::MarketPrices {
+            last_close: Some(last.close),
+            average: None,
+        };
+        let oid = self.mint_id();
+        let outcome = match risk::to_order(
+            oid,
+            Some(inst),
+            Side::Buy,
+            Size::Quote(budget),
+            OrderKind::Market,
+            market,
+            now,
+        ) {
+            Ok(order) => {
+                let started = std::time::Instant::now();
+                match self.broker.submit(order.clone()).await {
+                    Ok(_) => {
+                        self.accepted(&order, started, Some(last.close));
+                        tracing::warn!(order = %self.broker.client_order_id(&order.id), instrument = %to, "depeg exit: buying another stablecoin with the quote");
+                        tracing::debug!(instrument = %to, budget = %budget.get(), "depeg exit buy");
+                        self.report.placed.push(Placed {
+                            id: order.id.clone(),
+                            kind: OrderKind::Market,
+                            reduce_only: false,
+                            exit: Some(WHY.to_owned()),
+                        });
+                        Ok(())
+                    }
+                    Err(e) => Err(refusal(e)?),
+                }
+            }
+            Err(r) => Err(r.to_string()),
+        };
+        if let Err(reason) = outcome {
+            self.reject(now, signal, format!("{WHY}: {reason}"));
+        }
+        Ok(())
+    }
+
+    /// Opens or closes a [`DepegSpell`] of `asset` at a depeg event.
+    fn depeg_spell(&mut self, asset: &Asset, depegged: bool, ts: Timestamp) {
+        let held = self.broker.quote_cash(asset).map(|c| c.held);
+        let open = self
+            .report
+            .depegs
+            .iter_mut()
+            .rev()
+            .find(|s| s.asset == *asset && s.to.is_none());
+        match (open, depegged) {
+            (None, true) => self.report.depegs.push(DepegSpell {
+                asset: asset.clone(),
+                from: ts,
+                to: None,
+                held_at_start: held,
+                held_at_end: None,
+            }),
+            (Some(spell), false) => {
+                spell.to = Some(ts);
+                spell.held_at_end = held;
+            }
+            _ => {}
+        }
+    }
+
+    /// [`QuoteExposure`] per quote asset of the whitelist.
+    fn quote_exposure(&self, ctx: &Context) -> Vec<QuoteExposure> {
+        let mut quotes: Vec<&Asset> = Vec::new();
+        for i in ctx.instruments() {
+            if !quotes.contains(&&i.quote) {
+                quotes.push(&i.quote);
+            }
+        }
+        quotes
+            .into_iter()
+            .map(|q| QuoteExposure {
+                asset: q.clone(),
+                depegged: ctx.depegged(q),
+                cash: self.broker.quote_cash(q).map(|c| c.held),
+                quoted_positions: exchange::exposure::sum(
+                    ctx.instruments().filter(|i| i.quote == *q).map(|i| {
+                        let close = ctx.last_candle(&i.id).map(|c| c.close);
+                        exchange::exposure::held(i, &self.broker.position(&i.id), close)
+                    }),
+                ),
+            })
+            .collect()
     }
 
     /// The run's equity for the kill switch (see [`KillSwitch`]); a reason
@@ -1313,9 +1542,9 @@ impl Run<'_> {
                 Signal::Submit {
                     instrument, side, ..
                 } if opens(ctx, instrument, *side)
-                    && guarded(ctx, self.filings, self.depeg, instrument).is_some() =>
+                    && guarded(ctx, self.filings, &self.depeg, instrument).is_some() =>
                 {
-                    let (code, why) = guarded(ctx, self.filings, self.depeg, instrument)
+                    let (code, why) = guarded(ctx, self.filings, &self.depeg, instrument)
                         .unwrap_or(("risk", "refused"));
                     metrics::counter!(m::REJECTED, "source" => "risk", "code" => code).increment(1);
                     Err(why.to_owned())
@@ -3331,12 +3560,156 @@ mod tests {
             depeg: DepegGate {
                 refuse: true,
                 exit: true,
+                exit_to: None,
             },
             ..config()
         };
         let r = run(&provider, s.as_mut(), params, &config).await.unwrap();
         assert_eq!(outcome(&r), (vec![(1, Side::Buy), (3, Side::Sell)], vec![]));
         assert!(r.positions[0].is_flat());
+    }
+
+    /// BTC bars (open, all four prices) by hour 0..=3: 100, 100, 105, 110;
+    /// USDC bars 1, 1, 1, 1, 1.01 (hours 0..=4); USDT depegs at 2h.
+    fn depeg_exit_events(usdc_depegged: bool) -> Vec<MarketEvent> {
+        let usdc = crate::tests_support::usdcusdt().id.clone();
+        let btc = ["100", "100", "105", "110"];
+        let mut events = Vec::new();
+        for (i, b) in btc.iter().enumerate() {
+            let i = i as i64;
+            if i == 2 {
+                if usdc_depegged {
+                    events.push(depeg("USDC", true, 2 * HOUR));
+                }
+                events.push(depeg("USDT", true, 2 * HOUR));
+            }
+            events.push(MarketEvent::Candle(candle(i, [b, b, b, b])));
+            let u = "1";
+            events.push(MarketEvent::Candle(crate::tests_support::candle_of(
+                &usdc,
+                i,
+                [u, u, u, u],
+            )));
+        }
+        let u = "1.01";
+        events.push(MarketEvent::Candle(crate::tests_support::candle_of(
+            &usdc,
+            4,
+            [u, u, u, u],
+        )));
+        events
+    }
+
+    fn depeg_exit_run(events: Vec<MarketEvent>) -> (TestProvider, EngineConfig) {
+        let usdc = crate::tests_support::usdcusdt();
+        let mut provider = TestProvider::new(events, dec!(0), dec!(0));
+        provider.extra = vec![usdc.clone()];
+        provider.cash = Some(dec!(1000));
+        let config = EngineConfig {
+            whitelist: vec![btcusdt().id.clone(), usdc.id.clone()],
+            depeg: DepegGate {
+                refuse: true,
+                exit: true,
+                exit_to: Some(usdc.id.clone()),
+            },
+            ..config()
+        };
+        (provider, config)
+    }
+
+    /// 1000 USDT. Buy 1 BTC at c0 → filled at c1's open 100: 900 left.
+    /// USDT depegs at 2h: the depeg exit sells the BTC (decided at 2h,
+    /// filled at c3's open 110: 1010), never the USDC pair. Once BTC is
+    /// flat, at c3 the engine buys USDCUSDT with all 1010 spendable
+    /// (decided at c3's close, filled at c4's open 1.01: 1010 / 1.01 =
+    /// 1000 USDC, cash 0). The spell held 900 USDT at the depeg, 0 at
+    /// the end; the last snapshot shows USDT off its peg, cash 0, 1010 of
+    /// positions quoted in it (1000 USDC at 1.01).
+    #[tokio::test]
+    async fn the_depeg_exit_buys_the_exit_stablecoin_with_the_freed_quote() {
+        struct Last(Option<Snapshot>);
+        impl Observer for Last {
+            fn on_snapshot(&mut self, s: &Snapshot) {
+                self.0 = Some(s.clone());
+            }
+        }
+        let (provider, config) = depeg_exit_run(depeg_exit_events(false));
+        let btc = btcusdt().id.clone();
+        let usdc = crate::tests_support::usdcusdt().id.clone();
+        let mut s = Scripted(vec![(0, market(&btc, Side::Buy, dec!(1)))]);
+        let mut last = Last(None);
+        let r = run_observed(
+            &provider,
+            &mut s,
+            Params::default(),
+            &config,
+            &mut last,
+            None,
+        )
+        .await
+        .unwrap();
+        let fills: Vec<_> = r
+            .fills
+            .iter()
+            .map(|f| {
+                (
+                    f.ts.as_millis() / HOUR,
+                    f.instrument.clone(),
+                    f.side,
+                    f.qty.get(),
+                    f.price.get(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            fills,
+            vec![
+                (1, btc.clone(), Side::Buy, dec!(1), dec!(100)),
+                (3, btc.clone(), Side::Sell, dec!(1), dec!(110)),
+                (4, usdc.clone(), Side::Buy, dec!(1000), dec!(1.01)),
+            ]
+        );
+        assert!(r.rejections.is_empty(), "{:?}", r.rejections);
+        assert_eq!(r.placed.last().unwrap().exit.as_deref(), Some("depeg exit"));
+        let usdt = Asset::new("USDT").unwrap();
+        assert_eq!(
+            r.depegs,
+            vec![DepegSpell {
+                asset: usdt.clone(),
+                from: Timestamp::from_millis(2 * HOUR),
+                to: None,
+                held_at_start: Some(Notional::new(dec!(900))),
+                held_at_end: Some(Notional::ZERO),
+            }]
+        );
+        assert_eq!(
+            last.0.unwrap().quote_exposure,
+            vec![QuoteExposure {
+                asset: usdt,
+                depegged: true,
+                cash: Some(Notional::ZERO),
+                quoted_positions: Notional::new(dec!(1010)),
+            }]
+        );
+    }
+
+    /// The same with USDC off its peg too: BTC still sold, but no USDC
+    /// bought; the refusal says why.
+    #[tokio::test]
+    async fn the_depeg_exit_buys_no_stablecoin_that_is_off_its_peg_too() {
+        let (provider, config) = depeg_exit_run(depeg_exit_events(true));
+        let btc = btcusdt().id.clone();
+        let mut s = Scripted(vec![(0, market(&btc, Side::Buy, dec!(1)))]);
+        let r = run(&provider, &mut s, Params::default(), &config)
+            .await
+            .unwrap();
+        assert_eq!(outcome(&r).0, vec![(1, Side::Buy), (3, Side::Sell)]);
+        assert_eq!(r.rejections.len(), 1);
+        assert!(
+            r.rejections[0].reason.contains("USDC is off its peg too"),
+            "{:?}",
+            r.rejections
+        );
     }
 
     /// A series value reaches `ctx.indicator` at the event's time (when it
