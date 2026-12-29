@@ -29,3 +29,48 @@ pub const FEED_BACKFILLED: &str = "tradebot_feed_backfilled_total";
 pub const RECONCILE_ORDERS: &str = "tradebot_reconcile_orders_closed_total";
 /// Counter, per `phase`: fills reconcile recorded that the books lacked.
 pub const RECONCILE_FILLS: &str = "tradebot_reconcile_fills_recovered_total";
+/// Counter, per `venue` and `kind`: differences between the books and the
+/// account that a reconcile or account check found (counted by `mismatch`).
+/// `balance`: the books hold more of a coin than the account (spot; the
+/// run stops or refuses to start). `position`: the books' position differs
+/// from the venue's with nothing to explain it (stops / refuses).
+/// `orphan`: an open order of this bot missing from the books (start
+/// refused). `adopted`: a venue trade the bot didn't place booked as its
+/// own (USDⓈ-M liquidation, deleverage, a manual trade). `outside_close`:
+/// a position closed outside the bot booked from the venue's history
+/// (eToro). Every one wants a person to look.
+pub const RECONCILE_MISMATCH: &str = "tradebot_reconcile_mismatch_total";
+
+/// Counts one [`RECONCILE_MISMATCH`] of `kind` on `venue`.
+pub(crate) fn mismatch(venue: &bot_core::VenueId, kind: &'static str) {
+    metrics::counter!(RECONCILE_MISMATCH, "venue" => venue.to_string(), "kind" => kind)
+        .increment(1);
+}
+
+/// Reading [`RECONCILE_MISMATCH`] back in tests.
+#[cfg(test)]
+pub(crate) fn mismatches(
+    snapshotter: &metrics_util::debugging::Snapshotter,
+    venue: &str,
+    kind: &str,
+) -> u64 {
+    snapshotter
+        .snapshot()
+        .into_vec()
+        .into_iter()
+        .find_map(|(k, _, _, v)| {
+            let labelled =
+                |key: &str, val: &str| k.key().labels().any(|l| l.key() == key && l.value() == val);
+            match v {
+                metrics_util::debugging::DebugValue::Counter(c)
+                    if k.key().name() == RECONCILE_MISMATCH
+                        && labelled("venue", venue)
+                        && labelled("kind", kind) =>
+                {
+                    Some(c)
+                }
+                _ => None,
+            }
+        })
+        .unwrap_or(0)
+}

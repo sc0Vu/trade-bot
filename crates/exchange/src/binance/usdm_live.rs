@@ -382,11 +382,13 @@ pub async fn align(
             .await?
         {
             tracing::warn!(instrument = %inst.id, venue_order = order, side = ?fill.side, "adopted a trade the bot didn't place (liquidation, deleverage or manual)");
+            crate::metrics::mismatch(inst.id.venue(), "adopted");
             position = p;
             adopted.push(fill);
         }
     }
     if venue != position.qty().get() && working.is_empty() && resolved.is_empty() {
+        crate::metrics::mismatch(inst.id.venue(), "position");
         return Err(ExchangeError::Decode(format!(
             "{}: Binance holds a different position than the books, and no trade explains it; \
              does other software trade this symbol?",
@@ -1517,6 +1519,7 @@ pub async fn reconcile(
                 }
                 match orphans {
                     Orphans::Refuse => {
+                        crate::metrics::mismatch(inst.id.venue(), "orphan");
                         return Err(ExchangeError::Decode(format!(
                             "{}: open order {cid} is this bot's but not in these books \
                              (another database or instance?); cancel it or run with --cancel-orphans",
@@ -2167,6 +2170,9 @@ mod tests {
     /// stops the run.
     #[tokio::test]
     async fn the_venues_own_trades_are_adopted_and_unexplained_drift_stops() {
+        let recorder = metrics_util::debugging::DebuggingRecorder::new();
+        let snapshotter = recorder.snapshotter();
+        let _guard = metrics::set_default_local_recorder(&recorder);
         let (t, db) = (FakeTransport::default(), TempDb::new().await);
         let mut b = broker(&t, &db).await;
         t.reply(200, r#"{"orderId":77}"#);
@@ -2201,9 +2207,18 @@ mod tests {
         let p = b.position(&btc().id);
         assert!(p.is_flat());
         assert_eq!(p.realized_pnl().get(), dec!(-2055));
+        let venue = btc().id.venue().to_string();
+        assert_eq!(
+            crate::metrics::mismatches(&snapshotter, &venue, "adopted"),
+            1
+        );
         t.reply(200, r#"[{"symbol":"BTCUSDT","positionAmt":"0.5"}]"#);
         t.reply(200, r#"[]"#);
         assert!(b.settle(&candle("31000")).await.is_err());
+        assert_eq!(
+            crate::metrics::mismatches(&snapshotter, &venue, "position"),
+            1
+        );
     }
 
     /// A run 20 days old: trades are read in 7-day windows from its start

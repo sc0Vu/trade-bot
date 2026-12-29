@@ -299,6 +299,9 @@ async fn unknown_open_orders(
     if unknown.is_empty() {
         return Ok(());
     }
+    if let Some(i) = instruments.first() {
+        crate::metrics::mismatch(i.id.venue(), "orphan");
+    }
     Err(ExchangeError::Decode(format!(
         "open orders placed by this bot but missing from this database: {}; \
          was it run with another db.url? Use that database, or cancel them \
@@ -415,6 +418,9 @@ pub(crate) async fn check_balances(
     for (asset, qty) in held {
         let have = balances.get(asset).copied().unwrap_or_default();
         if qty > have {
+            if let Some(i) = instruments.first() {
+                crate::metrics::mismatch(i.id.venue(), "balance");
+            }
             return Err(ExchangeError::Decode(format!(
                 "the books hold more {asset} than the account does: coins left the account \
                  outside the bot (sold or withdrawn by hand, a network reset); if the \
@@ -690,6 +696,9 @@ mod tests {
 
     #[tokio::test]
     async fn startup_refuses_bot_orders_missing_from_the_books() {
+        let recorder = metrics_util::debugging::DebuggingRecorder::new();
+        let snapshotter = recorder.snapshotter();
+        let _guard = metrics::set_default_local_recorder(&recorder);
         let (t, db) = (FakeTransport::default(), TempDb::new().await);
         t.reply(200, r#"[{"orderId":99,"clientOrderId":"tbother-o-1"}]"#);
         let err = run(&t, &db, Phase::Startup(Orphans::Refuse))
@@ -697,6 +706,10 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(err.contains("tbother-o-1"), "{err}");
+        assert_eq!(
+            crate::metrics::mismatches(&snapshotter, "binance", "orphan"),
+            1
+        );
     }
 
     fn orphan_and_foreign(executed: &str) -> String {
@@ -762,6 +775,9 @@ mod tests {
 
     #[tokio::test]
     async fn startup_checks_books_against_balances() {
+        let recorder = metrics_util::debugging::DebuggingRecorder::new();
+        let snapshotter = recorder.snapshotter();
+        let _guard = metrics::set_default_local_recorder(&recorder);
         let (t, db) = (FakeTransport::default(), TempDb::new().await);
         db.store
             .upsert_holding(
@@ -779,6 +795,10 @@ mod tests {
         t.reply(200, "[]");
         t.reply(200, &account("0.5"));
         run(&t, &db, Phase::Startup(Orphans::Refuse)).await.unwrap();
+        assert_eq!(
+            crate::metrics::mismatches(&snapshotter, "binance", "balance"),
+            0
+        );
         // 0.4 + 0.5 does not.
         t.reply(200, "[]");
         t.reply(200, &account("0.4"));
@@ -787,6 +807,10 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(err.contains("more BTC"), "{err}");
+        assert_eq!(
+            crate::metrics::mismatches(&snapshotter, "binance", "balance"),
+            1
+        );
     }
 
     fn pair(symbol: &str, base: &str, quote: &str) -> Instrument {

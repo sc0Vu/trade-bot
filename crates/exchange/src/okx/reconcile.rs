@@ -380,6 +380,9 @@ async fn unknown_open_orders(
     if unknown.is_empty() {
         return Ok(());
     }
+    if let Some(i) = instruments.first() {
+        crate::metrics::mismatch(i.id.venue(), "orphan");
+    }
     Err(ExchangeError::Decode(format!(
         "open orders placed by this bot but missing from this database: {}; was it run with \
          another db.url? Use that database, or cancel them (by hand or with run \
@@ -469,6 +472,9 @@ pub async fn check_balances(
     for (asset, qty) in held {
         let have = balances.get(asset).copied().unwrap_or_default();
         if qty > have {
+            if let Some(i) = instruments.first() {
+                crate::metrics::mismatch(i.id.venue(), "balance");
+            }
             return Err(ExchangeError::Decode(format!(
                 "the books hold more {asset} than the OKX account does: coins left the \
                  account outside the bot (sold or withdrawn by hand, a demo reset); after a \

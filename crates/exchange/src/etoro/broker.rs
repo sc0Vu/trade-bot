@@ -2302,6 +2302,7 @@ async fn record_outside_closes(
             position = pid,
             "position closed outside the bot; booked from eToro's trade history, fee unknown (0)"
         );
+        crate::metrics::mismatch(inst.id.venue(), "outside_close");
         let fill = Fill::new(FillSpec {
             order_id: OrderId::new(client.clone()).map_err(|e| decode(e.to_string()))?,
             instrument: inst.id.clone(),
@@ -2330,6 +2331,22 @@ async fn record_outside_closes(
 /// sold as its own; and after a split eToro changes the units while the
 /// books can't.
 pub(crate) fn account_matches(
+    id: &InstrumentId,
+    held: Decimal,
+    etoro_id: i64,
+    positions: &[EtoroPosition],
+    splits: &[Split],
+    now: Timestamp,
+) -> Result<(), ExchangeError> {
+    let differs = account_differs(id, held, etoro_id, positions, splits, now);
+    if differs.is_err() {
+        crate::metrics::mismatch(id.venue(), "position");
+    }
+    differs
+}
+
+/// [`account_matches`]'s comparison, without the metric.
+fn account_differs(
     id: &InstrumentId,
     held: Decimal,
     etoro_id: i64,
