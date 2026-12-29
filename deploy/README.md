@@ -55,6 +55,9 @@ Alerts reach nobody until you give Alertmanager a receiver: edit
 | `SignalsRejected` | More than 3 refusals of one kind in 15 min |
 | `BinanceErrors` | More than 5 errors on one endpoint in 5 min |
 | `BinanceSlow` | p99 latency over 2 s for 5 min |
+| `SlippageAboveAssumed` | p95 of 6 h of market/stop fill slippage (5+ fills) over 3x the assumed rate (at least 5 bps) |
+| `OrderAckSlow` | p95 time for the venue to accept an order over 2 s in the last hour |
+| `BooksVenueMismatch` | A reconcile or account check found the books and the venue apart, or booked a trade the bot didn't place |
 | `FillsRecoveredAtStartup` | Startup reconcile found fills made while the bot was down |
 | `TradeBotMemoryHigh` | Resident memory over 500 MB for 10 min |
 | `BinanceRateLimited` | Binance answered 429 or 418 in the last 10 min |
@@ -62,6 +65,19 @@ Alerts reach nobody until you give Alertmanager a receiver: edit
 | `RateLimiterWaiting` | The limiter held requests more than 5 times in 15 min |
 | `FeedReconnecting` | The market-data feed reconnected more than 3 times in an hour |
 | `UserStreamDown` | The user data stream has been down 10 min (every order polled each event) |
+
+Execution metrics, for every venue and for paper runs (whose slippage is
+the model's own): `tradebot_fill_slippage_bps` (histogram by `venue`,
+`side`, `kind`: each market fill against the close it was decided on,
+each stop-market fill against its stop; positive = worse for the trader;
+a market fill includes the move from that close to the next open),
+`tradebot_assumed_slippage_bps` (gauge by `venue`: `[paper] slippage_bps`,
+else the strategy's `slippage_bps` param), `tradebot_order_ack_seconds`
+(histogram by `venue`: how long the venue took to accept an order) and
+`tradebot_reconcile_mismatch_total` (counter by `venue`, `kind`:
+`balance`, `position`, `orphan`, `adopted`, `outside_close`). Both
+histograms are exported as buckets, so quantiles span hours of sparse
+fills. The dashboard has a panel for each.
 
 Ports: copy `deploy/.env.example` to `deploy/.env` to change the stack's
 host ports (`GRAFANA_PORT`, `PROMETHEUS_PORT`, `ALERTMANAGER_PORT`,

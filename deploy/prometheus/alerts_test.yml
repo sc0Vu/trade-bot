@@ -155,3 +155,79 @@ tests:
             exp_annotations:
               summary: "Daily loss limit reached: no new positions until the next UTC day"
               description: "The run lost [engine] daily_loss since the UTC day began. Opening orders are refused until midnight UTC; reductions still go through."
+
+  # Assumed 5 bps; six fills in the 20 bps bucket and none below: p95
+  # interpolates inside (10, 20] to 19.5 bps > max(3 x 5, 5) = 15.
+  - interval: 1m
+    input_series:
+      - series: 'tradebot_assumed_slippage_bps{venue="binance"}'
+        values: '5x10'
+      - series: 'tradebot_fill_slippage_bps_bucket{venue="binance", side="buy", kind="market", le="10"}'
+        values: '0x10'
+      - series: 'tradebot_fill_slippage_bps_bucket{venue="binance", side="buy", kind="market", le="20"}'
+        values: '0 6x9'
+      - series: 'tradebot_fill_slippage_bps_bucket{venue="binance", side="buy", kind="market", le="+Inf"}'
+        values: '0 6x9'
+      - series: 'tradebot_fill_slippage_bps_count{venue="binance", side="buy", kind="market"}'
+        values: '0 6x9'
+    alert_rule_test:
+      - eval_time: 5m
+        alertname: SlippageAboveAssumed
+        exp_alerts:
+          - exp_labels: { severity: warning, venue: binance }
+            exp_annotations:
+              summary: "Fill slippage p95 on binance is 19.5 bps, over 3x the assumed"
+              description: "Backtests of this strategy understate its costs; re-run them with the slippage seen live before trusting their returns."
+
+  # Same fills, but only four of them: too few to judge.
+  - interval: 1m
+    input_series:
+      - series: 'tradebot_assumed_slippage_bps{venue="binance"}'
+        values: '5x10'
+      - series: 'tradebot_fill_slippage_bps_bucket{venue="binance", side="buy", kind="market", le="10"}'
+        values: '0x10'
+      - series: 'tradebot_fill_slippage_bps_bucket{venue="binance", side="buy", kind="market", le="20"}'
+        values: '0 4x9'
+      - series: 'tradebot_fill_slippage_bps_bucket{venue="binance", side="buy", kind="market", le="+Inf"}'
+        values: '0 4x9'
+      - series: 'tradebot_fill_slippage_bps_count{venue="binance", side="buy", kind="market"}'
+        values: '0 4x9'
+    alert_rule_test:
+      - eval_time: 5m
+        alertname: SlippageAboveAssumed
+        exp_alerts: []
+
+  # Ten acks, all in (2, 5] s: p95 = 2 + 0.95 x 3 = 4.85 s > 2.
+  - interval: 1m
+    input_series:
+      - series: 'tradebot_order_ack_seconds_bucket{venue="okx", le="2"}'
+        values: '0x10'
+      - series: 'tradebot_order_ack_seconds_bucket{venue="okx", le="5"}'
+        values: '0 10x9'
+      - series: 'tradebot_order_ack_seconds_bucket{venue="okx", le="+Inf"}'
+        values: '0 10x9'
+    alert_rule_test:
+      - eval_time: 5m
+        alertname: OrderAckSlow
+        exp_alerts:
+          - exp_labels: { severity: warning, venue: okx }
+            exp_annotations:
+              summary: "Order acknowledgement p95 on okx above 2 s"
+              description: "The venue is slow to accept orders; market orders fill further from the price they were decided on."
+
+  # One adopted trade at minute 2: fires while within the hour.
+  - interval: 1m
+    input_series:
+      - series: 'tradebot_reconcile_mismatch_total{venue="binance-usdm", kind="adopted"}'
+        values: '0 0 1 1 1 1 1'
+    alert_rule_test:
+      - eval_time: 1m
+        alertname: BooksVenueMismatch
+        exp_alerts: []
+      - eval_time: 5m
+        alertname: BooksVenueMismatch
+        exp_alerts:
+          - exp_labels: { severity: critical, venue: binance-usdm, kind: adopted }
+            exp_annotations:
+              summary: "Books and binance-usdm differ (adopted)"
+              description: "balance/position/orphan stop the run or refuse its start until a person sorts the books out; adopted/outside_close mean something else traded the bot's symbols."

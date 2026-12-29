@@ -534,6 +534,123 @@
       ]
     },
     {
+      "id": 18,
+      "type": "timeseries",
+      "title": "Fill slippage vs assumed (bps, 6h)",
+      "description": "Market and stop fills against the close (or stop) they were decided on; positive = worse for the trader. Assumed = [paper] slippage_bps, else the strategy's slippage_bps.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 64
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "none"
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "histogram_quantile(0.5, sum by (venue, le) (increase(tradebot_fill_slippage_bps_bucket[6h])))",
+          "legendFormat": "p50 {{venue}}"
+        },
+        {
+          "refId": "B",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "histogram_quantile(0.95, sum by (venue, le) (increase(tradebot_fill_slippage_bps_bucket[6h])))",
+          "legendFormat": "p95 {{venue}}"
+        },
+        {
+          "refId": "C",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "max by (venue) (tradebot_assumed_slippage_bps)",
+          "legendFormat": "assumed {{venue}}"
+        }
+      ]
+    },
+    {
+      "id": 19,
+      "type": "timeseries",
+      "title": "Order acknowledgement p95 (1h)",
+      "description": "Time Broker::submit took to return an accepted order: the venue's ack on a live run.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 64
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s"
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "histogram_quantile(0.95, sum by (venue, le) (increase(tradebot_order_ack_seconds_bucket[1h])))",
+          "legendFormat": "{{venue}}"
+        }
+      ]
+    },
+    {
+      "id": 20,
+      "type": "timeseries",
+      "title": "Books vs venue mismatches (1h)",
+      "description": "Reconcile and account checks: balance, position, orphan (run stopped or start refused), adopted, outside_close.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 24,
+        "x": 0,
+        "y": 72
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "none"
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "sum by (venue, kind) (increase(tradebot_reconcile_mismatch_total[1h]))",
+          "legendFormat": "{{venue}} {{kind}}"
+        }
+      ]
+    },
+    {
       "id": 16,
       "type": "timeseries",
       "title": "Warnings and errors logged (5m)",
@@ -546,7 +663,7 @@
         "h": 8,
         "w": 24,
         "x": 0,
-        "y": 64
+        "y": 80
       },
       "fieldConfig": {
         "defaults": {
@@ -579,7 +696,7 @@
         "h": 14,
         "w": 24,
         "x": 0,
-        "y": 72
+        "y": 88
       },
       "options": {
         "showTime": true,

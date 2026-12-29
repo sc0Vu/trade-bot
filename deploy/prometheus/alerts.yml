@@ -61,6 +61,39 @@ groups:
         annotations:
           summary: "Binance p99 latency above 2 s on {{ $labels.path }}"
 
+      - alert: SlippageAboveAssumed
+        # Fills cost more than the backtest assumed: p95 of the last 6 h of
+        # market/stop fills against their decision reference, above 3x the
+        # run's assumed slippage (at least 5 bps), with 5 fills or more.
+        # Runs without an assumed rate (no tradebot_assumed_slippage_bps)
+        # never fire.
+        expr: |
+          histogram_quantile(0.95, sum by (venue, le) (increase(tradebot_fill_slippage_bps_bucket[6h])))
+            > on (venue) clamp_min(3 * max by (venue) (tradebot_assumed_slippage_bps), 5)
+          and on (venue) sum by (venue) (increase(tradebot_fill_slippage_bps_count[6h])) >= 5
+        labels: { severity: warning }
+        annotations:
+          summary: "Fill slippage p95 on {{ $labels.venue }} is {{ $value }} bps, over 3x the assumed"
+          description: "Backtests of this strategy understate its costs; re-run them with the slippage seen live before trusting their returns."
+
+      - alert: OrderAckSlow
+        # p95 of the time the venue took to accept an order, last hour.
+        expr: histogram_quantile(0.95, sum by (venue, le) (increase(tradebot_order_ack_seconds_bucket[1h]))) > 2
+        labels: { severity: warning }
+        annotations:
+          summary: "Order acknowledgement p95 on {{ $labels.venue }} above 2 s"
+          description: "The venue is slow to accept orders; market orders fill further from the price they were decided on."
+
+      - alert: BooksVenueMismatch
+        # Reconcile or an account check found the books and the venue
+        # apart (balance, position, orphan order), or booked a trade the
+        # bot didn't place (adopted, outside_close).
+        expr: sum by (venue, kind) (increase(tradebot_reconcile_mismatch_total[1h])) > 0
+        labels: { severity: critical }
+        annotations:
+          summary: "Books and {{ $labels.venue }} differ ({{ $labels.kind }})"
+          description: "balance/position/orphan stop the run or refuse its start until a person sorts the books out; adopted/outside_close mean something else traded the bot's symbols."
+
       - alert: FillsRecoveredAtStartup
         expr: increase(tradebot_reconcile_fills_recovered_total{phase="startup"}[1h]) > 0
         labels: { severity: info }
