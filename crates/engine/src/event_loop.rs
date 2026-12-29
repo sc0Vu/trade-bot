@@ -3,7 +3,7 @@ use crate::metrics as m;
 use crate::risk;
 use bot_core::{
     Candle, CorpAction, Decimal, Fill, InstrumentId, MarketEvent, Notional, Order, OrderId,
-    OrderKind, Position, Side, Signal, Size, Split, Timestamp,
+    OrderKind, Position, Price, Side, Signal, Size, Split, Timestamp,
 };
 use exchange::{Broker, ExchangeError, InstrumentQuery, Provider};
 use std::collections::{HashMap, HashSet};
@@ -397,6 +397,7 @@ async fn run_inner<P: Provider + ?Sized>(
         last_pnl: None,
         flattened: None,
         stale_after_bars: config.stale_after_bars,
+        tracked: HashMap::new(),
     };
 
     strategy.on_start(&mut ctx);
@@ -464,12 +465,14 @@ async fn run_inner<P: Provider + ?Sized>(
             )
             .increment(1);
             tracing::info!(order = %run.broker.client_order_id(&fill.order_id), instrument = %fill.instrument, side = ?fill.side, "fill");
+            run.measure_fill(&fill);
             driver::set_position(&mut ctx, run.broker.position(&fill.instrument));
             if run.killed.is_none() {
                 strategy.on_fill(&mut ctx, &fill);
             }
             run.report.fills.push(fill);
         }
+        run.forget_finished();
 
         if let MarketEvent::Delisting { instrument, at, .. } = &event {
             match at {
@@ -680,6 +683,51 @@ struct Run<'a> {
     /// The day the limit's flatten finished closing everything.
     flattened: Option<Timestamp>,
     stale_after_bars: Option<u32>,
+    /// Accepted market and stop-market orders still working, with what
+    /// their fills' slippage is measured against ([`Tracked`]).
+    tracked: HashMap<OrderId, Tracked>,
+}
+
+/// What an accepted market or stop-market order's fills are measured
+/// against for [`m::FILL_SLIPPAGE`]. Metrics only: never read back into a
+/// decision.
+struct Tracked {
+    venue: String,
+    /// `market` or `stop`.
+    kind: &'static str,
+    reference: Price,
+}
+
+/// The price `order`'s fills are judged against, and the kind label: a
+/// market order's last close at decision (`last_close`), a stop-market
+/// order's stop. Other kinds (limits, stop-limits) can't fill worse than
+/// their limit, so they aren't measured.
+fn slippage_reference(order: &Order, last_close: Option<Price>) -> Option<(&'static str, Price)> {
+    match order.kind {
+        OrderKind::Market => last_close.map(|c| ("market", c)),
+        OrderKind::StopMarket { stop } => Some(("stop", stop)),
+        OrderKind::Limit { .. } | OrderKind::StopLimit { .. } => None,
+    }
+}
+
+/// A fill at `price` against `reference`, in basis points, positive when
+/// worse for the trader: a buy above the reference, a sell below it.
+/// `None` for a reference that isn't positive or a result past Decimal's
+/// range.
+fn slippage_bps(side: Side, reference: Price, price: Price) -> Option<Decimal> {
+    let r = reference.get();
+    if r <= Decimal::ZERO {
+        return None;
+    }
+    let bps = price
+        .get()
+        .checked_sub(r)?
+        .checked_div(r)?
+        .checked_mul(Decimal::from(10_000))?;
+    Some(match side {
+        Side::Buy => bps,
+        Side::Sell => -bps,
+    })
 }
 
 /// What the bot has at stake now (`exchange::exposure`): each whitelisted
@@ -788,6 +836,60 @@ fn opens(ctx: &Context, id: &InstrumentId, side: Side) -> bool {
 }
 
 impl Run<'_> {
+    /// Records an order the broker accepted after `started`
+    /// ([`m::ORDER_ACK`]), and remembers a market or stop-market one for
+    /// its fills' slippage ([`m::FILL_SLIPPAGE`]).
+    fn accepted(&mut self, order: &Order, started: std::time::Instant, last_close: Option<Price>) {
+        let venue = order.instrument.venue().to_string();
+        metrics::histogram!(m::ORDER_ACK, "venue" => venue.clone())
+            .record(started.elapsed().as_secs_f64());
+        if let Some((kind, reference)) = slippage_reference(order, last_close) {
+            self.tracked.insert(
+                order.id.clone(),
+                Tracked {
+                    venue,
+                    kind,
+                    reference,
+                },
+            );
+        }
+    }
+
+    /// Records `fill`'s slippage when its order is tracked.
+    fn measure_fill(&self, fill: &Fill) {
+        let Some(t) = self.tracked.get(&fill.order_id) else {
+            return;
+        };
+        if let Some(bps) = slippage_bps(fill.side, t.reference, fill.price) {
+            use rust_decimal::prelude::ToPrimitive;
+            // f64 for the exporter only; never read back.
+            metrics::histogram!(
+                m::FILL_SLIPPAGE,
+                "venue" => t.venue.clone(),
+                "side" => side_label(fill.side),
+                "kind" => t.kind,
+            )
+            .record(bps.to_f64().unwrap_or(f64::NAN));
+        }
+    }
+
+    /// Drops tracked orders no longer working or being cancelled: their
+    /// fills have all been reported (a broker lets an order go only once
+    /// they are).
+    fn forget_finished(&mut self) {
+        if self.tracked.is_empty() {
+            return;
+        }
+        let live: HashSet<OrderId> = self
+            .broker
+            .open_orders()
+            .into_iter()
+            .chain(self.broker.cancelling_orders())
+            .map(|o| o.id.clone())
+            .collect();
+        self.tracked.retain(|id, _| live.contains(id));
+    }
+
     /// Deterministic ids, so two runs over the same data produce identical
     /// orders.
     fn mint_id(&mut self) -> OrderId {
@@ -1068,8 +1170,10 @@ impl Run<'_> {
         {
             Ok(order) => {
                 let oid = order.id.clone();
-                match self.broker.submit(order).await {
+                let started = std::time::Instant::now();
+                match self.broker.submit(order.clone()).await {
                     Ok(_) => {
+                        self.accepted(&order, started, Some(last.close));
                         tracing::warn!(order = %self.broker.client_order_id(&oid), instrument = %id, side = ?side, "engine exit: closing the position");
                         self.report.placed.push(Placed {
                             id: oid.clone(),
@@ -1278,8 +1382,10 @@ impl Run<'_> {
                         Ok(order) => {
                             let (id, instrument, side) =
                                 (order.id.clone(), order.instrument.clone(), order.side);
+                            let started = std::time::Instant::now();
                             match self.broker.submit(order.clone()).await {
                                 Ok(_) => {
+                                    self.accepted(&order, started, reference);
                                     metrics::counter!(
                                         m::ORDERS,
                                         "instrument" => instrument.to_string(),
@@ -1712,6 +1818,130 @@ mod tests {
             gauge(&snap, m::LAST_CANDLE, &[("instrument", &btc)]),
             Some(10_799.999)
         );
+    }
+
+    fn histogram(snap: &Snap, name: &str, labels: &[(&str, &str)]) -> Option<Vec<f64>> {
+        match find(snap, name, labels)? {
+            metrics_util::debugging::DebugValue::Histogram(h) => {
+                Some(h.iter().map(|v| v.into_inner()).collect())
+            }
+            _ => None,
+        }
+    }
+
+    /// Signed against the trader, by hand: a buy at 101.11 against 100 is
+    /// 1.11 / 100 = 111 bps worse; a sell at 98.90 against 100 is 110 bps
+    /// worse; a sell at 100.5 is 50 bps better (−50).
+    #[test]
+    fn slippage_is_signed_against_the_trader() {
+        let p = |s: &str| s.parse::<Price>().unwrap();
+        assert_eq!(
+            slippage_bps(Side::Buy, p("100"), p("101.11")),
+            Some(dec!(111))
+        );
+        assert_eq!(
+            slippage_bps(Side::Sell, p("100"), p("98.90")),
+            Some(dec!(110))
+        );
+        assert_eq!(
+            slippage_bps(Side::Sell, p("100"), p("100.5")),
+            Some(dec!(-50))
+        );
+        assert_eq!(
+            slippage_bps(Side::Buy, p("100"), p("99.5")),
+            Some(dec!(-50))
+        );
+    }
+
+    /// Market orders against the decision close, stop-market against the
+    /// stop; limits and stop-limits not measured.
+    #[test]
+    fn the_reference_is_the_close_or_the_stop() {
+        let id = btcusdt().id.clone();
+        let close = Some(Price::new(dec!(100)));
+        let order = |kind| {
+            Order::new(bot_core::OrderSpec {
+                id: OrderId::new("o-1").unwrap(),
+                instrument: id.clone(),
+                side: Side::Buy,
+                size: Size::Base(Qty::new(dec!(1))),
+                kind,
+                created_at: Timestamp::from_millis(0),
+            })
+            .unwrap()
+        };
+        let stop = Price::new(dec!(105));
+        let limit = OrderKind::Limit {
+            price: stop,
+            tif: bot_core::TimeInForce::Gtc,
+        };
+        assert_eq!(
+            slippage_reference(&order(OrderKind::Market), close),
+            Some(("market", Price::new(dec!(100))))
+        );
+        assert_eq!(slippage_reference(&order(OrderKind::Market), None), None);
+        assert_eq!(
+            slippage_reference(&order(OrderKind::StopMarket { stop }), close),
+            Some(("stop", stop))
+        );
+        assert_eq!(slippage_reference(&order(limit), close), None);
+    }
+
+    /// 10 bps paper slippage. Buy 0.1 decided at c0's close 100, filled at
+    /// c1's open 101 · 1.001 = 101.101 → tick up 101.11: +111 bps. Sell
+    /// 0.1 decided at c1's close 100, filled at c2's open 99 · 0.999 =
+    /// 98.901 → tick down 98.90: +110 bps. One ack per order.
+    #[tokio::test]
+    async fn records_fill_slippage_against_the_decision_close() {
+        let recorder = metrics_util::debugging::DebuggingRecorder::new();
+        let snapshotter = recorder.snapshotter();
+        let _guard = metrics::set_default_local_recorder(&recorder);
+
+        let events = vec![
+            MarketEvent::Candle(candle(0, ["100", "100", "100", "100"])),
+            MarketEvent::Candle(candle(1, ["101", "101", "100", "100"])),
+            MarketEvent::Candle(candle(2, ["99", "99", "99", "99"])),
+        ];
+        let provider = TestProvider::new(events, dec!(10), dec!(0));
+        let id = btcusdt().id.clone();
+        let mut s = Scripted(vec![
+            (0, market(&id, Side::Buy, dec!(0.1))),
+            (1, market(&id, Side::Sell, dec!(0.1))),
+        ]);
+        let r = run(&provider, &mut s, Params::default(), &config())
+            .await
+            .unwrap();
+        assert_eq!(r.fills.len(), 2);
+        let snap = snapshotter.snapshot().into_vec();
+        let labels = |side| [("venue", "binance"), ("side", side), ("kind", "market")];
+        assert_eq!(
+            histogram(&snap, m::FILL_SLIPPAGE, &labels("buy")),
+            Some(vec![111.0])
+        );
+        assert_eq!(
+            histogram(&snap, m::FILL_SLIPPAGE, &labels("sell")),
+            Some(vec![110.0])
+        );
+        let acks = histogram(&snap, m::ORDER_ACK, &[("venue", "binance")]).unwrap();
+        assert_eq!(acks.len(), 2);
+    }
+
+    /// A submit that blocks 30 ms is recorded as at least that long (the
+    /// wall clock: only the lower bound is exact).
+    #[tokio::test]
+    async fn records_the_time_a_submit_took() {
+        let recorder = metrics_util::debugging::DebuggingRecorder::new();
+        let snapshotter = recorder.snapshotter();
+        let _guard = metrics::set_default_local_recorder(&recorder);
+
+        let mut provider = TestProvider::new(three_candles(), dec!(0), dec!(0));
+        provider.submit_delay = Some(Duration::from_millis(30));
+        let (mut s, params) = buy_and_hold("1000");
+        run(&provider, s.as_mut(), params, &config()).await.unwrap();
+        let snap = snapshotter.snapshot().into_vec();
+        let acks = histogram(&snap, m::ORDER_ACK, &[("venue", "binance")]).unwrap();
+        assert_eq!(acks.len(), 1);
+        assert!((0.03..10.0).contains(&acks[0]), "{acks:?}");
     }
 
     /// Bids a limit at twice the last close.

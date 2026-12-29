@@ -23,3 +23,22 @@ pub const REJECTED: &str = "tradebot_signals_rejected_total";
 pub const KILL_SWITCH: &str = "tradebot_kill_switch_total";
 /// Counter: days the daily loss limit was reached (`[engine] daily_loss`).
 pub const DAILY_LOSS: &str = "tradebot_daily_loss_total";
+/// Histogram, per `venue`, `side` and `kind` (`market`, `stop`): each fill
+/// of a market or stop-market order against its decision reference, in
+/// basis points, positive = worse for the trader (a buy above it, a sell
+/// below it). The reference is the last close the order was decided on
+/// (market) or its stop price (stop-market): what the paper model slips
+/// from. A market order's figure includes the move from that close to
+/// the next open, as the backtest's does. Paper runs record the model's
+/// own slippage, live runs the venue's. Compare with
+/// [`ASSUMED_SLIPPAGE`]. Display and alerting only.
+pub const FILL_SLIPPAGE: &str = "tradebot_fill_slippage_bps";
+/// Gauge, per `venue`: the slippage the run assumes, in basis points (the
+/// paper model's `[paper] slippage_bps`, else the strategy's own
+/// `slippage_bps` param), set by the binary at start; absent when neither
+/// is configured. What [`FILL_SLIPPAGE`] is judged against.
+pub const ASSUMED_SLIPPAGE: &str = "tradebot_assumed_slippage_bps";
+/// Histogram, per `venue`: time `Broker::submit` took to return an
+/// accepted order (the venue's acknowledgement on a live broker; local
+/// work only on a paper one), seconds.
+pub const ORDER_ACK: &str = "tradebot_order_ack_seconds";

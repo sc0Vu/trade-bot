@@ -99,6 +99,9 @@ pub struct TestProvider {
     pub instrument: Instrument,
     /// More instruments served beside it.
     pub extra: Vec<Instrument>,
+    /// When set, every submit blocks this long before reaching the paper
+    /// broker, as a venue's acknowledgement takes time.
+    pub submit_delay: Option<std::time::Duration>,
 }
 
 impl TestProvider {
@@ -115,6 +118,7 @@ impl TestProvider {
             books_fail_on_fill: false,
             instrument: btcusdt(),
             extra: Vec::new(),
+            submit_delay: None,
         }
     }
 }
@@ -147,6 +151,29 @@ impl Broker for SlowCancel {
     }
     fn cancelling_orders(&self) -> Vec<Order> {
         self.cancelling.clone()
+    }
+}
+
+/// Paper broker whose submits take a while to return.
+struct SlowSubmit(PaperBroker, std::time::Duration);
+
+#[async_trait]
+impl Broker for SlowSubmit {
+    async fn submit(&mut self, o: Order) -> Result<OrderId, ExchangeError> {
+        std::thread::sleep(self.1);
+        self.0.submit(o).await
+    }
+    async fn cancel(&mut self, id: OrderId) -> Result<(), ExchangeError> {
+        self.0.cancel(id).await
+    }
+    async fn settle(&mut self, e: &MarketEvent) -> Result<Vec<Fill>, ExchangeError> {
+        self.0.settle(e).await
+    }
+    fn position(&self, i: &InstrumentId) -> Position {
+        self.0.position(i)
+    }
+    fn open_orders(&self) -> Vec<Order> {
+        self.0.open_orders()
     }
 }
 
@@ -293,6 +320,9 @@ impl Provider for TestProvider {
         Ok(match (self.submit_error, &self.prior) {
             (Some(code), _) => Box::new(FailingSubmit(paper, code)),
             (None, Some(p)) => Box::new(Holding(paper, p.clone())),
+            (None, None) if self.submit_delay.is_some() => {
+                Box::new(SlowSubmit(paper, self.submit_delay.unwrap_or_default()))
+            }
             (None, None) if self.books_fail_on_fill => Box::new(BooksDown(paper)),
             (None, None) if self.slow_cancel => Box::new(SlowCancel {
                 paper,

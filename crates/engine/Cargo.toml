@@ -10,6 +10,7 @@ license.workspace = true
 bot-core.workspace = true
 exchange.workspace = true
 metrics.workspace = true
+rust_decimal.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 strategy.workspace = true
@@ -19,6 +20,5 @@ tracing.workspace = true
 [dev-dependencies]
 async-trait.workspace = true
 metrics-util.workspace = true
-rust_decimal.workspace = true
 rust_decimal_macros.workspace = true
 tokio.workspace = true
