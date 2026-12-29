@@ -3180,4 +3180,217 @@ mod tests {
                 .is_ok()
         );
     }
+
+    /// Journals `cid` (a buy) with Binance's order id when it has one.
+    async fn journal_buy(db: &TempDb, cid: &str, venue_id: Option<i64>) {
+        use storage::OrderJournal;
+        db.store
+            .insert_pending(cid, &btc().id, Side::Buy, Timestamp::from_millis(0))
+            .await
+            .unwrap();
+        if let Some(id) = venue_id {
+            db.store.mark_open(cid, id).await.unwrap();
+        }
+    }
+
+    async fn reconcile_at(
+        t: &FakeTransport,
+        db: &TempDb,
+        phase: Phase,
+    ) -> Result<Reconciled, ExchangeError> {
+        reconcile(&client(t), &[btc()], &*db.store, phase, Duration::ZERO).await
+    }
+
+    async fn held_qty(db: &TempDb) -> Option<Decimal> {
+        use storage::HoldingRepository;
+        db.store
+            .get_holding(&btc().id)
+            .await
+            .unwrap()
+            .map(|p| p.qty().get())
+    }
+
+    const NO_ORDER: &str = r#"{"code":-2013,"msg":"Order does not exist."}"#;
+
+    /// Fault matrix 1: a crash between journaling and sending. At the
+    /// next start the pending row is neither an algo order nor an order
+    /// (`-2013` twice): closed, nothing recovered, no position; the
+    /// orphan scan and the position check (flat = flat) find nothing.
+    #[tokio::test]
+    async fn startup_closes_a_submit_that_never_reached_binance() {
+        use storage::OrderJournal;
+        let db = TempDb::new().await;
+        journal_buy(&db, "tbold-o-1", None).await;
+        let t = FakeTransport::default();
+        t.reply(400, NO_ORDER); // algo lookup by clientAlgoId
+        t.reply(400, NO_ORDER); // order lookup by origClientOrderId
+        t.reply(200, "[]"); // openOrders
+        t.reply(200, "[]"); // openAlgoOrders
+        t.reply(200, r#"[{"symbol":"BTCUSDT","positionAmt":"0"}]"#);
+        let r = reconcile_at(&t, &db, Phase::Startup(Orphans::Refuse))
+            .await
+            .unwrap();
+        assert_eq!((r.orders_closed, r.fills_recovered), (1, 0));
+        assert_eq!(
+            param(&t.sent()[1].query, "origClientOrderId"),
+            Some("tbold-o-1")
+        );
+        assert_eq!(t.sent().len(), 5);
+        assert!(db.store.unfinished_orders().await.unwrap().is_empty());
+        assert_eq!(held_qty(&db).await, None);
+    }
+
+    /// Fault matrix 3: the trade was already booked (a crash beat the
+    /// row's close): reconcile reads it again, books nothing twice, and
+    /// closes the row; the holding stays 1.
+    #[tokio::test]
+    async fn a_trade_already_in_the_books_is_not_recovered_again() {
+        use storage::{Ledger, OrderJournal};
+        let db = TempDb::new().await;
+        journal_buy(&db, "tbold-o-8", Some(77)).await;
+        let row = trade(9, 77, "BUY", "30000", "1", "12");
+        let fill = trade_to_fill(
+            &btc(),
+            &OrderId::new("tbold-o-8").unwrap(),
+            &serde_json::from_str(&row).unwrap(),
+        )
+        .unwrap();
+        db.store
+            .record_venue_fill(&fill, &btc(), "9", "tbold-o-8")
+            .await
+            .unwrap()
+            .unwrap();
+        let t = FakeTransport::default();
+        t.reply(400, NO_ORDER); // not an algo order
+        t.reply(200, r#"{"orderId":77,"status":"FILLED","executedQty":"1"}"#);
+        t.reply(200, &format!("[{row}]"));
+        let r = reconcile_at(&t, &db, Phase::Exit).await.unwrap();
+        assert_eq!((r.orders_closed, r.fills_recovered), (1, 0));
+        assert!(r.fills.is_empty());
+        assert_eq!(held_qty(&db).await, Some(dec!(1)));
+        assert!(db.store.unfinished_orders().await.unwrap().is_empty());
+    }
+
+    /// Fault matrix 4: a limit buy left working with 0.4 of it filled.
+    /// Reconcile cancels the rest, waits for the trades to match
+    /// `executedQty` (an empty first read), books the 0.4 and closes the
+    /// row: the position is what executed, nothing more.
+    #[tokio::test]
+    async fn a_working_order_is_cancelled_and_its_partial_fill_kept() {
+        use storage::OrderJournal;
+        let db = TempDb::new().await;
+        journal_buy(&db, "tbold-o-7", Some(77)).await;
+        let t = FakeTransport::default();
+        t.reply(400, NO_ORDER);
+        t.reply(
+            200,
+            r#"{"orderId":77,"status":"PARTIALLY_FILLED","executedQty":"0.4"}"#,
+        );
+        t.reply(200, r#"{"orderId":77,"status":"CANCELED"}"#); // DELETE
+        t.reply(200, "[]"); // trades not caught up yet
+        t.reply(
+            200,
+            r#"{"orderId":77,"status":"CANCELED","executedQty":"0.4"}"#,
+        );
+        t.reply(
+            200,
+            &format!("[{}]", trade(9, 77, "BUY", "30000", "0.4", "4.8")),
+        );
+        let r = reconcile_at(&t, &db, Phase::Exit).await.unwrap();
+        assert_eq!((r.orders_closed, r.fills_recovered), (1, 1));
+        let del = &t.sent()[2];
+        assert_eq!(
+            (del.method, del.path.as_str(), param(&del.query, "orderId")),
+            (Method::Delete, "/fapi/v1/order", Some("77"))
+        );
+        assert_eq!(held_qty(&db).await, Some(dec!(0.4)));
+        assert!(db.store.unfinished_orders().await.unwrap().is_empty());
+    }
+
+    /// Fault matrix 5: the order filled as the cancel went out (`-2011`):
+    /// not an error; its whole fill (1) is booked once.
+    #[tokio::test]
+    async fn an_order_that_filled_as_the_cancel_went_out_is_booked_whole() {
+        let db = TempDb::new().await;
+        journal_buy(&db, "tbold-o-9", Some(77)).await;
+        let t = FakeTransport::default();
+        t.reply(400, NO_ORDER);
+        t.reply(200, r#"{"orderId":77,"status":"NEW","executedQty":"0"}"#);
+        t.reply(400, r#"{"code":-2011,"msg":"Unknown order sent."}"#);
+        t.reply(200, "[]");
+        t.reply(200, r#"{"orderId":77,"status":"FILLED","executedQty":"1"}"#);
+        t.reply(
+            200,
+            &format!("[{}]", trade(9, 77, "BUY", "30000", "1", "12")),
+        );
+        let r = reconcile_at(&t, &db, Phase::Exit).await.unwrap();
+        assert_eq!((r.orders_closed, r.fills_recovered), (1, 1));
+        assert_eq!(held_qty(&db).await, Some(dec!(1)));
+    }
+
+    /// Fault matrix 6: the database fails right after Binance filled a
+    /// market buy. Settle stops with the storage error, nothing booked,
+    /// the row left open; the next start's reconcile books the trade
+    /// under the row, closes it, and hands the fill over (for `on_fill`);
+    /// the venue's long 1 then equals the books.
+    #[tokio::test]
+    async fn a_fill_the_books_failed_to_store_is_recovered_at_the_next_start() {
+        use crate::test_db::FailingBooks;
+        use storage::OrderJournal;
+        let db = TempDb::new().await;
+        let books = FailingBooks::new(db.store.clone());
+        let t = FakeTransport::default();
+        let mut b = UsdmBroker::open(
+            client(&t),
+            vec![btc()],
+            "tbrun".into(),
+            books.clone(),
+            Timestamp::from_millis(RUN_START),
+        )
+        .await
+        .unwrap();
+        t.reply(200, r#"{"orderId":77}"#);
+        b.submit(order(
+            "o-1",
+            Side::Buy,
+            Size::Base(Qty::new(dec!(1))),
+            OrderKind::Market,
+        ))
+        .await
+        .unwrap();
+        books.fail_writes(true);
+        t.reply(200, r#"{"orderId":77,"status":"FILLED","executedQty":"1"}"#);
+        t.reply(
+            200,
+            &format!("[{}]", trade(9, 77, "BUY", "30000", "1", "12")),
+        );
+        let tick = MarketEvent::SessionOpen {
+            venue: bot_core::VenueId::new("binance-usdm").unwrap(),
+            ts: Timestamp::from_millis(0),
+        };
+        let e = b.settle(&tick).await.unwrap_err();
+        assert!(matches!(e, ExchangeError::Storage(_)), "{e}");
+        assert_eq!(held_qty(&db).await, None);
+        assert_eq!(db.store.unfinished_orders().await.unwrap().len(), 1);
+        drop(b);
+
+        books.fail_writes(false);
+        let t = FakeTransport::default();
+        t.reply(400, NO_ORDER); // not an algo order
+        t.reply(200, r#"{"orderId":77,"status":"FILLED","executedQty":"1"}"#);
+        t.reply(
+            200,
+            &format!("[{}]", trade(9, 77, "BUY", "30000", "1", "12")),
+        );
+        t.reply(200, "[]"); // openOrders
+        t.reply(200, "[]"); // openAlgoOrders
+        t.reply(200, r#"[{"symbol":"BTCUSDT","positionAmt":"1"}]"#);
+        let r = reconcile_at(&t, &db, Phase::Startup(Orphans::Refuse))
+            .await
+            .unwrap();
+        assert_eq!((r.orders_closed, r.fills_recovered), (1, 1));
+        assert_eq!(r.fills[0].order_id.as_str(), "tbrun-o-1");
+        assert_eq!(held_qty(&db).await, Some(dec!(1)));
+        assert!(db.store.unfinished_orders().await.unwrap().is_empty());
+    }
 }

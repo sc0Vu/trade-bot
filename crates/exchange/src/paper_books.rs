@@ -581,4 +581,47 @@ mod tests {
         bare.store.record_fill(&fill, &btcusdt()).await.unwrap();
         refused(open(&bare, dec!(2000)).await);
     }
+
+    /// Fault matrix 6 on a persisted paper run: the step write fails as
+    /// the buy fills (10 @ 101). Settle stops the run with the storage
+    /// error and nothing of that step is on disk; the restart resumes from
+    /// the last whole step (flat, cash 2,000, no trade), never from half
+    /// a step. The fill existed only in the stopped process: no venue
+    /// holds it, so nothing is lost that the books once had.
+    #[tokio::test]
+    async fn a_failed_step_write_stops_the_run_and_the_restart_resumes_whole() {
+        use crate::test_db::FailingBooks;
+        let db = TempDb::new().await;
+        let books = FailingBooks::new(db.store.clone());
+        let p = Fresh { cash: dec!(2000) };
+        let mut b = WithPaperBooks::new(&p, books.clone(), [btcusdt().id.clone()])
+            .broker()
+            .await
+            .unwrap();
+        b.settle(&MarketEvent::Candle(candle(
+            0,
+            ["100", "100", "100", "100"],
+        )))
+        .await
+        .unwrap();
+        b.submit(buy(dec!(10), 0)).await.unwrap();
+        books.fail_writes(true);
+        let e = b
+            .settle(&MarketEvent::Candle(candle(
+                1,
+                ["101", "101", "101", "101"],
+            )))
+            .await
+            .unwrap_err();
+        assert!(matches!(e, ExchangeError::Storage(_)), "{e}");
+        drop(b);
+
+        let again = open(&db, dec!(2000)).await.unwrap();
+        assert!(again.position(&btcusdt().id).is_flat());
+        assert!(db.store.recent_trades(10).await.unwrap().is_empty());
+        let PaperAccount::Spot(a) = again.paper_account().unwrap() else {
+            panic!("spot")
+        };
+        assert_eq!(a.cash.unwrap().balance, Notional::new(dec!(2000)));
+    }
 }

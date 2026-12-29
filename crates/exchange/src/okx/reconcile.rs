@@ -735,4 +735,134 @@ mod tests {
         assert_eq!(t.paths()[2], "/api/v5/trade/order-algo?algoId=12");
         assert!(db.store.unfinished_orders().await.unwrap().is_empty());
     }
+
+    fn one_fill(ord: &str) -> String {
+        format!(
+            "[{}]",
+            fill_row("1", ord, "buy", "100", "1", "-0.001", "BTC")
+        )
+    }
+
+    async fn held(db: &TempDb) -> Option<Qty> {
+        db.store
+            .get_holding(&btcusdt().id)
+            .await
+            .unwrap()
+            .map(|p| p.qty())
+    }
+
+    /// Fault matrix 2: the submit reply was lost but OKX took the order
+    /// (row pending, no ordId). Reconcile finds it by clOrdId, filled:
+    /// its fill booked (1 − 0.001 fee), the row closed.
+    #[tokio::test]
+    async fn a_pending_order_whose_reply_was_lost_is_found_by_client_id() {
+        let (t, db) = (FakeOkx::default(), TempDb::new().await);
+        journal(&db, None).await;
+        t.ok(&order_row("5", "filled", "1"));
+        t.ok(&one_fill("5"));
+        let r = run(&t, &db, Phase::Exit).await.unwrap();
+        assert_eq!((r.orders_closed, r.fills_recovered), (1, 1));
+        assert_eq!(
+            t.paths()[0],
+            "/api/v5/trade/order?instId=BTC-USDT&clOrdId=tbold-o-3"
+        );
+        assert!(t.paths()[1].contains("ordId=5"), "{:?}", t.paths());
+        assert_eq!(held(&db).await, Some(Qty::new(dec!(0.999))));
+        assert!(db.store.unfinished_orders().await.unwrap().is_empty());
+    }
+
+    /// Fault matrix 3: the fill was booked before a crash beat the row's
+    /// close; reconcile reads it again and books nothing twice.
+    #[tokio::test]
+    async fn a_fill_already_in_the_books_is_not_recovered_again() {
+        use storage::AuditLog;
+        let (t, db) = (FakeOkx::default(), TempDb::new().await);
+        journal(&db, Some(5)).await;
+        t.ok(&order_row("5", "filled", "1"));
+        t.ok(&one_fill("5"));
+        run(&t, &db, Phase::Exit).await.unwrap();
+        // Reopen a row for the same order, as if the close never landed.
+        journal_as(&db, "tbold-o-4", Some(5)).await;
+        let stored = db.store.all_trades().await.unwrap();
+        assert_eq!(stored.len(), 1);
+        t.ok(&order_row("5", "filled", "1"));
+        t.ok(&one_fill("5"));
+        let r = run(&t, &db, Phase::Exit).await.unwrap();
+        assert_eq!((r.orders_closed, r.fills_recovered), (1, 0));
+        assert_eq!(db.store.all_trades().await.unwrap().len(), 1);
+        assert_eq!(held(&db).await, Some(Qty::new(dec!(0.999))));
+    }
+
+    /// Fault matrix 5: the cancel lost the race to the fill (51400,
+    /// already filled): not an error; the whole fill booked once.
+    #[tokio::test]
+    async fn an_order_that_filled_as_the_cancel_went_out_is_booked_whole() {
+        let (t, db) = (FakeOkx::default(), TempDb::new().await);
+        journal(&db, Some(5)).await;
+        t.ok(&order_row("5", "live", "0"));
+        t.reply(
+            200,
+            r#"{"code":"1","msg":"","data":[{"ordId":"5","sCode":"51400","sMsg":"Order cancellation failed as the order has been filled"}]}"#,
+        );
+        t.ok("[]"); // fills not listed yet
+        t.ok(&order_row("5", "filled", "1"));
+        t.ok(&one_fill("5"));
+        let r = run(&t, &db, Phase::Exit).await.unwrap();
+        assert_eq!((r.orders_closed, r.fills_recovered), (1, 1));
+        assert_eq!(t.sent()[1].path, "/api/v5/trade/cancel-order");
+        assert_eq!(held(&db).await, Some(Qty::new(dec!(0.999))));
+        assert!(db.store.unfinished_orders().await.unwrap().is_empty());
+    }
+
+    /// Fault matrix 6: the database fails right after OKX filled a
+    /// market buy. Settle stops with the storage error, nothing booked,
+    /// the row left open; the next start's reconcile books the fill under
+    /// the row, closes it and hands it over (for `on_fill`).
+    #[tokio::test]
+    async fn a_fill_the_books_failed_to_store_is_recovered_at_the_next_start() {
+        use crate::Broker;
+        use crate::okx::broker::OkxBroker;
+        use crate::test_db::FailingBooks;
+        use bot_core::{MarketEvent, Order, OrderKind, OrderSpec, Size};
+        let (t, db) = (FakeOkx::default(), TempDb::new().await);
+        let books = FailingBooks::new(db.store.clone());
+        let mut b = OkxBroker::open(client(&t), vec![btcusdt()], "tbrun".into(), books.clone())
+            .await
+            .unwrap();
+        t.ok(r#"[{"ordId":"5","clOrdId":"tbruno1","sCode":"0","sMsg":""}]"#);
+        let buy = Order::new(OrderSpec {
+            id: OrderId::new("o-1").unwrap(),
+            instrument: btcusdt().id.clone(),
+            side: Side::Buy,
+            size: Size::Base(Qty::new(dec!(1))),
+            kind: OrderKind::Market,
+            created_at: Timestamp::from_millis(0),
+        })
+        .unwrap();
+        b.submit(buy).await.unwrap();
+        books.fail_writes(true);
+        t.ok(&order_row("5", "filled", "1"));
+        t.ok(&one_fill("5"));
+        let tick = MarketEvent::SessionOpen {
+            venue: bot_core::VenueId::new("okx").unwrap(),
+            ts: Timestamp::from_millis(0),
+        };
+        let e = b.settle(&tick).await.unwrap_err();
+        assert!(matches!(e, ExchangeError::Storage(_)), "{e}");
+        assert_eq!(held(&db).await, None);
+        assert_eq!(db.store.unfinished_orders().await.unwrap().len(), 1);
+        drop(b);
+
+        books.fail_writes(false);
+        let t = FakeOkx::default();
+        t.ok(&order_row("5", "filled", "1"));
+        t.ok(&one_fill("5"));
+        startup_tail(&t);
+        t.ok(r#"[{"details":[{"ccy":"BTC","cashBal":"0.999"}]}]"#);
+        let r = run(&t, &db, Phase::Startup(Orphans::Refuse)).await.unwrap();
+        assert_eq!((r.orders_closed, r.fills_recovered), (1, 1));
+        assert_eq!(r.fills[0].order_id.as_str(), "tbruno1");
+        assert_eq!(held(&db).await, Some(Qty::new(dec!(0.999))));
+        assert!(db.store.unfinished_orders().await.unwrap().is_empty());
+    }
 }

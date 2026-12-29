@@ -904,4 +904,60 @@ mod tests {
         run(&t, &db, Phase::Exit).await.unwrap();
         assert!(t.sent().is_empty());
     }
+
+    /// The database fails right after Binance filled an order (fault
+    /// matrix 6): the broker's settle stops with the storage error,
+    /// nothing booked and the journal row left open. The next start's
+    /// reconcile reads the order again, books its trade (1 BTC) under the
+    /// row's client id, closes the row and hands the fill over for the
+    /// strategy's `on_fill`.
+    #[tokio::test]
+    async fn a_fill_the_books_failed_to_store_is_recovered_at_the_next_start() {
+        use crate::Broker;
+        use crate::binance::broker::BinanceBroker;
+        use crate::test_db::FailingBooks;
+        use bot_core::{MarketEvent, Order, OrderKind, OrderSpec, Size};
+        let (t, db) = (FakeTransport::default(), TempDb::new().await);
+        let books = FailingBooks::new(db.store.clone());
+        let mut b = BinanceBroker::open(client(&t), vec![btcusdt()], "tbrun".into(), books.clone())
+            .await
+            .unwrap();
+        t.reply(200, r#"{"orderId":28}"#);
+        let buy = Order::new(OrderSpec {
+            id: bot_core::OrderId::new("o-1").unwrap(),
+            instrument: btcusdt().id.clone(),
+            side: Side::Buy,
+            size: Size::Base(Qty::new(dec!(1))),
+            kind: OrderKind::Market,
+            created_at: Timestamp::from_millis(0),
+        })
+        .unwrap();
+        b.submit(buy).await.unwrap();
+        books.fail_writes(true);
+        t.reply(200, r#"{"orderId":28,"status":"FILLED","executedQty":"1"}"#);
+        t.reply(200, &format!("[{}]", trade(7, "1")));
+        let tick = MarketEvent::SessionOpen {
+            venue: bot_core::VenueId::new("binance").unwrap(),
+            ts: Timestamp::from_millis(0),
+        };
+        let e = b.settle(&tick).await.unwrap_err();
+        assert!(matches!(e, ExchangeError::Storage(_)), "{e}");
+        assert_eq!(held(&db).await, None);
+        let left = db.store.unfinished_orders().await.unwrap();
+        assert_eq!(left.len(), 1);
+        assert_eq!(left[0].client_order_id, "tbrun-o-1");
+        drop(b);
+
+        books.fail_writes(false);
+        let t = FakeTransport::default();
+        t.reply(200, r#"{"orderId":28,"status":"FILLED","executedQty":"1"}"#);
+        t.reply(200, &format!("[{}]", trade(7, "1")));
+        t.reply(200, "[]"); // openOrders
+        t.reply(200, &account("1"));
+        let r = run(&t, &db, Phase::Startup(Orphans::Refuse)).await.unwrap();
+        assert_eq!((r.orders_closed, r.fills_recovered), (1, 1));
+        assert_eq!(r.fills[0].order_id.as_str(), "tbrun-o-1");
+        assert_eq!(held(&db).await, Some(Qty::new(dec!(1))));
+        assert!(db.store.unfinished_orders().await.unwrap().is_empty());
+    }
 }

@@ -1380,6 +1380,42 @@ mod tests {
         assert_eq!(t.sent().len(), 4, "closed order is no longer polled");
     }
 
+    /// Fault matrix 5 during a run: a limit buy of 1 is cancelled, but
+    /// 0.4 filled before the cancel landed. The cancelling order is polled
+    /// to its end: the 0.4 is reported once, the cancelled 0.6 never; the
+    /// position is the executed 0.4 (fee 0.0004 BTC → 0.3996).
+    #[tokio::test]
+    async fn a_fill_that_beat_the_cancel_is_kept_and_the_rest_dropped() {
+        let (mut b, t, db) = broker().await;
+        t.reply(200, r#"{"orderId":28}"#);
+        let limit = Order::new(OrderSpec {
+            kind: OrderKind::Limit {
+                price: Price::new(dec!(100)),
+                tif: TimeInForce::Gtc,
+            },
+            ..market_buy("o-1").into()
+        })
+        .unwrap();
+        b.submit(limit).await.unwrap();
+        t.reply(200, r#"{"orderId":28,"status":"CANCELED"}"#);
+        b.cancel(OrderId::new("o-1").unwrap()).await.unwrap();
+        t.reply(
+            200,
+            r#"{"orderId":28,"status":"CANCELED","executedQty":"0.4"}"#,
+        );
+        t.reply(
+            200,
+            &format!("[{}]", trade(7, "100", "0.4", "0.0004", "BTC", true)),
+        );
+        let fills = b.settle(&any_event()).await.unwrap();
+        assert_eq!(fills.len(), 1);
+        assert_eq!(fills[0].qty, Qty::new(dec!(0.4)));
+        assert!(b.open_orders().is_empty() && b.cancelling_orders().is_empty());
+        assert_eq!(b.position(&btcusdt().id).qty(), Qty::new(dec!(0.3996)));
+        assert!(db.store.unfinished_orders().await.unwrap().is_empty());
+        assert!(b.settle(&any_event()).await.unwrap().is_empty());
+    }
+
     /// Status says FILLED but myTrades hasn't caught up: the order must stay
     /// open until the trade shows, or the fill would be lost.
     #[tokio::test]

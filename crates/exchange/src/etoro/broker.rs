@@ -4257,4 +4257,246 @@ mod tests {
         let other = [split(&"etoro:ETH".parse().unwrap())];
         assert!(account_matches(&id, dec!(0.000628), 100000, &pos, &other, at(10)).is_err());
     }
+
+    /// Reconcile over `db` with `fake`'s canned replies (BTC, no splits).
+    async fn reconcile_btc(fake: &Fake, db: &TempDb) -> Result<Vec<Fill>, ExchangeError> {
+        reconcile(
+            fake,
+            &[(btc(), 100000)],
+            db.store.as_ref(),
+            std::time::Duration::ZERO,
+            &[],
+        )
+        .await
+    }
+
+    /// Only the leveraged position 7: no real units on the account.
+    const PNL_NO_REAL: &str = r#"{"clientPortfolio":{"positions":[{"positionID":7,"openDateTime":"2026-11-10T00:00:00Z","instrumentID":100000,"isBuy":true,"leverage":2,"units":1,"settlementTypeID":0}],"credit":1}}"#;
+
+    /// Fault matrix 1: a crash between journaling and sending leaves a
+    /// row without eToro's order id. It can't be looked up (eToro's
+    /// lookup by request id answers 404), so reconcile closes it; the
+    /// account holds no real units, the books none: start allowed,
+    /// nothing booked.
+    #[tokio::test]
+    async fn a_row_without_an_id_is_closed_and_an_untouched_account_starts() {
+        use storage::{HoldingRepository, OrderJournal};
+        let db = TempDb::new().await;
+        db.store
+            .insert_pending("tbrun-o-1", &btc().id, Side::Buy, Timestamp::from_millis(0))
+            .await
+            .unwrap();
+        let fake = Fake::default();
+        fake.reply(200, PNL_NO_REAL);
+        assert!(reconcile_btc(&fake, &db).await.unwrap().is_empty());
+        assert!(db.store.unfinished_orders().await.unwrap().is_empty());
+        assert_eq!(db.store.get_holding(&btc().id).await.unwrap(), None);
+        assert_eq!(
+            fake.sent.lock().unwrap().len(),
+            1,
+            "only the portfolio read"
+        );
+    }
+
+    /// Fault matrix 2: the submit timed out (5xx) after eToro opened the
+    /// position. The row has no order id to look up and is closed; the
+    /// account then holds 0.000314 BTC the books don't: the start is
+    /// refused (never adopted, never sold blind) for a person to sort out.
+    #[tokio::test]
+    async fn an_accepted_submit_whose_reply_was_lost_refuses_the_start() {
+        use storage::OrderJournal;
+        let db = TempDb::new().await;
+        db.store
+            .insert_pending("tbrun-o-1", &btc().id, Side::Buy, Timestamp::from_millis(0))
+            .await
+            .unwrap();
+        let fake = Fake::default();
+        fake.reply(200, PNL);
+        let e = reconcile_btc(&fake, &db).await.unwrap_err();
+        assert!(e.to_string().contains("opened outside the bot"), "{e}");
+        assert!(db.store.unfinished_orders().await.unwrap().is_empty());
+    }
+
+    /// Fault matrix 3: the open was booked (`open-<order>-<position>`)
+    /// before a crash beat the row's close; reconcile reads the order
+    /// again and books nothing twice: one trade, holding 0.000314 = the
+    /// account's.
+    #[tokio::test]
+    async fn a_fill_already_in_the_books_is_not_recovered_again() {
+        use storage::{AuditLog, HoldingRepository, Ledger, OrderJournal};
+        let db = TempDb::new().await;
+        db.store
+            .insert_pending("tbrun-o-1", &btc().id, Side::Buy, Timestamp::from_millis(0))
+            .await
+            .unwrap();
+        db.store.mark_open("tbrun-o-1", 394898072).await.unwrap();
+        let oid = OrderId::new("tbrun-o-1").unwrap();
+        let (_, _, fills) = parse_open(LOOKUP_FILLED, &oid, &btc().id).unwrap();
+        let (venue_id, fill) = &fills[0];
+        assert_eq!(venue_id, "open-394898072-3644945509");
+        db.store
+            .record_venue_fill(fill, &btc(), venue_id, "tbrun-o-1")
+            .await
+            .unwrap()
+            .unwrap();
+        let fake = Fake::default();
+        fake.reply(200, LOOKUP_FILLED);
+        fake.reply(200, LOOKUP_FILLED);
+        fake.reply(200, PNL);
+        assert!(reconcile_btc(&fake, &db).await.unwrap().is_empty());
+        assert_eq!(db.store.all_trades().await.unwrap().len(), 1);
+        let h = db.store.get_holding(&btc().id).await.unwrap().unwrap();
+        assert_eq!(h.qty().get(), dec!(0.000314));
+        assert!(db.store.unfinished_orders().await.unwrap().is_empty());
+    }
+
+    /// Fault matrix 4, eToro's form: an order still waiting at restart
+    /// (a `mit`, status 12, on the waiting list) is cancelled and read to
+    /// its end (7): row closed, nothing booked. eToro executes an order
+    /// whole into positions, so there is no partly filled rest to keep.
+    #[tokio::test]
+    async fn a_waiting_order_is_cancelled_at_restart_with_nothing_booked() {
+        use storage::{HoldingRepository, OrderJournal};
+        let db = TempDb::new().await;
+        db.store
+            .insert_pending("tbrun-o-1", &btc().id, Side::Buy, Timestamp::from_millis(0))
+            .await
+            .unwrap();
+        db.store.mark_open("tbrun-o-1", 394815785).await.unwrap();
+        let waiting = r#"{"orderId":394815785,"status":{"id":12,"name":"PendingTriggeredRate"},"positionExecutions":[]}"#;
+        let fake = Fake::default();
+        let sent = fake.sent.clone();
+        fake.reply(200, waiting);
+        fake.reply(
+            200,
+            r#"{"clientPortfolio":{"positions":[],"orders":[{"orderID":394815785}],"credit":1}}"#,
+        );
+        fake.reply(200, waiting);
+        fake.reply(200, r#"{"orderId":394815785,"referenceId":""}"#);
+        fake.reply(
+            200,
+            r#"{"orderId":394815785,"status":{"id":7,"name":"Canceled"},"positionExecutions":[]}"#,
+        );
+        fake.reply(200, PNL_EMPTY);
+        assert!(reconcile_btc(&fake, &db).await.unwrap().is_empty());
+        assert_eq!(
+            sent.lock().unwrap()[3],
+            (
+                "/api/v2/trading/execution/demo/orders/394815785".to_owned(),
+                "DELETE".to_owned()
+            )
+        );
+        assert!(db.store.unfinished_orders().await.unwrap().is_empty());
+        assert_eq!(db.store.get_holding(&btc().id).await.unwrap(), None);
+    }
+
+    /// Fault matrix 5: a resting buy (`mit`) is cancelled, but it had
+    /// already triggered: the next settle finds the position it opened
+    /// (as `a_triggered_mit_is_found_through_its_execution`) and reports
+    /// the fill once; nothing is left open or cancelling, the position is
+    /// the executed 0.011185.
+    #[tokio::test]
+    async fn a_cancel_that_lost_the_race_to_a_trigger_reports_the_fill_once() {
+        let db = TempDb::new().await;
+        let fake = Fake::default();
+        let pnl = |pending: bool| {
+            let orders = if pending {
+                r#"[{"orderID":394898490}]"#
+            } else {
+                "[]"
+            };
+            format!(
+                r#"{{"clientPortfolio":{{"positions":[{{"positionID":3644994131,"orderID":394920309,"openDateTime":"2026-11-17T20:01:12.583Z","instrumentID":100000,"leverage":1,"units":0.011185,"settlementTypeID":1}}],"orders":{orders},"credit":1}}}}"#
+            )
+        };
+        let waiting = r#"{"orderId":394898490,"type":"mit","status":{"id":12,"name":"PendingTriggeredRate"},"positionExecutions":[]}"#;
+        fake.reply(200, r#"{"orderId":394898490}"#);
+        fake.reply(200, &pnl(true));
+        fake.reply(200, waiting);
+        fake.reply(200, r#"{"orderId":394898490,"referenceId":""}"#); // DELETE accepted
+        fake.reply(200, &pnl(false));
+        fake.reply(200, waiting);
+        fake.reply(200, r#"{"orderId":394898490,"type":"mit","status":{"id":3,"name":"Filled"},"positionExecutions":[{"positionId":3644994131,"openingData":{"executionTime":"2026-11-17T20:01:12.583Z","units":0.011185,"avgPrice":1787.34,"fees":0.2}}]}"#);
+        let mut b = EtoroBroker::open(
+            Box::new(fake),
+            vec![(btc(), 100000)],
+            "tbrun".into(),
+            db.store.clone(),
+        )
+        .await
+        .unwrap();
+        b.settle(&close_bar("1790")).await.unwrap();
+        b.submit(limit(
+            "o-1",
+            Side::Buy,
+            Size::Base(Qty::new(dec!(0.011185))),
+            dec!(1788.135),
+        ))
+        .await
+        .unwrap();
+        assert!(b.settle(&tick()).await.unwrap().is_empty());
+        b.cancel(OrderId::new("o-1").unwrap()).await.unwrap();
+        assert_eq!(b.cancelling_orders().len(), 1);
+        let f = b.settle(&tick()).await.unwrap();
+        assert_eq!(f.len(), 1);
+        assert_eq!(f[0].qty.get(), dec!(0.011185));
+        assert!(b.open_orders().is_empty() && b.cancelling_orders().is_empty());
+        assert_eq!(b.position(&btc().id).qty().get(), dec!(0.011185));
+    }
+
+    /// Fault matrix 6: the database fails right after eToro filled the
+    /// demo buy. Settle stops with the storage error, nothing booked, the
+    /// row left open; the next start's reconcile books the open under the
+    /// row (0.000314 @ 63,638.48, fee 0.2), closes it, hands the fill over
+    /// (for `on_fill`), and the account then matches the books.
+    #[tokio::test]
+    async fn a_fill_the_books_failed_to_store_is_recovered_at_the_next_start() {
+        use crate::test_db::FailingBooks;
+        use storage::{HoldingRepository, OrderJournal};
+        let db = TempDb::new().await;
+        let books = FailingBooks::new(db.store.clone());
+        let fake = Fake::default();
+        fake.reply(200, OPEN_ACK);
+        fake.reply(200, LOOKUP_FILLED);
+        let mut b = EtoroBroker::open(
+            Box::new(fake),
+            vec![(btc(), 100000)],
+            "tbrun".into(),
+            books.clone(),
+        )
+        .await
+        .unwrap();
+        b.submit(order(
+            "o-1",
+            Side::Buy,
+            Size::Quote(Notional::new(dec!(20))),
+        ))
+        .await
+        .unwrap();
+        books.fail_writes(true);
+        let e = b.settle(&tick()).await.unwrap_err();
+        assert!(matches!(e, ExchangeError::Storage(_)), "{e}");
+        assert_eq!(db.store.get_holding(&btc().id).await.unwrap(), None);
+        assert_eq!(db.store.unfinished_orders().await.unwrap().len(), 1);
+        drop(b);
+
+        books.fail_writes(false);
+        let fake = Fake::default();
+        fake.reply(200, LOOKUP_FILLED);
+        fake.reply(200, LOOKUP_FILLED);
+        fake.reply(200, PNL);
+        let got = reconcile_btc(&fake, &db).await.unwrap();
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].order_id.as_str(), "tbrun-o-1");
+        assert_eq!(
+            (got[0].qty.get(), got[0].price.get()),
+            (dec!(0.000314), dec!(63638.48))
+        );
+        let h = db.store.get_holding(&btc().id).await.unwrap().unwrap();
+        assert_eq!(
+            (h.qty().get(), h.cost_basis().get()),
+            (dec!(0.000314), dec!(20.18248272))
+        );
+        assert!(db.store.unfinished_orders().await.unwrap().is_empty());
+    }
 }
