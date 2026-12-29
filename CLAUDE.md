@@ -529,21 +529,26 @@ addition ≤ limit (exactly at = allowed); adds nothing (sale, cover, reduce-onl
 not clipped (`RiskRejection::OverExposure`, metric code `exposure`). Same in backtest.
 `[limits] account_max` (`exchange::account_cap::AccountCap`): order routes only
 (`Route::checks_account_max`; local paper refused at preflight); broker `submit`, orders that
-`exposure::opens`: account holdings + own working + order ≤ cap, else `Rejected(OVER_CAP)`. Read
-when older than `ACCOUNT_CAP_MAX_AGE` 5 s (Binance spot's idle check feeds it). Fail closed
-(`READ_FAILED`, FailureStreak); whitelisted coin without a close → refused (`NO_PRICE`);
-unpriceable asset → 0 + warn once; one quote across the whitelist (else `ExchangeError::Config`).
-Reads: Binance spot/US `/api/v3/account`; OKX `/account/balance`; USDⓈ-M `/fapi/v3/positionRisk`
-(no symbol; others' symbols at venue `notional` if `marginAsset` = quote); eToro pnl (universe
-units, signed). Same machine, same account (sha256(key values, network, venue) → `data/locks/account-<hash>/`, no key on disk):
-`exchange::account_share::AccountShare` — each passing opening order writes a `Reservation { order, amount,
-created_at, ended_at }` to `<owner>.json` under `guard.lock` (file work only; account read outside it,
-`begin_read()` → `record(started, ..)`); check = holdings + own working + own ended that count + others' that
-count + order ≤ cap. Counts while working, after its end until a read SENT ≥ `SETTLE_MARGIN` 2 s later (strict
-double count for seconds; assumption, unmeasured). Brokers `cap.sync(working ids)` after settle; drop marks
-ended. Liveness = OS lock on `<owner>.live`; dead owner's entries ended when found, deleted after `PRUNE_AFTER`
-10 min. Unreadable live file / lock or write failure → `SHARE_FAILED` (fail closed); other quote skipped + warn.
-Different machines: not coordinated (≤ one order each over).
+`exposure::opens`: account holdings + every open order on the account (anyone's: what it could add,
+`exposure` rules, stops whole, reduce-only 0; Binance spot `/api/v3/openOrders` no symbol, weight 80;
+USDⓈ-M `openOrders` + `openAlgoOrders` (weight 40 assumed); OKX `orders-pending` + algo, ≤ 10 pages; eToro
+pnl `orders` + `ordersForOpen`) + own working + other bots' reservations + order ≤ cap, else
+`Rejected(OVER_CAP)`; own orders and reservations the read already shows skipped by client / venue id
+(`AccountCap::placed`). Read at each check when older than `ACCOUNT_CAP_MAX_AGE` 5 s. Fail closed
+(`READ_FAILED`, FailureStreak); whitelisted coin without a close → refused (`NO_PRICE`); unpriceable
+asset → 0 + warn once; one quote across the whitelist (else `ExchangeError::Config`). Reservations shared
+per account (sha256 of key values + network + venue: `books_lock::account_share_key`, no key stored) via
+`account_share::ReservationStore`: `FileStore` = `data/locks/account-<hash>/` (this machine: `guard.lock`,
+`<owner>.json`, liveness = OS lock on `<owner>.live`); `[limits] share_url` = `share_redis::RedisStore`
+(any machine; `rediss://`, plain `redis://` loopback only, password from env `share_password_env`
+(default `TRADEBOT_SHARE_PASSWORD`), required off loopback, never in URL): `SET NX PX` lease (10 s, wait
+≤ 3 s) → others read, sum in Decimal in Rust (Lua doubles not trusted with money) → one fenced script
+writes only under our token; heartbeat key 15 s / renewed 5 s; Redis `TIME` clock. Counting: a reservation
+counts while working, after its end until an account read SENT ≥ `SETTLE_MARGIN` 2 s later (assumed, not
+measured); dead owner's working entries → ended; pruned `PRUNE_AFTER` 10 min. Unreachable, 2 s timeout, lock
+busy, lease lost, unreadable live file → `SHARE_FAILED` (fail closed). Redis live test never run (ignored
+test `live_two_owners_share_reservations`, `TRADEBOT_TEST_REDIS_URL`). Without Redis, bots on different
+machines can overshoot by ≤ one order each within one read; sub-accounts funded with their share strongest.
 `Signal::Reduce { instrument, side, qty, kind }` = reduce-only (venue
 `reduceOnly`): risk as Submit + `Order::with_reduce_only` (base size only;
 `Order.reduce_only()`, serde field only when true), never refused as opening
