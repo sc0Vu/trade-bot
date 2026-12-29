@@ -152,6 +152,17 @@ pub trait Broker: Send {
         ))
     }
 
+    /// What the broker holds in quote `asset` ([`QuoteCash`]): for showing
+    /// the run's exposure to a stablecoin that lost its peg, and for
+    /// sizing the depeg exit's buy of another one
+    /// (`engine::DepegGate::exit_to`). Default: none (a venue broker's
+    /// books hold the bot's fills, not the account's cash; the account's
+    /// quote is other bots' and the owner's too).
+    fn quote_cash(&self, asset: &bot_core::Asset) -> Option<QuoteCash> {
+        let _ = asset;
+        None
+    }
+
     /// A paper broker's durable state ([`crate::paper::PaperAccount`]):
     /// what a persisted local paper run (`[paper] persist`) writes after
     /// every event and restores at its next start. Default: none (a venue
@@ -179,6 +190,17 @@ pub trait Broker: Send {
 }
 
 /// A loss the venue absorbed at a forced close: `amount` (positive) of
+/// Quote cash a broker holds ([`Broker::quote_cash`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct QuoteCash {
+    /// What is held in the asset: a spot balance (its earn share
+    /// included), a margin wallet plus isolated margins.
+    pub held: bot_core::Notional,
+    /// What a new buy may spend now (reservations and the earn share
+    /// out; a margin account's available balance), never negative.
+    pub spendable: bot_core::Notional,
+}
+
 /// quote the account kept that its fills say it lost, booked right after
 /// the liquidation fill on `instrument` stamped `at`.
 #[derive(Clone, Debug, PartialEq, Eq)]

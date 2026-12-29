@@ -1241,6 +1241,18 @@ impl Broker for PerpPaperBroker {
         self.forgiven.clone()
     }
 
+    /// The wallet plus every isolated margin (quote the account holds,
+    /// unrealized P&L aside), and the available balance.
+    fn quote_cash(&self, asset: &bot_core::Asset) -> Option<crate::QuoteCash> {
+        if !self.instruments.values().any(|i| i.quote == *asset) {
+            return None;
+        }
+        Some(crate::QuoteCash {
+            held: self.wallet + self.isolated.values().copied().sum::<Notional>(),
+            spendable: self.available().max(Notional::ZERO),
+        })
+    }
+
     fn paper_account(&self) -> Option<PaperAccount> {
         Some(PaperAccount::Margin(self.account()))
     }
@@ -1296,6 +1308,21 @@ mod tests {
             },
         ])
         .unwrap()
+    }
+
+    /// Flat: the whole wallet held and available, in the perp's quote only.
+    #[test]
+    fn quote_cash_is_the_wallet() {
+        let b = broker(dec!(1000), 2, MarginMode::Isolated);
+        let thousand = Notional::new(dec!(1000));
+        assert_eq!(
+            b.quote_cash(&perp().quote),
+            Some(crate::QuoteCash {
+                held: thousand,
+                spendable: thousand,
+            })
+        );
+        assert_eq!(b.quote_cash(&perp().base), None);
     }
 
     /// Maker 0.02%, taker 0.05%, no slippage, clearance 1.25%.

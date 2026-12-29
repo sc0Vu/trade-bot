@@ -193,6 +193,10 @@ impl Broker for Marked {
         self.inner.forgiven()
     }
 
+    fn quote_cash(&self, asset: &bot_core::Asset) -> Option<crate::QuoteCash> {
+        self.inner.quote_cash(asset)
+    }
+
     fn fills_mark(&self) -> Option<i64> {
         self.mark
     }

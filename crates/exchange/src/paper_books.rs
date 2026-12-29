@@ -378,6 +378,10 @@ impl Broker for Persisted {
         self.inner.forgiven()
     }
 
+    fn quote_cash(&self, asset: &bot_core::Asset) -> Option<crate::QuoteCash> {
+        self.inner.quote_cash(asset)
+    }
+
     fn client_order_id(&self, id: &OrderId) -> String {
         self.inner.client_order_id(id)
     }

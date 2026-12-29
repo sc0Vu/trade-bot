@@ -840,6 +840,16 @@ impl Broker for PaperBroker {
         self.all_open().cloned().collect()
     }
 
+    /// The balance (earn share included) and what a buy may spend now,
+    /// when the broker tracks cash in `asset`.
+    fn quote_cash(&self, asset: &Asset) -> Option<crate::QuoteCash> {
+        let cash = self.cash.as_ref().filter(|c| c.asset == *asset)?;
+        Some(crate::QuoteCash {
+            held: cash.balance,
+            spendable: self.spendable().max(Notional::ZERO),
+        })
+    }
+
     fn paper_account(&self) -> Option<PaperAccount> {
         Some(PaperAccount::Spot(self.account()))
     }
@@ -1177,6 +1187,24 @@ mod tests {
 
     fn cashed(balance: rust_decimal::Decimal, slippage_bps: rust_decimal::Decimal) -> PaperBroker {
         broker(slippage_bps).with_cash(btcusdt().quote.clone(), Notional::new(balance))
+    }
+
+    /// Cash 1000, a 300 budget buy pending: 1000 held, 700 spendable. No
+    /// cash tracked in another asset.
+    #[tokio::test]
+    async fn quote_cash_is_the_balance_and_what_a_buy_may_spend() {
+        let mut b = cashed(dec!(1000), dec!(0));
+        let usdt = btcusdt().quote.clone();
+        b.submit(buy_with("o-1", dec!(300), 0)).await.unwrap();
+        assert_eq!(
+            b.quote_cash(&usdt),
+            Some(crate::QuoteCash {
+                held: Notional::new(dec!(1000)),
+                spendable: Notional::new(dec!(700)),
+            })
+        );
+        assert_eq!(b.quote_cash(&btcusdt().base), None);
+        assert_eq!(broker(dec!(0)).quote_cash(&usdt), None);
     }
 
     fn buy_with(id: &str, budget: rust_decimal::Decimal, decided_on: i64) -> Order {

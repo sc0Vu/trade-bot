@@ -47,6 +47,21 @@ impl Broker for SplitBroker {
         self.perp.forgiven()
     }
 
+    /// Both wallets held; only the spot side spendable (where a buy of
+    /// another stablecoin goes).
+    fn quote_cash(&self, asset: &bot_core::Asset) -> Option<exchange::QuoteCash> {
+        let spot = self.spot.quote_cash(asset);
+        let perp = self.perp.quote_cash(asset);
+        match (spot, perp) {
+            (None, None) => None,
+            (s, p) => Some(exchange::QuoteCash {
+                held: s.map_or(bot_core::Notional::ZERO, |c| c.held)
+                    + p.map_or(bot_core::Notional::ZERO, |c| c.held),
+                spendable: s.map_or(bot_core::Notional::ZERO, |c| c.spendable),
+            }),
+        }
+    }
+
     async fn adjust_margin(
         &mut self,
         instrument: &InstrumentId,
