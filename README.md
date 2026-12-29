@@ -1577,7 +1577,12 @@ To watch it, enable `[metrics]` (and `[log] file` for logs) and start the
 Prometheus, Alertmanager, Loki and Grafana stack in
 [`deploy/`](deploy/README.md): a dashboard with the bot's logs, plus alerts
 for a stalled feed, a stuck strategy, Binance errors and the bot being
-down. Datadog, Grafana Cloud and other backends read the same `/metrics`
+down. Execution is measured too: each market or stop fill's slippage
+against the price it was decided on (`tradebot_fill_slippage_bps`, beside
+the run's assumed `slippage_bps`), how long the venue takes to accept an
+order, and every difference a reconcile or account check finds between
+the books and the venue; alerts fire when fills cost over 3x the assumed
+slippage, acks are slow, or the books and the venue disagree. Datadog, Grafana Cloud and other backends read the same `/metrics`
 and JSON log lines.
 
 For a long-running bot, run it under a supervisor (for example systemd with

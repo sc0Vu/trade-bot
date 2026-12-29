@@ -1516,6 +1516,23 @@ amounts.
 | `tradebot_binance_errors_total` | counter | `path`, `code` | Failed REST requests, by Binance code or `http` |
 | `tradebot_reconcile_orders_closed_total` | counter | `phase` | Journal orders reconcile closed |
 | `tradebot_reconcile_fills_recovered_total` | counter | `phase` | Fills reconcile recorded that the books lacked |
+| `tradebot_reconcile_mismatch_total` | counter | `venue`, `kind` | Books and venue apart: `balance`, `position`, `orphan` (run stopped / start refused), `adopted` (USDⓈ-M trade the bot didn't place), `outside_close` (eToro) |
+| `tradebot_fill_slippage_bps` | histogram | `venue`, `side`, `kind` (`market`/`stop`) | Each market fill vs the close it was decided on, each stop-market fill vs its stop; bps, positive = worse for the trader |
+| `tradebot_assumed_slippage_bps` | gauge | `venue` | `[paper] slippage_bps`, else the strategy's `slippage_bps` param (set at start) |
+| `tradebot_order_ack_seconds` | histogram | `venue` | Time `Broker::submit` took to return an accepted order |
+
+Execution metrics live in the engine, which sees the decision close, the
+order kind, the submit call and every fill whatever the venue, so paper
+runs record the fill model's slippage and live runs the venue's. Tracking
+is per accepted market / stop-market order (`Run::tracked`, dropped once
+the broker no longer lists it as working or cancelling); a market fill's
+figure includes the move from the decision close to the next open, as the
+backtest's does. Not measured: limits (they can't fill worse than their
+limit) and the time from submit to fill (the engine sees a fill only at
+the next event's settle, so it would measure the bar interval). The CLI
+exports both histograms as fixed buckets (`telemetry::SLIPPAGE_BUCKETS`,
+`ACK_BUCKETS`): the exporter's default rolling summary forgets a fill
+within minutes.
 
 Live state beyond counters reaches the outside through
 `engine::run_observed`: the same loop as `run`, handing an `Observer` a

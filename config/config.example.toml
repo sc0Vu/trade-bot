@@ -412,8 +412,10 @@ delist_exit_hours = 24
 
 [metrics]
 # Prometheus metrics at http://<listen>/metrics during `run` (orders, fills,
-# rejections, feed age, Binance latency and errors, reconcile, process
-# memory/CPU). Off by default. If the endpoint can't start, trading goes on.
+# rejections, feed age, Binance latency and errors, reconcile and its
+# books-vs-venue mismatches, fill slippage against the decision price beside
+# the assumed slippage_bps, order ack time, process memory/CPU). Off by
+# default. If the endpoint can't start, trading goes on.
 enabled = false
 # The endpoint has no authentication: loopback only unless allow_public.
 listen = "127.0.0.1:9184"
