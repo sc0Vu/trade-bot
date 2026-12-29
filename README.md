@@ -1235,6 +1235,22 @@ backtests and runs alike:
   on the 12th); USDT's 0.97 print in May 2022 lasted one hour. `[depeg]
   exit = true` also closes those positions, but a spot sell is paid in the
   depegged coin: it ends price exposure, not exposure to the coin.
+  A run trades one quote, so a strategy can't leave it on its own. What it
+  holds in the coin is shown: the snapshot's `quote_exposure` (`/status`,
+  a dashboard panel while depegged, `tradebot_quote_depegged`, and the
+  cash as `tradebot_quote_exposure` with `include_money`) and one backtest
+  line per depeg with the cash held at its start and end. The way out is a
+  pair of another stablecoin quoted in the run's quote: whitelist it
+  (`USDCUSDT` in a USDT run) and set `[depeg] exit_to = "USDCUSDT"` (with
+  `exit = true`; backtest `--depeg-exit-to`): once the quote depegs and
+  everything else is sold, the engine buys it with all the quote the
+  broker can spend, once per depeg. An ordinary buy of a whitelisted
+  coin, so the one-quote rule holds; not bought while that coin is off its
+  peg too (watch both: `assets = ["USDT", "USDC"]`), and held after the
+  peg returns. Local paper runs and backtests only: a venue broker's books
+  hold the bot's fills, not the account's quote cash, so on a venue
+  convert the quote by hand (to fiat or another stablecoin). A strategy
+  that trades its whole universe sees the pair too.
 
 ```
 SEC_USER_AGENT="Jane Doe jane@example.com" trade-bot backtest --venue etoro \

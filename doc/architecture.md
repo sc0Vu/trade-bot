@@ -267,6 +267,24 @@ a spot sell in a depegged coin is paid in that coin, so the depeg exit
 cuts price exposure, not exposure to the coin. Strategies see both
 (`Context::filings`, `filed`, `depegged`, `quote_depegged`).
 
+A run holds one quote and no strategy can leave it, so the exposure is
+made visible and, optionally, actionable. `Broker::quote_cash` (spot
+paper: balance and spendable; perp paper: wallet plus isolated margins and
+available; venue brokers: none) feeds `Snapshot::quote_exposure` (per
+quote of the whitelist: depegged, cash, Σ |notional| of the positions
+quoted in it; `/status`, the dashboard, `tradebot_quote_depegged` /
+`tradebot_quote_exposure`) and `RunReport::depegs` (each spell with the
+cash at its start and end; a backtest prints them). `DepegGate::exit_to`
+names a whitelisted pair of another stablecoin quoted in the run's quote
+(USDCUSDT in a USDT run): once the quote is depegged and every other
+position quoted in it is closed with nothing working, the engine buys it
+at market for `quote_cash().spendable`, engine-own like the other exits,
+once per depeg (reset when the peg is back); refused (a rejection) when
+its base is depegged too or the broker reports no cash. Buying USDC with
+USDT on USDCUSDT is an ordinary buy of a whitelisted instrument, so the
+one-quote rule (cash ledger, exposure, account cap) is untouched. The
+config refuses `exit_to` off local paper routes (`preflight::route`).
+
 **Kill switch.** An optional drawdown limit for the whole run
 (`[engine] kill_drawdown` and `kill_capital`). The engine knows positions
 and prices but not the account's cash, so it measures equity as the

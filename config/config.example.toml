@@ -384,6 +384,13 @@ delist_exit_hours = 24
 # bars = 2                    # consecutive hourly closes to change state
 # exit = false                # also close those positions (a spot sell is
 #                               paid in the depegged coin itself)
+# exit_to = "USDCUSDT"        # with exit: a whitelisted pair of another
+#                               stablecoin quoted in the run's quote, bought
+#                               with all the quote once the rest is sold
+#                               (once per depeg; not while its own coin is
+#                               off its peg: watch it too). Local paper runs
+#                               only: a venue broker doesn't know the
+#                               account's quote cash.
 # poll_minutes = 5            # time between downloads (1 to 8)
 # data_dir = "data"           # cache root (bars under data/depeg/)
 

@@ -667,7 +667,8 @@ params = { coins = ["QQQ", "MSFT", "META"], k = 1, lookback = 60, … }
       <div class="card"><h3><span class="ico">⌁</span>Observable, read-only</h3>
         <p>A live dashboard per bot (<code>[api] dashboard = true</code>: a candlestick chart of its bars with fills, working
           orders and average entry, a full-window terminal view with the strategy's own lines and oscillator panes,
-          market indicators included), Prometheus metrics, JSON logs, a Grafana stack
+          market indicators included), Prometheus metrics (fill slippage against the backtest's assumption, order ack
+          time, books-vs-venue mismatches), JSON logs, a Grafana stack
           in <code>deploy/</code>, and an HTTP API that can never place or cancel an order.</p></div>
       <div class="card"><h3><span class="ico">λ</span>Strategies as scripts</h3>
         <p>Rhai or Lua scripts with exact decimals, no file or network access, and an operation budget per call. Drop one in
