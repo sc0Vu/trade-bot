@@ -502,8 +502,8 @@ pub fn compare(trace: &Trace, orders: &[RecordedOrder], fills: &[RecordedFill]) 
                     verdict: Verdict::OnlyInReplay,
                     subject: format!("order {}", o.id),
                     detail: format!(
-                        "replay decided {:?} {} {}; the books journal no such order",
-                        o.side,
+                        "replay decided {} {} {}; the books journal no such order",
+                        side_text(o.side),
                         o.instrument,
                         size_text(&o.size)
                     ),
@@ -517,7 +517,11 @@ pub fn compare(trace: &Trace, orders: &[RecordedOrder], fills: &[RecordedFill]) 
             at: o.created_at,
             verdict: Verdict::Reproduced,
             subject: format!("order {} = {}", o.id, b.client_id),
-            detail: format!("{:?} {} decided at the same event", o.side, o.instrument),
+            detail: format!(
+                "{} {} decided at the same event",
+                side_text(o.side),
+                o.instrument
+            ),
         });
         let theirs: Vec<&Fill> = fills
             .iter()
@@ -542,9 +546,8 @@ pub fn compare(trace: &Trace, orders: &[RecordedOrder], fills: &[RecordedFill]) 
                 verdict: Verdict::OnlyInBooks,
                 subject,
                 detail: format!(
-                    "books filled {}; the replay's model didn't fill it by {}",
+                    "books filled {}; the replay's model didn't fill it by the window's end",
                     filled_text(&filled(&theirs, i)),
-                    to
                 ),
             }),
             (false, false) => {
@@ -559,14 +562,13 @@ pub fn compare(trace: &Trace, orders: &[RecordedOrder], fills: &[RecordedFill]) 
                     },
                     subject,
                     detail: if same {
-                        filled_text(&r)
+                        format!("{}{}", filled_text(&r), gap(theirs[0].ts, mine[0].ts))
                     } else {
                         format!(
-                            "books {} at {}; replay {} at {} (the fill model, not the venue)",
+                            "books {}; replay {} (the fill model, not the venue){}",
                             filled_text(&v),
-                            theirs[0].ts,
                             filled_text(&r),
-                            mine[0].ts
+                            gap(theirs[0].ts, mine[0].ts)
                         )
                     },
                 });
@@ -580,8 +582,9 @@ pub fn compare(trace: &Trace, orders: &[RecordedOrder], fills: &[RecordedFill]) 
                 verdict: Verdict::OnlyInBooks,
                 subject: format!("order {}", b.client_id),
                 detail: format!(
-                    "books journal {:?} {} decided at {}; the replay decided no such order",
-                    b.side, b.instrument, b.created_at
+                    "books journal {} {} decided then; the replay decided no such order",
+                    side_text(b.side),
+                    b.instrument
                 ),
             });
         }
@@ -623,8 +626,8 @@ pub fn compare(trace: &Trace, orders: &[RecordedOrder], fills: &[RecordedFill]) 
                 verdict: Verdict::OnlyInReplay,
                 subject,
                 detail: format!(
-                    "replay filled {:?} {}; the books hold no fill then",
-                    f.side,
+                    "replay filled {} {}; the books hold no fill then",
+                    side_text(f.side),
                     filled_text(&filled(&[f], i))
                 ),
             }),
@@ -636,8 +639,8 @@ pub fn compare(trace: &Trace, orders: &[RecordedOrder], fills: &[RecordedFill]) 
             verdict: Verdict::OnlyInBooks,
             subject: format!("fill {}", b.order_id),
             detail: format!(
-                "books filled {:?} {} {}; the replay made no such fill",
-                b.side,
+                "books filled {} {} {}; the replay made no such fill",
+                side_text(b.side),
                 b.instrument,
                 filled_text(&filled(&[b], instrument(&b.instrument)))
             ),
@@ -645,6 +648,25 @@ pub fn compare(trace: &Trace, orders: &[RecordedOrder], fills: &[RecordedFill]) 
     }
     out.sort_by_key(|f| f.at);
     out
+}
+
+fn side_text(s: Side) -> &'static str {
+    match s {
+        Side::Buy => "buy",
+        Side::Sell => "sell",
+    }
+}
+
+/// How much later (or earlier) the books' fill came than the model's,
+/// when the times differ: a venue fills when the order reaches it, the
+/// model at a bar's open.
+fn gap(books: Timestamp, replay: Timestamp) -> String {
+    let ms = books.as_millis() - replay.as_millis();
+    match ms.cmp(&0) {
+        std::cmp::Ordering::Equal => String::new(),
+        std::cmp::Ordering::Greater => format!("; the books' fill came {ms} ms after the model's"),
+        std::cmp::Ordering::Less => format!("; the books' fill came {} ms before the model's", -ms),
+    }
 }
 
 /// An order size as text: units, or a quote budget.
@@ -756,6 +778,20 @@ mod tests {
         assert_eq!(f.fee, Fee::Base(Qty::new(dec!(0.009))));
         assert_eq!(next.positions[0].qty(), Qty::new(dec!(8.991)));
         assert!(next.signals.is_empty(), "long and above: hold");
+    }
+
+    #[test]
+    fn a_fill_time_gap_is_said() {
+        let t = |ms| Timestamp::from_millis(ms);
+        assert_eq!(gap(t(5), t(5)), "");
+        assert_eq!(
+            gap(t(14_401_300), t(14_400_000)),
+            "; the books' fill came 1300 ms after the model's"
+        );
+        assert_eq!(
+            gap(t(0), t(7)),
+            "; the books' fill came 7 ms before the model's"
+        );
     }
 
     /// Steps before `from` run but aren't kept.
