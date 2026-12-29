@@ -21,3 +21,5 @@ pub const FILLS: &str = "tradebot_fills_total";
 pub const REJECTED: &str = "tradebot_signals_rejected_total";
 /// Counter: kill-switch trips (the run's drawdown limit reached).
 pub const KILL_SWITCH: &str = "tradebot_kill_switch_total";
+/// Counter: days the daily loss limit was reached (`[engine] daily_loss`).
+pub const DAILY_LOSS: &str = "tradebot_daily_loss_total";

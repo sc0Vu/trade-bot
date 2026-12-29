@@ -7,8 +7,9 @@
 //! broker sizes it at the fill price, so it can't overspend when the price
 //! moves between decision and fill. The bot's exposure budget
 //! ([`check_exposure`], `[limits] max_exposure`) is checked here too, so a
-//! backtest refuses exactly what a live run does. The freefall guard comes
-//! later and slots in here.
+//! backtest refuses exactly what a live run does, as is the daily loss
+//! limit's test ([`daily_loss_reached`], `[engine] daily_loss`). The
+//! freefall guard comes later and slots in here.
 
 use bot_core::{
     FilterError, Instrument, Notional, Order, OrderId, OrderKind, OrderSpec, Price, Side, Size,
@@ -30,6 +31,9 @@ pub enum RiskRejection {
     /// The order would take the bot's exposure past its budget
     /// ([`check_exposure`]).
     OverExposure,
+    /// The day's loss reached `[engine] daily_loss` ([`daily_loss_reached`]):
+    /// nothing that opens or adds until the next UTC day.
+    DailyLoss,
 }
 
 impl fmt::Display for RiskRejection {
@@ -42,6 +46,10 @@ impl fmt::Display for RiskRejection {
             Self::OverExposure => f.write_str(
                 "order would take the bot's exposure past [limits] max_exposure: \
                  only orders that reduce a position",
+            ),
+            Self::DailyLoss => f.write_str(
+                "the day's loss reached [engine] daily_loss: only orders that reduce \
+                 a position until the next UTC day",
             ),
         }
     }
@@ -185,6 +193,16 @@ pub fn check_exposure(
         return Err(RiskRejection::OverExposure);
     }
     Ok(())
+}
+
+/// Whether the day's loss reached the limit (`[engine] daily_loss`):
+/// `pnl` (the run's P&L now) at or below `baseline` (its P&L when the UTC
+/// day began) minus `limit`. Exactly at the limit counts: the limit names
+/// the most the bot may lose in a day. Both P&L figures are measured the
+/// same way (realized plus open positions at their last close), so the
+/// capital they'd be added to cancels out: an amount needs no capital.
+pub fn daily_loss_reached(baseline: Notional, pnl: Notional, limit: Notional) -> bool {
+    pnl.get() <= baseline.get().saturating_sub(limit.get())
 }
 
 #[cfg(test)]
@@ -427,5 +445,19 @@ mod tests {
             check_exposure(n(dec!(1000)), n(dec!(1200)), Notional::ZERO),
             Ok(())
         );
+    }
+
+    /// Limit 100 from a day that began at P&L +20: −79.99 is 99.99 down
+    /// (not yet), −80 exactly 100 down (reached), −80.01 past it. From a
+    /// day that began at −50: −150 reached, −149.99 not.
+    #[test]
+    fn the_daily_loss_counts_from_the_days_start_and_includes_its_edge() {
+        let n = |d| Notional::new(d);
+        let limit = n(dec!(100));
+        assert!(!daily_loss_reached(n(dec!(20)), n(dec!(-79.99)), limit));
+        assert!(daily_loss_reached(n(dec!(20)), n(dec!(-80)), limit));
+        assert!(daily_loss_reached(n(dec!(20)), n(dec!(-80.01)), limit));
+        assert!(daily_loss_reached(n(dec!(-50)), n(dec!(-150)), limit));
+        assert!(!daily_loss_reached(n(dec!(-50)), n(dec!(-149.99)), limit));
     }
 }

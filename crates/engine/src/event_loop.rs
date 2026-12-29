@@ -41,6 +41,14 @@ pub struct EngineConfig {
     /// (`risk::check_exposure`); reductions always pass. `None`: no
     /// budget. Same in a backtest.
     pub max_exposure: Option<Notional>,
+    /// The most the run may lose in one UTC day (see [`DailyLoss`]);
+    /// `None`: no limit.
+    pub daily_loss: Option<DailyLoss>,
+    /// Where today's daily-loss measurement stood when an earlier run on
+    /// the same books stopped ([`Snapshot::daily_loss`], saved by the
+    /// binary). Taken only if it is for the UTC day of the run's first
+    /// candle; otherwise the day starts afresh. `None`: nothing saved.
+    pub daily_resume: Option<DayMark>,
 }
 
 /// The engine's response to an issuer's SEC 8-K filings, whatever the
@@ -129,6 +137,56 @@ pub struct KillSwitch {
     pub max_drawdown: Decimal,
 }
 
+/// A loss limit per UTC day, enforced by the engine whatever the strategy
+/// does. Not a stop: the strategy keeps running and hears each refusal
+/// through `on_rejected`.
+///
+/// The run's P&L is measured as the kill switch measures it (realized,
+/// fees and funding included, plus each whitelisted position at its last
+/// close minus its cost basis), at every candle, before the strategy
+/// decides on it. The day's baseline is the P&L at the last candle before
+/// the UTC day began (the run's first candle when the run starts that
+/// day, or a saved [`DayMark`] for the same day). Once the P&L is at or
+/// below baseline − `limit` ([`risk::daily_loss_reached`]), orders that
+/// would open or add are refused (`RiskRejection::DailyLoss`) until the
+/// next UTC day; reduce-only orders, sales of a long and covers of a short
+/// still go through. Orders already working keep working. With `flatten`
+/// the engine also cancels every working order and closes every position,
+/// as the kill switch does, once per tripped day. The day is UTC
+/// (crypto's convention; a US stock's session falls inside one). Same in
+/// a backtest.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DailyLoss {
+    /// The most the run may lose in a day, in the whitelist's (one) quote.
+    /// An amount, not a fraction: the day's loss is a difference of two
+    /// P&L figures, so no capital is needed to measure it.
+    pub limit: Notional,
+    /// Also close every position when the limit is reached.
+    pub flatten: bool,
+}
+
+/// Where the daily loss limit stands ([`DailyLoss`]): the UTC day it
+/// measures, the run's P&L when that day began, and whether the limit was
+/// reached that day. Carried in every [`Snapshot`] so the binary can save
+/// it with the books and hand it back as [`EngineConfig::daily_resume`]:
+/// a restart in the middle of a day keeps the day's baseline (a fresh one
+/// at the restart would forget the losses before it). Money as a string.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct DayMark {
+    /// 00:00 UTC of the day measured.
+    pub day: Timestamp,
+    /// The run's P&L when the day began.
+    pub baseline: Notional,
+    /// The limit was reached this day: opening orders refused until it ends.
+    pub tripped: bool,
+}
+
+/// 00:00 UTC of the day `ts` falls in.
+fn utc_day(ts: Timestamp) -> Timestamp {
+    const DAY: i64 = 86_400_000;
+    Timestamp::from_millis(ts.as_millis().div_euclid(DAY) * DAY)
+}
+
 /// Default for [`EngineConfig::delist_exit`]: a day, enough for a few
 /// tries if a sale is refused, well inside the notice Binance gives.
 pub const DEFAULT_DELIST_EXIT: Duration = Duration::from_secs(24 * 3600);
@@ -145,6 +203,8 @@ impl Default for EngineConfig {
             filings: FilingGate::default(),
             depeg: DepegGate::default(),
             max_exposure: None,
+            daily_loss: None,
+            daily_resume: None,
         }
     }
 }
@@ -224,6 +284,11 @@ pub struct Snapshot {
     /// `fills` counts them all.
     #[serde(skip)]
     pub new_fills: Vec<bot_core::Fill>,
+    /// The daily loss limit's day after this event ([`DayMark`]); `None`
+    /// while it is off or before the first candle. Not serialized: books
+    /// bookkeeping, saved by the binary.
+    #[serde(skip)]
+    pub daily_loss: Option<DayMark>,
 }
 
 /// Watches a run from outside. Called after every event has been fully
@@ -314,6 +379,9 @@ async fn run_inner<P: Provider + ?Sized>(
         filings: config.filings,
         depeg: config.depeg,
         max_exposure: config.max_exposure,
+        day: config.daily_loss.and(config.daily_resume),
+        last_pnl: None,
+        flattened: None,
     };
 
     strategy.on_start(&mut ctx);
@@ -468,6 +536,9 @@ async fn run_inner<P: Provider + ?Sized>(
         if let MarketEvent::Candle(c) | MarketEvent::Backfill(c) = &event {
             driver::push_candle(&mut ctx, c.clone());
         }
+        if let (Some(dl), MarketEvent::Candle(_)) = (config.daily_loss, &event) {
+            run.measure_day(&ctx, config, dl, ts);
+        }
         if run.killed.is_none() {
             let returned = strategy.on_event(&mut ctx, &event);
             // Covers this event's `on_fill` calls too: nothing they or
@@ -480,6 +551,9 @@ async fn run_inner<P: Provider + ?Sized>(
         }
         run.exit_delisting(&ctx, config).await?;
         run.exit_guarded(&ctx, config).await?;
+        if run.killed.is_none() {
+            run.flatten_day(&ctx, config).await?;
+        }
         if let (Some(ks), MarketEvent::Candle(_)) = (config.kill_switch, &event)
             && run.killed.is_none()
             && let Some(reason) = run.drawdown_breach(&ctx, config, ks)
@@ -516,6 +590,7 @@ async fn run_inner<P: Provider + ?Sized>(
                 fills_mark: run.broker.fills_mark(),
                 indicators: ctx.latest_indicators().into_iter().cloned().collect(),
                 new_fills: run.report.fills[first_fill..].to_vec(),
+                daily_loss: run.day,
             });
         }
         if finished {
@@ -582,6 +657,13 @@ struct Run<'a> {
     filings: FilingGate,
     depeg: DepegGate,
     max_exposure: Option<Notional>,
+    /// The daily loss limit's day (limit on), from the saved one if any.
+    day: Option<DayMark>,
+    /// The run's P&L at the last candle measured (limit on): the next
+    /// day's baseline.
+    last_pnl: Option<Notional>,
+    /// The day the limit's flatten finished closing everything.
+    flattened: Option<Timestamp>,
 }
 
 /// What the bot has at stake now (`exchange::exposure`): each whitelisted
@@ -758,19 +840,7 @@ impl Run<'_> {
         config: &EngineConfig,
         ks: KillSwitch,
     ) -> Option<String> {
-        let pnl: Notional = config
-            .whitelist
-            .iter()
-            .map(|id| {
-                let p = self.broker.position(id);
-                let open = match (ctx.instrument(id), ctx.last_candle(id)) {
-                    (Some(inst), Some(c)) => inst.notional(p.qty(), c.close) - p.cost_basis(),
-                    _ => Notional::ZERO,
-                };
-                p.realized_pnl() + open
-            })
-            .sum();
-        let equity = ks.capital + pnl;
+        let equity = ks.capital + self.pnl(ctx, config);
         let peak = self.peak.unwrap_or(ks.capital).max(equity);
         self.peak = Some(peak);
         let floor = peak.get() * (Decimal::ONE - ks.max_drawdown);
@@ -782,6 +852,88 @@ impl Run<'_> {
                 peak.get().round_dp(8)
             )
         })
+    }
+
+    /// The run's P&L, for the kill switch and the daily loss limit:
+    /// realized (fees and funding included) plus each whitelisted position
+    /// at its last close
+    /// ([`Instrument::notional`](bot_core::Instrument::notional) − cost
+    /// basis; none yet → 0), in the whitelist's (one) quote.
+    fn pnl(&self, ctx: &Context, config: &EngineConfig) -> Notional {
+        config
+            .whitelist
+            .iter()
+            .map(|id| {
+                let p = self.broker.position(id);
+                let open = match (ctx.instrument(id), ctx.last_candle(id)) {
+                    (Some(inst), Some(c)) => inst.notional(p.qty(), c.close) - p.cost_basis(),
+                    _ => Notional::ZERO,
+                };
+                p.realized_pnl() + open
+            })
+            .sum()
+    }
+
+    /// The daily loss limit at a candle stamped `ts` (see [`DailyLoss`]):
+    /// a new UTC day starts from the P&L at the last candle measured (the
+    /// run's first candle: its own P&L), then the limit is tested.
+    fn measure_day(&mut self, ctx: &Context, config: &EngineConfig, dl: DailyLoss, ts: Timestamp) {
+        let pnl = self.pnl(ctx, config);
+        let today = utc_day(ts);
+        let mut mark = match self.day {
+            Some(m) if m.day == today => m,
+            _ => DayMark {
+                day: today,
+                baseline: self.last_pnl.unwrap_or(pnl),
+                tripped: false,
+            },
+        };
+        self.last_pnl = Some(pnl);
+        if !mark.tripped && risk::daily_loss_reached(mark.baseline, pnl, dl.limit) {
+            mark.tripped = true;
+            tracing::warn!(
+                flatten = dl.flatten,
+                "daily loss limit reached: no new positions until the next UTC day"
+            );
+            tracing::debug!(baseline = %mark.baseline.get(), pnl = %pnl.get(), limit = %dl.limit.get(), "daily loss");
+            metrics::counter!(m::DAILY_LOSS).increment(1);
+        }
+        self.day = Some(mark);
+    }
+
+    /// Whether the daily loss limit refuses opening orders now: reached on
+    /// the UTC day `ctx.now()` falls in.
+    fn day_tripped(&self, ctx: &Context) -> bool {
+        match (self.day, ctx.now()) {
+            (Some(m), Some(now)) => m.tripped && m.day == utc_day(now),
+            _ => false,
+        }
+    }
+
+    /// The daily loss limit's flatten ([`DailyLoss::flatten`]): on a
+    /// tripped day, every whitelisted instrument closed as the kill switch
+    /// closes them, retried each event until all are flat with nothing
+    /// working; then left alone for the rest of the day.
+    async fn flatten_day(
+        &mut self,
+        ctx: &Context,
+        config: &EngineConfig,
+    ) -> Result<(), EngineError> {
+        let (Some(dl), Some(now)) = (config.daily_loss, ctx.now()) else {
+            return Ok(());
+        };
+        let today = utc_day(now);
+        if !dl.flatten || !self.day_tripped(ctx) || self.flattened == Some(today) {
+            return Ok(());
+        }
+        let mut done = true;
+        for id in &config.whitelist {
+            done &= self.close_instrument(ctx, id, now, "daily loss").await?;
+        }
+        if done {
+            self.flattened = Some(today);
+        }
+        Ok(())
     }
 
     /// The kill switch's exit: every whitelisted instrument closed as the
@@ -1034,6 +1186,13 @@ impl Run<'_> {
                         .unwrap_or(("risk", "refused"));
                     metrics::counter!(m::REJECTED, "source" => "risk", "code" => code).increment(1);
                     Err(why.to_owned())
+                }
+                Signal::Submit {
+                    instrument, side, ..
+                } if self.day_tripped(ctx) && opens(ctx, instrument, *side) => {
+                    metrics::counter!(m::REJECTED, "source" => "risk", "code" => "daily_loss")
+                        .increment(1);
+                    Err(risk::RiskRejection::DailyLoss.to_string())
                 }
                 Signal::Submit { .. } | Signal::Reduce { .. } => {
                     let (instrument, side, size, kind, reduce) = match &signal {
@@ -2251,6 +2410,220 @@ mod tests {
             .collect();
         assert_eq!(sells, vec![5]);
         assert!(r.killed.unwrap().contains("peak 1500"));
+    }
+
+    /// Emits, at the BTC candle opening at hour n, the signals listed for n.
+    struct Scripted(Vec<(i64, Signal)>);
+    impl Strategy for Scripted {
+        fn name(&self) -> &str {
+            "scripted"
+        }
+        fn on_candle(&mut self, _: &mut Context, c: &bot_core::Candle) -> Vec<Signal> {
+            if c.instrument != btcusdt().id {
+                return vec![];
+            }
+            let n = c.open_time.as_millis() / HOUR;
+            self.0
+                .iter()
+                .filter(|(k, _)| *k == n)
+                .map(|(_, s)| s.clone())
+                .collect()
+        }
+    }
+
+    fn market(id: &InstrumentId, side: bot_core::Side, qty: Decimal) -> Signal {
+        Signal::Submit {
+            instrument: id.clone(),
+            side,
+            size: Size::Base(Qty::new(qty)),
+            kind: OrderKind::Market,
+        }
+    }
+
+    /// Flat 1h BTC bars at the given prices, from hour 0.
+    fn flat(prices: &[&str]) -> Vec<MarketEvent> {
+        prices
+            .iter()
+            .enumerate()
+            .map(|(i, p)| MarketEvent::Candle(candle(i as i64, [p, p, p, p])))
+            .collect()
+    }
+
+    /// 26 flat bars: 100, 100, 95, then 90 to hour 25 (day 1 starts at
+    /// hour 24: that bar closes 24:59:59.999).
+    fn falling_day() -> Vec<MarketEvent> {
+        let mut prices = vec!["100", "100", "95"];
+        prices.extend(std::iter::repeat_n("90", 23));
+        flat(&prices)
+    }
+
+    fn fills_by_hour(r: &RunReport) -> Vec<(i64, bot_core::Side, Decimal, Decimal)> {
+        r.fills
+            .iter()
+            .map(|f| (f.ts.as_millis() / HOUR, f.side, f.qty.get(), f.price.get()))
+            .collect()
+    }
+
+    /// Limit 100. Day 0 starts at P&L 0 (hour 0, flat). 10 BTC bought at
+    /// hour 1's open (100). P&L at hour 2: 10·95 − 1000 = −50; at hour 3:
+    /// −100 = 0 − 100 → reached, measured before the strategy decides: its
+    /// buy at hour 3 is refused, its sale of 5 at hour 4 goes (filled at
+    /// hour 5's open, 90), its buy at hour 23 (still day 0) is refused.
+    /// Day 1 starts from the P&L at hour 23: realized 5·(90 − 100) = −50
+    /// plus 5·90 − 500 = −50 → −100; hour 24 is −100 too (> −200), so its
+    /// buy goes and fills at hour 25's open.
+    #[tokio::test]
+    async fn the_daily_loss_limit_refuses_openings_for_the_rest_of_the_day() {
+        let recorder = metrics_util::debugging::DebuggingRecorder::new();
+        let snapshotter = recorder.snapshotter();
+        let _guard = metrics::set_default_local_recorder(&recorder);
+        let btc = btcusdt().id.clone();
+        let (buy, sell) = (bot_core::Side::Buy, bot_core::Side::Sell);
+        let mut s = Scripted(vec![
+            (0, market(&btc, buy, dec!(10))),
+            (3, market(&btc, buy, dec!(1))),
+            (4, market(&btc, sell, dec!(5))),
+            (23, market(&btc, buy, dec!(1))),
+            (24, market(&btc, buy, dec!(1))),
+        ]);
+        let provider = TestProvider::new(falling_day(), dec!(0), dec!(0));
+        let config = EngineConfig {
+            daily_loss: Some(DailyLoss {
+                limit: Notional::new(dec!(100)),
+                flatten: false,
+            }),
+            ..config()
+        };
+        let mut keep = Keep(Vec::new());
+        let r = run_observed(
+            &provider,
+            &mut s,
+            Params::default(),
+            &config,
+            &mut keep,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            fills_by_hour(&r),
+            vec![
+                (1, buy, dec!(10), dec!(100)),
+                (5, sell, dec!(5), dec!(90)),
+                (25, buy, dec!(1), dec!(90)),
+            ]
+        );
+        let refused: Vec<i64> = r
+            .rejections
+            .iter()
+            .map(|j| (j.at.unwrap().as_millis() + 1) / HOUR - 1)
+            .collect();
+        assert_eq!(refused, vec![3, 23]);
+        assert!(
+            r.rejections[0].reason.contains("daily_loss"),
+            "{}",
+            r.rejections[0].reason
+        );
+        // The day as snapshots carry it (what the binary saves).
+        assert_eq!(
+            keep.0[3].daily_loss,
+            Some(DayMark {
+                day: Timestamp::from_millis(0),
+                baseline: Notional::ZERO,
+                tripped: true,
+            })
+        );
+        assert_eq!(
+            keep.0.last().unwrap().daily_loss,
+            Some(DayMark {
+                day: Timestamp::from_millis(24 * HOUR),
+                baseline: Notional::new(dec!(-100)),
+                tripped: false,
+            })
+        );
+        let snap = snapshotter.snapshot().into_vec();
+        assert_eq!(counter(&snap, m::DAILY_LOSS, &[]), Some(1));
+        assert_eq!(
+            counter(
+                &snap,
+                m::REJECTED,
+                &[("source", "risk"), ("code", "daily_loss")]
+            ),
+            Some(2)
+        );
+    }
+
+    /// Same day with `flatten`: reached at hour 3, the engine sells the 10
+    /// (reduce-only) at hour 4's open (90); the strategy's buy at hour 3 is
+    /// refused, its buy on day 1 (baseline: realized −100) fills at hour
+    /// 25's open.
+    #[tokio::test]
+    async fn the_daily_loss_flatten_closes_every_position() {
+        let btc = btcusdt().id.clone();
+        let (buy, sell) = (bot_core::Side::Buy, bot_core::Side::Sell);
+        let mut s = Scripted(vec![
+            (0, market(&btc, buy, dec!(10))),
+            (3, market(&btc, buy, dec!(1))),
+            (24, market(&btc, buy, dec!(1))),
+        ]);
+        let provider = TestProvider::new(falling_day(), dec!(0), dec!(0));
+        let config = EngineConfig {
+            daily_loss: Some(DailyLoss {
+                limit: Notional::new(dec!(100)),
+                flatten: true,
+            }),
+            ..config()
+        };
+        let r = run(&provider, &mut s, Params::default(), &config)
+            .await
+            .unwrap();
+        assert_eq!(
+            fills_by_hour(&r),
+            vec![
+                (1, buy, dec!(10), dec!(100)),
+                (4, sell, dec!(10), dec!(90)),
+                (25, buy, dec!(1), dec!(90)),
+            ]
+        );
+        assert_eq!(r.placed[1].exit.as_deref(), Some("daily loss"));
+        assert!(r.placed[1].reduce_only);
+        assert_eq!(r.rejections.len(), 1);
+    }
+
+    /// A saved day is taken only for the same UTC day: baseline 150 for
+    /// day 0 → P&L 0 at hour 0 is 150 down (limit 100): the first buy is
+    /// refused. The same mark for the day before is ignored (day 0 starts
+    /// at hour 0's P&L) and the buy goes; with the limit off it is ignored
+    /// too.
+    #[tokio::test]
+    async fn a_saved_day_is_resumed_only_on_that_day() {
+        let btc = btcusdt().id.clone();
+        let mark = |day: i64| DayMark {
+            day: Timestamp::from_millis(day),
+            baseline: Notional::new(dec!(150)),
+            tripped: false,
+        };
+        let limit = Some(DailyLoss {
+            limit: Notional::new(dec!(100)),
+            flatten: false,
+        });
+        let provider = TestProvider::new(flat(&["100", "100", "100"]), dec!(0), dec!(0));
+        for (daily_loss, resume, fills) in [
+            (limit, mark(0), 0),
+            (limit, mark(-24 * HOUR), 1),
+            (None, mark(0), 1),
+        ] {
+            let mut s = Scripted(vec![(0, market(&btc, bot_core::Side::Buy, dec!(1)))]);
+            let config = EngineConfig {
+                daily_loss,
+                daily_resume: Some(resume),
+                ..config()
+            };
+            let r = run(&provider, &mut s, Params::default(), &config)
+                .await
+                .unwrap();
+            assert_eq!(r.fills.len(), fills, "{resume:?}");
+        }
     }
 
     fn delisting(at: Option<i64>, ts: i64) -> MarketEvent {

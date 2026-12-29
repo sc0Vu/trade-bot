@@ -410,6 +410,7 @@ async fn run_spot(cfg: config::Config, route: Route, cancel_orphans: bool) -> an
         filings: cfg.filings.gate(),
         depeg: cfg.depeg.gate(),
         max_exposure: cfg.limits.max_exposure,
+        ..Default::default()
     };
     match (exchange, network) {
         (SpotExchange::BinanceUs, _) => eprintln!(
@@ -512,6 +513,7 @@ async fn run_okx(
         filings: cfg.filings.gate(),
         depeg: cfg.depeg.gate(),
         max_exposure: cfg.limits.max_exposure,
+        ..Default::default()
     };
     if env == Env::Live {
         eprintln!("LIVE: sending real orders to OKX");
@@ -924,6 +926,7 @@ async fn run_local_paper<P: exchange::Provider + Sync>(
         filings: cfg.filings.gate(),
         depeg: cfg.depeg.gate(),
         max_exposure: cfg.limits.max_exposure,
+        ..Default::default()
     };
     if !cfg.paper.as_ref().is_some_and(|p| p.persist) {
         let fed = macro_live::WithIndicators::new(provider, indicators);
@@ -1233,6 +1236,7 @@ async fn run_usdm_orders(
         filings: cfg.filings.gate(),
         depeg: cfg.depeg.gate(),
         max_exposure: cfg.limits.max_exposure,
+        ..Default::default()
     };
     if network == Network::Live {
         eprintln!("LIVE: sending real orders to Binance USDⓈ-M futures");
@@ -1337,6 +1341,7 @@ async fn run_etoro(cfg: config::Config, network: Network, cfd: bool) -> anyhow::
         filings: cfg.filings.gate(),
         depeg: cfg.depeg.gate(),
         max_exposure: cfg.limits.max_exposure,
+        ..Default::default()
     };
     let quote_source = quotes::EtoroQuotes(&provider);
     if account == Account::Real {
@@ -2512,6 +2517,7 @@ async fn prepare_backtest(a: &BacktestArgs, params: Params) -> anyhow::Result<Pr
         filings: a.guards.filing_gate(),
         depeg: a.guards.depeg_gate(),
         max_exposure: a.max_exposure.map(Notional::new),
+        ..Default::default()
     };
     Ok(PreparedBacktest {
         provider,
