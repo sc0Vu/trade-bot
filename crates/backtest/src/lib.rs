@@ -34,7 +34,7 @@ pub use lookahead::{
 pub use perp::{
     FundingHistory, FundingRate, PerpData, fetch_funding, fetch_marks, funding_events, mark_events,
 };
-pub use provider::{BacktestProvider, HedgeSetup, PaperConfig, PerpSetup};
+pub use provider::{BacktestProvider, HedgeSetup, Opening, PaperConfig, PerpSetup};
 pub use quality::{SuspectMove, suspect_moves};
 pub use report::{
     CashInterest, EarnModel, MIN_CAGR_DAYS, MIN_VAR_DAYS, Relative, Report, RiskFree, TradeLine,

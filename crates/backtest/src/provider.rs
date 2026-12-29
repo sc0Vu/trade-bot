@@ -1,11 +1,12 @@
 use crate::{DataDir, DataError, Delisting, EarnModel, KlineFeed, listing};
 use async_trait::async_trait;
 use bot_core::{
-    AssetClass, Candle, Instrument, InstrumentId, Interval, MarketEvent, Notional, Timestamp,
+    AssetClass, Candle, Instrument, InstrumentId, Interval, MarketEvent, Notional, Position,
+    Timestamp,
 };
 use exchange::paper::{
     BpsSlippage, FeeModel, FeeTable, NextOpenFillModel, PaperBroker, PerpPaperBroker, PerpTerms,
-    RateFee, TouchFillModel, VolumeFillModel,
+    RateFee, SpotAccount, SpotCash, TouchFillModel, VolumeFillModel,
 };
 use exchange::{Broker, ExchangeError, InstrumentQuery, MarketData, Provider};
 use std::collections::HashMap;
@@ -54,6 +55,19 @@ pub struct BacktestProvider {
     cash_interest: Option<crate::CashInterest>,
     /// Fees per instrument (`with_fees`), in place of `paper.fees`.
     fee_table: Option<FeeTable>,
+    /// What the spot broker starts holding (`with_opening`): a replay
+    /// starting mid-run from the books.
+    opening: Option<Opening>,
+}
+
+/// A spot broker's starting state for a run that begins mid-way (a replay
+/// seeded from a live run's books): positions as the books held them at
+/// the start, realized P&L included, and the quote cash then.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Opening {
+    pub positions: Vec<Position>,
+    /// Quote balance at the start.
+    pub cash: Notional,
 }
 
 /// The futures side of a spot + perpetual backtest (see
@@ -93,6 +107,53 @@ impl BacktestProvider {
             perp: None,
             hedge: None,
             fee_table: None,
+            opening: None,
+        }
+    }
+
+    /// Starts the spot broker holding `opening` instead of flat with all
+    /// of `PaperConfig::initial_cash` (`replay`: a run explained from
+    /// mid-way, its positions taken from the books). Realized P&L comes
+    /// along, so a strategy that sizes from it (`reinvest`) sees what the
+    /// live one saw. Spot only: a margined broker's isolated margins and
+    /// wallet aren't in the books, so `broker()` refuses an opening with an
+    /// open position on a perpetual or hedge run.
+    pub fn with_opening(mut self, opening: Opening) -> Self {
+        self.opening = Some(opening);
+        self
+    }
+
+    /// The spot account `opening` stands for: its cash balance, and the
+    /// transfer that makes the money identity hold (`SpotAccount`:
+    /// balance = initial + transferred + Σ (realized − basis)).
+    fn opening_account(&self, quote: bot_core::Asset, o: &Opening) -> SpotAccount {
+        let flows: Notional = o
+            .positions
+            .iter()
+            .map(|p| p.realized_pnl() - p.cost_basis())
+            .sum();
+        SpotAccount {
+            cash: Some(SpotCash {
+                asset: quote,
+                initial: self.paper.initial_cash,
+                transferred: o.cash - self.paper.initial_cash - flows,
+                balance: o.cash,
+            }),
+            positions: o.positions.clone(),
+            last_close: Default::default(),
+        }
+    }
+
+    /// Refuses an opening with an open position on a margined run (see
+    /// [`with_opening`](Self::with_opening)).
+    fn refuse_margined_opening(&self) -> Result<(), ExchangeError> {
+        match &self.opening {
+            Some(o) if o.positions.iter().any(|p| !p.is_flat()) => Err(ExchangeError::PaperBooks(
+                "a run seeded with open positions is spot only: a margined account's \
+                     wallet and isolated margins aren't in the books"
+                    .into(),
+            )),
+            _ => Ok(()),
         }
     }
 
@@ -444,6 +505,9 @@ impl Provider for BacktestProvider {
     }
 
     async fn broker(&self) -> Result<Box<dyn Broker>, ExchangeError> {
+        if self.hedge.is_some() || self.perp.is_some() {
+            self.refuse_margined_opening()?;
+        }
         if let Some(h) = &self.hedge {
             let (perps, spots): (Vec<Instrument>, Vec<Instrument>) = self
                 .instruments
@@ -500,12 +564,16 @@ impl Provider for BacktestProvider {
             self.fees(),
         )
         .with_dividend_terms(self.dividend_terms);
-        Ok(Box::new(match self.instruments.first() {
+        let mut broker = match self.instruments.first() {
             Some(i) => broker
                 .with_cash(i.quote.clone(), self.paper.initial_cash)
                 .with_earn_ratio(self.earn.map_or(bot_core::Decimal::ZERO, |e| e.ratio)),
             None => broker,
-        }))
+        };
+        if let (Some(o), Some(i)) = (&self.opening, self.instruments.first()) {
+            broker.restore_account(self.opening_account(i.quote.clone(), o))?;
+        }
+        Ok(Box::new(broker))
     }
 
     async fn resolve(&self, query: &InstrumentQuery) -> Result<Vec<Instrument>, ExchangeError> {
@@ -558,5 +626,92 @@ mod tests {
             .map(|c| c.open_time.as_millis() / HOUR)
             .collect();
         assert_eq!(opens, vec![2, 62, 63]);
+    }
+
+    fn sma_fixture() -> DataDir {
+        DataDir::new(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/sma_trend"
+        ))
+    }
+
+    fn sma_paper() -> PaperConfig {
+        PaperConfig {
+            fees: RateFee::new(dec!(0.001), dec!(0.001), FeeAsset::Received).unwrap(),
+            slippage: BpsSlippage::new(dec!(10)).unwrap(),
+            initial_cash: Notional::new(dec!(1000)),
+        }
+    }
+
+    fn two_btc() -> Opening {
+        Opening {
+            positions: vec![
+                Position::from_parts(
+                    btcusdt().id.clone(),
+                    bot_core::Qty::new(dec!(2)),
+                    Notional::new(dec!(200)),
+                    Notional::ZERO,
+                )
+                .unwrap(),
+            ],
+            cash: Notional::new(dec!(50)),
+        }
+    }
+
+    /// The broker starts with the opening's 2 BTC and 50 USDT, not the
+    /// 1000 of `initial_cash`.
+    #[tokio::test]
+    async fn an_opening_seeds_the_spot_broker() {
+        let p = BacktestProvider::new(vec![btcusdt()], vec![], sma_paper()).with_opening(two_btc());
+        let b = p.broker().await.unwrap();
+        assert_eq!(b.position(&btcusdt().id).qty(), bot_core::Qty::new(dec!(2)));
+        let Some(exchange::paper::PaperAccount::Spot(a)) = b.paper_account() else {
+            panic!("spot account expected");
+        };
+        assert_eq!(a.cash.unwrap().balance, Notional::new(dec!(50)));
+    }
+
+    /// sma_trend from t4 of the sma_trend fixture (closes 100, 100, 100,
+    /// 110 | 112, 105, 104; period 3), seeded long 2 BTC at cost 200: t4
+    /// SMA(100, 110, 112) = 107.33, close 112 above, already long: no buy.
+    /// t5 SMA(110, 112, 105) = 109, close 105 below: sell 2. t6 open 104 ×
+    /// 0.999 = 103.896 → 103.89 (tick down): 2 × 103.89 = 207.78, fee
+    /// 0.1% = 0.20778 USDT, realized 207.78 − 0.20778 − 200 = 7.57222.
+    #[tokio::test]
+    async fn a_seeded_strategy_sells_what_the_books_held() {
+        let dir = sma_fixture();
+        let id = btcusdt().id.clone();
+        let p = BacktestProvider::from_cache(
+            &dir,
+            std::slice::from_ref(&id),
+            Interval::H1,
+            Timestamp::from_millis(4 * HOUR),
+            Timestamp::from_millis(7 * HOUR),
+            sma_paper(),
+        )
+        .unwrap()
+        .warm_up_from_cache(&dir, Interval::H1, Timestamp::from_millis(4 * HOUR), 10)
+        .unwrap()
+        .with_opening(two_btc());
+        let params = strategy::Params::from_toml(
+            "coin = \"binance:BTCUSDT\"\nsma_period = 3\nquote_amount = \"100\"\n\
+             fee = \"0.001\"\nslippage_bps = \"10\"",
+        )
+        .unwrap();
+        let mut s = strategy::build("sma_trend", &params).unwrap();
+        let config = engine::EngineConfig {
+            whitelist: vec![id.clone()],
+            history_len: 10,
+            ..Default::default()
+        };
+        let r = engine::run(&p, s.as_mut(), params, &config).await.unwrap();
+        assert_eq!(r.fills.len(), 1, "{:?}", r.fills);
+        let f = &r.fills[0];
+        assert_eq!(f.side, bot_core::Side::Sell);
+        assert_eq!(f.ts, Timestamp::from_millis(6 * HOUR));
+        assert_eq!(f.price, bot_core::Price::new(dec!(103.89)));
+        assert_eq!(f.qty, bot_core::Qty::new(dec!(2)));
+        assert!(r.positions[0].is_flat());
+        assert_eq!(r.positions[0].realized_pnl(), Notional::new(dec!(7.57222)));
     }
 }
