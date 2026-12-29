@@ -33,6 +33,8 @@
 //!   parity); one that fills inside the window is reported;
 //! - guards (`[filings]`, `[depeg]`), the kill switch and Simple Earn are
 //!   not replayed.
+//! - the engine's own exits (delisting close-out, kill switch) aren't
+//!   matched to journal rows: their orders show as only in books.
 //!
 //! `replay backtest` explains a backtest's decision instead: the backtest's
 //! own flags, `--at`, the same trace; nothing to compare with. It stops a
@@ -481,6 +483,8 @@ fn limits() -> Vec<String> {
          or saw late is replayed as cached",
         "limit: orders working at the window's start aren't carried in; guards, the kill \
          switch and Simple Earn aren't replayed",
+        "limit: the engine's own exits (delisting close-out, kill switch) aren't matched \
+         to the journal: their orders show as only in books",
     ]
     .map(str::to_owned)
     .to_vec()

@@ -2150,6 +2150,8 @@ What it can't tell you, printed with every replay:
   reconcile); one filling inside the window is warned about. Guards
   (`[filings]`, `[depeg]`), the kill switch and Simple Earn aren't
   replayed; margined runs (perpetuals, CFDs) start flat only.
+- the engine's own exits (delisting close-out, kill switch) aren't matched
+  to the journal: their orders show as "only in books".
 
 `replay backtest` takes the backtest's own flags plus `--at`: the same
 trace for a backtest's decision, nothing to compare with. It stops a few
