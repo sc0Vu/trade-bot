@@ -31,11 +31,36 @@ pub fn btcusdt() -> Instrument {
     .unwrap()
 }
 
+/// ETHUSDT spot, BTCUSDT's filters: a second instrument for
+/// [`TestProvider::extra`].
+pub fn ethusdt() -> Instrument {
+    let b = btcusdt();
+    Instrument::new(InstrumentSpec {
+        id: "binance:ETHUSDT".parse().unwrap(),
+        class: AssetClass::Spot,
+        base: Asset::new("ETH").unwrap(),
+        quote: Asset::new("USDT").unwrap(),
+        tick_size: b.tick_size,
+        lot_size: b.lot_size,
+        min_qty: b.min_qty,
+        min_notional: b.min_notional,
+        max_open_orders: None,
+        max_open_stops: None,
+        price_band: None,
+    })
+    .unwrap()
+}
+
 /// The `i`th 1h BTCUSDT candle, prices `[open, high, low, close]`.
 pub fn candle(i: i64, ohlc: [&str; 4]) -> Candle {
+    candle_of(&btcusdt().id, i, ohlc)
+}
+
+/// The `i`th 1h candle of `id`, prices `[open, high, low, close]`.
+pub fn candle_of(id: &InstrumentId, i: i64, ohlc: [&str; 4]) -> Candle {
     let [o, h, l, c] = ohlc.map(|s| s.parse::<Price>().unwrap());
     Candle::new(CandleSpec {
-        instrument: btcusdt().id.clone(),
+        instrument: id.clone(),
         interval: Interval::H1,
         open_time: Timestamp::from_millis(i * HOUR),
         close_time: Timestamp::from_millis(i * HOUR + HOUR - 1),
@@ -72,6 +97,8 @@ pub struct TestProvider {
     /// The one instrument served; [`btcusdt`] unless a test swaps in, say,
     /// one with a price band.
     pub instrument: Instrument,
+    /// More instruments served beside it.
+    pub extra: Vec<Instrument>,
 }
 
 impl TestProvider {
@@ -87,6 +114,7 @@ impl TestProvider {
             slow_cancel: false,
             books_fail_on_fill: false,
             instrument: btcusdt(),
+            extra: Vec::new(),
         }
     }
 }
@@ -254,8 +282,10 @@ impl Provider for TestProvider {
     }
 
     async fn broker(&self) -> Result<Box<dyn Broker>, ExchangeError> {
+        let mut served = vec![self.instrument.clone()];
+        served.extend(self.extra.iter().cloned());
         let paper = PaperBroker::new(
-            vec![self.instrument.clone()],
+            served,
             Box::new(NextOpenFillModel),
             Box::new(BpsSlippage::new(self.slippage_bps).unwrap()),
             Box::new(RateFee::new(self.fee_rate, self.fee_rate, FeeAsset::Received).unwrap()),
@@ -279,11 +309,11 @@ impl Provider for TestProvider {
         let InstrumentQuery::Ids(ids) = q;
         ids.iter()
             .map(|id| {
-                if *id == self.instrument.id {
-                    Ok(self.instrument.clone())
-                } else {
-                    Err(ExchangeError::UnknownInstrument(id.clone()))
-                }
+                std::iter::once(&self.instrument)
+                    .chain(&self.extra)
+                    .find(|i| i.id == *id)
+                    .cloned()
+                    .ok_or_else(|| ExchangeError::UnknownInstrument(id.clone()))
             })
             .collect()
     }

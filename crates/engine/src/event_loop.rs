@@ -49,6 +49,19 @@ pub struct EngineConfig {
     /// binary). Taken only if it is for the UTC day of the run's first
     /// candle; otherwise the day starts afresh. `None`: nothing saved.
     pub daily_resume: Option<DayMark>,
+    /// Refuse orders that would open or add on an instrument whose newest
+    /// bar is more than this many of its bars older than the event being
+    /// decided on (`risk::is_stale`; no bar yet counts as stale); orders
+    /// that reduce always pass. Event time, never the wall clock: a
+    /// backtest refuses exactly what a live run does. What it catches is a
+    /// decision on one event about an instrument whose bars stopped: a
+    /// multi-coin strategy acting on a coin the feed no longer delivers
+    /// (halted pair, dropped subscription, market closed), or any strategy
+    /// acting on a non-bar event (an indicator, a funding payment) after
+    /// its bars stopped. It doesn't see a bar that reached the bot late by
+    /// the clock: that is the feed's stall check (`ws::stale_after`).
+    /// `None`: off.
+    pub stale_after_bars: Option<u32>,
 }
 
 /// The engine's response to an issuer's SEC 8-K filings, whatever the
@@ -205,6 +218,7 @@ impl Default for EngineConfig {
             max_exposure: None,
             daily_loss: None,
             daily_resume: None,
+            stale_after_bars: None,
         }
     }
 }
@@ -382,6 +396,7 @@ async fn run_inner<P: Provider + ?Sized>(
         day: config.daily_loss.and(config.daily_resume),
         last_pnl: None,
         flattened: None,
+        stale_after_bars: config.stale_after_bars,
     };
 
     strategy.on_start(&mut ctx);
@@ -664,6 +679,7 @@ struct Run<'a> {
     last_pnl: Option<Notional>,
     /// The day the limit's flatten finished closing everything.
     flattened: Option<Timestamp>,
+    stale_after_bars: Option<u32>,
 }
 
 /// What the bot has at stake now (`exchange::exposure`): each whitelisted
@@ -744,6 +760,19 @@ fn guarded(
         ));
     }
     None
+}
+
+/// Whether the stale-data guard refuses opening orders on `id` now
+/// (`EngineConfig::stale_after_bars`): its newest bar is older than the
+/// limit at the current event's time.
+fn stale(ctx: &Context, bars: Option<u32>, id: &InstrumentId) -> bool {
+    let (Some(bars), Some(now)) = (bars, ctx.now()) else {
+        return false;
+    };
+    match ctx.last_candle(id) {
+        Some(c) => risk::is_stale(Some(c.close_time), c.interval, now, bars),
+        None => true,
+    }
 }
 
 /// Whether a `side` order on `id` could open or add to a position rather
@@ -1193,6 +1222,15 @@ impl Run<'_> {
                     metrics::counter!(m::REJECTED, "source" => "risk", "code" => "daily_loss")
                         .increment(1);
                     Err(risk::RiskRejection::DailyLoss.to_string())
+                }
+                Signal::Submit {
+                    instrument, side, ..
+                } if opens(ctx, instrument, *side)
+                    && stale(ctx, self.stale_after_bars, instrument) =>
+                {
+                    metrics::counter!(m::REJECTED, "source" => "risk", "code" => "stale")
+                        .increment(1);
+                    Err(risk::RiskRejection::Stale.to_string())
                 }
                 Signal::Submit { .. } | Signal::Reduce { .. } => {
                     let (instrument, side, size, kind, reduce) = match &signal {
@@ -2624,6 +2662,83 @@ mod tests {
                 .unwrap();
             assert_eq!(r.fills.len(), fills, "{resume:?}");
         }
+    }
+
+    /// Stale limit 2 bars. BTC 1h bars 0..7 at 100, ETH bars 0..2 at 10
+    /// (its last closes 02:59:59.999), each hour BTC before ETH. At BTC
+    /// bar 1 ETH's newest bar is 1 h old: the ETH buy goes (filled at ETH
+    /// bar 2's open, 10). At bar 4 (04:59:59.999) it is exactly 2 h old:
+    /// still allowed (placed, never filled). At bar 5 3 h > 2 h: the ETH
+    /// buy is refused, the BTC buy goes (filled at bar 6's open, 100) and
+    /// the ETH sale (it opens nothing) goes. Off: nothing refused.
+    #[tokio::test]
+    async fn the_stale_guard_refuses_openings_on_a_coin_whose_bars_stopped() {
+        use crate::tests_support::{candle_of, ethusdt};
+        let (btc, eth) = (btcusdt().id.clone(), ethusdt().id.clone());
+        let mut events = Vec::new();
+        for n in 0..7 {
+            events.push(MarketEvent::Candle(candle_of(&btc, n, ["100"; 4])));
+            if n <= 2 {
+                events.push(MarketEvent::Candle(candle_of(&eth, n, ["10"; 4])));
+            }
+        }
+        let mut provider = TestProvider::new(events, dec!(0), dec!(0));
+        provider.extra = vec![ethusdt()];
+        let (buy, sell) = (bot_core::Side::Buy, bot_core::Side::Sell);
+        let script = || {
+            Scripted(vec![
+                (1, market(&eth, buy, dec!(1))),
+                (4, market(&eth, buy, dec!(1))),
+                (5, market(&eth, buy, dec!(1))),
+                (5, market(&btc, buy, dec!(1))),
+                (5, market(&eth, sell, dec!(1))),
+            ])
+        };
+        let base = EngineConfig {
+            whitelist: vec![btc.clone(), eth.clone()],
+            ..config()
+        };
+        let guarded = EngineConfig {
+            stale_after_bars: Some(2),
+            ..base.clone()
+        };
+        let r = run(&provider, &mut script(), Params::default(), &guarded)
+            .await
+            .unwrap();
+        let fills: Vec<(i64, String, bot_core::Side, Decimal, Decimal)> = r
+            .fills
+            .iter()
+            .map(|f| {
+                (
+                    f.ts.as_millis() / HOUR,
+                    f.instrument.symbol().to_string(),
+                    f.side,
+                    f.qty.get(),
+                    f.price.get(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            fills,
+            vec![
+                (2, "ETHUSDT".into(), buy, dec!(1), dec!(10)),
+                (6, "BTCUSDT".into(), buy, dec!(1), dec!(100)),
+            ]
+        );
+        assert_eq!(r.rejections.len(), 1, "{:?}", r.rejections);
+        let j = &r.rejections[0];
+        assert_eq!(j.at, Some(Timestamp::from_millis(6 * HOUR - 1)));
+        assert!(j.reason.contains("stale_after_bars"), "{}", j.reason);
+        assert!(
+            matches!(&j.signal, Signal::Submit { instrument, side: bot_core::Side::Buy, .. } if *instrument == eth)
+        );
+        assert_eq!(r.placed.len(), 4);
+
+        let r = run(&provider, &mut script(), Params::default(), &base)
+            .await
+            .unwrap();
+        assert!(r.rejections.is_empty(), "{:?}", r.rejections);
+        assert_eq!(r.placed.len(), 5);
     }
 
     fn delisting(at: Option<i64>, ts: i64) -> MarketEvent {

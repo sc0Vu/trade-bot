@@ -1324,6 +1324,12 @@ pub struct EngineSection {
     /// when it is reached (once per day).
     #[serde(default)]
     pub daily_loss_flatten: bool,
+    /// Stale-data guard: refuse orders that would open or add on an
+    /// instrument whose newest bar is more than this many of its bars
+    /// older than the event decided on (event time, never the clock; no
+    /// bar yet = stale). At least 1. Unset: off.
+    #[serde(default)]
+    pub stale_after_bars: Option<u32>,
 }
 
 fn twenty_four() -> u64 {
@@ -1362,6 +1368,7 @@ impl Default for EngineSection {
             kill_capital: None,
             daily_loss: None,
             daily_loss_flatten: false,
+            stale_after_bars: None,
         }
     }
 }
@@ -1455,6 +1462,9 @@ impl Config {
         }
         if self.engine.daily_loss_flatten && self.engine.daily_loss.is_none() {
             bail!("engine.daily_loss_flatten needs engine.daily_loss");
+        }
+        if self.engine.stale_after_bars == Some(0) {
+            bail!("engine.stale_after_bars must be at least 1 (unset = off)");
         }
         if self.limits.max_exposure.is_some_and(|n| !n.is_positive()) {
             bail!("limits.max_exposure must be positive");
@@ -2945,6 +2955,26 @@ mod tests {
             ] {
                 assert!(with(bad).is_err(), "{bad}");
             }
+            Ok(())
+        });
+    }
+
+    /// `[engine] stale_after_bars`: a whole number ≥ 1; 0 or a string
+    /// refused; unset = off.
+    #[test]
+    fn stale_after_bars_is_at_least_one() {
+        Jail::expect_with(|_| {
+            let with = |extra: &str| parse(&format!("{MIN}\n[engine]\n{extra}"));
+            assert_eq!(
+                with("stale_after_bars = 3")
+                    .unwrap()
+                    .engine
+                    .stale_after_bars,
+                Some(3)
+            );
+            assert_eq!(with("").unwrap().engine.stale_after_bars, None);
+            assert!(with("stale_after_bars = 0").is_err());
+            assert!(with("stale_after_bars = \"3\"").is_err());
             Ok(())
         });
     }

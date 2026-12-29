@@ -276,6 +276,16 @@ delist_exit_hours = 24
 # market) when the limit is reached, once per day. Backtests:
 # --daily-loss-flatten.
 # daily_loss_flatten = false
+# Stale-data guard (off unless set): refuse orders that would open or add
+# on an instrument whose newest bar is more than this many of its own bars
+# older than the event being decided on (no bar yet = stale); reductions
+# pass. Judged by event time, never the clock, so backtests refuse the same
+# (--stale-after-bars). Catches a multi-coin strategy trading a coin whose
+# bars stopped (halted, dropped subscription), or a decision on an
+# indicator or funding event after the bars stopped. A closed market is
+# stale too: an eToro stock's last daily bar is Friday's, so a weekend
+# decision on it needs 3 or more. The feed's own stall check is separate.
+# stale_after_bars = 3
 
 # Exposure limits, whatever the strategy decides. Off by default.
 [limits]

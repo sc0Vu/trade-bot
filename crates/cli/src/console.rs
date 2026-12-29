@@ -926,6 +926,7 @@ async fn run_backtest(
                 kill_drawdown: None,
                 daily_loss: None,
                 daily_loss_flatten: false,
+                stale_after_bars: None,
                 max_exposure: None,
                 perp_symbol: Vec::new(),
                 perp_cash: None,

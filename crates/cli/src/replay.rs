@@ -405,6 +405,8 @@ fn backtest_args(
     b.history_len = cfg.engine.history_len;
     b.delist_exit_hours = cfg.engine.delist_exit_hours;
     b.max_exposure = cfg.limits.max_exposure.map(|n| n.get());
+    // Judged by event time from the bars alone: replayed as live.
+    b.stale_after_bars = cfg.engine.stale_after_bars;
     b.indicators = cfg.indicators.series.clone();
     b.data_dir = a.data_dir.clone();
     if let Some(p) = &cfg.perp {

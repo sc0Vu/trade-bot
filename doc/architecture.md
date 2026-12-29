@@ -303,6 +303,27 @@ a restart in the middle of a day keeps the day's baseline instead of
 forgetting the losses before it (the P&L is the books', so the mark
 belongs with them; in-memory paper books start flat and so does the day).
 
+**Stale-data guard.** `[engine] stale_after_bars` (backtests
+`--stale-after-bars`, off by default) refuses Submits that would open or
+add on an instrument whose newest bar is more than that many of its own
+bars older than the event being decided on (`risk::is_stale`; no bar yet
+is stale; code `stale`). In an event-driven loop a strategy decides on its
+own bar's event, where that bar is never stale, so what the guard catches
+is a decision about another instrument (a multi-coin strategy trading a
+coin whose feed stopped: halted, dropped subscription, closed market) or
+on a non-bar event (an indicator, a funding payment) after the bars
+stopped. It is judged by event time, never the wall clock, so a backtest
+refuses exactly what a live run does; a bar that reaches the bot late by
+the clock is the feed's stall check (`ws::stale_after`), not this. It
+overlaps partly with what exists: `rebalance::completes` already makes
+multi-coin strategies wait for every coin's bar of the same close time,
+but skips a halted, delisted or closed coin, and single-coin rules and
+on-event decisions have no such wait; halts (`TradingStatus`) refuse
+orders outright. The guard is the engine-level backstop for every
+strategy. Bars of the same close time still to come (the feed delivers
+instruments one by one) are one interval old: at least 1 bar never refuses
+them.
+
 **Exposure budget.** An optional per-bot limit (`[limits]
 max_exposure`, backtests `--max-exposure`), checked in `engine::risk` so a
 backtest refuses exactly what a live run refuses. Exposure is what is at

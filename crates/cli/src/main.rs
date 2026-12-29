@@ -412,6 +412,7 @@ async fn run_spot(cfg: config::Config, route: Route, cancel_orphans: bool) -> an
         max_exposure: cfg.limits.max_exposure,
         daily_loss: cfg.engine.daily_loss(),
         daily_resume: day,
+        stale_after_bars: cfg.engine.stale_after_bars,
     };
     match (exchange, network) {
         (SpotExchange::BinanceUs, _) => eprintln!(
@@ -516,6 +517,7 @@ async fn run_okx(
         max_exposure: cfg.limits.max_exposure,
         daily_loss: cfg.engine.daily_loss(),
         daily_resume: day,
+        stale_after_bars: cfg.engine.stale_after_bars,
     };
     if env == Env::Live {
         eprintln!("LIVE: sending real orders to OKX");
@@ -929,6 +931,7 @@ async fn run_local_paper<P: exchange::Provider + Sync>(
         depeg: cfg.depeg.gate(),
         max_exposure: cfg.limits.max_exposure,
         daily_loss: cfg.engine.daily_loss(),
+        stale_after_bars: cfg.engine.stale_after_bars,
         ..Default::default()
     };
     if !cfg.paper.as_ref().is_some_and(|p| p.persist) {
@@ -1259,6 +1262,7 @@ async fn run_usdm_orders(
         max_exposure: cfg.limits.max_exposure,
         daily_loss: cfg.engine.daily_loss(),
         daily_resume: day,
+        stale_after_bars: cfg.engine.stale_after_bars,
     };
     if network == Network::Live {
         eprintln!("LIVE: sending real orders to Binance USDⓈ-M futures");
@@ -1365,6 +1369,7 @@ async fn run_etoro(cfg: config::Config, network: Network, cfd: bool) -> anyhow::
         max_exposure: cfg.limits.max_exposure,
         daily_loss: cfg.engine.daily_loss(),
         daily_resume: day,
+        stale_after_bars: cfg.engine.stale_after_bars,
     };
     let quote_source = quotes::EtoroQuotes(&provider);
     if account == Account::Real {
@@ -1712,6 +1717,11 @@ struct BacktestArgs {
     /// as `[engine] daily_loss_flatten` live.
     #[arg(long, requires = "daily_loss")]
     daily_loss_flatten: bool,
+    /// Stale-data guard, as `[engine] stale_after_bars` live: orders that
+    /// would open or add on a coin whose newest bar is more than this many
+    /// bars older than the event decided on are refused.
+    #[arg(long, value_parser = clap::value_parser!(u32).range(1..))]
+    stale_after_bars: Option<u32>,
     /// Exposure budget, as `[limits] max_exposure` live: the most the bot
     /// may hold, in the quote (Σ |qty · last close|, working orders
     /// included); orders that would add past it are refused, sales never.
@@ -2555,6 +2565,7 @@ async fn prepare_backtest(a: &BacktestArgs, params: Params) -> anyhow::Result<Pr
             limit: Notional::new(limit),
             flatten: a.daily_loss_flatten,
         }),
+        stale_after_bars: a.stale_after_bars,
         ..Default::default()
     };
     Ok(PreparedBacktest {
@@ -4041,6 +4052,35 @@ mod tests {
         );
         assert!(parse(&["--daily-loss-flatten"]).is_err());
         assert!(parse(&["--daily-loss", "0"]).is_err());
+    }
+
+    /// `backtest --stale-after-bars`: a whole number of bars, at least 1.
+    #[test]
+    fn stale_after_bars_flag() {
+        let parse = |v: &str| {
+            Cli::try_parse_from([
+                "cli",
+                "backtest",
+                "--strategy",
+                "sma_trend",
+                "--symbol",
+                "BTCUSDT",
+                "--from",
+                "2024-01-01",
+                "--to",
+                "2024-02-01",
+                "--slippage-bps",
+                "5",
+                "--stale-after-bars",
+                v,
+            ])
+        };
+        let Command::Backtest(a) = parse("3").unwrap().command else {
+            panic!("not backtest");
+        };
+        assert_eq!(a.stale_after_bars, Some(3));
+        assert!(parse("0").is_err());
+        assert!(parse("1.5").is_err());
     }
 
     /// `backtest --max-exposure`: an exact positive amount; zero refused

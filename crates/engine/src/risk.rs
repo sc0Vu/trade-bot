@@ -34,6 +34,9 @@ pub enum RiskRejection {
     /// The day's loss reached `[engine] daily_loss` ([`daily_loss_reached`]):
     /// nothing that opens or adds until the next UTC day.
     DailyLoss,
+    /// The instrument's newest bar is older than `[engine]
+    /// stale_after_bars` bars ([`is_stale`]): nothing that opens or adds.
+    Stale,
 }
 
 impl fmt::Display for RiskRejection {
@@ -50,6 +53,10 @@ impl fmt::Display for RiskRejection {
             Self::DailyLoss => f.write_str(
                 "the day's loss reached [engine] daily_loss: only orders that reduce \
                  a position until the next UTC day",
+            ),
+            Self::Stale => f.write_str(
+                "the instrument's newest bar is older than [engine] stale_after_bars: \
+                 only orders that reduce a position",
             ),
         }
     }
@@ -203,6 +210,26 @@ pub fn check_exposure(
 /// capital they'd be added to cancels out: an amount needs no capital.
 pub fn daily_loss_reached(baseline: Notional, pnl: Notional, limit: Notional) -> bool {
     pnl.get() <= baseline.get().saturating_sub(limit.get())
+}
+
+/// Whether an instrument's newest bar is too old to open on (`[engine]
+/// stale_after_bars`): more than `bars` of its own `interval` lie between
+/// that bar's close (`last_close`) and `now`, the time of the event being
+/// decided on; no bar at all is stale. Judged by event time, never the
+/// wall clock, so a backtest refuses exactly what a live run does. A bar
+/// of the same close time not yet delivered (the feed hands instruments
+/// over one by one) is one interval old: `bars` ≥ 1 never refuses it.
+pub fn is_stale(
+    last_close: Option<Timestamp>,
+    interval: bot_core::Interval,
+    now: Timestamp,
+    bars: u32,
+) -> bool {
+    let Some(close) = last_close else {
+        return true;
+    };
+    let limit = interval.as_millis().saturating_mul(i64::from(bars));
+    now.as_millis().saturating_sub(close.as_millis()) > limit
 }
 
 #[cfg(test)]
@@ -459,5 +486,19 @@ mod tests {
         assert!(daily_loss_reached(n(dec!(20)), n(dec!(-80.01)), limit));
         assert!(daily_loss_reached(n(dec!(-50)), n(dec!(-150)), limit));
         assert!(!daily_loss_reached(n(dec!(-50)), n(dec!(-149.99)), limit));
+    }
+
+    /// 1h bars, limit 2: a bar closed at 01:59:59.999 is fresh at
+    /// 03:59:59.999 (exactly 2 h) and stale 1 ms later; none is stale.
+    #[test]
+    fn a_bar_is_stale_past_its_limit_in_event_time() {
+        let t = Timestamp::from_millis;
+        let hour = 3_600_000;
+        let close = Some(t(2 * hour - 1));
+        let h1 = bot_core::Interval::H1;
+        assert!(!is_stale(close, h1, t(2 * hour - 1), 2));
+        assert!(!is_stale(close, h1, t(4 * hour - 1), 2));
+        assert!(is_stale(close, h1, t(4 * hour), 2));
+        assert!(is_stale(None, h1, t(0), 2));
     }
 }

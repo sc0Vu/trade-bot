@@ -174,3 +174,52 @@ async fn the_daily_loss_limit_refuses_and_flattens_alike_in_a_backtest() {
         assert_eq!(refused, vec![3, 23], "flatten {flatten}");
     }
 }
+
+/// The engine test's stopped coin (`the_stale_guard_refuses_openings_on_
+/// a_coin_whose_bars_stopped`) through the backtest provider: limit 2
+/// bars, BTC bars 0..7 at 100, ETH bars 0..2 at 10. ETH buy at BTC bar 1
+/// filled at ETH bar 2's open (10); at bar 4 (2 h old) allowed; at bar 5
+/// (3 h) refused while the BTC buy (filled at bar 6, 100) and the ETH sale
+/// go. (A backtest CLI run would have cut ETH at its gap first:
+/// `cut_at_gaps`; the guard is what a live feed that stopped meets.)
+#[tokio::test]
+async fn the_stale_guard_refuses_alike_in_a_backtest() {
+    let (btc, eth) = (inst("BTCUSDT", "BTC"), inst("ETHUSDT", "ETH"));
+    let mut candles: Vec<Candle> = (0..7).map(|n| bar(&btc, n, "100")).collect();
+    candles.extend((0..3).map(|n| bar(&eth, n, "10")));
+    let p = provider(vec![btc.clone(), eth.clone()], candles);
+    let (b, e) = (btc.id.clone(), eth.id.clone());
+    let mut s = Scripted {
+        on: b.clone(),
+        script: vec![
+            (1, market(&e, Side::Buy, dec!(1))),
+            (4, market(&e, Side::Buy, dec!(1))),
+            (5, market(&e, Side::Buy, dec!(1))),
+            (5, market(&b, Side::Buy, dec!(1))),
+            (5, market(&e, Side::Sell, dec!(1))),
+        ],
+    };
+    let config = EngineConfig {
+        whitelist: vec![b.clone(), e.clone()],
+        history_len: 10,
+        stale_after_bars: Some(2),
+        ..Default::default()
+    };
+    let r = engine::run(&p, &mut s, Params::default(), &config)
+        .await
+        .unwrap();
+    assert_eq!(
+        fills_by_hour(&r),
+        vec![
+            (2, "ETHUSDT".to_string(), Side::Buy, dec!(1), dec!(10)),
+            (6, "BTCUSDT".to_string(), Side::Buy, dec!(1), dec!(100)),
+        ]
+    );
+    assert_eq!(r.rejections.len(), 1, "{:?}", r.rejections);
+    assert_eq!(
+        r.rejections[0].at,
+        Some(Timestamp::from_millis(6 * HOUR - 1))
+    );
+    assert!(r.rejections[0].reason.contains("stale_after_bars"));
+    assert_eq!(r.placed.len(), 4);
+}

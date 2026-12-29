@@ -398,7 +398,7 @@ footer .wrap { display: flex; justify-content: space-between; gap: 16px; flex-wr
         <p>Whatever the strategy does, the engine closes a coin before its delisting, and an optional kill switch
           closes everything once equity falls a set share from its peak. A tripped switch refuses restarts until
           cleared. An optional daily loss limit refuses new positions for the rest of the UTC day once the day's
-          loss reaches a set amount (and can close everything), its day kept across restarts. An optional exposure budget refuses orders that would take what a bot holds past a set
+          loss reaches a set amount (and can close everything), its day kept across restarts, and an optional stale-data guard refuses them on a coin whose bars stopped. An optional exposure budget refuses orders that would take what a bot holds past a set
           amount, in backtests alike, and an optional cap per venue account refuses opening orders once the
           account (other bots and manual trades included) would hold more; sales always go through. Optional keyless guards refuse new positions in a US stock after its issuer files for
           bankruptcy (SEC 8-K item 1.03) and in anything quoted in USDT or USDC while that coin is off its
