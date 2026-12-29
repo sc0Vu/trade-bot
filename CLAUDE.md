@@ -546,8 +546,8 @@ per account (sha256 of key values + network + venue: `books_lock::account_share_
 writes only under our token; heartbeat key 15 s / renewed 5 s; Redis `TIME` clock. Counting: a reservation
 counts while working, after its end until an account read SENT ≥ `SETTLE_MARGIN` 2 s later (assumed, not
 measured); dead owner's working entries → ended; pruned `PRUNE_AFTER` 10 min. Unreachable, 2 s timeout, lock
-busy, lease lost, unreadable live file → `SHARE_FAILED` (fail closed). Redis live test never run (ignored
-test `live_two_owners_share_reservations`, `TRADEBOT_TEST_REDIS_URL`). Without Redis, bots on different
+busy, lease lost, unreadable live file → `SHARE_FAILED` (fail closed). Live test (ignored `live_two_owners_share_reservations`,
+`TRADEBOT_TEST_REDIS_URL`) passed 2026-12-29 on Redis 8.12.2, loopback, no TLS / password (both untested). Without Redis, bots on different
 machines can overshoot by ≤ one order each within one read; sub-accounts funded with their share strongest.
 `Signal::Reduce { instrument, side, qty, kind }` = reduce-only (venue
 `reduceOnly`): risk as Submit + `Order::with_reduce_only` (base size only;

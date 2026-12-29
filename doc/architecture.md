@@ -399,7 +399,10 @@ What each broker reads: Binance spot and Binance.US every coin balance
 at the venue's own `notional` when margined in the run's quote, perps by
 |notional| either side), eToro the portfolio (pnl read: units signed by
 side on universe instruments; other instruments count 0, no price for
-them).
+them). Checked against a real server 2026-12-29
+(Redis 8.12.2 on loopback, plain `redis://`, no password: ignored test
+`live_two_owners_share_reservations` with `TRADEBOT_TEST_REDIS_URL`);
+TLS and password paths are not yet exercised on a real server.
 
 **Halts.** A venue can also stop trading a coin with no schedule (a
 suspension, a break) and resume later. `MarketEvent::TradingStatus` reports
