@@ -281,7 +281,8 @@ pub(crate) struct OpenOkxOrder {
     pub client_id: Option<String>,
     pub side: Side,
     /// Base units still to fill (`sz` − `accFillSz`); 0 when sized in the
-    /// quote (`tgtCcy` `quote_ccy`).
+    /// quote (`tgtCcy` `quote_ccy`, or no `tgtCcy` on a market-priced buy:
+    /// OKX's default).
     pub qty: Decimal,
     /// Its own price: `px`, or an algo order's first set order price, else
     /// trigger price (`-1` = market: none).
@@ -331,11 +332,6 @@ pub(crate) fn parse_open_orders(
             let left = (num(r, "sz")?.unwrap_or_default()
                 - num(r, "accFillSz")?.unwrap_or_default())
             .max(Decimal::ZERO);
-            let (qty, budget) = if r["tgtCcy"].as_str() == Some("quote_ccy") {
-                (Decimal::ZERO, Some(left))
-            } else {
-                (left, None)
-            };
             let keys: &[&str] = if algo {
                 &[
                     "slOrdPx",
@@ -347,6 +343,29 @@ pub(crate) fn parse_open_orders(
                 ]
             } else {
                 &["px"]
+            };
+            // Order prices (not triggers): none positive = market priced
+            // (`-1` on an algo leg, `px` empty on a regular order).
+            let order_keys = if algo { &keys[..3] } else { keys };
+            let mut market = true;
+            for k in order_keys {
+                if num(r, k)?.is_some_and(|p| p > Decimal::ZERO) {
+                    market = false;
+                    break;
+                }
+            }
+            // OKX sizes a spot market buy in the quote unless `tgtCcy` says
+            // `base_ccy` (docs, Place order: "default is quote_ccy for buy,
+            // base_ccy for sell"); our own say it, a foreign order may not.
+            let in_quote = match r["tgtCcy"].as_str() {
+                Some("quote_ccy") => true,
+                Some("base_ccy") => false,
+                _ => market && side == Side::Buy,
+            };
+            let (qty, budget) = if in_quote {
+                (Decimal::ZERO, Some(left))
+            } else {
+                (left, None)
             };
             let mut price = None;
             for k in keys {
@@ -2140,6 +2159,44 @@ pub(crate) mod tests {
         assert_eq!(
             refused(b.submit(buy("o-3", dec!(0.01))).await),
             Some(OVER_CAP)
+        );
+    }
+
+    /// Foreign buys without `tgtCcy`: a market buy (`px` empty) of `sz`
+    /// 600 and a stop-market buy algo (`slOrdPx` −1) of `sz` 50 are quote
+    /// budgets (OKX's default for a market buy), 600 and 50 USDT, not 600
+    /// and 50 BTC; a limit buy and a market sell stay in base.
+    #[test]
+    fn a_market_buy_without_tgt_ccy_is_a_quote_budget() {
+        let rows: Vec<Value> = serde_json::from_str(
+            r#"[
+            {"instId":"BTC-USDT","ordId":"1","clOrdId":"","side":"buy","ordType":"market","sz":"600","accFillSz":"0","px":""},
+            {"instId":"BTC-USDT","ordId":"2","clOrdId":"","side":"buy","ordType":"limit","sz":"2","accFillSz":"0","px":"95","tgtCcy":""},
+            {"instId":"BTC-USDT","ordId":"3","clOrdId":"","side":"sell","ordType":"market","sz":"1.5","accFillSz":"0","px":"","tgtCcy":""}
+        ]"#,
+        )
+        .unwrap();
+        let got: Vec<(Decimal, Option<Decimal>)> = parse_open_orders(&rows, false)
+            .unwrap()
+            .iter()
+            .map(|o| (o.qty, o.budget))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                (dec!(0), Some(dec!(600))),
+                (dec!(2), None),
+                (dec!(1.5), None)
+            ]
+        );
+        let algos: Vec<Value> = serde_json::from_str(
+            r#"[{"instId":"BTC-USDT","algoId":"7","algoClOrdId":"","side":"buy","sz":"50","slTriggerPx":"110","slOrdPx":"-1","tgtCcy":""}]"#,
+        )
+        .unwrap();
+        let a = &parse_open_orders(&algos, true).unwrap()[0];
+        assert_eq!(
+            (a.qty, a.budget, a.price),
+            (dec!(0), Some(dec!(50)), Some(dec!(110)))
         );
     }
 
