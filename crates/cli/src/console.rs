@@ -1932,6 +1932,7 @@ mod tests {
             forgiven: Notional::ZERO,
             equity_curve: curve,
             killed: None,
+            depegs: Vec::new(),
             trades: vec![],
         };
         let o = outcome(&r, vec![]);

@@ -1995,6 +1995,27 @@ enum MarginArg {
     Cross,
 }
 
+/// One report line per depeg spell: how long the quote was off its peg
+/// and how much of the run's cash sat in it.
+fn depeg_lines(spells: &[engine::DepegSpell]) -> Vec<String> {
+    let held =
+        |h: Option<Notional>| h.map_or("n/a".to_owned(), |n| n.get().round_dp(8).to_string());
+    spells
+        .iter()
+        .map(|s| {
+            format!(
+                "depeg            {} off its peg {} → {}: held {} {} then, {} at the end",
+                s.asset,
+                date::format(s.from),
+                s.to.map_or_else(|| "the end of the run".to_owned(), date::format),
+                held(s.held_at_start),
+                s.asset,
+                held(s.held_at_end),
+            )
+        })
+        .collect()
+}
+
 /// Exact decimal from text; never via a float (invariant 1).
 fn parse_decimal(s: &str) -> anyhow::Result<Decimal> {
     Decimal::from_str_exact(s).with_context(|| format!("{s:?} is not an exact decimal"))
@@ -2021,6 +2042,9 @@ async fn backtest(a: BacktestArgs) -> anyhow::Result<()> {
         eprintln!("{n}");
     }
     println!("{report}");
+    for line in depeg_lines(&report.depegs) {
+        println!("{line}");
+    }
     if let Some(c) = stats::SharpeConfidence::of(&report.equity_curve) {
         println!("{c}");
     }
@@ -3313,6 +3337,32 @@ fn init_logging(filter: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 2h and 5h after the epoch; cash known at the start, the end
+    /// unknown (a venue broker), and a spell still open at the end.
+    #[test]
+    fn each_depeg_spell_is_one_report_line() {
+        let usdt = bot_core::Asset::new("USDT").unwrap();
+        let spell = |to: Option<i64>, end: Option<Notional>| engine::DepegSpell {
+            asset: usdt.clone(),
+            from: Timestamp::from_millis(2 * 3_600_000),
+            to: to.map(Timestamp::from_millis),
+            held_at_start: Some(Notional::new(Decimal::new(9005, 1))),
+            held_at_end: end,
+        };
+        assert_eq!(
+            depeg_lines(&[
+                spell(Some(5 * 3_600_000), None),
+                spell(None, Some(Notional::ZERO))
+            ]),
+            vec![
+                "depeg            USDT off its peg 1970-01-01 02:00 UTC → 1970-01-01 05:00 UTC: \
+                 held 900.5 USDT then, n/a at the end",
+                "depeg            USDT off its peg 1970-01-01 02:00 UTC → the end of the run: \
+                 held 900.5 USDT then, 0 at the end",
+            ]
+        );
+    }
 
     /// The dashboard's lines come from a fresh build of the run's
     /// strategy: the rsi_reversion example (rsi_period 14, levels 30 / 70)

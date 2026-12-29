@@ -21,6 +21,13 @@ pub const POSITION_QTY: &str = "tradebot_position_qty";
 pub const POSITION_COST: &str = "tradebot_position_cost_basis";
 /// Gauge, per `instrument` (money): realized P&L, in quote.
 pub const REALIZED_PNL: &str = "tradebot_realized_pnl";
+/// Gauge, per `asset` (a quote of the whitelist): 1 while it is off its
+/// USD peg (`[depeg]`), else 0. Not money: always on.
+pub const QUOTE_DEPEGGED: &str = "tradebot_quote_depegged";
+/// Gauge, per `asset` (money; `include_money` only): quote cash the broker
+/// holds in it (`engine::QuoteExposure::cash`; absent when the broker
+/// doesn't track cash, as a venue broker).
+pub const QUOTE_EXPOSURE: &str = "tradebot_quote_exposure";
 
 /// How often process metrics (memory, CPU, open files) are sampled.
 const PROCESS_EVERY: std::time::Duration = std::time::Duration::from_secs(15);
@@ -159,8 +166,21 @@ impl Observer for RunObserver {
             metrics::gauge!(LAST_CLOSE, "instrument" => c.instrument.to_string())
                 .set(shown(c.close.get()));
         }
+        for q in &s.quote_exposure {
+            metrics::gauge!(QUOTE_DEPEGGED, "asset" => q.asset.to_string()).set(if q.depegged {
+                1.0
+            } else {
+                0.0
+            });
+        }
         if !self.include_money {
             return;
+        }
+        for q in &s.quote_exposure {
+            if let Some(cash) = q.cash {
+                metrics::gauge!(QUOTE_EXPOSURE, "asset" => q.asset.to_string())
+                    .set(shown(cash.get()));
+            }
         }
         for p in &s.positions {
             let id = p.instrument().to_string();
@@ -189,6 +209,12 @@ mod tests {
                 )
                 .unwrap(),
             ],
+            quote_exposure: vec![engine::QuoteExposure {
+                asset: bot_core::Asset::new("USDT").unwrap(),
+                depegged: true,
+                cash: Some(Notional::new(dec!(900))),
+                quoted_positions: Notional::new(dec!(30000)),
+            }],
             ..Snapshot::default()
         }
     }
@@ -314,5 +340,21 @@ mod tests {
             text.contains(r#"tradebot_realized_pnl{instrument="binance:BTCUSDT"} 12.5"#),
             "{text}"
         );
+        assert!(
+            text.contains(r#"tradebot_quote_exposure{asset="USDT"} 900"#),
+            "{text}"
+        );
+    }
+
+    /// The depeg flag is no money: exported either way; the cash only
+    /// with include_money.
+    #[test]
+    fn the_depeg_flag_is_always_exported_the_cash_only_with_money() {
+        let text = render(false);
+        assert!(
+            text.contains(r#"tradebot_quote_depegged{asset="USDT"} 1"#),
+            "{text}"
+        );
+        assert!(!text.contains("tradebot_quote_exposure"), "{text}");
     }
 }

@@ -143,6 +143,9 @@ pub struct Report {
     pub equity_curve: Vec<(bot_core::Timestamp, Notional)>,
     /// Why the engine's kill switch ended the run early, if it did.
     pub killed: Option<String>,
+    /// Each stretch a quote asset spent off its peg, with the cash the
+    /// broker held in it ([`engine::DepegSpell`]), from the run.
+    pub depegs: Vec<engine::DepegSpell>,
     /// Every fill in the order the ledger applied it, with what it
     /// realized and the order behind it (for charts and trade lists).
     pub trades: Vec<TradeLine>,
@@ -497,6 +500,7 @@ impl Report {
             forgiven: ledger.forgiven,
             equity_curve: curve.into_iter().zip(equity).collect(),
             killed: run.killed.clone(),
+            depegs: run.depegs.clone(),
             trades,
         }
     }
