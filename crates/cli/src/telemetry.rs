@@ -59,6 +59,9 @@ pub struct RunObserver {
     pub live: Option<api::LiveFeed>,
     /// Saves the strategy's state when it changes.
     pub state: Option<crate::state::Saver>,
+    /// Saves the daily loss limit's day when it changes
+    /// ([`crate::state::day_saver`]).
+    pub day: Option<crate::state::Saver>,
     /// A local paper run's API books, fed from each snapshot.
     pub paper: Option<crate::paper_books::Recorder>,
 }
@@ -71,12 +74,16 @@ fn shown(d: Decimal) -> f64 {
 }
 
 impl RunObserver {
-    /// Writes the last published strategy state and stops its writer.
+    /// Writes the last published strategy state (and daily loss day) and
+    /// stops their writers.
     /// Every run calls it once the engine has stopped and before any error
     /// is returned, so an error exit loses no state either; a second call
     /// does nothing.
     pub async fn finish_state(&mut self) {
         if let Some(saver) = self.state.take() {
+            saver.finish().await;
+        }
+        if let Some(saver) = self.day.take() {
             saver.finish().await;
         }
     }
@@ -89,6 +96,9 @@ impl Observer for RunObserver {
         }
         if let Some(saver) = &self.state {
             saver.publish(&s.strategy_state, s.fills_mark);
+        }
+        if let Some(saver) = &self.day {
+            crate::state::publish_day(saver, s.daily_loss);
         }
         if let Some(books) = &mut self.paper {
             books.publish(s);
@@ -141,6 +151,7 @@ mod tests {
                 include_money,
                 live: None,
                 state: None,
+                day: None,
                 paper: None,
             }
             .on_snapshot(&snapshot());
@@ -159,6 +170,7 @@ mod tests {
                 candles: candles.clone(),
             }),
             state: None,
+            day: None,
             paper: None,
         };
         let p = bot_core::Price::new(dec!(60000));

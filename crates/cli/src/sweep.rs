@@ -765,6 +765,8 @@ mod tests {
                 earn_apr: None,
                 delist_exit_hours: 24,
                 kill_drawdown: None,
+                daily_loss: None,
+                daily_loss_flatten: false,
                 max_exposure: None,
                 perp_symbol: Vec::new(),
                 perp_cash: None,

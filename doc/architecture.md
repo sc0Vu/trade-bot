@@ -279,6 +279,30 @@ then exits with an error and leaves a marker that refuses the next start,
 so a supervisor's automatic restart can't trade on; a person clears it.
 Backtests apply the same rule (`--kill-drawdown`).
 
+**Daily loss limit.** An optional loss cap per UTC day (`[engine]
+daily_loss`, an amount in the quote; backtests `--daily-loss`). The
+engine measures the run's P&L as the kill switch does, at every candle
+before the strategy decides on it, and compares it with the P&L at the
+last candle before the UTC day began (`engine::DailyLoss`,
+`risk::daily_loss_reached`). An amount rather than a fraction: the day's
+loss is a difference of two P&L figures, so the capital the kill switch
+needs cancels out. Once the P&L is at or below baseline − limit, Submits
+that would open or add are refused for the rest of the UTC day
+(`RiskRejection::DailyLoss`, metric code `daily_loss`, counter
+`tradebot_daily_loss_total`, alert `DailyLossLimitHit`); reduce-only
+orders, sales of a long and covers of a short pass, and orders already
+working keep working. Not a stop: the strategy keeps running and hears
+each refusal through `on_rejected`. With `daily_loss_flatten` the engine
+also closes everything as the kill switch does (`close_instrument`),
+once per tripped day. The day is UTC, crypto's convention; a US stock's
+regular session falls inside one. The day's mark (`engine::DayMark`: day,
+baseline, tripped) rides in each `Snapshot`; `run` saves it in the books'
+strategy state table under `engine:daily_loss` when it changes and hands
+it back as `EngineConfig::daily_resume`, taken only for the same UTC day:
+a restart in the middle of a day keeps the day's baseline instead of
+forgetting the losses before it (the P&L is the books', so the mark
+belongs with them; in-memory paper books start flat and so does the day).
+
 **Exposure budget.** An optional per-bot limit (`[limits]
 max_exposure`, backtests `--max-exposure`), checked in `engine::risk` so a
 backtest refuses exactly what a live run refuses. Exposure is what is at

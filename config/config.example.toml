@@ -262,6 +262,20 @@ delist_exit_hours = 24
 # resume. Backtests: --kill-drawdown (capital = --initial-cash).
 # kill_drawdown = "0.25"     # 25% from the peak
 # kill_capital = "1000"      # what the strategy trades with, in its quote
+# Daily loss limit (off unless set): once the run's P&L (realized plus open
+# positions at their last close, measured at each candle before the
+# strategy decides) is daily_loss below where it stood at the last candle
+# before the UTC day began, orders that would open or add are refused until
+# the next UTC day. Sales, covers and reduce-only orders pass; working
+# orders keep working. Not a stop: the strategy keeps running and hears
+# each refusal. An amount, not a fraction: the day's loss is a difference
+# of two P&L figures, so it needs no capital. The day is saved in the
+# books, so a restart mid-day keeps its baseline. Backtests: --daily-loss.
+# daily_loss = "50"          # in the whitelist's quote
+# Also cancel every order and close every position (reduce-only, at
+# market) when the limit is reached, once per day. Backtests:
+# --daily-loss-flatten.
+# daily_loss_flatten = false
 
 # Exposure limits, whatever the strategy decides. Off by default.
 [limits]

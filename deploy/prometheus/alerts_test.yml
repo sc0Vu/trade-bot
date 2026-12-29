@@ -137,3 +137,21 @@ tests:
             exp_annotations:
               summary: "Kill switch tripped: positions closed, strategy stopped"
               description: "Equity fell past [engine] kill_drawdown from its peak. Review the run, then start it with --clear-kill-switch."
+
+  # Daily loss limit reached at the third minute: the alert fires once the
+  # counter rises.
+  - interval: 1m
+    input_series:
+      - series: 'tradebot_daily_loss_total'
+        values: '0 0 1 1 1 1'
+    alert_rule_test:
+      - eval_time: 1m
+        alertname: DailyLossLimitHit
+        exp_alerts: []
+      - eval_time: 4m
+        alertname: DailyLossLimitHit
+        exp_alerts:
+          - exp_labels: { severity: warning }
+            exp_annotations:
+              summary: "Daily loss limit reached: no new positions until the next UTC day"
+              description: "The run lost [engine] daily_loss since the UTC day began. Opening orders are refused until midnight UTC; reductions still go through."

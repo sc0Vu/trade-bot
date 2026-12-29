@@ -1315,6 +1315,15 @@ pub struct EngineSection {
     /// what the strategy trades with.
     #[serde(default)]
     pub kill_capital: Option<Notional>,
+    /// Daily loss limit (`"50"`, in the quote): once the run's P&L is this
+    /// much below where it stood when the UTC day began, orders that would
+    /// open or add are refused until the next UTC day. Unset: off.
+    #[serde(default)]
+    pub daily_loss: Option<Notional>,
+    /// With `daily_loss`: also cancel every order and close every position
+    /// when it is reached (once per day).
+    #[serde(default)]
+    pub daily_loss_flatten: bool,
 }
 
 fn twenty_four() -> u64 {
@@ -1327,6 +1336,14 @@ impl EngineSection {
         Some(engine::KillSwitch {
             capital: self.kill_capital?,
             max_drawdown: self.kill_drawdown?,
+        })
+    }
+
+    /// The daily loss limit, when `daily_loss` is set (validated on load).
+    pub fn daily_loss(&self) -> Option<engine::DailyLoss> {
+        Some(engine::DailyLoss {
+            limit: self.daily_loss?,
+            flatten: self.daily_loss_flatten,
         })
     }
 
@@ -1343,6 +1360,8 @@ impl Default for EngineSection {
             delist_exit_hours: twenty_four(),
             kill_drawdown: None,
             kill_capital: None,
+            daily_loss: None,
+            daily_loss_flatten: false,
         }
     }
 }
@@ -1430,6 +1449,12 @@ impl Config {
                 }
             }
             _ => bail!("engine.kill_drawdown and engine.kill_capital go together"),
+        }
+        if self.engine.daily_loss.is_some_and(|n| !n.is_positive()) {
+            bail!("engine.daily_loss must be positive");
+        }
+        if self.engine.daily_loss_flatten && self.engine.daily_loss.is_none() {
+            bail!("engine.daily_loss_flatten needs engine.daily_loss");
         }
         if self.limits.max_exposure.is_some_and(|n| !n.is_positive()) {
             bail!("limits.max_exposure must be positive");
@@ -2882,6 +2907,41 @@ mod tests {
                 "kill_drawdown = \"1\"\nkill_capital = \"1000\"",
                 "kill_drawdown = \"0.25\"\nkill_capital = \"0\"",
                 "kill_drawdown = 0.25\nkill_capital = \"1000\"",
+            ] {
+                assert!(with(bad).is_err(), "{bad}");
+            }
+            Ok(())
+        });
+    }
+
+    /// `[engine] daily_loss`: a positive string, flatten off unless asked;
+    /// a bare number, zero, a negative amount or a flatten without a
+    /// limit refused.
+    #[test]
+    fn the_daily_loss_limit_is_a_positive_string() {
+        Jail::expect_with(|_| {
+            let with = |extra: &str| parse(&format!("{MIN}\n[engine]\n{extra}"));
+            assert_eq!(
+                with("daily_loss = \"50\"").unwrap().engine.daily_loss(),
+                Some(engine::DailyLoss {
+                    limit: Notional::new(Decimal::new(50, 0)),
+                    flatten: false,
+                })
+            );
+            assert_eq!(
+                with("daily_loss = \"50\"\ndaily_loss_flatten = true")
+                    .unwrap()
+                    .engine
+                    .daily_loss()
+                    .map(|d| d.flatten),
+                Some(true)
+            );
+            assert_eq!(with("").unwrap().engine.daily_loss(), None);
+            for bad in [
+                "daily_loss = 50",
+                "daily_loss = \"0\"",
+                "daily_loss = \"-5\"",
+                "daily_loss_flatten = true",
             ] {
                 assert!(with(bad).is_err(), "{bad}");
             }

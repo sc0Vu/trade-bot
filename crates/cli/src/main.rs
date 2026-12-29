@@ -387,7 +387,7 @@ async fn run_spot(cfg: config::Config, route: Route, cancel_orphans: bool) -> an
     } else {
         Orphans::Refuse
     });
-    let (mut observer, resume) =
+    let (mut observer, resume, day) =
         observe_run(&cfg, books.clone(), config::network_name(network), None).await?;
     let indicators = macro_live::Setup::from_config(&cfg)?;
     let fed = macro_live::WithIndicators::new(&provider, indicators);
@@ -410,7 +410,8 @@ async fn run_spot(cfg: config::Config, route: Route, cancel_orphans: bool) -> an
         filings: cfg.filings.gate(),
         depeg: cfg.depeg.gate(),
         max_exposure: cfg.limits.max_exposure,
-        ..Default::default()
+        daily_loss: cfg.engine.daily_loss(),
+        daily_resume: day,
     };
     match (exchange, network) {
         (SpotExchange::BinanceUs, _) => eprintln!(
@@ -491,7 +492,7 @@ async fn run_okx(
     } else {
         Orphans::Refuse
     });
-    let (mut observer, resume) =
+    let (mut observer, resume, day) =
         observe_run(&cfg, books.clone(), config::network_name(network), None).await?;
     let indicators = macro_live::Setup::from_config(&cfg)?;
     let fed = macro_live::WithIndicators::new(&provider, indicators);
@@ -513,7 +514,8 @@ async fn run_okx(
         filings: cfg.filings.gate(),
         depeg: cfg.depeg.gate(),
         max_exposure: cfg.limits.max_exposure,
-        ..Default::default()
+        daily_loss: cfg.engine.daily_loss(),
+        daily_resume: day,
     };
     if env == Env::Live {
         eprintln!("LIVE: sending real orders to OKX");
@@ -918,7 +920,7 @@ async fn run_local_paper<P: exchange::Provider + Sync>(
     let indicators = macro_live::Setup::from_config(cfg)?;
     let params = Params::new(cfg.strategy.params.clone());
     let mut strategy = strategy::build(&cfg.strategy.name, &params)?;
-    let engine_cfg = EngineConfig {
+    let mut engine_cfg = EngineConfig {
         whitelist: cfg.whitelist.clone(),
         history_len: cfg.engine.history_len,
         delist_exit: cfg.engine.delist_exit(),
@@ -926,6 +928,7 @@ async fn run_local_paper<P: exchange::Provider + Sync>(
         filings: cfg.filings.gate(),
         depeg: cfg.depeg.gate(),
         max_exposure: cfg.limits.max_exposure,
+        daily_loss: cfg.engine.daily_loss(),
         ..Default::default()
     };
     if !cfg.paper.as_ref().is_some_and(|p| p.persist) {
@@ -949,8 +952,10 @@ async fn run_local_paper<P: exchange::Provider + Sync>(
         return tripped(killed);
     }
     let (books, _books_lock) = open_books(cfg, route, preflight::PAPER_NETWORK).await?;
-    let (mut observer, resume) =
+    let (mut observer, resume, day) =
         observe_run(cfg, books.clone(), preflight::PAPER_NETWORK, None).await?;
+    // In-memory books start flat every run: only books on disk keep a day.
+    engine_cfg.daily_resume = day;
     let paper =
         exchange::paper_books::WithPaperBooks::new(provider, books.clone(), cfg.whitelist.clone());
     // The fills booked after the resumed state reach the strategy.
@@ -1116,6 +1121,7 @@ async fn paper_observer(cfg: &config::Config) -> anyhow::Result<telemetry::RunOb
         include_money: cfg.metrics.include_money,
         live: None,
         state: None,
+        day: None,
         paper: None,
     };
     if cfg.api.enabled {
@@ -1133,14 +1139,20 @@ async fn paper_observer(cfg: &config::Config) -> anyhow::Result<telemetry::RunOb
 
 /// What a run with books observes: saved strategy state (loaded for
 /// resume under the same params, then written after every event), the
-/// metrics exporter, and the read-only API when `[api]` enables it (a
-/// bind failure is a warning; the API never stops trading).
+/// daily loss limit's day (`[engine] daily_loss`: loaded for resume,
+/// written when it changes, in the same books: the P&L it measures from
+/// is theirs), the metrics exporter, and the read-only API when `[api]`
+/// enables it (a bind failure is a warning; the API never stops trading).
 async fn observe_run(
     cfg: &config::Config,
     books: Arc<SqlStore>,
     network: &str,
     quotes: Option<tokio::sync::watch::Receiver<Vec<api::LiveQuote>>>,
-) -> anyhow::Result<(telemetry::RunObserver, Option<state::Resume>)> {
+) -> anyhow::Result<(
+    telemetry::RunObserver,
+    Option<state::Resume>,
+    Option<engine::DayMark>,
+)> {
     let api_token = config::api_token(&cfg.api, std::env::var(config::API_TOKEN_VAR).ok())?;
     let state_hash = state::params_hash(&cfg.strategy.name, &cfg.strategy.params);
     let resume = state::load(&*books, &cfg.strategy.name, &state_hash).await?;
@@ -1154,6 +1166,13 @@ async fn observe_run(
         resume.clone(),
         now,
     );
+    let (day, day_saver) = match cfg.engine.daily_loss() {
+        Some(_) => {
+            let day = state::load_day(&*books).await?;
+            (day, Some(state::day_saver(books.clone(), day, now)))
+        }
+        None => (None, None),
+    };
     telemetry::start(&cfg.metrics);
     let live = serve_api(cfg, books, network, api_token, quotes).await;
     Ok((
@@ -1161,9 +1180,11 @@ async fn observe_run(
             include_money: cfg.metrics.include_money,
             live,
             state: Some(saver),
+            day: day_saver,
             paper: None,
         },
         resume,
+        day,
     ))
 }
 
@@ -1213,7 +1234,7 @@ async fn run_usdm_orders(
     } else {
         Orphans::Refuse
     });
-    let (mut observer, resume) =
+    let (mut observer, resume, day) =
         observe_run(&cfg, books_ref.clone(), config::network_name(network), None).await?;
     let indicators = macro_live::Setup::from_config(&cfg)?;
     let fed = macro_live::WithIndicators::new(&provider, indicators);
@@ -1236,7 +1257,8 @@ async fn run_usdm_orders(
         filings: cfg.filings.gate(),
         depeg: cfg.depeg.gate(),
         max_exposure: cfg.limits.max_exposure,
-        ..Default::default()
+        daily_loss: cfg.engine.daily_loss(),
+        daily_resume: day,
     };
     if network == Network::Live {
         eprintln!("LIVE: sending real orders to Binance USDⓈ-M futures");
@@ -1318,7 +1340,7 @@ async fn run_etoro(cfg: config::Config, network: Network, cfd: bool) -> anyhow::
         books.clone(),
     );
     let (quote_tx, quote_rx) = quotes::channel(cfg.api.enabled);
-    let (mut observer, resume) =
+    let (mut observer, resume, day) =
         observe_run(&cfg, books.clone(), config::network_name(network), quote_rx).await?;
     let indicators = macro_live::Setup::from_config(&cfg)?;
     let fed = macro_live::WithIndicators::new(&provider, indicators);
@@ -1341,7 +1363,8 @@ async fn run_etoro(cfg: config::Config, network: Network, cfd: bool) -> anyhow::
         filings: cfg.filings.gate(),
         depeg: cfg.depeg.gate(),
         max_exposure: cfg.limits.max_exposure,
-        ..Default::default()
+        daily_loss: cfg.engine.daily_loss(),
+        daily_resume: day,
     };
     let quote_source = quotes::EtoroQuotes(&provider);
     if account == Account::Real {
@@ -1680,6 +1703,15 @@ struct BacktestArgs {
     /// is stopped and everything closed (`0.25` = 25%).
     #[arg(long, value_parser = parse_decimal)]
     kill_drawdown: Option<Decimal>,
+    /// Daily loss limit, as `[engine] daily_loss` live: once the run's P&L
+    /// is this much (quote) below where it stood when the UTC day began,
+    /// orders that would open or add are refused until the next UTC day.
+    #[arg(long, value_parser = parse_positive_decimal)]
+    daily_loss: Option<Decimal>,
+    /// With `--daily-loss`: also close every position when it is reached,
+    /// as `[engine] daily_loss_flatten` live.
+    #[arg(long, requires = "daily_loss")]
+    daily_loss_flatten: bool,
     /// Exposure budget, as `[limits] max_exposure` live: the most the bot
     /// may hold, in the quote (Σ |qty · last close|, working orders
     /// included); orders that would add past it are refused, sales never.
@@ -2080,6 +2112,8 @@ fn benchmark_args(a: &BacktestArgs, sym: &Symbol) -> anyhow::Result<BacktestArgs
     b.params = None;
     b.symbol = vec![sym.clone()];
     b.kill_drawdown = None;
+    b.daily_loss = None;
+    b.daily_loss_flatten = false;
     b.max_exposure = None;
     b.perp_symbol = Vec::new();
     b.perp_cash = None;
@@ -2517,6 +2551,10 @@ async fn prepare_backtest(a: &BacktestArgs, params: Params) -> anyhow::Result<Pr
         filings: a.guards.filing_gate(),
         depeg: a.guards.depeg_gate(),
         max_exposure: a.max_exposure.map(Notional::new),
+        daily_loss: a.daily_loss.map(|limit| engine::DailyLoss {
+            limit: Notional::new(limit),
+            flatten: a.daily_loss_flatten,
+        }),
         ..Default::default()
     };
     Ok(PreparedBacktest {
@@ -3503,6 +3541,7 @@ mod tests {
         assert_eq!(b.symbol, vec![Symbol::new("ETHUSDT").unwrap()]);
         assert_eq!(b.guards.filings, vec!["ethusdt".to_owned()]);
         assert_eq!(b.kill_drawdown, None);
+        assert_eq!((b.daily_loss, b.daily_loss_flatten), (None, false));
         assert_eq!(b.stats, StatsArgs::default());
         let t: toml::Table = benchmark_params(&b, None).unwrap().parse("params").unwrap();
         assert_eq!(t["coin"].as_str(), Some("binance:ETHUSDT"));
@@ -3966,6 +4005,42 @@ mod tests {
             panic!("not fetch-data");
         };
         assert_eq!((a.venue, a.base_url), (Venue::Max, None));
+    }
+
+    /// `backtest --daily-loss`: an exact positive amount, flatten only
+    /// beside it; zero refused.
+    #[test]
+    fn daily_loss_flags() {
+        let parse = |extra: &[&str]| {
+            let mut args = vec![
+                "cli",
+                "backtest",
+                "--strategy",
+                "sma_trend",
+                "--symbol",
+                "BTCUSDT",
+                "--from",
+                "2024-01-01",
+                "--to",
+                "2024-02-01",
+                "--slippage-bps",
+                "5",
+            ];
+            args.extend_from_slice(extra);
+            Cli::try_parse_from(args)
+        };
+        let Command::Backtest(a) = parse(&["--daily-loss", "50", "--daily-loss-flatten"])
+            .unwrap()
+            .command
+        else {
+            panic!("not backtest");
+        };
+        assert_eq!(
+            (a.daily_loss, a.daily_loss_flatten),
+            (Some(Decimal::new(50, 0)), true)
+        );
+        assert!(parse(&["--daily-loss-flatten"]).is_err());
+        assert!(parse(&["--daily-loss", "0"]).is_err());
     }
 
     /// `backtest --max-exposure`: an exact positive amount; zero refused

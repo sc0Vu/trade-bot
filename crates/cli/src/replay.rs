@@ -31,8 +31,8 @@
 //!   late backfill) or saw differently is replayed as cached;
 //! - an order working at the window's start isn't carried in (reconcile
 //!   parity); one that fills inside the window is reported;
-//! - guards (`[filings]`, `[depeg]`), the kill switch and Simple Earn are
-//!   not replayed.
+//! - guards (`[filings]`, `[depeg]`), the kill switch, the daily loss
+//!   limit and Simple Earn are not replayed.
 //! - the engine's own exits (delisting close-out, kill switch) aren't
 //!   matched to journal rows: their orders show as only in books.
 //!
@@ -482,7 +482,7 @@ fn limits() -> Vec<String> {
         "limit: bars come from the cache, not the live feed: a bar the run missed (outage) \
          or saw late is replayed as cached",
         "limit: orders working at the window's start aren't carried in; guards, the kill \
-         switch and Simple Earn aren't replayed",
+         switch, the daily loss limit and Simple Earn aren't replayed",
         "limit: the engine's own exits (delisting close-out, kill switch) aren't matched \
          to the journal: their orders show as only in books",
     ]

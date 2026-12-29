@@ -11,6 +11,11 @@
 //! Each state is saved with the broker's fills mark of the same event
 //! (`exchange::fills_mark`): the restart hands the strategy every fill
 //! booked after it.
+//!
+//! The engine's daily loss limit (`[engine] daily_loss`) keeps its day
+//! ([`engine::DayMark`]) in the same table under [`DAILY_LOSS_KEY`]: the
+//! P&L it measures from is the books', so the mark belongs with them, and
+//! a restart in the middle of a UTC day keeps the day's baseline.
 
 use anyhow::Context as _;
 use bot_core::Timestamp;
@@ -69,6 +74,60 @@ pub async fn load(
             Ok(None)
         }
     }
+}
+
+/// The row the daily loss limit's day is saved under in the strategy state
+/// table: never a strategy's name (registered names have no colon).
+pub const DAILY_LOSS_KEY: &str = "engine:daily_loss";
+/// The params hash the day is saved with: the mark's own format version
+/// (the limit itself may change between runs: the baseline doesn't
+/// depend on it).
+const DAY_FORMAT: &str = "day-mark-v1";
+
+/// The daily loss limit's saved day, if the books hold one. Unreadable →
+/// warning and none (the day starts afresh at the first candle).
+pub async fn load_day(
+    books: &dyn StrategyStateRepository,
+) -> anyhow::Result<Option<engine::DayMark>> {
+    let Some(saved) = load(books, DAILY_LOSS_KEY, DAY_FORMAT).await? else {
+        return Ok(None);
+    };
+    match serde_json::from_value(saved.state) {
+        Ok(mark) => Ok(Some(mark)),
+        Err(e) => {
+            tracing::warn!(error = %e, "saved daily loss day unreadable; the day starts afresh");
+            Ok(None)
+        }
+    }
+}
+
+/// A writer for the daily loss limit's day ([`DayMark`](engine::DayMark)):
+/// publish each snapshot's with [`publish_day`].
+pub fn day_saver(
+    books: Arc<dyn StrategyStateRepository>,
+    initial: Option<engine::DayMark>,
+    now: fn() -> Timestamp,
+) -> Saver {
+    let initial = initial.and_then(|m| serde_json::to_value(m).ok());
+    Saver::start(
+        books,
+        DAILY_LOSS_KEY.to_owned(),
+        DAY_FORMAT.to_owned(),
+        initial.map(|state| Resume {
+            state,
+            fills_mark: None,
+        }),
+        now,
+    )
+}
+
+/// Publishes `mark` to a [`day_saver`]: written only when it changed (a
+/// new day, the limit reached).
+pub fn publish_day(saver: &Saver, mark: Option<engine::DayMark>) {
+    let Some(value) = mark.and_then(|m| serde_json::to_value(m).ok()) else {
+        return;
+    };
+    saver.publish(&Some(value), None);
 }
 
 /// Writes the latest published state in the background.
@@ -190,6 +249,7 @@ mod tests {
                 None,
                 at,
             )),
+            day: None,
             paper: None,
         };
         obs.on_snapshot(&engine::Snapshot {
@@ -234,5 +294,34 @@ mod tests {
         );
         assert_eq!(load(&*db.0, "s", "other").await.unwrap(), None);
         assert_eq!(load(&*db.0, "nobody", "h1").await.unwrap(), None);
+    }
+
+    /// The daily loss day round-trips through the books under its own key,
+    /// money as a string; a strategy's row beside it is untouched, and a
+    /// row of another format loads as none.
+    #[tokio::test]
+    async fn the_daily_loss_day_is_saved_beside_the_strategy_state() {
+        let db = db().await;
+        assert_eq!(load_day(&*db.0).await.unwrap(), None);
+        let mark = engine::DayMark {
+            day: Timestamp::from_millis(86_400_000),
+            baseline: bot_core::Notional::new(rust_decimal_macros::dec!(-12.5)),
+            tripped: true,
+        };
+        let saver = day_saver(db.0.clone(), None, at);
+        publish_day(&saver, None);
+        publish_day(&saver, Some(mark));
+        saver.finish().await;
+        assert_eq!(load_day(&*db.0).await.unwrap(), Some(mark));
+        let raw = load(&*db.0, DAILY_LOSS_KEY, DAY_FORMAT)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(raw.state["baseline"], serde_json::json!("-12.5"));
+        assert_eq!(load(&*db.0, "s", "h1").await.unwrap(), None);
+        let other = Saver::start(db.0.clone(), DAILY_LOSS_KEY.into(), "v0".into(), None, at);
+        other.publish(&Some(serde_json::json!({ "x": 1 })), None);
+        other.finish().await;
+        assert_eq!(load_day(&*db.0).await.unwrap(), None);
     }
 }

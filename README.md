@@ -90,6 +90,11 @@ These rules are invariants in the code, not just conventions:
   kill_drawdown` set, the engine closes every position and stops the run
   once equity falls that far from its peak, and refuses to start again
   until someone runs it with `--clear-kill-switch`.
+- **A daily loss limit.** With `[engine] daily_loss` set, once the run
+  has lost that much since the UTC day began, the engine refuses orders
+  that would open or add until the next UTC day (sales and reductions
+  pass; `daily_loss_flatten = true` also closes everything). The day
+  survives a restart. Backtests apply the same rule (`--daily-loss`).
 - **An exposure budget per bot.** With `[limits] max_exposure` set, the
   engine refuses any order that would take what the bot holds (each
   position at its last close, perps by notional either side, plus its
@@ -255,6 +260,7 @@ are errors, so a typo fails loudly instead of falling back to a default.
 | `[engine]` | `history_len` | Candles of history kept per instrument (default 500) |
 | `[engine]` | `delist_exit_hours` | Hours before a scheduled delisting when the engine closes the position (default 24) |
 | `[engine]` | `kill_drawdown`, `kill_capital` | Kill switch, off unless both are set: once equity (`kill_capital` plus the run's P&L) falls `kill_drawdown` below its peak, the engine closes everything and stops; the next start is refused until `run --clear-kill-switch`. Backtests: `--kill-drawdown` |
+| `[engine]` | `daily_loss`, `daily_loss_flatten` | Daily loss limit, off unless `daily_loss` is set (string, quote): once the run's P&L (realized plus open positions at their last close, measured at each candle) is that much below its value at the last candle before the UTC day began, orders that would open or add are refused until the next UTC day; reductions pass, working orders keep working. `daily_loss_flatten = true` also cancels every order and closes every position, once per day. The day's baseline is saved in the books, so a restart mid-day keeps it (local paper without `persist` starts flat, and fresh). Backtests: `--daily-loss`, `--daily-loss-flatten` |
 | `[limits]` | `account_max` | Runs with orders only (Binance spot, Binance.US, Binance USDⓈ-M, OKX, eToro): the most the venue account may hold, whoever traded (string, quote). Read before each opening order (at most 5 s old): holdings plus every order open on the account, anyone's (what it could add if filled: a spot order what it brings in, a futures order how much it grows the position, stops whole, reduce-only nothing; Binance spot `/api/v3/openOrders` weight 80 per read); coins without a whitelisted pair count 0 (warned once); a failed read refuses opening orders; bots on this machine sharing the account count each other's orders not yet on the venue (`data/locks/account-<hash>/`, checked and written under one file lock: together under the cap); bots on different machines see each other's orders once on the venue, and can still overshoot by one order each when both decide within one read (≤ 5 s), unless they share a Redis (`share_url`). Refused on local paper runs |
 | `[limits]` | `share_url` | Needs `account_max`. A Redis every bot on the account reaches, on any machine, holding the reservations instead of the per-machine folder: `rediss://host:port/db` (TLS), plain `redis://` only to a loopback host; no password in the URL. Check and reserve happen under one Redis lock (a lease, fenced), the sum done in exact decimals by the bot; each bot keeps a heartbeat (15 s), so a crashed bot's unfilled reservations age out. Redis unreachable, slow or locked by another bot past 3 s → opening orders refused (fail closed). Keys hold a hash of the account, never the key |
 | `[limits]` | `share_password_env` | Env var holding the Redis password (default `TRADEBOT_SHARE_PASSWORD`; never in a file). Required unless `share_url` is loopback; `config check` names it, never shows it |
@@ -2161,8 +2167,8 @@ What it can't tell you, printed with every replay:
   (outage) or got late is replayed as cached;
 - orders working at the window's start aren't carried in (as a restart's
   reconcile); one filling inside the window is warned about. Guards
-  (`[filings]`, `[depeg]`), the kill switch and Simple Earn aren't
-  replayed; margined runs (perpetuals, CFDs) start flat only.
+  (`[filings]`, `[depeg]`), the kill switch, the daily loss limit and
+  Simple Earn aren't replayed; margined runs (perpetuals, CFDs) start flat only.
 - the engine's own exits (delisting close-out, kill switch) aren't matched
   to the journal: their orders show as "only in books".
 

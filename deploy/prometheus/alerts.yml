@@ -31,6 +31,16 @@ groups:
           summary: "Kill switch tripped: positions closed, strategy stopped"
           description: "Equity fell past [engine] kill_drawdown from its peak. Review the run, then start it with --clear-kill-switch."
 
+      - alert: DailyLossLimitHit
+        # The day's loss reached [engine] daily_loss: the bot refuses new
+        # positions until the next UTC day (and closed everything with
+        # daily_loss_flatten). It keeps running; a person should look.
+        expr: increase(tradebot_daily_loss_total[1h]) > 0
+        labels: { severity: warning }
+        annotations:
+          summary: "Daily loss limit reached: no new positions until the next UTC day"
+          description: "The run lost [engine] daily_loss since the UTC day began. Opening orders are refused until midnight UTC; reductions still go through."
+
       - alert: SignalsRejected
         expr: sum by (source, code) (increase(tradebot_signals_rejected_total[15m])) > 3
         labels: { severity: warning }
