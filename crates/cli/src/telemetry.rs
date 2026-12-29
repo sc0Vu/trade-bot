@@ -68,6 +68,7 @@ pub fn start(config: &crate::config::Config) {
         return;
     }
     tracing::info!(listen = %cfg.listen, "metrics at /metrics");
+    register_alerted_counters(config);
     for (venue, bps) in assumed_slippage(config) {
         metrics::gauge!(engine::metrics::ASSUMED_SLIPPAGE, "venue" => venue).set(shown(bps));
     }
@@ -79,6 +80,37 @@ pub fn start(config: &crate::config::Config) {
             tokio::time::sleep(PROCESS_EVERY).await;
         }
     });
+}
+
+/// Registers at 0 the counters an alert watches for any rise
+/// (`deploy/prometheus/alerts.yml`): kill switch, daily loss, rate limit,
+/// reconcile mismatches per whitelisted venue × kind, fills recovered per
+/// phase. A counter first seen at 1 has no earlier sample, so
+/// `increase()` reads its first trip as 0; scraped at 0 first, the trip is
+/// a rise. A trip before the first scrape (a startup reconcile, a mismatch
+/// that stops the process at once) is still never scraped: the alert
+/// rules catch a series first seen above 0, and the log (error level,
+/// shipped by `[log] file`) is the record when the process exits first.
+fn register_alerted_counters(config: &crate::config::Config) {
+    metrics::counter!(engine::metrics::KILL_SWITCH).increment(0);
+    metrics::counter!(engine::metrics::DAILY_LOSS).increment(0);
+    metrics::counter!(exchange::metrics::RATE_LIMITED).increment(0);
+    for phase in ["startup", "exit"] {
+        metrics::counter!(exchange::metrics::RECONCILE_FILLS, "phase" => phase).increment(0);
+    }
+    let mut venues: Vec<String> = config
+        .whitelist
+        .iter()
+        .map(|id| id.venue().to_string())
+        .collect();
+    venues.sort();
+    venues.dedup();
+    for venue in venues {
+        for kind in exchange::metrics::MISMATCH_KINDS {
+            metrics::counter!(exchange::metrics::RECONCILE_MISMATCH, "venue" => venue.clone(), "kind" => *kind)
+                .increment(0);
+        }
+    }
 }
 
 /// The slippage the run assumes, per whitelisted venue, basis points: the
@@ -234,6 +266,48 @@ mod tests {
             .on_snapshot(&snapshot());
         });
         handle.render()
+    }
+
+    /// Every alerted counter is exported at 0 before anything trips it:
+    /// one mismatch series per whitelisted venue (one here, two symbols)
+    /// × kind.
+    #[test]
+    fn alerted_counters_start_at_zero() {
+        let config = crate::config::Config::parse_str(
+            r#"
+            whitelist = ["binance:BTCUSDT", "binance:ETHUSDT"]
+            [exchange]
+            [strategy]
+            name = "buy_and_hold"
+            [strategy.params]
+            coin = "binance:BTCUSDT"
+            quote_amount = "10"
+            fee = "0.001"
+            slippage_bps = "5"
+            "#,
+        )
+        .unwrap();
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        metrics::with_local_recorder(&recorder, || register_alerted_counters(&config));
+        let text = handle.render();
+        for line in [
+            "tradebot_kill_switch_total 0",
+            "tradebot_daily_loss_total 0",
+            "tradebot_binance_rate_limited_total 0",
+            "tradebot_reconcile_fills_recovered_total{phase=\"startup\"} 0",
+        ] {
+            assert!(text.contains(line), "{line} missing from\n{text}");
+        }
+        let mismatches = text
+            .lines()
+            .filter(|l| l.starts_with("tradebot_reconcile_mismatch_total{") && l.ends_with(" 0"))
+            .count();
+        assert_eq!(
+            mismatches,
+            exchange::metrics::MISMATCH_KINDS.len(),
+            "{text}"
+        );
     }
 
     /// The paper model's rate wins (it is what the broker applies); else

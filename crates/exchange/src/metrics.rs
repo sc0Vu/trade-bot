@@ -41,8 +41,18 @@ pub const RECONCILE_FILLS: &str = "tradebot_reconcile_fills_recovered_total";
 /// (eToro). Every one wants a person to look.
 pub const RECONCILE_MISMATCH: &str = "tradebot_reconcile_mismatch_total";
 
-/// Counts one [`RECONCILE_MISMATCH`] of `kind` on `venue`.
+/// Every `kind` label of [`RECONCILE_MISMATCH`]: the exporter registers
+/// each per whitelisted venue at 0 when it starts, so the first mismatch
+/// is a rise Prometheus' `increase()` can see.
+pub const MISMATCH_KINDS: &[&str] = &["balance", "position", "orphan", "adopted", "outside_close"];
+
+/// Counts one [`RECONCILE_MISMATCH`] of `kind` (one of [`MISMATCH_KINDS`])
+/// on `venue`.
 pub(crate) fn mismatch(venue: &bot_core::VenueId, kind: &'static str) {
+    debug_assert!(
+        MISMATCH_KINDS.contains(&kind),
+        "unlisted mismatch kind {kind}"
+    );
     metrics::counter!(RECONCILE_MISMATCH, "venue" => venue.to_string(), "kind" => kind)
         .increment(1);
 }

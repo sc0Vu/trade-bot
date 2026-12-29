@@ -66,6 +66,15 @@ Alerts reach nobody until you give Alertmanager a receiver: edit
 | `FeedReconnecting` | The market-data feed reconnected more than 3 times in an hour |
 | `UserStreamDown` | The user data stream has been down 10 min (every order polled each event) |
 
+The "any rise" alerts (kill switch, daily loss, mismatch, fills recovered,
+rate limited) watch counters the exporter registers at 0 when it starts
+(mismatch: per whitelisted venue and kind), so the first trip is a rise
+`increase()` sees; each rule also fires on a series first seen above 0, a
+trip before the first scrape. A trip that ends the process before any
+scrape (the kill switch, a `balance`/`position`/`orphan` mismatch) may never
+reach Prometheus: `TradeBotDown` fires and the error line in the shipped
+log (`[log] file`, Loki) is the record of why.
+
 Execution metrics, for every venue and for paper runs (whose slippage is
 the model's own): `tradebot_fill_slippage_bps` (histogram by `venue`,
 `side`, `kind`: each market fill against the close it was decided on,

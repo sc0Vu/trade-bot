@@ -1,5 +1,14 @@
 # Alert rules for the bot. Thresholds assume 1m candles; scale the feed and
 # rejection windows with exchange.interval.
+#
+# "Any rise" alerts on counters: increase() needs two samples of a series,
+# so a counter first scraped at 1 reads as no rise. The exporter registers
+# these counters at 0 when it starts (cli::telemetry), and each rule also
+# fires on a series first seen above 0 (`x > 0 unless x offset <window>`),
+# for a trip before the first scrape. A trip that stops the process before
+# any scrape (kill switch, a balance/position/orphan mismatch) may never
+# reach Prometheus at all: TradeBotDown fires, and the error line in the
+# log ([log] file, shipped by Alloy) is the record.
 groups:
   - name: trade-bot
     rules:
@@ -25,7 +34,9 @@ groups:
         # The run's drawdown limit ([engine] kill_drawdown) was reached: the
         # bot closed everything and stopped, and refuses to restart until
         # someone clears it.
-        expr: increase(tradebot_kill_switch_total[1h]) > 0
+        expr: |
+          increase(tradebot_kill_switch_total[1h]) > 0
+          or (tradebot_kill_switch_total > 0 unless tradebot_kill_switch_total offset 1h)
         labels: { severity: critical }
         annotations:
           summary: "Kill switch tripped: positions closed, strategy stopped"
@@ -35,7 +46,9 @@ groups:
         # The day's loss reached [engine] daily_loss: the bot refuses new
         # positions until the next UTC day (and closed everything with
         # daily_loss_flatten). It keeps running; a person should look.
-        expr: increase(tradebot_daily_loss_total[1h]) > 0
+        expr: |
+          increase(tradebot_daily_loss_total[1h]) > 0
+          or (tradebot_daily_loss_total > 0 unless tradebot_daily_loss_total offset 1h)
         labels: { severity: warning }
         annotations:
           summary: "Daily loss limit reached: no new positions until the next UTC day"
@@ -88,14 +101,23 @@ groups:
         # Reconcile or an account check found the books and the venue
         # apart (balance, position, orphan order), or booked a trade the
         # bot didn't place (adopted, outside_close).
-        expr: sum by (venue, kind) (increase(tradebot_reconcile_mismatch_total[1h])) > 0
+        expr: |
+          sum by (venue, kind) (increase(tradebot_reconcile_mismatch_total[1h])) > 0
+          or sum by (venue, kind) (
+            tradebot_reconcile_mismatch_total > 0 unless tradebot_reconcile_mismatch_total offset 1h
+          )
         labels: { severity: critical }
         annotations:
           summary: "Books and {{ $labels.venue }} differ ({{ $labels.kind }})"
           description: "balance/position/orphan stop the run or refuse its start until a person sorts the books out; adopted/outside_close mean something else traded the bot's symbols."
 
       - alert: FillsRecoveredAtStartup
-        expr: increase(tradebot_reconcile_fills_recovered_total{phase="startup"}[1h]) > 0
+        expr: |
+          increase(tradebot_reconcile_fills_recovered_total{phase="startup"}[1h]) > 0
+          or (
+            tradebot_reconcile_fills_recovered_total{phase="startup"} > 0
+            unless tradebot_reconcile_fills_recovered_total{phase="startup"} offset 1h
+          )
         labels: { severity: info }
         annotations:
           summary: "Startup reconcile recorded fills that happened while the bot was down"
@@ -110,7 +132,9 @@ groups:
       - alert: BinanceRateLimited
         # 429 (rate-limited) or 418 (IP banned). The bot stops and holds
         # every request for Retry-After; repeated hits escalate the ban.
-        expr: increase(tradebot_binance_rate_limited_total[10m]) > 0
+        expr: |
+          increase(tradebot_binance_rate_limited_total[10m]) > 0
+          or (tradebot_binance_rate_limited_total > 0 unless tradebot_binance_rate_limited_total offset 10m)
         labels: { severity: critical }
         annotations:
           summary: "Binance answered 429/418: rate-limited or IP banned"

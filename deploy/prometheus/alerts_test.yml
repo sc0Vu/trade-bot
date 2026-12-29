@@ -51,7 +51,8 @@ tests:
               summary: "trade-bot is not answering /metrics"
               description: "The process is down or the endpoint is unreachable. Its orders on Binance are unwatched until it restarts and reconciles."
 
-  # One 429 at minute 3: the alert fires while it is within the last 10 min.
+  # One 429 at minute 3 (registered at 0 before): the alert fires while it
+  # is within the last 10 min.
   - interval: 1m
     input_series:
       - series: 'tradebot_binance_rate_limited_total'
@@ -121,13 +122,18 @@ tests:
               summary: "User data stream down for 10 min"
               description: "Every open order is being polled each event; check the bot's warnings for why the stream won't subscribe."
 
-  # One trip at the third minute: the alert fires once the counter rises.
+  # One trip at the third minute, the series absent before (as a counter
+  # first incremented then, never scraped at 0): it still fires, and
+  # resolves once the trip is over an hour old.
   - interval: 1m
     input_series:
       - series: 'tradebot_kill_switch_total'
-        values: '0 0 1 1 1 1'
+        values: '_ _ 1x80'
     alert_rule_test:
       - eval_time: 1m
+        alertname: KillSwitchTripped
+        exp_alerts: []
+      - eval_time: 70m
         alertname: KillSwitchTripped
         exp_alerts: []
       - eval_time: 4m
@@ -138,14 +144,17 @@ tests:
               summary: "Kill switch tripped: positions closed, strategy stopped"
               description: "Equity fell past [engine] kill_drawdown from its peak. Review the run, then start it with --clear-kill-switch."
 
-  # Daily loss limit reached at the third minute: the alert fires once the
-  # counter rises.
+  # Daily loss limit reached at the third minute, the series absent before:
+  # fires, resolves an hour later.
   - interval: 1m
     input_series:
       - series: 'tradebot_daily_loss_total'
-        values: '0 0 1 1 1 1'
+        values: '_ _ 1x80'
     alert_rule_test:
       - eval_time: 1m
+        alertname: DailyLossLimitHit
+        exp_alerts: []
+      - eval_time: 70m
         alertname: DailyLossLimitHit
         exp_alerts: []
       - eval_time: 4m
@@ -215,13 +224,20 @@ tests:
               summary: "Order acknowledgement p95 on okx above 2 s"
               description: "The venue is slow to accept orders; market orders fill further from the price they were decided on."
 
-  # One adopted trade at minute 2: fires while within the hour.
+  # One adopted trade at minute 2, the series absent before: fires while
+  # within the hour. The position series, registered at 0 and never
+  # raised, stays quiet.
   - interval: 1m
     input_series:
       - series: 'tradebot_reconcile_mismatch_total{venue="binance-usdm", kind="adopted"}'
-        values: '0 0 1 1 1 1 1'
+        values: '_ _ 1x80'
+      - series: 'tradebot_reconcile_mismatch_total{venue="binance-usdm", kind="position"}'
+        values: '0x82'
     alert_rule_test:
       - eval_time: 1m
+        alertname: BooksVenueMismatch
+        exp_alerts: []
+      - eval_time: 70m
         alertname: BooksVenueMismatch
         exp_alerts: []
       - eval_time: 5m
@@ -231,3 +247,34 @@ tests:
             exp_annotations:
               summary: "Books and binance-usdm differ (adopted)"
               description: "balance/position/orphan stop the run or refuse its start until a person sorts the books out; adopted/outside_close mean something else traded the bot's symbols."
+
+  # A 429 before the first scrape: the series is first seen at 1, fires
+  # until it is 10 min old.
+  - interval: 1m
+    input_series:
+      - series: 'tradebot_binance_rate_limited_total'
+        values: '1x20'
+    alert_rule_test:
+      - eval_time: 0m
+        alertname: BinanceRateLimited
+        exp_alerts:
+          - exp_labels: { severity: critical }
+            exp_annotations:
+              summary: "Binance answered 429/418: rate-limited or IP banned"
+              description: "Something exceeded Binance's limits; check other programs on this IP before restarting."
+      - eval_time: 15m
+        alertname: BinanceRateLimited
+        exp_alerts: []
+
+  # Startup reconcile recovered 2 fills before the first scrape: fires.
+  - interval: 1m
+    input_series:
+      - series: 'tradebot_reconcile_fills_recovered_total{phase="startup"}'
+        values: '2x10'
+    alert_rule_test:
+      - eval_time: 5m
+        alertname: FillsRecoveredAtStartup
+        exp_alerts:
+          - exp_labels: { severity: info, phase: startup }
+            exp_annotations:
+              summary: "Startup reconcile recorded fills that happened while the bot was down"
