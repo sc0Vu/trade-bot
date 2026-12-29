@@ -261,7 +261,13 @@ or a failure to meet a listing rule) does the same only when switched on
 between exchanges, a false alarm that would cost the window's entries. While a quote coin is depegged, orders that
 open or add on instruments priced in it are refused: their price moves
 with the coin, so a trend rule would read the quote's fall as the base's
-rise. Orders that reduce always go through. Optional exits close the
+rise. Orders that reduce always go through. "Open or add" is one rule
+for every such guard (`exchange::exposure::opens_by`: delisting, filings,
+depeg, daily loss, stale data, and `account_max` in the brokers): a buy
+unless it only covers a short, a sell unless it only reduces a long (on a
+class that can be shorted; a spot sell never opens), and an order bigger
+than the position it faces opens the other side (a flip), sized in base
+(a quote budget at its limit, else the last close). Optional exits close the
 position like the delisting exit (`exit_on_bankruptcy`, `[depeg] exit`);
 a spot sell in a depegged coin is paid in that coin, so the depeg exit
 cuts price exposure, not exposure to the coin. Strategies see both
@@ -309,7 +315,8 @@ that would open or add are refused for the rest of the UTC day
 (`RiskRejection::DailyLoss`, metric code `daily_loss`, counter
 `tradebot_daily_loss_total`, alert `DailyLossLimitHit`); reduce-only
 orders, sales of a long and covers of a short pass, and orders already
-working keep working. Not a stop: the strategy keeps running and hears
+working keep working; a sale bigger than the long (a flip on a perp) is
+an opening order. Not a stop: the strategy keeps running and hears
 each refusal through `on_rejected`. With `daily_loss_flatten` the engine
 also closes everything as the kill switch does (`close_instrument`),
 once per tripped day. The day is UTC, crypto's convention; a US stock's

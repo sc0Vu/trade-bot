@@ -33,15 +33,41 @@ pub fn held(i: &Instrument, p: &Position, close: Option<Price>) -> Notional {
 }
 
 /// Whether `order` could open or grow a position that is `held` units
-/// now (signed): a buy unless short, a sell when flat or short on an
-/// instrument that can be shorted. Reduce-only orders never do.
+/// now (signed): [`opens_by`] with the order's base size (a quote budget,
+/// only ever a market buy's, has no price to convert at: unknown, so one
+/// facing a short counts as opening). Reduce-only orders never do.
 pub fn opens(i: &Instrument, held: Qty, order: &Order) -> bool {
     if order.reduce_only() {
         return false;
     }
-    match order.side {
-        Side::Buy => !held.is_negative(),
-        Side::Sell => !held.is_positive() && i.allows_short(),
+    opens_by(i, held, order.side, base_qty(i, order.size, None))
+}
+
+/// `size` in base units: as is, or a quote budget at `price` (none, or
+/// past the filters' range: `None`, unknown).
+pub fn base_qty(i: &Instrument, size: Size, price: Option<Price>) -> Option<Qty> {
+    match size {
+        Size::Base(q) => Some(q),
+        Size::Quote(n) => price.and_then(|px| i.qty_for(n, px).ok()),
+    }
+}
+
+/// Whether a `side` order of `qty` base units (`None` = unknown) could
+/// open or grow a position that is `held` units now (signed): a buy
+/// unless it only covers a short, a sell when it isn't only reducing a
+/// long on an instrument that can be shorted (a spot sell never opens).
+/// An order bigger than the position it faces crosses zero and opens the
+/// other side (a flip), on either side; one of unknown size facing a
+/// position counts as opening (too strict, never too loose). The rule
+/// every "could open or add" check shares: the engine's guards
+/// (delisting, filings, depeg, daily loss, stale data) and the live
+/// brokers' `[limits] account_max`.
+pub fn opens_by(i: &Instrument, held: Qty, side: Side, qty: Option<Qty>) -> bool {
+    let h = held.get();
+    let passes = |facing: Decimal| qty.is_none_or(|q| q.get() > facing);
+    match side {
+        Side::Buy => !held.is_negative() || passes(-h),
+        Side::Sell => i.allows_short() && (!held.is_positive() || passes(h)),
     }
 }
 
@@ -195,6 +221,41 @@ mod tests {
             added(&p, Qty::new(dec!(-1)), &reduce, px(dec!(50000))),
             Ok(Notional::ZERO)
         );
+    }
+
+    /// On a perp, an order bigger than the position it faces opens the
+    /// other side: sell 3 against a 2 long, buy 1.5 against a 1 short;
+    /// exactly the position (sell 2) or less only reduces. Spot: a sell
+    /// never opens. A market quote budget against a short has no price to
+    /// convert at → unknown → opens; base 0.5 against it only covers.
+    #[test]
+    fn an_order_past_the_position_opens_the_other_side() {
+        let p = inst(AssetClass::Perpetual);
+        let base = |q| Some(Qty::new(q));
+        let long = Qty::new(dec!(2));
+        assert!(opens_by(&p, long, Side::Sell, base(dec!(3))));
+        assert!(!opens_by(&p, long, Side::Sell, base(dec!(2))));
+        assert!(!opens_by(&p, long, Side::Sell, base(dec!(1))));
+        assert!(opens_by(&p, long, Side::Sell, None));
+        let short = Qty::new(dec!(-1));
+        assert!(opens_by(&p, short, Side::Buy, base(dec!(1.5))));
+        assert!(!opens_by(&p, short, Side::Buy, base(dec!(1))));
+        let s = inst(AssetClass::Spot);
+        assert!(!opens_by(&s, long, Side::Sell, base(dec!(3))));
+        let budget = order(
+            Side::Buy,
+            Size::Quote(Notional::new(dec!(100))),
+            OrderKind::Market,
+        );
+        assert!(opens(&p, short, &budget));
+        let cover = order(
+            Side::Buy,
+            Size::Base(Qty::new(dec!(0.5))),
+            OrderKind::Market,
+        );
+        assert!(!opens(&p, short, &cover));
+        let small = order(Side::Sell, Size::Base(Qty::new(dec!(1))), OrderKind::Market);
+        assert!(!opens(&p, long, &small));
     }
 
     /// Perps count by |notional|: a short adds like a long; a buy of 3

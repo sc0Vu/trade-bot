@@ -5,7 +5,7 @@ use bot_core::{
     Asset, Candle, CorpAction, Decimal, Fill, InstrumentId, MarketEvent, Notional, Order, OrderId,
     OrderKind, Position, Price, Side, Signal, Size, Split, Timestamp,
 };
-use exchange::{Broker, ExchangeError, InstrumentQuery, Provider};
+use exchange::{Broker, ExchangeError, InstrumentQuery, Provider, exposure};
 use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 use strategy::{Context, Params, Strategy, driver};
@@ -807,7 +807,6 @@ fn slippage_bps(side: Side, reference: Price, price: Price) -> Option<Decimal> {
 /// already in the position is counted twice: errs toward refusing). An
 /// order that can't be valued fills the budget (refuse rather than guess).
 fn bot_exposure(ctx: &Context) -> Notional {
-    use exchange::exposure;
     exposure::sum(ctx.instruments().flat_map(|i| {
         let p = ctx.position(&i.id);
         let close = ctx.last_candle(&i.id).map(|c| c.close);
@@ -894,16 +893,27 @@ fn stale(ctx: &Context, bars: Option<u32>, id: &InstrumentId) -> bool {
     }
 }
 
-/// Whether a `side` order on `id` could open or add to a position rather
-/// than only reduce one: a buy unless short; a sell when flat or short on
-/// an instrument that can be shorted (a spot sell never opens anything).
-/// A buy bigger than the short it covers is let through (a flip).
-fn opens(ctx: &Context, id: &InstrumentId, side: Side) -> bool {
+/// Whether a `side` order of `size` (`kind`) on `id` could open or add to
+/// a position rather than only reduce one: `exchange::exposure::opens_by`
+/// (a buy unless it only covers a short; a sell unless it only reduces a
+/// long, on an instrument that can be shorted; an order past the position
+/// it faces flips it, so it opens). A quote budget is judged in base at
+/// its limit, else the last close (the market reference risk sizes by);
+/// without either, unknown: counts as opening. Shared by every guard that
+/// refuses opening orders (delisting, filings, depeg, daily loss, stale).
+fn opens(ctx: &Context, id: &InstrumentId, side: Side, size: Size, kind: OrderKind) -> bool {
     let held = ctx.position(id).qty();
-    match side {
-        Side::Buy => !held.is_negative(),
-        Side::Sell => !held.is_positive() && ctx.instrument(id).is_some_and(|i| i.allows_short()),
-    }
+    let Some(i) = ctx.instrument(id) else {
+        // Outside the universe (refused later anyway): the old reading.
+        return side == Side::Buy && !held.is_negative();
+    };
+    let own = match kind {
+        OrderKind::Limit { price, .. } | OrderKind::StopLimit { limit: price, .. } => Some(price),
+        OrderKind::StopMarket { stop } => Some(stop),
+        OrderKind::Market => None,
+    };
+    let price = own.or_else(|| ctx.last_candle(id).map(|c| c.close));
+    exposure::opens_by(i, held, side, exposure::base_qty(i, size, price))
 }
 
 impl Run<'_> {
@@ -1533,15 +1543,23 @@ impl Run<'_> {
                 }
                 // A reduce-only order can't open anything: never refused here.
                 Signal::Submit {
-                    instrument, side, ..
-                } if ctx.delisting(instrument).is_some() && opens(ctx, instrument, *side) => {
+                    instrument,
+                    side,
+                    size,
+                    kind,
+                } if ctx.delisting(instrument).is_some()
+                    && opens(ctx, instrument, *side, *size, *kind) =>
+                {
                     metrics::counter!(m::REJECTED, "source" => "risk", "code" => "delisting")
                         .increment(1);
                     Err("instrument is scheduled for delisting: only orders that reduce the position".to_owned())
                 }
                 Signal::Submit {
-                    instrument, side, ..
-                } if opens(ctx, instrument, *side)
+                    instrument,
+                    side,
+                    size,
+                    kind,
+                } if opens(ctx, instrument, *side, *size, *kind)
                     && guarded(ctx, self.filings, &self.depeg, instrument).is_some() =>
                 {
                     let (code, why) = guarded(ctx, self.filings, &self.depeg, instrument)
@@ -1550,15 +1568,21 @@ impl Run<'_> {
                     Err(why.to_owned())
                 }
                 Signal::Submit {
-                    instrument, side, ..
-                } if self.day_tripped(ctx) && opens(ctx, instrument, *side) => {
+                    instrument,
+                    side,
+                    size,
+                    kind,
+                } if self.day_tripped(ctx) && opens(ctx, instrument, *side, *size, *kind) => {
                     metrics::counter!(m::REJECTED, "source" => "risk", "code" => "daily_loss")
                         .increment(1);
                     Err(risk::RiskRejection::DailyLoss.to_string())
                 }
                 Signal::Submit {
-                    instrument, side, ..
-                } if opens(ctx, instrument, *side)
+                    instrument,
+                    side,
+                    size,
+                    kind,
+                } if opens(ctx, instrument, *side, *size, *kind)
                     && stale(ctx, self.stale_after_bars, instrument) =>
                 {
                     metrics::counter!(m::REJECTED, "source" => "risk", "code" => "stale")
@@ -3198,6 +3222,137 @@ mod tests {
             .unwrap();
         assert!(r.rejections.is_empty(), "{:?}", r.rejections);
         assert_eq!(r.placed.len(), 5);
+    }
+
+    /// Sells 3 then 1 BTC of `btcusdt` at the first candle (any
+    /// instrument) opening at `hour`.
+    struct Flip {
+        hour: i64,
+        done: bool,
+    }
+    impl Strategy for Flip {
+        fn name(&self) -> &str {
+            "flip"
+        }
+        fn on_candle(&mut self, _: &mut Context, c: &bot_core::Candle) -> Vec<Signal> {
+            if self.done || c.open_time.as_millis() / HOUR != self.hour {
+                return vec![];
+            }
+            self.done = true;
+            let btc = btcusdt().id.clone();
+            vec![
+                market(&btc, bot_core::Side::Sell, dec!(3)),
+                market(&btc, bot_core::Side::Sell, dec!(1)),
+            ]
+        }
+    }
+
+    /// A BTC perpetual held long 2 (basis 200) under each guard that
+    /// refuses opening orders. Selling 3 passes the position (short 1
+    /// after): it opens, so the guard refuses it; selling 1 only reduces,
+    /// so the guard lets it by (whatever the paper broker then says).
+    /// Before the fix only a sell from flat or short counted as opening:
+    /// every guard let the flip through.
+    #[tokio::test]
+    async fn every_opening_guard_refuses_a_sell_that_flips_a_long() {
+        use crate::tests_support::{candle_of, ethusdt};
+        use bot_core::AssetClass;
+        let perp = bot_core::Instrument::new(bot_core::InstrumentSpec {
+            class: AssetClass::Perpetual,
+            ..(*btcusdt()).clone()
+        })
+        .unwrap();
+        let btc = perp.id.clone();
+        let long = Position::from_parts(
+            btc.clone(),
+            Qty::new(dec!(2)),
+            Notional::new(dec!(200)),
+            Notional::ZERO,
+        )
+        .unwrap();
+        let provider = |events: Vec<MarketEvent>| {
+            let mut p = TestProvider::new(events, dec!(0), dec!(0));
+            p.instrument = perp.clone();
+            p.classes = vec![AssetClass::Perpetual, AssetClass::Spot];
+            p.prior = Some(long.clone());
+            p.extra = vec![ethusdt()];
+            p
+        };
+        let with = |first: MarketEvent| {
+            let mut e = vec![first];
+            e.extend(flat_bars(0, 3));
+            e
+        };
+        // Daily loss 10: 2 × 94 − 200 = −12 at hour 2 → tripped.
+        let falling = flat(&["100", "100", "94", "94", "94"]);
+        // Stale 2 bars: BTC bars stop after hour 2, ETH's go on; at ETH's
+        // hour-5 bar BTC's newest is 3 h old.
+        let mut stopped = Vec::new();
+        for n in 0..6 {
+            if n <= 2 {
+                stopped.push(MarketEvent::Candle(candle_of(&btc, n, ["100"; 4])));
+            }
+            stopped.push(MarketEvent::Candle(candle_of(&ethusdt().id, n, ["10"; 4])));
+        }
+        let base = EngineConfig {
+            whitelist: vec![btc.clone(), ethusdt().id.clone()],
+            ..config()
+        };
+        let cases: Vec<(&str, Vec<MarketEvent>, EngineConfig, i64)> = vec![
+            (
+                "delisting",
+                with(delisting(Some(100 * HOUR), 0)),
+                base.clone(),
+                1,
+            ),
+            ("bankruptcy", with(filing(&["1.03"], 0)), base.clone(), 1),
+            ("peg", with(depeg("USDT", true, 0)), base.clone(), 1),
+            (
+                "daily_loss",
+                falling,
+                EngineConfig {
+                    daily_loss: Some(DailyLoss {
+                        limit: Notional::new(dec!(10)),
+                        flatten: false,
+                    }),
+                    ..base.clone()
+                },
+                3,
+            ),
+            (
+                "stale_after_bars",
+                stopped,
+                EngineConfig {
+                    stale_after_bars: Some(2),
+                    ..base.clone()
+                },
+                5,
+            ),
+        ];
+        for (code, events, config, hour) in cases {
+            let mut s = Flip { hour, done: false };
+            let r = run(&provider(events), &mut s, Params::default(), &config)
+                .await
+                .unwrap();
+            let qty = |j: &Rejection| match &j.signal {
+                Signal::Submit {
+                    size: Size::Base(q),
+                    ..
+                } => q.get(),
+                _ => Decimal::ZERO,
+            };
+            let flip: Vec<&Rejection> = r.rejections.iter().filter(|j| qty(j) == dec!(3)).collect();
+            assert_eq!(flip.len(), 1, "{code}: {:?}", r.rejections);
+            assert!(flip[0].reason.contains(code), "{code}: {}", flip[0].reason);
+            assert!(
+                r.rejections
+                    .iter()
+                    .filter(|j| qty(j) == dec!(1))
+                    .all(|j| !j.reason.contains(code)),
+                "{code}: {:?}",
+                r.rejections
+            );
+        }
     }
 
     fn delisting(at: Option<i64>, ts: i64) -> MarketEvent {
