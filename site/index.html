@@ -391,7 +391,9 @@ footer .wrap { display: flex; justify-content: space-between; gap: 16px; flex-wr
           a set time (OKX default 60 s). <code>trade-bot audit</code> replays
           every stored trade against the holdings and matches them with the account, read-only. Local paper runs
           can keep theirs on disk too (<code>[paper] persist = true</code>): a restart carries on with the same
-          cash, positions and margins instead of starting flat.</p></div>
+          cash, positions and margins instead of starting flat. Crashes, lost replies, duplicate and partial
+          fills, cancel races, a failing database and lost streams each have a named offline test per venue
+          (<a href="https://github.com/sc0Vu/trade-bot/blob/main/doc/fault-matrix.md">fault matrix</a>).</p></div>
       <div class="card"><h3><span class="ico">⏻</span>Exits the engine enforces</h3>
         <p>Whatever the strategy does, the engine closes a coin before its delisting, and an optional kill switch
           closes everything once equity falls a set share from its peak. A tripped switch refuses restarts until

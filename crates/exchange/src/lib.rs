@@ -19,6 +19,8 @@ pub mod dividend_watch;
 mod error;
 pub mod etoro;
 pub mod exposure;
+#[cfg(test)]
+mod fault_matrix;
 pub mod fills_mark;
 pub mod hyperliquid;
 pub mod max;

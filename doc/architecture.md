@@ -1290,6 +1290,12 @@ At startup only, it also:
   (`ACCOUNT_CHECK_EVERY`, weight 20), it reads the account and stops if
   coins left it outside the bot, instead of finding out at the next sell.
 
+Each failure reconcile exists for (crash before submit, lost reply, fill
+read twice, partial fill then restart, cancel/fill race, database failure
+after a fill, lost stream, orphan order) is pinned per venue by a named
+test in [the fault matrix](fault-matrix.md), with the venues where a case
+can't arise and why (eToro has no client-id lookup; paper books no venue).
+
 ## Audit
 
 Reconcile checks only what the next trade depends on (open orders, totals).

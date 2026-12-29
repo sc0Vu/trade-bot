@@ -120,6 +120,13 @@ These rules are invariants in the code, not just conventions:
   Binance futures at each bar, Binance spot once a minute while idle (the
   books may hold less of a coin than the account, never more).
   `trade-bot audit` checks the whole record on demand.
+- **Failures are rehearsed per venue.** A crash before a submit, a reply
+  lost after the venue took the order, a fill read twice, a partial fill
+  then restart, a cancel racing a fill, the database failing after a fill,
+  a lost stream, and an unknown order carrying the bot's tag: each has a
+  named offline test for Binance spot, Binance futures, OKX, eToro and
+  persisted paper books ([fault matrix](doc/fault-matrix.md); a test keeps
+  the page in step with the code).
 
 ## Quick start
 
