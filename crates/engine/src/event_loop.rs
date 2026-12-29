@@ -1409,6 +1409,25 @@ mod tests {
         ));
     }
 
+    /// Fault matrix 6, the engine's side: a broker whose books fail to
+    /// store a venue fill errors from settle, and the run stops there
+    /// (not a rejection: the next start's reconcile recovers the fill).
+    /// The buy decided on the first candle fills on the second, so the
+    /// run ends with that error.
+    #[tokio::test]
+    async fn a_books_failure_in_settle_stops_the_run() {
+        let mut provider = TestProvider::new(three_candles(), dec!(0), dec!(0));
+        provider.books_fail_on_fill = true;
+        let (mut s, params) = buy_and_hold("1000");
+        let err = run(&provider, s.as_mut(), params, &config())
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, EngineError::Exchange(ExchangeError::PaperBooks(_))),
+            "{err}"
+        );
+    }
+
     #[tokio::test]
     async fn strategy_starts_with_the_brokers_positions() {
         struct Peek(Option<Position>);

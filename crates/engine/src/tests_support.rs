@@ -66,6 +66,9 @@ pub struct TestProvider {
     /// When set, a cancelled order stays "cancelling" through the next
     /// settle, as a live venue confirms a cancel only on a later poll.
     pub slow_cancel: bool,
+    /// When set, a settle that has fills fails instead of reporting them,
+    /// as a live broker does when its books can't store a venue fill.
+    pub books_fail_on_fill: bool,
     /// The one instrument served; [`btcusdt`] unless a test swaps in, say,
     /// one with a price band.
     pub instrument: Instrument,
@@ -82,6 +85,7 @@ impl TestProvider {
             prior: None,
             recovered: Vec::new(),
             slow_cancel: false,
+            books_fail_on_fill: false,
             instrument: btcusdt(),
         }
     }
@@ -115,6 +119,33 @@ impl Broker for SlowCancel {
     }
     fn cancelling_orders(&self) -> Vec<Order> {
         self.cancelling.clone()
+    }
+}
+
+/// Paper broker whose books fail as soon as a fill has to be stored.
+struct BooksDown(PaperBroker);
+
+#[async_trait]
+impl Broker for BooksDown {
+    async fn submit(&mut self, o: Order) -> Result<OrderId, ExchangeError> {
+        self.0.submit(o).await
+    }
+    async fn cancel(&mut self, id: OrderId) -> Result<(), ExchangeError> {
+        self.0.cancel(id).await
+    }
+    async fn settle(&mut self, e: &MarketEvent) -> Result<Vec<Fill>, ExchangeError> {
+        let fills = self.0.settle(e).await?;
+        if fills.is_empty() {
+            Ok(fills)
+        } else {
+            Err(ExchangeError::PaperBooks("database write failed".into()))
+        }
+    }
+    fn position(&self, i: &InstrumentId) -> Position {
+        self.0.position(i)
+    }
+    fn open_orders(&self) -> Vec<Order> {
+        self.0.open_orders()
     }
 }
 
@@ -232,6 +263,7 @@ impl Provider for TestProvider {
         Ok(match (self.submit_error, &self.prior) {
             (Some(code), _) => Box::new(FailingSubmit(paper, code)),
             (None, Some(p)) => Box::new(Holding(paper, p.clone())),
+            (None, None) if self.books_fail_on_fill => Box::new(BooksDown(paper)),
             (None, None) if self.slow_cancel => Box::new(SlowCancel {
                 paper,
                 cancelling: Vec::new(),
