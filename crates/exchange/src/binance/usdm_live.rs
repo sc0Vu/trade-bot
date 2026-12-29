@@ -3142,11 +3142,13 @@ mod tests {
     /// (20 000). A foreign buy of 1.5 BTC turns it 1 long: |1| − |−0.5| =
     /// 0.5 more = 20 000; a reduce-only sell and a close-position stop add
     /// nothing; an ETHUSDT buy of 1 at 3 000 (not whitelisted, quoted in
-    /// USDT) = 3 000; an untriggered algo sell of 0.1 grows the short
-    /// to 0.6 = 4 000; an XYZUSDC buy (another quote) is unpriced (0); our
-    /// own order (venue id 77) is skipped. 20 000 + 20 000 + 3 000 + 4 000
-    /// = 47 000: a 0.05 short (2 000) fits a 49 000 cap exactly, 0.051
-    /// doesn't.
+    /// USDT) = 3 000; an untriggered algo sell of 0.1 would grow the short
+    /// to 0.6 alone, but not with the buy: the BTC orders together grow
+    /// |position| by at most max(|−0.5 + 1.5|, |−0.5 − 0.1|) − 0.5 = 0.5
+    /// (20 000, not 24 000: both can't add at once); an XYZUSDC buy
+    /// (another quote) is unpriced (0); our own order (venue id 77) is
+    /// skipped. 20 000 + 20 000 + 3 000 = 43 000: a 0.05 short (2 000)
+    /// fits a 45 000 cap exactly, 0.051 doesn't.
     #[tokio::test]
     async fn every_open_futures_order_counts_by_what_it_grows() {
         use crate::account_cap::{AccountCap, AccountRead, Held, OVER_CAP, tests::refused};
@@ -3167,7 +3169,7 @@ mod tests {
         assert_eq!(orders.len(), 7);
         assert_eq!(orders[5].venue_id, "9001");
         assert_eq!(orders[5].client_id.as_deref(), Some("web5"));
-        let mut cap = AccountCap::new(Notional::new(dec!(49000)), std::slice::from_ref(&i))
+        let mut cap = AccountCap::new(Notional::new(dec!(45000)), std::slice::from_ref(&i))
             .unwrap()
             .with_max_age(Duration::ZERO);
         cap.observe(&candle("40000"));

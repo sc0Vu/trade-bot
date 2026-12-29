@@ -30,9 +30,11 @@
 //! what it could add if it filled whole, valued like ours: a spot order by
 //! what it would bring in (a buy its base, a sell its quote at its own
 //! price; cash in the cap's quote = 0; an asset without a whitelisted pair
-//! = unpriced, 0 + warning, as a holding), a margined order on a
-//! whitelisted instrument by how much it grows |position| against the
-//! account's position there ([`exposure::added`]'s rule), on another
+//! = unpriced, 0 + warning, as a holding), margined orders on a
+//! whitelisted instrument by how much they could grow |position| together
+//! against the account's position there (every buy filling, or every
+//! sell: whichever grows it more; one at a time, reductions that together
+//! flip it would count 0), on another
 //! symbol by its own price × quantity when quoted in the cap's quote;
 //! reduce-only orders nothing. Stops count whole (as if triggered). So
 //! another bot's or a person's order already on the venue counts as soon
@@ -516,6 +518,11 @@ impl AccountCap {
             }
         }
         let mut visible = HashSet::new();
+        // Margined orders per instrument: (buys, sells) summed, judged
+        // together below. One at a time against the account's position,
+        // two sells that each only reduce a long but together flip it
+        // would count 0.
+        let mut margined: HashMap<&InstrumentId, (Decimal, Decimal)> = HashMap::new();
         for o in &read.orders {
             let ours =
                 own.contains(&o.venue_id) || o.client_id.as_ref().is_some_and(|c| own.contains(c));
@@ -528,17 +535,13 @@ impl AccountCap {
                 Adds::Nothing => Ok(Notional::ZERO),
                 Adds::Holding(h) => self.value_held(h, instruments),
                 Adds::Position { instrument, qty } => {
-                    match (instruments.get(instrument), self.close(instrument)) {
-                        (Some(i), Some(close)) => {
-                            let held = positions.get(instrument).copied().unwrap_or_default();
-                            let grown =
-                                (held.saturating_add(*qty).abs() - held.abs()).max(Decimal::ZERO);
-                            Ok(i.checked_notional(bot_core::Qty::new(grown), close)
-                                .map(Notional::abs)
-                                .unwrap_or(Notional::new(Decimal::MAX)))
-                        }
-                        _ => Err(ExchangeError::Rejected(NO_PRICE)),
+                    let (buys, sells) = margined.entry(instrument).or_default();
+                    if *qty > Decimal::ZERO {
+                        *buys = buys.saturating_add(*qty);
+                    } else {
+                        *sells = sells.saturating_add(*qty);
                     }
+                    continue;
                 }
             };
             match value {
@@ -548,6 +551,29 @@ impl AccountCap {
                     return Err(e);
                 }
             }
+        }
+        // Any subset of them may fill. |position| grows most when every
+        // buy fills or every sell does (|x| is convex: the extremes of the
+        // subset sums), so the growth is max(|held + buys|, |held +
+        // sells|) − |held|: never less than what any subset adds.
+        for (instrument, (buys, sells)) in margined {
+            let (Some(i), Some(close)) = (instruments.get(instrument), self.close(instrument))
+            else {
+                self.read = None;
+                return Err(ExchangeError::Rejected(NO_PRICE));
+            };
+            let held = positions.get(instrument).copied().unwrap_or_default();
+            let grown = (held
+                .saturating_add(buys)
+                .abs()
+                .max(held.saturating_add(sells).abs())
+                - held.abs())
+            .max(Decimal::ZERO);
+            parts.push(
+                i.checked_notional(bot_core::Qty::new(grown), close)
+                    .map(Notional::abs)
+                    .unwrap_or(Notional::new(Decimal::MAX)),
+            );
         }
         self.read = Some(LastRead {
             at: Instant::now(),
@@ -1168,6 +1194,48 @@ pub(crate) mod tests {
         );
         drop((a, b));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The account holds 2 BTC (long, a margined position) at close 100 =
+    /// 200; foreign orders on it: sell 3, sell 3, buy 1. Each sell alone
+    /// only reduces (|2 − 3| = 1 < 2) and counted 0; both fill → short 4:
+    /// |position| grows by 2 = 200 (all buys: |2 + 1| = 3, grows 1). So
+    /// 200 + 200 + the order ≤ 1000: a 600 buy fits, 600.01 doesn't.
+    #[tokio::test]
+    async fn margined_orders_that_flip_together_count_together() {
+        let btc = spot("BTCUSDT", "BTC");
+        let mut cap =
+            AccountCap::new(Notional::new(dec!(1000)), std::slice::from_ref(&btc)).unwrap();
+        cap.observe(&candle(&btc, dec!(100)));
+        let o = |venue: &str, qty: Decimal| VenueOrder {
+            venue_id: venue.into(),
+            client_id: None,
+            adds: Adds::Position {
+                instrument: btc.id.clone(),
+                qty,
+            },
+        };
+        let read = AccountRead {
+            held: vec![Held::Priced {
+                instrument: btc.id.clone(),
+                qty: dec!(2),
+            }],
+            orders: vec![o("1", dec!(-3)), o("2", dec!(-3)), o("3", dec!(1))],
+        };
+        cap.record(cap.begin_read(), Ok(read), &map(&[&btc]), &HashSet::new())
+            .unwrap();
+        assert_eq!(
+            refused(
+                cap.check(&btc, Qty::ZERO, &buy(&btc, dec!(600.01)), None, [])
+                    .await
+            ),
+            Some(OVER_CAP)
+        );
+        assert!(
+            cap.check(&btc, Qty::ZERO, &buy(&btc, dec!(600)), None, [])
+                .await
+                .is_ok()
+        );
     }
 
     /// The bot's own orders in the read (by venue or client id) are
