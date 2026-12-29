@@ -739,7 +739,10 @@ impl UsdmBroker {
             .collect();
         let client_id = self.client_order_id(&order.id);
         match self.cap.as_mut() {
-            Some(cap) => cap.check(inst, held, order, Some(&client_id), working),
+            Some(cap) => {
+                cap.check(inst, held, order, Some(&client_id), working)
+                    .await
+            }
             None => Ok(()),
         }
     }
@@ -1268,7 +1271,7 @@ impl Broker for UsdmBroker {
             _ => {}
         }
         if let Some(cap) = self.cap.as_mut() {
-            cap.sync(self.open.iter().map(|o| &o.order.id));
+            cap.sync(self.open.iter().map(|o| &o.order.id)).await;
         }
         fills.sort_by_key(|f| f.ts);
         Ok(fills)
@@ -1913,12 +1916,10 @@ impl Provider for UsdmProvider {
             "reconciled with Binance futures"
         );
         let since = Timestamp::from_millis(now_millis());
-        let cap = self
-            .config
-            .account_max
-            .as_ref()
-            .map(|cfg| crate::account_cap::AccountCap::configured(cfg, &instruments))
-            .transpose()?;
+        let cap = match &self.config.account_max {
+            Some(cfg) => Some(crate::account_cap::AccountCap::configured(cfg, &instruments).await?),
+            None => None,
+        };
         let mut broker = UsdmBroker::open(
             client,
             instruments,
@@ -3131,8 +3132,8 @@ mod tests {
     /// own order (venue id 77) is skipped. 20 000 + 20 000 + 3 000 + 4 000
     /// = 47 000: a 0.05 short (2 000) fits a 49 000 cap exactly, 0.051
     /// doesn't.
-    #[test]
-    fn every_open_futures_order_counts_by_what_it_grows() {
+    #[tokio::test]
+    async fn every_open_futures_order_counts_by_what_it_grows() {
         use crate::account_cap::{AccountCap, AccountRead, Held, OVER_CAP, tests::refused};
         let regular: Value = serde_json::from_str(r#"[
             {"symbol":"BTCUSDT","orderId":77,"clientOrderId":"tbx-o-1","side":"SELL","origQty":"9","executedQty":"0","price":"0","stopPrice":"0","reduceOnly":false,"closePosition":false},
@@ -3167,11 +3168,15 @@ mod tests {
         let short = |id: &str, q| order(id, Side::Sell, Size::Base(Qty::new(q)), OrderKind::Market);
         let held = Qty::ZERO;
         assert_eq!(
-            refused(cap.check(&i, held, &short("o-3", dec!(0.051)), None, [])),
+            refused(
+                cap.check(&i, held, &short("o-3", dec!(0.051)), None, [])
+                    .await
+            ),
             Some(OVER_CAP)
         );
         assert!(
             cap.check(&i, held, &short("o-2", dec!(0.05)), None, [])
+                .await
                 .is_ok()
         );
     }

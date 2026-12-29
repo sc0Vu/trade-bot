@@ -1,6 +1,8 @@
-//! Reservations shared by the bots of one machine that trade one venue
-//! account, so `[limits] account_max` holds across them
-//! ([`crate::account_cap`]).
+//! Reservations shared by the bots that trade one venue account, so
+//! `[limits] account_max` holds across them ([`crate::account_cap`]):
+//! kept in a folder on this machine ([`FileStore`], the default) or in
+//! Redis for bots on several machines ([`crate::share_redis`]), both
+//! behind [`ReservationStore`].
 //!
 //! Each bot checks the cap against the account's holdings, which show an
 //! order only once it has filled. Without this, two bots that each pass
@@ -11,7 +13,7 @@
 //! happen under one operating-system lock, so the second bot sees the
 //! first's order before it decides.
 //!
-//! **Layout.** `<dir>` (the caller hashes the account's key, network and
+//! **Layout ([`FileStore`]).** `<dir>` (the caller hashes the account's key, network and
 //! venue into its name: no key on disk) holds `guard.lock` (taken for each
 //! check-and-write, held for file reads and writes only, never across a
 //! venue request), and per running bot `<owner>.json` (its reservations)
@@ -38,10 +40,12 @@
 //! read already shows open (same client order id, or the venue id its
 //! owner noted once placed) is not counted: the read counts the order.
 //!
-//! **Scope.** One machine: the lock is a local file lock. Bots on two
-//! machines sharing one account see each other only through the venue's
-//! open orders (each can still overshoot by one order when both decide
-//! within one read's age). Amounts are in the writer's quote; a
+//! **Scope.** [`FileStore`]: one machine (the lock is a local file lock).
+//! Bots on two machines sharing one account see each other only through
+//! the venue's open orders (each can still overshoot by one order when
+//! both decide within one read's age), unless they share a Redis
+//! (`[limits] share_url`: [`crate::share_redis::RedisStore`], same rule,
+//! a lease lock and heartbeats in place of file locks). Amounts are in the writer's quote; a
 //! reservation in another quote can't be summed and is skipped with one
 //! warning.
 
@@ -52,6 +56,7 @@ use std::fs::{File, OpenOptions, TryLockError};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+#[cfg(test)]
 use std::sync::Mutex;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -142,29 +147,144 @@ impl Reservation {
     }
 }
 
-/// One bot's file.
-#[derive(Debug, Serialize, Deserialize)]
-struct OwnerFile {
-    version: u32,
-    pid: u32,
-    quote: String,
-    orders: Vec<Reservation>,
+/// One owner's reservations as a store keeps them (a file's body, a
+/// Redis hash field's value): JSON, amounts as decimal strings.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct OwnerFile {
+    pub version: u32,
+    /// The writer's process id (display only).
+    pub pid: u32,
+    /// The quote its amounts are in.
+    pub quote: String,
+    pub orders: Vec<Reservation>,
+    /// The owner's name (the file name / hash field), filled on read.
+    #[serde(skip)]
+    pub owner: String,
 }
 
 const VERSION: u32 = 1;
 
+impl OwnerFile {
+    /// This process's reservations `orders` in `quote`.
+    pub fn new(quote: &str, orders: &[Reservation]) -> Self {
+        Self {
+            version: VERSION,
+            pid: std::process::id(),
+            quote: quote.to_owned(),
+            orders: orders.to_vec(),
+            owner: String::new(),
+        }
+    }
+}
+
+/// Another owner as a store found it: its body (or why it couldn't be
+/// read) and whether it is alive.
+#[derive(Debug)]
+pub struct OwnerEntry {
+    pub owner: String,
+    pub alive: bool,
+    pub file: Result<OwnerFile, String>,
+}
+
+/// What [`tidy`] makes of the other owners.
+#[derive(Debug, Default)]
+pub struct Tidied {
+    /// Every other owner's reservations to count (dead owners' working
+    /// ones marked ended, expired ones dropped), owner names filled.
+    pub counted: Vec<OwnerFile>,
+    /// Dead owners whose stored list must change: the new list, or `None`
+    /// to delete it.
+    pub rewrite: Vec<(String, Option<OwnerFile>)>,
+}
+
+/// The rule every store applies to the other owners before counting
+/// (module docs, What counts): a dead owner's working reservations are
+/// marked ended `now`, ended ones older than [`PRUNE_AFTER`] dropped, a
+/// dead owner left with none deleted (with an unreadable body, too). A
+/// live owner's unreadable body is an error: the caller refuses (fail
+/// closed) rather than count it as nothing.
+pub fn tidy(entries: Vec<OwnerEntry>, now: i64) -> io::Result<Tidied> {
+    let mut out = Tidied::default();
+    for e in entries {
+        let mut file = match e.file {
+            Ok(f) => f,
+            Err(why) if e.alive => {
+                return Err(io::Error::other(format!(
+                    "account reservations of {} unreadable: {why}",
+                    e.owner
+                )));
+            }
+            Err(_) => {
+                out.rewrite.push((e.owner, None));
+                continue;
+            }
+        };
+        file.owner = e.owner.clone();
+        if !e.alive {
+            let mut changed = false;
+            for r in &mut file.orders {
+                if r.ended_at.is_none() {
+                    r.ended_at = Some(now);
+                    changed = true;
+                }
+            }
+            let before = file.orders.len();
+            file.orders.retain(|r| !r.expired(now));
+            if file.orders.is_empty() {
+                out.rewrite.push((e.owner, None));
+                continue;
+            }
+            if changed || file.orders.len() != before {
+                out.rewrite.push((e.owner, Some(file.clone())));
+            }
+        }
+        out.counted.push(file);
+    }
+    Ok(out)
+}
+
+/// What a check decides from the other owners' reservations: this bot's
+/// new list, or `None` (refused: nothing of ours written).
+pub type Decide<'a> = dyn for<'o> FnMut(&'o [OwnerFile]) -> Option<Vec<Reservation>> + Send + 'a;
+
+/// Where the reservations of one venue account are kept, shared by the
+/// bots trading it: a folder on this machine ([`FileStore`], the default)
+/// or Redis for bots on several machines
+/// ([`crate::share_redis::RedisStore`]). Both apply [`tidy`]; the cap
+/// ([`crate::account_cap::AccountCap`]) does the counting, so the rule is
+/// one code path.
+#[async_trait::async_trait]
+pub trait ReservationStore: Send + Sync + std::fmt::Debug {
+    /// This bot's owner name.
+    fn owner(&self) -> &str;
+    /// The quote this bot's amounts are in.
+    fn quote(&self) -> &str;
+    /// The clock reservations are stamped with (Redis: the server's).
+    fn clock(&self) -> Clock;
+    /// Under the store's exclusive lock: hands `decide` the other owners'
+    /// reservations (after [`tidy`]); when it returns a list, that list
+    /// becomes this bot's, written before the lock is released, and the
+    /// answer is `true`. `false`: nothing of ours written. An error: no
+    /// decision could be made safely (the caller refuses).
+    async fn reserve(&self, decide: &mut Decide<'_>) -> io::Result<bool>;
+    /// Writes this bot's list outside a check: only ever ends or annotates
+    /// reservations, so a reader that missed it counted more, never less.
+    async fn publish(&self, own: &[Reservation]) -> io::Result<()>;
+    /// The run ends: writes `own` (all ended) as best it can, without
+    /// waiting (called from `Drop`).
+    fn close(&self, own: &[Reservation]);
+}
+
 /// This bot's place in an account's shared folder (module docs). Holding
 /// it keeps the bot visible as alive to the others.
 #[derive(Debug)]
-pub struct AccountShare {
+pub struct FileStore {
     dir: PathBuf,
     owner: String,
     quote: String,
     clock: Clock,
     /// Locked for the run: liveness for the others.
     _live: File,
-    /// Owners whose quote differs, warned once each.
-    warned: Mutex<HashSet<String>>,
 }
 
 /// The folder's lock, held while reading others and writing ours.
@@ -176,7 +296,7 @@ impl Drop for Guard {
     }
 }
 
-impl AccountShare {
+impl FileStore {
     /// Joins the folder `dir` (created if missing) as a new owner counting
     /// in `quote`: takes the liveness lock and writes an empty file, under
     /// the guard (a reader never sees our file without our lock held).
@@ -213,36 +333,18 @@ impl AccountShare {
             quote: quote.to_owned(),
             clock,
             _live: live,
-            warned: Mutex::new(HashSet::new()),
         })
-    }
-
-    /// This bot's owner name (`p<pid>-<start ms>-<n>`).
-    pub fn owner(&self) -> &str {
-        &self.owner
     }
 
     /// Takes the folder's lock (blocks while another bot reads or writes:
     /// file work only, milliseconds).
-    pub fn guard(&self) -> io::Result<Guard> {
+    fn guard(&self) -> io::Result<Guard> {
         guard_at(&self.dir)
     }
 
-    /// What the other bots' reservations add against an account read
-    /// started at `read_started` (ms), less those whose order that read
-    /// already shows open (`visible`: its orders' venue and client ids). Tidies on the way: a dead owner's
-    /// working reservations are marked ended now, expired ones dropped, a
-    /// dead owner with none left deleted. An unreadable file of a live
-    /// owner is an error (the caller refuses: fail closed); a dead one's
-    /// is deleted.
-    pub fn others(
-        &self,
-        _guard: &Guard,
-        read_started: i64,
-        visible: &HashSet<String>,
-    ) -> io::Result<Notional> {
-        let now = self.clock.now();
-        let mut total = Notional::ZERO;
+    /// Every other owner's file, with its liveness.
+    fn entries(&self, _guard: &Guard) -> io::Result<Vec<OwnerEntry>> {
+        let mut out = Vec::new();
         for entry in std::fs::read_dir(&self.dir)? {
             let path = entry?.path();
             let Some(owner) = owner_of(&path) else {
@@ -252,67 +354,12 @@ impl AccountShare {
                 continue;
             }
             let alive = self.alive(&owner)?;
-            let parsed = std::fs::read(&path)
-                .map_err(io::Error::other)
-                .and_then(|b| serde_json::from_slice::<OwnerFile>(&b).map_err(io::Error::other));
-            let mut file = match parsed {
-                Ok(f) => f,
-                Err(e) if alive => {
-                    return Err(io::Error::other(format!(
-                        "account reservations of {owner} unreadable: {e}"
-                    )));
-                }
-                Err(_) => {
-                    self.remove_owner(&owner);
-                    continue;
-                }
-            };
-            if !alive {
-                let mut changed = false;
-                for r in &mut file.orders {
-                    if r.ended_at.is_none() {
-                        r.ended_at = Some(now);
-                        changed = true;
-                    }
-                }
-                let before = file.orders.len();
-                file.orders.retain(|r| !r.expired(now));
-                if file.orders.is_empty() {
-                    self.remove_owner(&owner);
-                    continue;
-                }
-                if changed || file.orders.len() != before {
-                    write_owner(&self.dir, &owner, &file.quote, &file.orders)?;
-                }
-            }
-            if file.quote != self.quote {
-                let first = self
-                    .warned
-                    .lock()
-                    .map(|mut w| w.insert(owner.clone()))
-                    .unwrap_or(false);
-                if first {
-                    tracing::warn!(
-                        other = %owner,
-                        quote = %file.quote,
-                        "another bot on this account counts account_max in another quote: its reservations are skipped"
-                    );
-                }
-                continue;
-            }
-            let counted = file
-                .orders
-                .iter()
-                .filter(|r| r.counts(read_started) && !r.visible_in(visible))
-                .map(|r| r.amount);
-            total = crate::exposure::sum([total, crate::exposure::sum(counted)]);
+            let file = std::fs::read(&path)
+                .map_err(|e| e.to_string())
+                .and_then(|b| serde_json::from_slice::<OwnerFile>(&b).map_err(|e| e.to_string()));
+            out.push(OwnerEntry { owner, alive, file });
         }
-        Ok(total)
-    }
-
-    /// Writes this bot's reservations (replacing the file).
-    pub fn publish(&self, _guard: &Guard, own: &[Reservation]) -> io::Result<()> {
-        write_owner(&self.dir, &self.owner, &self.quote, own)
+        Ok(out)
     }
 
     /// Whether `owner` still holds its liveness lock.
@@ -336,6 +383,59 @@ impl AccountShare {
     fn remove_owner(&self, owner: &str) {
         let _ = std::fs::remove_file(self.dir.join(format!("{owner}.json")));
         let _ = std::fs::remove_file(self.dir.join(format!("{owner}.live")));
+    }
+
+    /// The check-and-write, synchronously (file work only).
+    fn reserve_now(&self, decide: &mut Decide<'_>) -> io::Result<bool> {
+        let guard = self.guard()?;
+        let tidied = tidy(self.entries(&guard)?, self.clock.now())?;
+        for (owner, file) in &tidied.rewrite {
+            match file {
+                Some(f) => write_owner(&self.dir, owner, &f.quote, &f.orders)?,
+                None => self.remove_owner(owner),
+            }
+        }
+        match decide(&tidied.counted) {
+            Some(own) => {
+                write_owner(&self.dir, &self.owner, &self.quote, &own)?;
+                Ok(true)
+            }
+            None => Ok(false),
+        }
+    }
+
+    fn publish_now(&self, own: &[Reservation]) -> io::Result<()> {
+        let _guard = self.guard()?;
+        write_owner(&self.dir, &self.owner, &self.quote, own)
+    }
+}
+
+#[async_trait::async_trait]
+impl ReservationStore for FileStore {
+    fn owner(&self) -> &str {
+        &self.owner
+    }
+
+    fn quote(&self) -> &str {
+        &self.quote
+    }
+
+    fn clock(&self) -> Clock {
+        self.clock.clone()
+    }
+
+    async fn reserve(&self, decide: &mut Decide<'_>) -> io::Result<bool> {
+        self.reserve_now(decide)
+    }
+
+    async fn publish(&self, own: &[Reservation]) -> io::Result<()> {
+        self.publish_now(own)
+    }
+
+    fn close(&self, own: &[Reservation]) {
+        if let Err(e) = self.publish_now(own) {
+            tracing::warn!(error = %e, "account reservations not closed at exit: other bots drop them once they see the run gone");
+        }
     }
 }
 
@@ -361,13 +461,9 @@ fn owner_of(path: &Path) -> Option<String> {
 /// Writes `<owner>.json` whole: to a temporary file, then renamed over,
 /// so a crash mid-write never leaves half a file.
 fn write_owner(dir: &Path, owner: &str, quote: &str, orders: &[Reservation]) -> io::Result<()> {
-    let body = serde_json::to_vec(&OwnerFile {
-        version: VERSION,
-        pid: owner_pid(owner),
-        quote: quote.to_owned(),
-        orders: orders.to_vec(),
-    })
-    .map_err(io::Error::other)?;
+    let mut file = OwnerFile::new(quote, orders);
+    file.pid = owner_pid(owner);
+    let body = serde_json::to_vec(&file).map_err(io::Error::other)?;
     let tmp = dir.join(format!("{owner}.json.tmp"));
     std::fs::write(&tmp, body)?;
     std::fs::rename(&tmp, dir.join(format!("{owner}.json")))
@@ -404,6 +500,97 @@ pub(crate) mod tests {
         }
     }
 
+    /// An in-memory store: owners in one shared map, liveness a flag.
+    /// Stands in for any backend (tests of the counting rule, no
+    /// network): the same [`tidy`], an exclusive lock = the map's mutex.
+    #[derive(Debug)]
+    pub(crate) struct MemoryStore {
+        pub(crate) shared: Arc<Mutex<std::collections::HashMap<String, (bool, OwnerFile)>>>,
+        owner: String,
+        quote: String,
+        clock: Clock,
+    }
+
+    impl MemoryStore {
+        pub(crate) fn join(
+            shared: &Arc<Mutex<std::collections::HashMap<String, (bool, OwnerFile)>>>,
+            owner: &str,
+            quote: &str,
+            clock: Clock,
+        ) -> Self {
+            let mut file = OwnerFile::new(quote, &[]);
+            file.owner = owner.into();
+            shared.lock().unwrap().insert(owner.into(), (true, file));
+            Self {
+                shared: shared.clone(),
+                owner: owner.into(),
+                quote: quote.into(),
+                clock,
+            }
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl ReservationStore for MemoryStore {
+        fn owner(&self) -> &str {
+            &self.owner
+        }
+        fn quote(&self) -> &str {
+            &self.quote
+        }
+        fn clock(&self) -> Clock {
+            self.clock.clone()
+        }
+        async fn reserve(&self, decide: &mut Decide<'_>) -> io::Result<bool> {
+            let mut map = self.shared.lock().unwrap();
+            let entries = map
+                .iter()
+                .filter(|(o, _)| **o != self.owner)
+                .map(|(o, (alive, f))| OwnerEntry {
+                    owner: o.clone(),
+                    alive: *alive,
+                    file: Ok(f.clone()),
+                })
+                .collect();
+            let tidied = tidy(entries, self.clock.now())?;
+            for (owner, file) in tidied.rewrite.iter().cloned() {
+                match file {
+                    Some(f) => {
+                        map.insert(owner, (false, f));
+                    }
+                    None => {
+                        map.remove(&owner);
+                    }
+                }
+            }
+            match decide(&tidied.counted) {
+                Some(own) => {
+                    let mut f = OwnerFile::new(&self.quote, &own);
+                    f.owner = self.owner.clone();
+                    map.insert(self.owner.clone(), (true, f));
+                    Ok(true)
+                }
+                None => Ok(false),
+            }
+        }
+        async fn publish(&self, own: &[Reservation]) -> io::Result<()> {
+            let mut f = OwnerFile::new(&self.quote, own);
+            f.owner = self.owner.clone();
+            self.shared
+                .lock()
+                .unwrap()
+                .insert(self.owner.clone(), (true, f));
+            Ok(())
+        }
+        fn close(&self, own: &[Reservation]) {
+            if let Ok(mut map) = self.shared.lock() {
+                let mut f = OwnerFile::new(&self.quote, own);
+                f.owner = self.owner.clone();
+                map.insert(self.owner.clone(), (false, f));
+            }
+        }
+    }
+
     /// Ended at 10 000 ms: counts for a read started up to 12 000 (2 s
     /// margin), not at 12 001; working always counts; expired 600 s after
     /// its end.
@@ -418,37 +605,82 @@ pub(crate) mod tests {
         assert!(ended.expired(610_001));
     }
 
-    /// Two owners in one folder: each sees the other's reservations only;
-    /// a reservation in another quote is skipped.
+    /// The tidy rule at now = 700 000: a dead owner's working reservation
+    /// is marked ended now and its expired one (ended at 0) dropped
+    /// (rewritten); a dead owner with only expired ones deleted; a dead
+    /// unreadable owner deleted; a live owner untouched (its expired one
+    /// too: only its own bot prunes it); a live unreadable owner an error.
     #[test]
-    fn each_owner_counts_the_others_only() {
-        let dir = temp_dir("others");
-        let clock = Clock::from_fn(|| 1_000);
-        let a = AccountShare::open(&dir, "USDT", clock.clone()).unwrap();
-        let b = AccountShare::open(&dir, "USDT", clock.clone()).unwrap();
-        let c = AccountShare::open(&dir, "USDC", clock).unwrap();
-        let g = a.guard().unwrap();
-        a.publish(&g, &[r("o-1", dec!(300), None)]).unwrap();
-        b.publish(
-            &g,
-            &[r("o-1", dec!(200), None), r("o-2", dec!(50), Some(0))],
+    fn tidy_ends_dead_owners_work_and_drops_what_expired() {
+        let file = |orders: Vec<Reservation>| Ok(OwnerFile::new("USDT", &orders));
+        let entry = |owner: &str, alive, file| OwnerEntry {
+            owner: owner.into(),
+            alive,
+            file,
+        };
+        let t = tidy(
+            vec![
+                entry(
+                    "dead",
+                    false,
+                    file(vec![r("o-1", dec!(5), None), r("o-2", dec!(1), Some(0))]),
+                ),
+                entry("gone", false, file(vec![r("o-3", dec!(1), Some(0))])),
+                entry("junk", false, Err("bad".into())),
+                entry("live", true, file(vec![r("o-4", dec!(2), Some(0))])),
+            ],
+            700_000,
         )
         .unwrap();
-        c.publish(&g, &[r("o-9", dec!(7), None)]).unwrap();
-        // b's o-2 ended at 0: out of a read started at 3 000.
+        let counted: Vec<(&str, Vec<Option<i64>>)> = t
+            .counted
+            .iter()
+            .map(|f| {
+                (
+                    f.owner.as_str(),
+                    f.orders.iter().map(|o| o.ended_at).collect(),
+                )
+            })
+            .collect();
         assert_eq!(
-            a.others(&g, 3_000, &HashSet::new()).unwrap(),
-            Notional::new(dec!(200))
+            counted,
+            [("dead", vec![Some(700_000)]), ("live", vec![Some(0)])]
         );
-        assert_eq!(
-            a.others(&g, 2_000, &HashSet::new()).unwrap(),
-            Notional::new(dec!(250))
-        );
-        assert_eq!(
-            b.others(&g, 3_000, &HashSet::new()).unwrap(),
-            Notional::new(dec!(300))
-        );
-        drop(g);
+        let rewrite: Vec<(&str, Option<usize>)> = t
+            .rewrite
+            .iter()
+            .map(|(o, f)| (o.as_str(), f.as_ref().map(|f| f.orders.len())))
+            .collect();
+        assert_eq!(rewrite, [("dead", Some(1)), ("gone", None), ("junk", None)]);
+        assert!(tidy(vec![entry("live", true, Err("bad".into()))], 0).is_err());
+    }
+
+    /// Two owners in one folder: each sees the other's reservations only.
+    #[test]
+    fn each_owner_sees_the_others_only() {
+        let dir = temp_dir("others");
+        let clock = Clock::from_fn(|| 1_000);
+        let a = FileStore::open(&dir, "USDT", clock.clone()).unwrap();
+        let b = FileStore::open(&dir, "USDT", clock).unwrap();
+        a.publish_now(&[r("o-1", dec!(300), None)]).unwrap();
+        let mut seen = Vec::new();
+        b.reserve_now(&mut |others: &[OwnerFile]| {
+            seen = others
+                .iter()
+                .map(|f| (f.owner.clone(), f.orders.len()))
+                .collect();
+            Some(vec![r("o-9", dec!(1), None)])
+        })
+        .unwrap();
+        assert_eq!(seen, [(a.owner.clone(), 1)]);
+        let mut seen = Vec::new();
+        a.reserve_now(&mut |others: &[OwnerFile]| {
+            seen = others.iter().flat_map(|f| f.orders.clone()).collect();
+            None
+        })
+        .unwrap();
+        assert_eq!(seen, [r("o-9", dec!(1), None)]);
+        drop((a, b));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -1222,6 +1222,78 @@ pub struct LimitsSection {
     /// Order routes only (a local paper run has no account: refused).
     #[serde(default)]
     pub account_max: Option<Notional>,
+    /// A Redis that the bots sharing one venue account reach, on any
+    /// machine, for their `account_max` reservations (instead of the
+    /// per-machine folder): `rediss://host:port/db` (TLS), or `redis://`
+    /// to a loopback host only; no password in the URL. Needs
+    /// `account_max`.
+    #[serde(default)]
+    pub share_url: Option<String>,
+    /// The environment variable holding the Redis password (never in a
+    /// file); default [`SHARE_PASSWORD_VAR`]. Required unless `share_url`
+    /// is loopback.
+    #[serde(default)]
+    pub share_password_env: Option<String>,
+}
+
+/// Default env var of the `[limits] share_url` Redis password.
+pub const SHARE_PASSWORD_VAR: &str = "TRADEBOT_SHARE_PASSWORD";
+
+impl LimitsSection {
+    /// The variable the Redis password is read from, when `share_url` is
+    /// set.
+    pub fn share_password_var(&self) -> Option<String> {
+        self.share_url.as_ref().map(|_| {
+            self.share_password_env
+                .clone()
+                .unwrap_or_else(|| SHARE_PASSWORD_VAR.to_owned())
+        })
+    }
+
+    /// Whether `share_url` points at this machine (a password optional).
+    pub fn share_is_loopback(&self) -> bool {
+        self.share_url.as_deref().is_some_and(|u| {
+            let rest = u.split_once("://").map_or(u, |(_, r)| r);
+            let authority = rest.split(['/', '?']).next().unwrap_or_default();
+            let host_port = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
+            let host = match host_port.strip_prefix('[') {
+                Some(v6) => v6.split(']').next().unwrap_or_default(),
+                None => host_port.split(':').next().unwrap_or_default(),
+            };
+            exchange::share_redis::is_loopback(host)
+        })
+    }
+
+    /// Checks `share_url` and its password variable's name.
+    fn validate(&self) -> anyhow::Result<()> {
+        if let Some(url) = &self.share_url {
+            if self.account_max.is_none() {
+                bail!("limits.share_url shares account_max reservations: set limits.account_max");
+            }
+            exchange::share_redis::check_url(url).map_err(|e| anyhow::anyhow!("limits.{e}"))?;
+        } else if self.share_password_env.is_some() {
+            bail!("limits.share_password_env needs limits.share_url");
+        }
+        if let Some(name) = &self.share_password_env {
+            let ok = !name.is_empty()
+                && name
+                    .chars()
+                    .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')
+                && !name.starts_with(|c: char| c.is_ascii_digit());
+            if !ok {
+                bail!(
+                    "limits.share_password_env {name:?}: an environment variable name (A-Z, 0-9, _)"
+                );
+            }
+            if name.starts_with("BOT_") || name == API_TOKEN_VAR {
+                bail!(
+                    "limits.share_password_env {name:?}: BOT_* is the config layer and \
+                     {API_TOKEN_VAR} the API's token; name another variable"
+                );
+            }
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -1365,6 +1437,7 @@ impl Config {
         if self.limits.account_max.is_some_and(|n| !n.is_positive()) {
             bail!("limits.account_max must be positive");
         }
+        self.limits.validate()?;
         if let Some(level) = &self.log.level {
             tracing_subscriber::EnvFilter::try_new(level)
                 .with_context(|| format!("log.level {level:?} is not a valid filter"))?;
@@ -2836,6 +2909,54 @@ mod tests {
             ] {
                 assert!(with(bad).is_err(), "{bad}");
             }
+            Ok(())
+        });
+    }
+
+    /// `[limits] share_url`: with account_max only; `rediss://` anywhere,
+    /// `redis://` to loopback only; no password in the URL (it names
+    /// none of it in the error); the password variable defaults to
+    /// TRADEBOT_SHARE_PASSWORD, may be renamed, never to BOT_* or a bad
+    /// name, and isn't allowed without share_url.
+    #[test]
+    fn the_shared_reservations_redis_is_tls_off_loopback() {
+        Jail::expect_with(|_| {
+            let with =
+                |extra: &str| parse(&format!("{MIN}\n[limits]\naccount_max = \"5000\"\n{extra}"));
+            let ok = with("share_url = \"rediss://cache.example.net:6380/0\"").unwrap();
+            assert_eq!(
+                ok.limits.share_password_var().as_deref(),
+                Some(SHARE_PASSWORD_VAR)
+            );
+            assert!(!ok.limits.share_is_loopback());
+            let local = with("share_url = \"redis://127.0.0.1:6379/1\"").unwrap();
+            assert!(local.limits.share_is_loopback());
+            let named = with(
+                "share_url = \"rediss://cache.example.net\"\nshare_password_env = \"BOTS_REDIS_PW\"",
+            )
+            .unwrap();
+            assert_eq!(
+                named.limits.share_password_var().as_deref(),
+                Some("BOTS_REDIS_PW")
+            );
+            assert_eq!(with("").unwrap().limits.share_password_var(), None);
+            for bad in [
+                "share_url = \"redis://10.1.2.3:6379\"",
+                "share_url = \"rediss://:hunter2@cache.example.net\"",
+                "share_url = \"rediss://cache.example.net/#insecure\"",
+                "share_url = \"https://cache.example.net\"",
+                "share_url = \"rediss://cache.example.net\"\nshare_password_env = \"BOT_PW\"",
+                "share_url = \"rediss://cache.example.net\"\nshare_password_env = \"pw\"",
+                "share_password_env = \"PW\"",
+            ] {
+                let e = with(bad).unwrap_err();
+                assert!(!format!("{e:#}").contains("hunter2"), "{e:#}");
+            }
+            let e = parse(&format!(
+                "{MIN}\n[limits]\nshare_url = \"rediss://cache.example.net\""
+            ))
+            .unwrap_err();
+            assert!(format!("{e:#}").contains("account_max"), "{e:#}");
             Ok(())
         });
     }

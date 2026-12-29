@@ -304,18 +304,52 @@ fn instrument_locks(
 }
 
 /// `[limits] account_max` for an order route, with the reservations
-/// folder shared by every bot on this machine trading the same account
-/// (keys, network, venue: [`books_lock::account_share_dir`]), so their
-/// orders together stay under the cap.
-fn account_max(cfg: &config::Config, route: Route) -> Option<exchange::account_cap::AccountMax> {
-    let max = cfg.limits.account_max?;
+/// every bot trading the same account (keys, network, venue:
+/// [`books_lock::account_share_key`]) shares, so their orders together
+/// stay under the cap: a folder on this machine, or the Redis at
+/// `[limits] share_url` (password from `share_password_env`, required
+/// unless the host is loopback).
+fn account_max(
+    cfg: &config::Config,
+    route: Route,
+) -> anyhow::Result<Option<exchange::account_cap::AccountMax>> {
+    use exchange::account_cap::Share;
+    let Some(max) = cfg.limits.account_max else {
+        return Ok(None);
+    };
     let venue = cfg.whitelist.first().map(|id| id.venue().to_string());
-    let share_dir = order_account(cfg, route)
-        .zip(venue)
-        .map(|((account, network), venue)| {
-            books_lock::account_share_dir(&account, &network, &venue, Path::new("data"))
-        });
-    Some(exchange::account_cap::AccountMax { max, share_dir })
+    let Some(((account, network), venue)) = order_account(cfg, route).zip(venue) else {
+        return Ok(Some(exchange::account_cap::AccountMax::alone(max)));
+    };
+    let share = match (&cfg.limits.share_url, cfg.limits.share_password_var()) {
+        (Some(url), Some(var)) => {
+            let password = std::env::var(&var)
+                .ok()
+                .filter(|p| !p.is_empty())
+                .map(exchange::share_redis::SharePassword::new);
+            if password.is_none() && !cfg.limits.share_is_loopback() {
+                anyhow::bail!(
+                    "[limits] share_url: {var} is not set (the Redis password comes from the \
+                     environment only; required off loopback)"
+                );
+            }
+            Share::Redis {
+                url: url.clone(),
+                password,
+                account: books_lock::account_share_key(&account, &network, &venue),
+            }
+        }
+        _ => Share::Dir(books_lock::account_share_dir(
+            &account,
+            &network,
+            &venue,
+            Path::new("data"),
+        )),
+    };
+    Ok(Some(exchange::account_cap::AccountMax {
+        max,
+        share: Some(share),
+    }))
 }
 
 /// A Binance spot run on `network` (gated by [`preflight::route`]).
@@ -342,7 +376,7 @@ async fn run_spot(cfg: config::Config, route: Route, cancel_orphans: bool) -> an
             max_outage: std::time::Duration::from_secs(cfg.exchange.max_outage_secs),
             user_stream: cfg.exchange.user_stream,
             earn: cfg.earn.to_exchange(),
-            account_max: account_max(&cfg, route),
+            account_max: account_max(&cfg, route)?,
         },
         creds,
         cfg.whitelist.clone(),
@@ -445,7 +479,7 @@ async fn run_okx(
             max_outage: std::time::Duration::from_secs(cfg.exchange.max_outage_secs),
             http_timeout: std::time::Duration::from_secs(cfg.exchange.http_timeout_secs),
             cancel_after: preflight::cancel_after(&cfg, route)?,
-            account_max: account_max(&cfg, route),
+            account_max: account_max(&cfg, route)?,
         },
         creds,
         cfg.whitelist.clone(),
@@ -1165,7 +1199,7 @@ async fn run_usdm_orders(
             mode: perp.margin,
             per_symbol: perp.overrides().clone(),
             cancel_after: preflight::cancel_after(&cfg, Route::UsdmOrders(network))?,
-            account_max: account_max(&cfg, Route::UsdmOrders(network)),
+            account_max: account_max(&cfg, Route::UsdmOrders(network))?,
         },
         creds,
         cfg.whitelist.clone(),
@@ -1274,7 +1308,7 @@ async fn run_etoro(cfg: config::Config, network: Network, cfd: bool) -> anyhow::
             splits: etoro_splits(&cfg)?,
             dividends: dividends::for_run(&exchange::etoro::VENUE.parse()?)?,
             cfd,
-            account_max: account_max(&cfg, route),
+            account_max: account_max(&cfg, route)?,
         },
         cfg.whitelist.clone(),
         books.clone(),

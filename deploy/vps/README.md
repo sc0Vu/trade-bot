@@ -208,6 +208,16 @@ trade-bot service install --config config/eth.toml --env-file ~/.trade-bot.env
 - **Never let two bots trade the same symbol on the same account.** Each
   bot's books record only its own fills, so they would disagree with the
   account and the bot stops (or refuses to start).
+- **Sharing one account's cap (`[limits] account_max`).** Bots on this
+  server that trade one account count each other's orders through
+  `data/locks/`. Bots on *different* servers see each other only once an
+  order is on the venue (both can overshoot by one order when they decide
+  within ~5 s of each other), unless they share a Redis: `[limits]
+  share_url = "rediss://…"` with the password in the env file
+  (`TRADEBOT_SHARE_PASSWORD=…`). Use TLS (`rediss://`) for any Redis not
+  on the same machine. The strongest guarantee is still one sub-account
+  per bot, each funded with only its share: then the venue itself refuses
+  anything past it.
 - **API ports:** if `[api]` is on, give each bot its own `listen` port.
 - **Rate limits are shared.** Binance counts request weight per IP. Each
   bot budgets 80% of the limit and also reads Binance's count for the whole

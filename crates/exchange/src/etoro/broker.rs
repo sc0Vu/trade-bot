@@ -833,7 +833,7 @@ impl EtoroBroker {
             })
             .collect();
         match self.cap.as_mut() {
-            Some((cap, _)) => cap.check(inst, held, order, None, working),
+            Some((cap, _)) => cap.check(inst, held, order, None, working).await,
             None => Ok(()),
         }
     }
@@ -1017,7 +1017,7 @@ impl EtoroBroker {
         if kind == LegKind::Open
             && let Some((cap, _)) = self.cap.as_mut()
         {
-            cap.placed(&order.id, &order_id.to_string());
+            cap.placed(&order.id, &order_id.to_string()).await;
         }
         Ok(VenueOrder {
             client_id: client_id.to_owned(),
@@ -1840,7 +1840,7 @@ impl Broker for EtoroBroker {
             }
         }
         if let Some((cap, _)) = self.cap.as_mut() {
-            cap.sync(self.open.iter().map(|o| &o.order.id));
+            cap.sync(self.open.iter().map(|o| &o.order.id)).await;
         }
         // Idempotent: a split booked at start comes back as `None`.
         let idle: Vec<Split> = self
@@ -4008,8 +4008,8 @@ mod tests {
     /// is unpriced (0); ours (order 503) is skipped; a queued open by
     /// amount 40 = 40. 15.7 + 50 + 500 + 40 = 605.7: a 4.3 buy fits a 610
     /// cap exactly, 4.31 doesn't.
-    #[test]
-    fn the_account_cap_counts_the_portfolios_waiting_orders() {
+    #[tokio::test]
+    async fn the_account_cap_counts_the_portfolios_waiting_orders() {
         use crate::account_cap::{AccountCap, AccountRead, OVER_CAP, tests::refused};
         let pnl = r#"{"clientPortfolio":{"positions":[{"positionID":1,"instrumentID":100000,"isBuy":true,"leverage":1,"units":0.000314,"settlementTypeID":1}],
             "orders":[{"orderId":500,"instrumentId":100000,"isBuy":true,"amount":0,"units":0.001,"leverage":1,"rate":60000},
@@ -4035,11 +4035,15 @@ mod tests {
         let buy = |id: &str, q| order(id, Side::Buy, Size::Quote(Notional::new(q)));
         let i = btc();
         assert_eq!(
-            refused(cap.check(&i, Qty::ZERO, &buy("o-2", dec!(4.31)), None, [])),
+            refused(
+                cap.check(&i, Qty::ZERO, &buy("o-2", dec!(4.31)), None, [])
+                    .await
+            ),
             Some(OVER_CAP)
         );
         assert!(
             cap.check(&i, Qty::ZERO, &buy("o-1", dec!(4.3)), None, [])
+                .await
                 .is_ok()
         );
     }

@@ -109,20 +109,29 @@ pub(crate) fn instrument_lock_path(
         .join(format!("instrument-{hex}.lock"))
 }
 
+/// The hash naming one venue account's shared `[limits] account_max`
+/// reservations: over account (its keys' values: never stored), network
+/// and venue (Binance spot and USDⓈ-M share a key but not a wallet).
+/// Folder name on this machine, key prefix in a shared Redis.
+pub(crate) fn account_share_key(account: &str, network: &str, venue: &str) -> String {
+    let digest = Sha256::digest(format!("{account}\n{network}\n{venue}").as_bytes());
+    digest.iter().take(16).map(|b| format!("{b:02x}")).collect()
+}
+
 /// `data_dir/locks/account-<hash>/`: the `[limits] account_max`
-/// reservations folder (`exchange::account_share`) of one account, the
-/// hash over account (its keys' values: never on disk), network and venue
-/// (Binance spot and USDⓈ-M share a key but not a wallet). Every bot on
-/// this machine trading that account meets there.
+/// reservations folder (`exchange::account_share`) of one account
+/// ([`account_share_key`]). Every bot on this machine trading that
+/// account meets there.
 pub(crate) fn account_share_dir(
     account: &str,
     network: &str,
     venue: &str,
     data_dir: &Path,
 ) -> PathBuf {
-    let digest = Sha256::digest(format!("{account}\n{network}\n{venue}").as_bytes());
-    let hex: String = digest.iter().take(16).map(|b| format!("{b:02x}")).collect();
-    data_dir.join("locks").join(format!("account-{hex}"))
+    data_dir.join("locks").join(format!(
+        "account-{}",
+        account_share_key(account, network, venue)
+    ))
 }
 
 /// Locks `path` (creating it and its folder) and writes this process's id
@@ -261,5 +270,10 @@ mod tests {
             a,
             account_share_dir("keyA\nsecretA", "Demo", "binance-usdm", d)
         );
+        // The Redis prefix is the folder's hash: one name per account.
+        let key = account_share_key("keyA\nsecretA", "Demo", "binance");
+        assert_eq!(a, d.join("locks").join(format!("account-{key}")));
+        assert_eq!(key.len(), 32);
+        assert!(!key.contains("keyA"));
     }
 }

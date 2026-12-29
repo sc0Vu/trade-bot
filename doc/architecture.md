@@ -357,10 +357,41 @@ bot refuses opening orders (fail closed). Reservations in another quote
 can't be summed and are skipped (warned once). A reservation whose order
 the account read already shows open (its client order id, or the venue
 id the owner noted once placed: eToro has no client ids) is counted
-there, not again. Bots on different machines see each other only through
-the venue: an order counts for the other once it shows in the other's
-account read, so both can still overshoot by one order when they decide
-within one read's age (≤ 5 s) of each other.
+there, not again. Without more, bots on different machines see each
+other only through the venue: an order counts for the other once it shows
+in the other's account read, so both can still overshoot by one order when
+they decide within one read's age (≤ 5 s) of each other.
+
+The store is a trait (`exchange::account_share::ReservationStore`):
+`FileStore` is the folder above; with `[limits] share_url` it is
+`exchange::share_redis::RedisStore`, a Redis every machine reaches. The
+cap does the counting either way (one rule, one code path, tested through
+an in-memory store); a store only hands the others' reservations to the
+check under its lock and writes the new list. Redis layout: one hash per
+account (`tradebot:share:{<account hash>}:res`, field = owner, value = the
+same JSON as a file, amounts as decimal strings; the hash tag keeps a
+Cluster on one slot), a heartbeat key per bot (15 s expiry, renewed every
+5 s from a task) in place of the file lock, and a lock key. Redis's Lua
+numbers are doubles (exact only to 2^53), so the sum is not done in a
+script: the bot takes the lock with `SET NX PX` and a random token (a 10 s
+lease), reads every owner and heartbeat, sums in `Decimal`, and writes
+through one script that applies the write only if the lock still holds
+its token, then releases it. Only string compares happen in Lua; a lease
+that ran out meanwhile makes the write a no-op and the order is refused.
+Writes that only end our reservations need no lock (a reader that missed
+one counted more). A bot whose heartbeat expired is dead: its working
+reservations are marked ended (written back only if its heartbeat is still
+missing at that instant) and age out by the same rule. Reservations are
+stamped with Redis's clock (`TIME`, re-measured at each heartbeat), so
+machine clocks don't stretch the 2 s margin. Plain `redis://` only to a
+loopback host, else `rediss://`: the amounts aren't secret, but anyone on
+the path of a plain connection could answer a read with no reservations
+(bots overshoot) or with fake ones (bots refuse everything), and the
+password would cross in clear. The password comes from an env var only.
+Redis unreachable, a timeout (2 s per command), the lock busy past 3 s or
+a lost lease → opening orders refused (`SHARE_FAILED`, warned once per
+streak). One sub-account per bot, each funded with its share, stays the
+strongest guarantee: the venue enforces it.
 What each broker reads: Binance spot and Binance.US every coin balance
 (`/api/v3/account`), OKX every currency's `cashBal`
 (`/api/v5/account/balance`), Binance USDⓈ-M every open position

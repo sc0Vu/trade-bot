@@ -413,6 +413,24 @@ pub fn check_loaded(
             missing.join(", ")
         )));
     }
+    // The Redis for shared account_max reservations: its password's
+    // variable by name only (never the value).
+    if let Some(var) = cfg.limits.share_password_var() {
+        let url = cfg.limits.share_url.as_deref().unwrap_or_default();
+        if set(&var) {
+            found.push(Finding::Ok(format!(
+                "account_max reservations shared via {url} (password: {var} set)"
+            )));
+        } else if cfg.limits.share_is_loopback() {
+            found.push(Finding::Note(format!(
+                "account_max reservations shared via {url} (loopback; {var} not set: no password)"
+            )));
+        } else {
+            found.push(Finding::Fail(format!(
+                "[limits] share_url: {var} not set (the Redis password comes from the environment only)"
+            )));
+        }
+    }
     // `run` asks for the token when it serves the API or keeps books.
     let with_books = route
         .as_ref()
@@ -630,6 +648,43 @@ mod tests {
             fails(&check_loaded(&parsed(SPOT), false, &blank, &nothing)).len(),
             1
         );
+    }
+
+    /// `[limits] share_url`: the password variable is named, its value
+    /// never shown; unset off loopback fails, on loopback is a note.
+    #[test]
+    fn the_shared_reservations_password_is_named_never_shown() {
+        let with = |url: &str| {
+            parsed(&format!(
+                "{SPOT}\n[limits]\naccount_max = \"5000\"\nshare_url = \"{url}\""
+            ))
+        };
+        let remote = with("rediss://cache.example.net:6380/0");
+        let pw = |n: &str| match n {
+            "TRADEBOT_SHARE_PASSWORD" => Some("s3cret-value".to_owned()),
+            _ => binance_keys(n),
+        };
+        let found = check_loaded(&remote, false, &pw, &nothing);
+        assert!(fails(&found).is_empty(), "{found:?}");
+        assert!(!format!("{found:?}").contains("s3cret-value"));
+        assert!(
+            found.contains(&Finding::Ok(
+                "account_max reservations shared via rediss://cache.example.net:6380/0 \
+             (password: TRADEBOT_SHARE_PASSWORD set)"
+                    .into()
+            ))
+        );
+        let f = check_loaded(&remote, false, &binance_keys, &nothing);
+        let f = fails(&f);
+        assert_eq!(f.len(), 1, "{f:?}");
+        assert!(f[0].contains("TRADEBOT_SHARE_PASSWORD not set"), "{f:?}");
+        let local = check_loaded(
+            &with("redis://127.0.0.1:6379/0"),
+            false,
+            &binance_keys,
+            &nothing,
+        );
+        assert!(fails(&local).is_empty(), "{local:?}");
     }
 
     /// `--live` checks the config's two locks; a live config passes with

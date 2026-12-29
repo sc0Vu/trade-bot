@@ -269,7 +269,10 @@ impl BinanceBroker {
             .collect();
         let client_id = self.client_order_id(&order.id);
         match self.cap.as_mut() {
-            Some(cap) => cap.check(inst, held, order, Some(&client_id), working),
+            Some(cap) => {
+                cap.check(inst, held, order, Some(&client_id), working)
+                    .await
+            }
             None => Ok(()),
         }
     }
@@ -903,7 +906,7 @@ impl Broker for BinanceBroker {
         }
         fills.sort_by_key(|f| f.ts);
         if let Some(cap) = self.cap.as_mut() {
-            cap.sync(self.open.iter().map(|o| &o.order.id));
+            cap.sync(self.open.iter().map(|o| &o.order.id)).await;
         }
         if let Some((every, last)) = self.account_check.as_mut()
             && matches!(event, MarketEvent::Candle(_))

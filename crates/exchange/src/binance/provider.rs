@@ -361,10 +361,9 @@ impl Provider for BinanceSpotProvider {
         .with_recovered(r.fills)
         .with_account_check(super::broker::ACCOUNT_CHECK_EVERY);
         let broker = match &self.config.account_max {
-            Some(cfg) => broker.with_account_cap(crate::account_cap::AccountCap::configured(
-                cfg,
-                &cap_instruments,
-            )?),
+            Some(cfg) => broker.with_account_cap(
+                crate::account_cap::AccountCap::configured(cfg, &cap_instruments).await?,
+            ),
             None => broker,
         };
         let broker = match (self.config.earn, quote) {

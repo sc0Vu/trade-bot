@@ -14,6 +14,7 @@ base64.workspace = true
 hex.workspace = true
 hmac.workspace = true
 metrics.workspace = true
+redis.workspace = true
 reqwest.workspace = true
 ring.workspace = true
 rust_decimal.workspace = true
@@ -22,7 +23,7 @@ serde_json.workspace = true
 sha2.workspace = true
 storage.workspace = true
 thiserror.workspace = true
-tokio = { workspace = true, features = ["time", "net", "sync"] }
+tokio = { workspace = true, features = ["time", "net", "sync", "rt"] }
 tokio-tungstenite.workspace = true
 tracing.workspace = true
 uuid.workspace = true
@@ -34,6 +35,8 @@ uuid.workspace = true
 vendored-tls = ["reqwest/native-tls-vendored", "tokio-tungstenite/native-tls-vendored"]
 
 [dev-dependencies]
+# Runs the Redis share's Lua scripts against a fake `redis.call` (no server).
+mlua.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
 metrics-util.workspace = true
 rust_decimal_macros.workspace = true

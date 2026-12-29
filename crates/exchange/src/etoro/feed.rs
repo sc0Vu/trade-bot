@@ -622,7 +622,7 @@ impl Provider for EtoroProvider {
             Some(cfg) => {
                 let universe: Vec<Instrument> =
                     instruments.iter().map(|(i, _)| i.clone()).collect();
-                Some(crate::account_cap::AccountCap::configured(cfg, &universe)?)
+                Some(crate::account_cap::AccountCap::configured(cfg, &universe).await?)
             }
             None => None,
         };

@@ -295,6 +295,17 @@ delist_exit_hours = 24
 # OKX spot (cashBal), eToro (portfolio units; instruments outside the
 # whitelist count 0). Refused on local paper runs, which have no account.
 # account_max = "20000"
+# Bots on several machines trading one account: a Redis they all reach
+# holds the reservations instead (same rule; checked and reserved under one
+# Redis lock, summed in exact decimals by the bot; a heartbeat per bot, so a
+# crashed bot's unfilled reservations age out). rediss:// (TLS) anywhere,
+# plain redis:// only to a loopback host; no password in the URL: it comes
+# from the env var share_password_env names (default
+# TRADEBOT_SHARE_PASSWORD), required unless loopback. Redis unreachable →
+# opening orders refused. Keys carry a hash of the account, never the key.
+# Strongest guarantee still: one sub-account per bot, funded with its share.
+# share_url = "rediss://cache.example.net:6380/0"
+# share_password_env = "TRADEBOT_SHARE_PASSWORD"
 
 # Market-wide series handed to the strategy (`ctx.indicator`, Rhai
 # `ctx.indicator(series)`), as a backtest's --indicators does. Off by

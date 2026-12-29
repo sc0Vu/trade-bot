@@ -55,6 +55,11 @@ rhai = { version = "1.27.0", features = ["sync", "no_float", "decimal", "no_time
 # (invariant 1; see strategy::script::lua).
 mlua = { version = "0.12.3", features = ["lua54", "vendored", "send"] }
 ring = "0.17.14"
+# Redis for `[limits] share_url` (account reservations across machines):
+# tokio + native-tls (the TLS every other client here uses; the
+# `vendored-tls` feature vendors it for redis too, one native-tls crate),
+# connection-manager (reconnects), script (EVALSHA).
+redis = { version = "1.8.6", default-features = false, features = ["tokio-native-tls-comp", "connection-manager", "script"] }
 reqwest = { version = "0.13.5", default-features = false, features = ["native-tls", "http2", "query"] }
 rust_decimal = "1.43.0"
 rust_decimal_macros = "1.40.0"

@@ -226,12 +226,10 @@ impl Provider for OkxProvider {
             .into_iter()
             .filter(|i| self.universe.contains(&i.id))
             .collect();
-        let cap = self
-            .config
-            .account_max
-            .as_ref()
-            .map(|cfg| crate::account_cap::AccountCap::configured(cfg, &instruments))
-            .transpose()?;
+        let cap = match &self.config.account_max {
+            Some(cfg) => Some(crate::account_cap::AccountCap::configured(cfg, &instruments).await?),
+            None => None,
+        };
         let mut broker = OkxBroker::open(
             client,
             instruments,
