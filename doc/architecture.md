@@ -1449,8 +1449,10 @@ offline.
   Strategy state is fresh: only the latest state is stored.
 - **Compared, never hidden.** `explain::compare` matches each replayed
   order to the journal row with the same instrument, side and decision time
-  (`created_at` = the event's ts on every broker), then compares their fills
-  in total (units, average price via `Instrument`, fees) and says the time
+  (`created_at` = the event's ts on every broker; eToro's legs of one order,
+  `<id>.c<k>` closes and `<id>.t<k>` take-profits, are one row under `<id>`),
+  then compares their fills in total (units, average price via `Instrument`,
+  fees summed per asset) and says the time
   gap. Paper books have no journal: fills match by instrument, side and
   time. Verdicts: reproduced, differs, only in replay, only in books. Books
   items outside the replay's span aren't compared; an order decided before

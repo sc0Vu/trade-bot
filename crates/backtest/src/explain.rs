@@ -422,14 +422,43 @@ fn filled(fills: &[&Fill], instrument: Option<&Instrument>) -> Filled {
         (Some(n), Some(i)) if qty.is_positive() => i.price_for(n, qty).ok(),
         _ => None,
     };
-    let mut fees = Vec::new();
+    // Summed per asset (a venue order filled in several trades, or
+    // journalled as several rows, pays one total in each).
+    let mut fees: Vec<Fee> = Vec::new();
     for f in fills {
-        fees.push(fee_text(&f.fee));
+        let same = fees.iter_mut().find(|g| match (&**g, &f.fee) {
+            (Fee::Base(_), Fee::Base(_)) | (Fee::Quote(_), Fee::Quote(_)) => true,
+            (
+                Fee::Other {
+                    asset: a, value: x, ..
+                },
+                Fee::Other {
+                    asset: b, value: y, ..
+                },
+            ) => a == b && x.is_some() == y.is_some(),
+            _ => false,
+        });
+        match (same, &f.fee) {
+            (Some(Fee::Base(q)), Fee::Base(r)) => *q += *r,
+            (Some(Fee::Quote(n)), Fee::Quote(m)) => *n += *m,
+            (
+                Some(Fee::Other { amount, value, .. }),
+                Fee::Other {
+                    amount: a,
+                    value: v,
+                    ..
+                },
+            ) => {
+                *amount += *a;
+                *value = value.zip(*v).map(|(x, y)| x + y);
+            }
+            _ => fees.push(f.fee.clone()),
+        }
     }
     Filled {
         qty,
         price,
-        fees: fees.join(" + "),
+        fees: fees.iter().map(fee_text).collect::<Vec<_>>().join(" + "),
     }
 }
 
@@ -460,12 +489,41 @@ fn filled_text(f: &Filled) -> String {
     format!("{} @ {price}, fee {}", f.qty.get().normalize(), f.fees)
 }
 
+/// A books order as [`compare`] matches it: the journal rows of one venue
+/// order (eToro's `.c<k>` closes / `.t<k>` take-profits of one decision)
+/// under their shared base client id.
+struct BooksOrder<'a> {
+    client_id: &'a str,
+    rows: Vec<&'a str>,
+    instrument: InstrumentId,
+    side: Side,
+    created_at: Timestamp,
+}
+
+/// `id` without an eToro leg suffix (`.c<k>` close, `.t<k>` take-profit):
+/// the client id the engine's order was sent under.
+fn journal_base(id: &str) -> &str {
+    match id.rsplit_once('.') {
+        Some((base, leg))
+            if leg.len() > 1
+                && matches!(leg.as_bytes()[0], b'c' | b't')
+                && leg[1..].bytes().all(|b| b.is_ascii_digit()) =>
+        {
+            base
+        }
+        _ => id,
+    }
+}
+
 /// Holds `trace` against a run's books (module docs). Only books items
 /// the replay could have made are compared: orders decided and fills made
 /// from the trace's first step to its last. An order of the books is the
 /// replay's when instrument, side and decision time agree; its fills are
 /// then compared in total (units, average price, fees). Fills without a
 /// journal id (paper books) are matched by instrument, side and time.
+/// Journal rows of one venue order (eToro: a sell closing several
+/// positions, `<id>.c0`, `<id>.c1`; take-profits `<id>.t<k>`) count as one
+/// order under the base id, their fills summed.
 pub fn compare(trace: &Trace, orders: &[RecordedOrder], fills: &[RecordedFill]) -> Vec<Finding> {
     let (Some(first), Some(last)) = (trace.steps.first(), trace.steps.last()) else {
         return Vec::new();
@@ -473,10 +531,31 @@ pub fn compare(trace: &Trace, orders: &[RecordedOrder], fills: &[RecordedFill]) 
     let (from, to) = (first.at, last.at);
     let instrument = |id: &InstrumentId| trace.instruments.iter().find(|i| i.id == *id);
     let mut out = Vec::new();
-    let books_orders: Vec<&RecordedOrder> = orders
+    // One venue order per decision: eToro journals a market sell as
+    // closes `<id>.c0`, `<id>.c1` … and take-profits as `<id>.t<k>`, rows
+    // of the one order the engine sent (same side, same decision time).
+    let mut books_orders: Vec<BooksOrder> = Vec::new();
+    for o in orders
         .iter()
         .filter(|o| o.created_at >= from && o.created_at <= to)
-        .collect();
+    {
+        let base = journal_base(&o.client_id);
+        match books_orders.iter_mut().find(|b| {
+            b.client_id == base
+                && b.instrument == o.instrument
+                && b.side == o.side
+                && b.created_at == o.created_at
+        }) {
+            Some(b) => b.rows.push(o.client_id.as_str()),
+            None => books_orders.push(BooksOrder {
+                client_id: base,
+                rows: vec![o.client_id.as_str()],
+                instrument: o.instrument.clone(),
+                side: o.side,
+                created_at: o.created_at,
+            }),
+        }
+    }
     let mut taken = vec![false; books_orders.len()];
     // Replay fills not settled through a journal match: compared by key.
     let mut loose: Vec<&Fill> = Vec::new();
@@ -512,7 +591,7 @@ pub fn compare(trace: &Trace, orders: &[RecordedOrder], fills: &[RecordedFill]) 
             continue;
         };
         taken[k] = true;
-        let b = books_orders[k];
+        let b = &books_orders[k];
         out.push(Finding {
             at: o.created_at,
             verdict: Verdict::Reproduced,
@@ -525,7 +604,9 @@ pub fn compare(trace: &Trace, orders: &[RecordedOrder], fills: &[RecordedFill]) 
         });
         let theirs: Vec<&Fill> = fills
             .iter()
-            .filter(|f| f.client_id.as_deref() == Some(b.client_id.as_str()) && f.fill.ts <= to)
+            .filter(|f| {
+                f.client_id.as_deref().is_some_and(|c| b.rows.contains(&c)) && f.fill.ts <= to
+            })
             .map(|f| &f.fill)
             .collect();
         let subject = format!("fill of {}", b.client_id);
@@ -869,6 +950,57 @@ mod tests {
             found.iter().all(|f| f.verdict == Verdict::Reproduced),
             "{found:#?}"
         );
+    }
+
+    /// eToro closes the sell as two positions: rows `tb1-o-2.c0` (5 @
+    /// 103.89, fee 0.1% = 0.51945) and `.c1` (3.991 @ 103.89, fee
+    /// 0.41462499), decided at t5. Together 8.991 @ 103.89, fee
+    /// 0.93407499: the model's one fill. Before the fix: one row matched
+    /// (fill differs: 5 vs 8.991), the other only in the books.
+    #[tokio::test]
+    async fn an_etoro_sell_split_over_positions_is_one_order() {
+        let t = trace(0).await;
+        let leg = |id: &str, qty: &str, fee| RecordedFill {
+            client_id: Some(id.into()),
+            fill: fill(
+                id,
+                Side::Sell,
+                6,
+                qty,
+                "103.89",
+                Fee::Quote(Notional::new(fee)),
+            ),
+        };
+        let found = compare(
+            &t,
+            &[
+                journal("tb1-o-1", Side::Buy, 3),
+                journal("tb1-o-2.c0", Side::Sell, 5),
+                journal("tb1-o-2.c1", Side::Sell, 5),
+            ],
+            &[
+                books_buy("112.12"),
+                leg("tb1-o-2.c0", "5", dec!(0.51945)),
+                leg("tb1-o-2.c1", "3.991", dec!(0.41462499)),
+            ],
+        );
+        let verdicts: Vec<(Verdict, &str)> = found
+            .iter()
+            .map(|f| (f.verdict, f.subject.as_str()))
+            .collect();
+        assert_eq!(
+            verdicts,
+            vec![
+                (Verdict::Reproduced, "order o-1 = tb1-o-1"),
+                (Verdict::Reproduced, "fill of tb1-o-1"),
+                (Verdict::Reproduced, "order o-2 = tb1-o-2"),
+                (Verdict::Reproduced, "fill of tb1-o-2"),
+            ],
+            "{found:#?}"
+        );
+        assert_eq!(journal_base("tb1-o-2.t3"), "tb1-o-2");
+        assert_eq!(journal_base("tb1-o-2"), "tb1-o-2");
+        assert_eq!(journal_base("x.cat"), "x.cat");
     }
 
     /// The venue filled the buy at 112.30, not the model's 112.12; and the
