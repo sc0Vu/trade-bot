@@ -1316,6 +1316,18 @@ by signed `GET /api/v3/account` + `canTrade`, bad key = error before first candl
    `orderId` = books' `open-<order>-<parent>`: demo 2026-12-14), price differs = note;
    close fees uncheckable (history `fees` 0, `netProfit` = price gain only,
    20 demo closes 2026-12-03) → closes booked with fee 0 = note.
+   Replay (`trade-bot replay`, `cli::replay`): why a run placed/refused an order. `--config` + `--at <UTC time |
+   journal client id>` (time → last decision ≤ it), `--window-bars` 24, `--cash` (venue run required; paper books:
+   initial + Σ(realized − basis)), `--fee` / `--slippage-bps` (default `[paper]`; no silent 0), `--db`, `--all`,
+   `--json`. Books read-only (network stamp checked), cache only (no fetch). `cli::prepare_backtest` (split from
+   `backtest_report`) builds the provider for [at − window, at + 3 bars) + warm-up; positions folded from books →
+   `BacktestProvider::with_opening(Opening { positions, cash })` (margined run with an open position refused).
+   `backtest::explain::explain` = `engine::run` + recorder (hooks forwarded) → `Step` per event ts (events, fills,
+   positions, open orders, indicators, overlay lines, routed signals, `Decided` with last close / market reference /
+   budget units, `Refusal`). `explain::compare`: replay order ↔ journal row (instrument, side, created_at), fills
+   totals + time gap; paper books by (instrument, side, ts); reproduced / differs / only in replay / only in books.
+   Limits printed: model fills, fresh strategy state, cache ≠ live feed, working orders not carried, guards / kill
+   switch / earn / engine-own exits not replayed. `replay backtest` = backtest flags + `--at`, trace only.
    Any error → exit 1. Checked on demo 2026-12-03 (5 spot dbs, eToro, USDⓈ-M after an 8-min
    sma_long_short run: position, trade, income ok). `OrderJournal` (`orders` table): row written
    `pending` *before* submit, `open` + venue id on ack, `closed` after last
@@ -2004,7 +2016,7 @@ crates/
                `CandleHistory` (last history_len bars per instrument from snapshots' `last_candles`, deduped;
                split not rescaled until restart); dashboard chart: /candles + SSE newest bar, /trades fills
                as markers, working orders + avg entry as price lines
-  cli/         binary: run | backtest | sweep | fetch-data | fetch-macro | config | migrate | console | audit | research
+  cli/         binary: run | backtest | sweep | fetch-data | fetch-macro | config | migrate | console | audit | research | replay
                (`research`: `trade-bot research --symbol S` = dated note on one stock:
                facts computed here (`Fact` F1..: split-adjusted cached daily bars, isolated
                30% spikes dropped + noted; 1/3/5 y returns, 52-week range, max fall, vol;
