@@ -457,7 +457,13 @@ each value (and warm-up releases) at debug. Parity test: same cache, backtest vs
 // `--filings SYM,.. [--filing-window-days] [--listing-gate] [--exit-on-bankruptcy] --depeg USDT,USDC
 // [--depeg-threshold] [--depeg-bars] [--depeg-exit]`; live `[filings]` / `[depeg]` →
 // `cli::guard_live::WithGuards` (release rule = WithIndicators; parity test). Depeg exit sells into the
-// depegged coin (price exposure only). Scripts: Rhai `ctx.filings(id)` / `filed(id, item)` (ms or `()`) /
+// depegged coin (price exposure only). Exposure: `Broker::quote_cash(asset) -> Option<QuoteCash { held,
+// spendable }>` (paper brokers; venue brokers None) → `Snapshot.quote_exposure` (/status, dashboard panel while
+// depegged, `tradebot_quote_depegged`, `tradebot_quote_exposure` include_money) + `RunReport.depegs` →
+// `Report.depegs`. `DepegGate.exit_to` (whitelisted stable pair in the run's quote, e.g. USDCUSDT): after the
+// depeg exit closes the rest → engine-own market buy for quote_cash.spendable, once per depeg; refused when its
+// base depegged or no cash. `[depeg] exit_to` (needs exit; local paper only: venue brokers can't size it),
+// `--depeg-exit-to`, console "exit into"; parity test in guard_live. Scripts: Rhai `ctx.filings(id)` / `filed(id, item)` (ms or `()`) /
 // `depegged(asset)` / `quote_depegged(id)`, Lua same via `ctx:` (`nil`); Filing fields `instrument form items
 // accession accepted_at known_at`, `has_item(item)`; Context keeps them behind `Arc` (copy on write) → shared
 // by the script `View`. Console backtest form: filings, filing_window_days, listing_gate, exit_on_bankruptcy,
@@ -2319,6 +2325,13 @@ Not finished until all hold — per task, not at end:
   consts; no recorder = no-op, backtest clean). Bounded labels only (no ids,
   amounts). Metric `f64` = display/alerting only, never read back into a
   decision or books. No money values from the facade.
+  Execution metrics (engine, every venue; paper = fill model's): `tradebot_fill_slippage_bps` {venue, side,
+  kind market|stop}: market fill vs last close at decision (includes close→next open), stop-market vs its stop,
+  + = worse for trader (`Run::tracked`); limits unmeasured. `tradebot_order_ack_seconds` {venue} = wall time of
+  an accepted `Broker::submit`; fill latency not measured (= bar interval). Both bucketed (`SLIPPAGE_BUCKETS`,
+  `ACK_BUCKETS`) + gauge `tradebot_assumed_slippage_bps` {venue}. `tradebot_reconcile_mismatch_total` {venue,
+  kind balance|position|orphan|adopted|outside_close}. Alerts `SlippageAboveAssumed`, `OrderAckSlow`,
+  `BooksVenueMismatch` (promtool 3.5.0 passes).
   `run` exports via `[metrics]` (`cli::telemetry`): off by default, loopback
   unless `allow_public`, money gauges (position qty, cost basis, realized
   P&L) only with `include_money`; exporter failure = warning, never stops
