@@ -764,7 +764,9 @@ impl BacktestRequest {
     }
 
     /// The guard flags as `backtest` parses them. `only` keeps the filings
-    /// of that one symbol (the benchmark's universe), else all.
+    /// of that one symbol (the benchmark's universe), else all, and drops
+    /// the depeg exit (`crate::benchmark_args`: a hold is never exited, and
+    /// the exit pair isn't in its universe).
     fn guards(&self, only: Option<&str>) -> Result<crate::GuardArgs, Failure> {
         let words = |v: &[String]| -> Vec<String> {
             v.iter()
@@ -796,12 +798,12 @@ impl BacktestRequest {
                 .map(|s| parse_decimal(s).map_err(|e| bad(format!("depeg threshold: {e:#}"))))
                 .transpose()?,
             depeg_bars: self.depeg_bars,
-            depeg_exit: self.depeg_exit,
+            depeg_exit: self.depeg_exit && only.is_none(),
             depeg_exit_to: self
                 .depeg_exit_to
                 .as_deref()
                 .map(str::trim)
-                .filter(|s| !s.is_empty())
+                .filter(|s| !s.is_empty() && only.is_none())
                 .map(str::to_owned),
         })
     }
@@ -1613,6 +1615,28 @@ mod tests {
     /// until known back at 5h10 → first at 7h − 1; an 8-K with item 1.03
     /// known at 0:15 → no fill, the buy-and-hold benchmark gated too (its
     /// symbol's filings apply to it). The lookahead check runs with them.
+    /// The benchmark's guards (`only` = its symbol) keep the depeg watch
+    /// but not the exit nor `depeg_exit_to` (not in its universe); the
+    /// strategy's keep both.
+    #[test]
+    fn the_benchmark_guards_drop_the_depeg_exit() {
+        let r: BacktestRequest = serde_json::from_value(serde_json::json!({
+            "strategy": "dca", "params": "", "venue": "binance",
+            "symbols": ["BTCUSDT", "USDCUSDT"], "interval": "1h",
+            "from": "1970-01-01", "to": "1970-01-03", "initial_cash": "1000",
+            "fee": "0.001", "slippage_bps": "0",
+            "depeg": ["USDT", "USDC"], "depeg_exit": true, "depeg_exit_to": "USDCUSDT",
+        }))
+        .unwrap();
+        let g = r.guards(None).unwrap();
+        assert!(g.depeg_exit);
+        assert_eq!(g.depeg_exit_to.as_deref(), Some("USDCUSDT"));
+        let b = r.guards(Some("BTCUSDT")).unwrap();
+        assert_eq!(b.depeg, vec!["USDT".to_owned(), "USDC".to_owned()]);
+        assert!(!b.depeg_exit);
+        assert_eq!(b.depeg_exit_to, None);
+    }
+
     #[tokio::test]
     async fn the_backtest_form_replays_filings_and_depegs() {
         use bot_core::{Asset, AssetClass, Candle, CandleSpec, Instrument, InstrumentSpec};

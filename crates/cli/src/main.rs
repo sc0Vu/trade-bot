@@ -2177,6 +2177,13 @@ fn benchmark_args(a: &BacktestArgs, sym: &Symbol) -> anyhow::Result<BacktestArgs
             .next()
             .is_some_and(|s| s.eq_ignore_ascii_case(sym.as_str()))
     });
+    // No depeg exit either (as no kill switch): buy_and_hold decides once,
+    // so an exit would leave the hold in the depegged coin for good, and
+    // `--depeg-exit-to`'s pair isn't in its one-symbol universe ("not
+    // whitelisted" failed every benchmark and cost-sweep run). The refusal
+    // stays: it only gates the one buy.
+    b.guards.depeg_exit = false;
+    b.guards.depeg_exit_to = None;
     b.stats = StatsArgs::default();
     // The benchmark's universe is its one symbol: other mappings don't apply.
     b.source.source_symbol.retain(|(v, _)| v == sym);
@@ -3637,6 +3644,48 @@ mod tests {
             format!("{err:#}").contains("at most --initial-cash"),
             "{err:#}"
         );
+    }
+
+    /// A run with `--depeg USDT,USDC --depeg-exit --depeg-exit-to
+    /// USDCUSDT` and `--benchmark BTCUSDT`: the benchmark keeps the watch
+    /// (its buy is still refused while USDT is off) but neither exit, so
+    /// its depeg gate resolves against its one-symbol whitelist.
+    #[test]
+    fn the_benchmark_drops_the_depeg_exit() {
+        let Command::Backtest(a) = Cli::parse_from([
+            "cli",
+            "backtest",
+            "--strategy",
+            "sma_trend",
+            "--symbol",
+            "BTCUSDT,USDCUSDT",
+            "--from",
+            "2024-01-01",
+            "--to",
+            "2024-02-01",
+            "--slippage-bps",
+            "5",
+            "--depeg",
+            "USDT,USDC",
+            "--depeg-exit",
+            "--depeg-exit-to",
+            "USDCUSDT",
+            "--benchmark",
+            "BTCUSDT",
+        ])
+        .command
+        else {
+            panic!("not backtest");
+        };
+        let b = benchmark_args(&a, a.stats.benchmark.as_ref().unwrap()).unwrap();
+        assert_eq!(b.guards.depeg, vec!["USDT".to_owned(), "USDC".to_owned()]);
+        assert!(!b.guards.depeg_exit);
+        assert_eq!(b.guards.depeg_exit_to, None);
+        let gate = b
+            .guards
+            .depeg_gate(&["binance:BTCUSDT".parse::<InstrumentId>().unwrap()])
+            .unwrap();
+        assert!(gate.refuse && !gate.exit && gate.exit_to.is_none());
     }
 
     /// `--benchmark-leverage` replaces the run's leverage on a perpetual
