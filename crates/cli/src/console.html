@@ -249,6 +249,8 @@
       <div><label for="dpb_in" title="Consecutive hourly closes that change the peg state">bars</label>
         <input id="dpb_in" placeholder="2" spellcheck="false"></div>
       <div><label title="Close positions priced in a depegged coin at market (paid in that coin)"><input id="dpx_in" type="checkbox"> exit on depeg</label></div>
+      <div><label for="dpxt_in" title="With exit on depeg: a whitelisted stablecoin pair quoted in the depegged coin (USDCUSDT) bought with all the quote once the other positions are closed">exit into</label>
+        <input id="dpxt_in" placeholder="USDCUSDT" spellcheck="false"></div>
     </div>
     <div class="row">
       <div><label for="bench">Benchmark: buy and hold</label>
@@ -568,6 +570,7 @@ function guards() {
     listing_gate: $("fill_in").checked, exit_on_bankruptcy: $("filx_in").checked,
     depeg: list("dp_in"), depeg_threshold: $("dpt_in").value.trim() || null,
     depeg_bars: int("dpb_in"), depeg_exit: $("dpx_in").checked,
+    depeg_exit_to: $("dpxt_in").value.trim() || null,
   };
 }
 

@@ -1887,6 +1887,12 @@ struct GuardArgs {
     /// coin).
     #[arg(long)]
     depeg_exit: bool,
+    /// With --depeg-exit: a whitelisted stablecoin pair quoted in the
+    /// depegged coin (`USDCUSDT`) bought with all the quote once the other
+    /// positions are closed; not bought while its own coin is off its peg
+    /// (watch both: --depeg USDT,USDC).
+    #[arg(long)]
+    depeg_exit_to: Option<String>,
 }
 
 impl GuardArgs {
@@ -1903,12 +1909,20 @@ impl GuardArgs {
         }
     }
 
-    fn depeg_gate(&self) -> engine::DepegGate {
-        engine::DepegGate {
+    /// The depeg gate, `--depeg-exit-to` resolved against `whitelist`.
+    fn depeg_gate(&self, whitelist: &[InstrumentId]) -> anyhow::Result<engine::DepegGate> {
+        let exit_to = match &self.depeg_exit_to {
+            Some(key) => {
+                anyhow::ensure!(self.depeg_exit, "--depeg-exit-to needs --depeg-exit");
+                Some(config::whitelisted(key, whitelist, "--depeg-exit-to")?)
+            }
+            None => None,
+        };
+        Ok(engine::DepegGate {
             refuse: true,
             exit: self.depeg_exit,
-            exit_to: None,
-        }
+            exit_to,
+        })
     }
 
     /// The `--filings` symbols as ids of `whitelist`, checked.
@@ -2575,6 +2589,7 @@ async fn prepare_backtest(a: &BacktestArgs, params: Params) -> anyhow::Result<Pr
         }
     }
     notes.extend(suspect_notes(&provider));
+    let depeg = a.guards.depeg_gate(&ids)?;
     let config = EngineConfig {
         whitelist: ids,
         history_len: a.history_len,
@@ -2584,7 +2599,7 @@ async fn prepare_backtest(a: &BacktestArgs, params: Params) -> anyhow::Result<Pr
             max_drawdown: d,
         }),
         filings: a.guards.filing_gate(),
-        depeg: a.guards.depeg_gate(),
+        depeg,
         max_exposure: a.max_exposure.map(Notional::new),
         daily_loss: a.daily_loss.map(|limit| engine::DailyLoss {
             limit: Notional::new(limit),

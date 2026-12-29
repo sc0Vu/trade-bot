@@ -231,6 +231,16 @@ pub struct DepegSection {
     /// it doesn't get out of the coin.
     #[serde(default)]
     pub exit: bool,
+    /// With `exit`: a whitelisted stablecoin pair quoted in the run's
+    /// quote (`"USDCUSDT"` in a USDT run; bare or full id) the engine buys
+    /// with the quote once the other positions are closed
+    /// (`engine::DepegGate::exit_to`). Local paper runs only: venue
+    /// brokers don't track the account's quote cash. Default none.
+    #[serde(default)]
+    pub exit_to: Option<String>,
+    /// `exit_to` as a whitelist id, set at load.
+    #[serde(skip)]
+    exit_to_id: Option<InstrumentId>,
 }
 
 fn two_percent() -> Decimal {
@@ -250,6 +260,8 @@ impl Default for DepegSection {
             poll_minutes: five(),
             data_dir: data_dir(),
             exit: false,
+            exit_to: None,
+            exit_to_id: None,
         }
     }
 }
@@ -281,12 +293,25 @@ impl DepegSection {
         Ok((out, rule))
     }
 
+    /// Resolves `exit_to` against `whitelist`; it needs `exit`.
+    pub(crate) fn resolve(&mut self, whitelist: &[InstrumentId]) -> anyhow::Result<()> {
+        let Some(key) = &self.exit_to else {
+            return Ok(());
+        };
+        anyhow::ensure!(
+            self.exit,
+            "depeg.exit_to needs depeg.exit = true (positions are closed before the quote is moved)"
+        );
+        self.exit_to_id = Some(whitelisted(key, whitelist, "depeg.exit_to")?);
+        Ok(())
+    }
+
     /// The engine's response.
     pub(crate) fn gate(&self) -> engine::DepegGate {
         engine::DepegGate {
             refuse: true,
             exit: self.exit,
-            exit_to: None,
+            exit_to: self.exit_to_id.clone(),
         }
     }
 }
@@ -1431,6 +1456,7 @@ impl Config {
         }
         cfg.filings.checked(&cfg.whitelist)?;
         cfg.depeg.checked()?;
+        cfg.depeg.resolve(&cfg.whitelist)?;
         cfg.validate()?;
         Ok(cfg)
     }
@@ -2229,7 +2255,15 @@ mod tests {
             assert_eq!(assets[0].as_str(), "USDT");
             assert_eq!((rule.threshold, rule.bars), (Decimal::new(3, 2), 3));
             assert!(c.depeg.gate().exit);
+            assert_eq!(c.depeg.gate().exit_to, None);
+            let to = parse(&format!("{on}exit_to = \"aapl\"\n")).unwrap();
+            assert_eq!(
+                to.depeg.gate().exit_to,
+                Some("alpaca:AAPL".parse().unwrap())
+            );
             for bad in [
+                "[depeg]\nexit = true\nexit_to = \"TSLA\"",
+                "[depeg]\nexit_to = \"AAPL\"",
                 "[filings]\nsymbols = [\"TSLA\"]",
                 "[filings]\nsymbols = [\"AAPL\", \"aapl\"]",
                 "[filings]\npoll_minutes = 11",

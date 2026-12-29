@@ -706,6 +706,9 @@ struct BacktestRequest {
     /// `--depeg-exit`.
     #[serde(default)]
     depeg_exit: bool,
+    /// `--depeg-exit-to` (a whitelisted symbol); `None` or empty: none.
+    #[serde(default)]
+    depeg_exit_to: Option<String>,
     /// `backtest --bootstrap`: resamples (100..=100,000); `None`: none.
     #[serde(default)]
     bootstrap: Option<u32>,
@@ -794,6 +797,12 @@ impl BacktestRequest {
                 .transpose()?,
             depeg_bars: self.depeg_bars,
             depeg_exit: self.depeg_exit,
+            depeg_exit_to: self
+                .depeg_exit_to
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned),
         })
     }
 }
@@ -1230,6 +1239,7 @@ fn check_input(c: &Console, r: &BacktestRequest) -> Result<CheckInput, Failure> 
             .0,
     );
     events.sort_by_key(bot_core::MarketEvent::ts);
+    let depeg = guards.depeg_gate(&ids).map_err(|e| bad(format!("{e:#}")))?;
     Ok(CheckInput {
         name,
         params,
@@ -1241,7 +1251,7 @@ fn check_input(c: &Console, r: &BacktestRequest) -> Result<CheckInput, Failure> 
             whitelist: ids,
             history_len: r.history_len.unwrap_or(500),
             filings: guards.filing_gate(),
-            depeg: guards.depeg_gate(),
+            depeg,
             ..Default::default()
         },
     })

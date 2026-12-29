@@ -592,4 +592,167 @@ mod tests {
         assert_eq!(ra.fills.len(), 2);
         assert_eq!(ra.rejections.len(), 8);
     }
+
+    /// `[depeg] exit_to` in a live run (cache through `WithGuards`) does
+    /// what the backtest does: 1000 USDT, buy 1 BTC at the first bar
+    /// (filled at 100: 900 left); USDT off its peg from bar 3's known
+    /// time (4h10) → BTC sold at 100 (1000), then 1000 USDC bought at 1
+    /// with all of it.
+    #[tokio::test]
+    async fn the_depeg_exit_into_another_stable_matches_the_backtest() {
+        use backtest::{BacktestProvider, PaperConfig};
+        use bot_core::{
+            AssetClass, Candle, CandleSpec, InstrumentId, InstrumentSpec, Interval, Notional, Qty,
+            Side, Signal, Size,
+        };
+        use engine::{DepegGate, EngineConfig};
+        use strategy::{Context, Params, Strategy};
+
+        struct BuyOnce(bool);
+        impl Strategy for BuyOnce {
+            fn name(&self) -> &str {
+                "buy_once"
+            }
+            fn on_candle(&mut self, _: &mut Context, c: &Candle) -> Vec<Signal> {
+                if self.0 || c.instrument.symbol().as_str() != "BTCUSDT" {
+                    return vec![];
+                }
+                self.0 = true;
+                vec![Signal::Submit {
+                    instrument: c.instrument.clone(),
+                    side: Side::Buy,
+                    size: Size::Base(Qty::new(dec!(1))),
+                    kind: bot_core::OrderKind::Market,
+                }]
+            }
+        }
+
+        let dir = crate::filings::tests::temp("live-parity-exit-to");
+        let mut csv = String::from("open_ms,close\n");
+        for h in 0..12i64 {
+            let c = if (2..4).contains(&h) { "0.9" } else { "1.0" };
+            csv.push_str(&format!("{},{c}\n", h * HOUR));
+        }
+        std::fs::create_dir_all(dir.join("depeg").join("bitstamp")).unwrap();
+        std::fs::write(
+            dir.join("depeg").join("bitstamp").join("USDTUSD-1h.csv"),
+            csv,
+        )
+        .unwrap();
+
+        let spot = |symbol: &str, base: &str, tick, lot| {
+            Instrument::new(InstrumentSpec {
+                id: format!("binance:{symbol}").parse().unwrap(),
+                class: AssetClass::Spot,
+                base: Asset::new(base).unwrap(),
+                quote: Asset::new("USDT").unwrap(),
+                tick_size: Price::new(tick),
+                lot_size: Qty::new(lot),
+                min_qty: Qty::new(lot),
+                min_notional: Notional::new(dec!(5)),
+                max_open_orders: None,
+                max_open_stops: None,
+                price_band: None,
+            })
+            .unwrap()
+        };
+        let btc = spot("BTCUSDT", "BTC", dec!(0.01), dec!(0.0001));
+        let usdc = spot("USDCUSDT", "USDC", dec!(0.0001), dec!(0.1));
+        let bar = |id: &InstrumentId, i: i64, p: Price| {
+            Candle::new(CandleSpec {
+                instrument: id.clone(),
+                interval: Interval::H1,
+                open_time: Timestamp::from_millis(i * HOUR),
+                close_time: Timestamp::from_millis((i + 1) * HOUR - 1),
+                open: p,
+                high: p,
+                low: p,
+                close: p,
+                volume: Qty::new(dec!(1)),
+                quote_volume: Notional::new(p.get()),
+            })
+            .unwrap()
+        };
+        let bars: Vec<Candle> = (0..10)
+            .flat_map(|i| {
+                [
+                    bar(&btc.id, i, Price::new(dec!(100))),
+                    bar(&usdc.id, i, Price::new(dec!(1))),
+                ]
+            })
+            .collect();
+        let provider = || {
+            BacktestProvider::new(
+                vec![btc.clone(), usdc.clone()],
+                bars.clone(),
+                PaperConfig {
+                    fees: exchange::paper::RateFee::new(
+                        dec!(0),
+                        dec!(0),
+                        exchange::paper::FeeAsset::Quote,
+                    )
+                    .unwrap(),
+                    slippage: exchange::paper::BpsSlippage::new(dec!(0)).unwrap(),
+                    initial_cash: Notional::new(dec!(1000)),
+                },
+            )
+        };
+        let config = EngineConfig {
+            whitelist: vec![btc.id.clone(), usdc.id.clone()],
+            history_len: 4,
+            depeg: DepegGate {
+                refuse: true,
+                exit: true,
+                exit_to: Some(usdc.id.clone()),
+            },
+            ..Default::default()
+        };
+        let usdt = vec![Asset::new("USDT").unwrap()];
+        let rule = crate::depeg::Rule::default();
+
+        let replayed = provider().with_events(crate::depeg::events(&dir, &usdt, rule).unwrap().0);
+        let ra = engine::run(&replayed, &mut BuyOnce(false), Params::default(), &config)
+            .await
+            .unwrap();
+        let plain = provider();
+        let live = WithGuards::new(
+            &plain,
+            vec![Arc::new(crate::depeg::Source {
+                assets: usdt.clone(),
+                rule,
+                data_dir: dir.clone(),
+                every: Duration::from_secs(3600),
+                base: "http://127.0.0.1:9".into(),
+            })],
+        );
+        let rb = engine::run(&live, &mut BuyOnce(false), Params::default(), &config)
+            .await
+            .unwrap();
+
+        assert_eq!(ra.fills, rb.fills);
+        assert_eq!(ra.rejections, rb.rejections);
+        assert_eq!(ra.depegs, rb.depegs);
+        let seen: Vec<_> = ra
+            .fills
+            .iter()
+            .map(|f| {
+                (
+                    f.instrument.symbol().to_string(),
+                    f.side,
+                    f.qty.get(),
+                    f.price.get(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            seen,
+            vec![
+                ("BTCUSDT".to_owned(), Side::Buy, dec!(1), dec!(100)),
+                ("BTCUSDT".to_owned(), Side::Sell, dec!(1), dec!(100)),
+                ("USDCUSDT".to_owned(), Side::Buy, dec!(1000), dec!(1)),
+            ]
+        );
+        assert_eq!(ra.depegs.len(), 1);
+        assert_eq!(ra.depegs[0].held_at_start, Some(Notional::new(dec!(900))));
+    }
 }

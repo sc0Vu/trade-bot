@@ -338,6 +338,14 @@ pub fn route(cfg: &Config, live: bool, i_understand: bool) -> anyhow::Result<Rou
         }
     };
     cancel_after(cfg, route)?;
+    // Sized by the broker's quote cash: a venue broker's books hold the
+    // bot's fills, not the account's balance.
+    anyhow::ensure!(
+        cfg.depeg.exit_to.is_none() || route.is_local_paper(),
+        "[depeg] exit_to is built for local paper runs only: a venue broker doesn't track \
+         the account's quote cash, so the buy couldn't be sized; on a venue, convert the \
+         quote by hand when it depegs"
+    );
     if cfg.limits.account_max.is_some() && !route.checks_account_max() {
         anyhow::bail!(
             "[limits] account_max needs a run with orders on a venue account it can read \
@@ -845,6 +853,34 @@ mod tests {
         );
         let err = route(&pointed, false, false).unwrap_err().to_string();
         assert!(err.contains("mainnet host"), "{err}");
+        let exit_to = |venue: &str, extra: &str| {
+            let text = format!(
+                r#"whitelist = ["{venue}:BTCUSDT", "{venue}:USDCUSDT"]
+                [exchange]
+                venue = "{venue}"
+                {extra}
+                [depeg]
+                assets = ["USDT", "USDC"]
+                exit = true
+                exit_to = "USDCUSDT"
+                [strategy]
+                name = "buy_and_hold"
+                params = {{ coin = "{venue}:BTCUSDT", quote_amount = "100", fee = "0.001", slippage_bps = "5" }}
+                "#
+            );
+            let mut out = None;
+            Jail::expect_with(|_| {
+                out = Some(Config::parse_str(&text).unwrap_or_else(|e| panic!("{e:#}\n{text}")));
+                Ok(())
+            });
+            out.unwrap()
+        };
+        let err = route(&exit_to("binance", ""), false, false)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("local paper runs only"), "{err}");
+        let paper = exit_to("max", PAPER);
+        assert!(route(&paper, false, false).unwrap().is_local_paper());
     }
 
     /// Books: one file per network and venue family unless `db.url`; the
