@@ -28,6 +28,7 @@ that pins it is named.
 - [Paper books on disk](#paper-books-on-disk)
 - [Reconcile](#reconcile)
 - [Audit](#audit)
+- [Replay: explaining a decision](#replay-explaining-a-decision)
 - [Shutdown](#shutdown)
 - [Observability](#observability)
 - [Dashboard: how the page stays current](#dashboard-how-the-page-stays-current)
@@ -1283,6 +1284,49 @@ five Binance spot databases (stored trades matched Binance's history, books ≤
 balance), the eToro demo books (positions matched one by one) and a
 USDⓈ-M demo run (position, trade and funding history matched). Edited
 copies were reported as errors.
+
+## Replay: explaining a decision
+
+The books record what a run did, not why. `trade-bot replay` (`cli::replay`)
+rebuilds the why from what is kept: the config (strategy, params,
+whitelist, interval), the kline cache and the books, all read-only and
+offline.
+
+- **Same loop.** `cli::prepare_backtest` builds the provider exactly as
+  `backtest` does (cache, fees, splits, dividends, gap cuts) for the window
+  `--window-bars` before `--at` to three bars after, with the usual warm-up
+  before it. `backtest::explain::explain` runs `engine::run` on it with the
+  strategy wrapped in a recorder that forwards every hook unchanged (like
+  `check_lookahead`'s), so the decisions are the strategy's own
+  (invariant 3). Per event time it keeps a `Step`: the events, the fills
+  settled before the strategy ran, the strategy's view (`Context`: each
+  position, working orders, newest indicator values; invariant 5), the
+  lines `Strategy::overlay` draws from its history and its panes' levels,
+  every routed signal (queued `ctx.submit`s first, then returned ones: the
+  engine's order), each accepted order with what risk sized it from (last
+  close; a market order's reference = `Instrument::market_price`; a budget's
+  units there) and each refusal with its reason as `on_rejected` heard it.
+- **From the books.** Positions at the window's first decision are folded
+  from the books' trades before it in insert order, splits before the first
+  trade at or after them, funding credited (`audit::check_books`'s rules),
+  and handed to the spot paper broker through `BacktestProvider::
+  with_opening` (`PaperBroker::restore_account`; the cash identity holds
+  by construction). Margined accounts start flat only: their wallet and
+  isolated margins aren't in the books. Cash is `--cash` (a venue run) or,
+  for paper books, initial cash plus what the folded positions moved.
+  Strategy state is fresh: only the latest state is stored.
+- **Compared, never hidden.** `explain::compare` matches each replayed
+  order to the journal row with the same instrument, side and decision time
+  (`created_at` = the event's ts on every broker), then compares their fills
+  in total (units, average price via `Instrument`, fees) and says the time
+  gap. Paper books have no journal: fills match by instrument, side and
+  time. Verdicts: reproduced, differs, only in replay, only in books. Books
+  items outside the replay's span aren't compared; an order decided before
+  the window that fills inside it is warned about (it isn't carried in).
+
+`replay backtest` runs a backtest's own flags up to three bars after
+`--at` (invariant 2: nothing later changes a decision up to then) and
+prints the same trace.
 
 ## Shutdown
 

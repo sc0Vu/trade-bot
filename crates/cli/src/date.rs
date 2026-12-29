@@ -51,6 +51,51 @@ pub fn format(t: Timestamp) -> String {
     format!("{y:04}-{m:02}-{d:02} {h:02}:{min:02} UTC")
 }
 
+/// `YYYY-MM-DD HH:MM:SS.mmm UTC`: an event time to the millisecond (a
+/// candle closes at `…:59:59.999`), for `replay`.
+pub fn format_ms(t: Timestamp) -> String {
+    let ms = t.as_millis();
+    let (days, rest) = (ms.div_euclid(86_400_000), ms.rem_euclid(86_400_000));
+    let (y, m, d) = civil_from_days(days);
+    let (h, min, sec, milli) = (
+        rest / 3_600_000,
+        rest % 3_600_000 / 60_000,
+        rest % 60_000 / 1000,
+        rest % 1000,
+    );
+    format!("{y:04}-{m:02}-{d:02} {h:02}:{min:02}:{sec:02}.{milli:03} UTC")
+}
+
+/// Parses a UTC time: `YYYY-MM-DD` (midnight), or with `THH:MM` or
+/// `THH:MM:SS` (a space works for the `T`; a trailing `Z` is allowed).
+pub fn parse_time(s: &str) -> anyhow::Result<Timestamp> {
+    let t = s.trim().trim_end_matches('Z');
+    let (day, clock) = match t.split_once(['T', ' ']) {
+        Some((d, c)) => (d, Some(c)),
+        None => (t, None),
+    };
+    let midnight = parse(day)?;
+    let Some(clock) = clock else {
+        return Ok(midnight);
+    };
+    let want = || format!("time {s:?}: want YYYY-MM-DD[THH:MM[:SS]] (UTC)");
+    let parts: Vec<i64> = clock
+        .split(':')
+        .map(|p| p.parse::<i64>().with_context(want))
+        .collect::<anyhow::Result<_>>()?;
+    let (h, m, sec) = match parts.as_slice() {
+        [h, m] => (*h, *m, 0),
+        [h, m, sec] => (*h, *m, *sec),
+        _ => bail!(want()),
+    };
+    if !(0..24).contains(&h) || !(0..60).contains(&m) || !(0..60).contains(&sec) {
+        bail!("time {s:?}: no such time of day");
+    }
+    Ok(Timestamp::from_millis(
+        midnight.as_millis() + h * 3_600_000 + m * 60_000 + sec * 1000,
+    ))
+}
+
 /// Parses `YYYY-MM-DD` as UTC midnight.
 pub fn parse(s: &str) -> anyhow::Result<Timestamp> {
     let parts: Vec<&str> = s.split('-').collect();
@@ -73,6 +118,27 @@ pub fn parse(s: &str) -> anyhow::Result<Timestamp> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn times_of_day() {
+        // 2024-01-01 00:00 UTC = 1704067200000; 03:00 is 3 hours on.
+        let three = 1_704_067_200_000 + 3 * 3_600_000;
+        assert_eq!(parse_time("2024-01-01T03:00").unwrap().as_millis(), three);
+        assert_eq!(
+            parse_time("2024-01-01 03:00:00Z").unwrap().as_millis(),
+            three
+        );
+        assert_eq!(
+            parse_time("2024-01-01").unwrap().as_millis(),
+            1_704_067_200_000
+        );
+        assert!(parse_time("2024-01-01T24:00").is_err());
+        assert!(parse_time("2024-01-01T03").is_err());
+        assert_eq!(
+            format_ms(Timestamp::from_millis(three - 1)),
+            "2024-01-01 02:59:59.999 UTC"
+        );
+    }
 
     #[test]
     fn known_dates() {

@@ -1,4 +1,5 @@
-//! Bot binary: `run | backtest | sweep | fetch-data | config | console | service | audit`.
+//! Bot binary: `run | backtest | sweep | fetch-data | config | console | service | audit |
+//! replay | research`.
 //!
 //! Safe by default: paper against testnet. Live trading requires
 //! `mode = "live"`, `exchange.network = "live"`, and `--i-understand`.
@@ -22,6 +23,7 @@ mod macro_live;
 mod paper_books;
 mod preflight;
 mod quotes;
+mod replay;
 mod research;
 #[cfg(test)]
 mod results_page;
@@ -105,6 +107,13 @@ enum Command {
     /// the stored holdings, then compare with the account (balances,
     /// positions, trade history). Exit 1 on any disagreement.
     Audit(audit::AuditArgs),
+    /// Explain why a run placed or refused an order: replay the run's
+    /// bars from the cache through the engine around a time (or an order's
+    /// client id), from the books' positions, and print each decision
+    /// (position, the strategy's lines, signals, risk's sizing or refusal,
+    /// the model's fill), then compare with the books. Read-only, offline.
+    /// `replay backtest` explains a backtest's decision.
+    Replay(replay::ReplayArgs),
     /// Write a dated research note on one stock: facts computed from the
     /// cache (and SEC filings with SEC_USER_AGENT set), prose by Claude,
     /// every figure checked against a cited fact. Costs an API call
@@ -3131,6 +3140,10 @@ async fn real_main() -> anyhow::Result<()> {
         Command::Research(a) => {
             init_logging(&config::log_filter(rust_log, None, "warn"));
             research::run(a).await
+        }
+        Command::Replay(a) => {
+            init_logging(&config::log_filter(rust_log, None, "warn"));
+            replay::run(a).await
         }
         Command::Config { cmd } => {
             init_logging(&config::log_filter(rust_log, None, "warn"));

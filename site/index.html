@@ -646,7 +646,10 @@ params = { coins = ["QQQ", "MSFT", "META"], k = 1, lookback = 60, … }
 <span class="p">$ </span>trade-bot audit --config my.toml --db sqlite://data/old.db --migrate
 <span class="c"># Binance: balances / futures positions, every stored trade vs Binance's history</span>
 <span class="c"># Binance futures: funding vs income history too</span>
-<span class="c"># eToro: open positions one by one, closes vs trade history; exit 1 on any error</span></pre></div>
+<span class="c"># eToro: open positions one by one, closes vs trade history; exit 1 on any error</span>
+<span class="c"># why did it buy? replay the bars around a time from the books, compare with them</span>
+<span class="p">$ </span>trade-bot replay --config my.toml --at 2026-12-28T03:00 --cash 1000
+<span class="p">$ </span>trade-bot replay --config my.toml --at tb1abc-o-3   <span class="c"># an order's client id</span></pre></div>
 <div class="panel" role="tabpanel" id="p-rs" aria-labelledby="t-rs" hidden><pre><span class="c"># a stock research note: figures computed here, prose by Claude, every figure checked</span>
 <span class="p">$ </span>trade-bot research --symbol NVDA --facts-only  <span class="c"># the fact table only, no API call</span>
 <span class="p">$ </span>ant auth login                                 <span class="c"># or set ANTHROPIC_API_KEY</span>

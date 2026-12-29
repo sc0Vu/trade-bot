@@ -127,24 +127,7 @@ pub async fn run(a: AuditArgs) -> anyhow::Result<()> {
     let cfg = Config::load(a.config.as_deref())?;
     let keys = Keys::load(a.env_file.as_deref())?;
     let route = preflight::books_route(&cfg)?;
-    // The network the books are stamped with; a persisted paper run's are
-    // stamped `paper` and read no venue account.
-    let want = match route {
-        Route::Spot(n)
-        | Route::UsdmOrders(n)
-        | Route::Etoro(n)
-        | Route::EtoroCfd(n)
-        | Route::OkxOrders(n) => config::network_name(n),
-        Route::BinanceUsOrders => config::network_name(Network::Live),
-        Route::UsdmPaper
-        | Route::MaxPaper
-        | Route::BinanceUsPaper
-        | Route::OkxPaper
-        | Route::AlpacaPaper
-        | Route::BybitPaper
-        | Route::HyperliquidPaper
-        | Route::EtoroCfdPaper(_) => preflight::PAPER_NETWORK,
-    };
+    let want = books_network(route);
     let url = match a.db {
         Some(u) => u,
         None => preflight::books_url(&cfg, route).context("no books on disk")?,
@@ -485,9 +468,30 @@ fn by_id(instruments: &[Instrument]) -> HashMap<InstrumentId, Instrument> {
         .collect()
 }
 
+/// The network `route`'s books are stamped with; a persisted paper run's
+/// are stamped `paper` and read no venue account.
+pub(crate) fn books_network(route: Route) -> &'static str {
+    match route {
+        Route::Spot(n)
+        | Route::UsdmOrders(n)
+        | Route::Etoro(n)
+        | Route::EtoroCfd(n)
+        | Route::OkxOrders(n) => config::network_name(n),
+        Route::BinanceUsOrders => config::network_name(Network::Live),
+        Route::UsdmPaper
+        | Route::MaxPaper
+        | Route::BinanceUsPaper
+        | Route::OkxPaper
+        | Route::AlpacaPaper
+        | Route::BybitPaper
+        | Route::HyperliquidPaper
+        | Route::EtoroCfdPaper(_) => preflight::PAPER_NETWORK,
+    }
+}
+
 /// `url` opened read-only: SQLite `mode=ro` in place of `rwc` (a missing
 /// file is then an error, not a new empty database). Other backends as is.
-fn read_only(url: &str) -> String {
+pub(crate) fn read_only(url: &str) -> String {
     if !url.starts_with("sqlite:") {
         return url.to_owned();
     }

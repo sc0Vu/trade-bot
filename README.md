@@ -2086,6 +2086,75 @@ failures to syslog):
 0 * * * * cd ~/bot && trade-bot audit --config config/config.toml --env-file ~/.trade-bot.env > data/audit.log 2>&1 || logger -t trade-bot "audit failed: see ~/bot/data/audit.log"
 ```
 
+### Explaining a decision: replay
+
+`trade-bot replay` answers "my bot bought at 03:00 yesterday: why?". It
+replays the run's bars from the cache through the same engine loop the run
+used, starting from the positions its books held, and prints every
+decision around the time asked: the bar, the fills that landed before the
+strategy ran, its position, the lines it decides by (an SMA and its band,
+an RSI: what the dashboard chart draws), each signal, what risk made of it
+(the order, with the price it was sized at and the units a budget buys
+there, or the refusal and its reason) and the model's fill. Then it holds
+the replay against the books: the same order at the same event is
+*reproduced*; anything else is reported where it parts, never hidden.
+
+```sh
+trade-bot replay --config config/my.local.toml --at 2026-12-28T03:00 --cash 1000
+trade-bot replay --config my.toml --at tb1abc-o-3       # an order's client id from the books
+trade-bot replay --config my.toml --at 2026-12-28 --window-bars 48 --all   # every bar, not only eventful ones
+trade-bot replay --config my.toml --at 2026-12-28T03:00 --cash 1000 --json
+trade-bot replay backtest --strategy sma_trend --params p.toml --symbol BTCUSDT \
+  --from 2024-01-01 --to 2024-06-01 --slippage-bps 5 --at 2024-03-04T12:00
+```
+
+A time picks the last decision at or before it: a buy filled at the 03:00
+open was decided on the bar closing at 02:59:59.999. `--window-bars` (24)
+bars are replayed with decisions before it, after the usual warm-up; the
+positions at the window's start are folded from the books' trades (splits
+and funding included). It reads the books read-only and the cache only:
+fetch-data the run's symbols and interval first. The model's fill needs a
+slippage: `[paper] slippage_bps`, else `--slippage-bps`. A venue run's
+cash isn't in its books, so `--cash` is required there; a paper run's comes
+from its books (initial cash plus what its trades moved).
+
+Sample (the sma_trend test fixture; the books' buy filled at 112.30):
+
+```
+1970-01-01 03:59:59.999 UTC  <== asked
+  event     bar binance:BTCUSDT 1h opened 1970-01-01 03:00 UTC: O 110 H 110 L 110 C 110 volume 1
+  position  binance:BTCUSDT flat
+  lines     sma 103.33333333
+  signal    submit buy binance:BTCUSDT budget 1009.08 quote market
+  order     o-1 accepted: buy binance:BTCUSDT budget 1009.08 quote market; last close 110, reference 110 (close on tick against the trader), ≈ 9.17345 units there; the broker sizes the budget again at the fill price; filters passed: lot 0.00001, tick 0.01, min qty 0.00001, min notional 5
+1970-01-01 04:59:59.999 UTC
+  event     bar binance:BTCUSDT 1h opened 1970-01-01 04:00 UTC: O 112 H 112 L 112 C 112 volume 1
+  fill      o-1 buy binance:BTCUSDT 9 @ 112.12 fee 0.009 base (taker) at 1970-01-01 04:00:00.000 UTC
+  ...
+against the books:
+  reproduced     1970-01-01 03:59:59.999 UTC order o-1 = tb1-o-1: buy binance:BTCUSDT decided at the same event
+  DIFFERS        1970-01-01 04:00:00.000 UTC fill of tb1-o-1: books 9 @ 112.3, fee 0.009 base; replay 9 @ 112.12, fee 0.009 base (the fill model, not the venue)
+```
+
+What it can't tell you, printed with every replay:
+
+- fills are the paper fill model's (next open plus slippage), not the
+  venue's: a decision and its fill are judged apart, and a live fill's
+  price, parts and time are expected to differ;
+- strategy state starts fresh at the window (the books keep only the
+  latest saved state), as after a restart without state: a stateful
+  strategy may decide differently until it rebuilds; widen the window;
+- bars come from the cache, not the live feed: a bar the run missed
+  (outage) or got late is replayed as cached;
+- orders working at the window's start aren't carried in (as a restart's
+  reconcile); one filling inside the window is warned about. Guards
+  (`[filings]`, `[depeg]`), the kill switch and Simple Earn aren't
+  replayed; margined runs (perpetuals, CFDs) start flat only.
+
+`replay backtest` takes the backtest's own flags plus `--at`: the same
+trace for a backtest's decision, nothing to compare with. It stops a few
+bars after `--at` (nothing later can change a decision up to it).
+
 ## Running as a service
 
 To start a run at boot (or login) and restart it after a failure, install
@@ -2213,7 +2282,9 @@ Render's settings. It's never in the image (invariant 7).
 
 `run` also applies pending migrations to its own database on start.
 `trade-bot audit` checks a run's books against themselves and the venue
-([Auditing the books](#auditing-the-books)). `trade-bot research` writes a
+([Auditing the books](#auditing-the-books)). `trade-bot replay` explains why
+a run decided what it did ([Explaining a decision](#explaining-a-decision-replay)).
+`trade-bot research` writes a
 stock research note ([Research notes](#research-notes)).
 
 ## Project layout
@@ -2228,7 +2299,7 @@ crates/
   backtest/   kline cache, BacktestProvider, report
   storage/    SeaORM repositories: trades, holdings, order journal
   api/        read-only HTTP API: status, positions, orders, trades
-  cli/        the `cli` binary (`trade-bot`): fetch-data, fetch-macro, backtest, sweep, run, config, console, service, audit
+  cli/        the `cli` binary (`trade-bot`): fetch-data, fetch-macro, backtest, sweep, run, config, console, service, audit, replay, research
 migration/    SeaORM schema migrations
 strategies/   script strategies (Rhai, Lua), e.g. sma_trend.rhai, sma_trend.lua
 config/       config.example.toml, examples/ (one per strategy; etoro/ for stocks),
