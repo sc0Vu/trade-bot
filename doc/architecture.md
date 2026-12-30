@@ -363,7 +363,22 @@ a cover, anything reduce-only) always passes, so a bot over its budget
 after a rally can still get out. Refused rather than clipped: a clipped
 order is one the strategy didn't decide, possibly under the venue's
 minimum. A partly filled working order is counted whole (errs toward
-refusing).
+refusing). Orders accepted earlier on the same event (a rebalance's
+several buys) count too: the context's working orders are as of the
+event's settle, so the engine adds what each accepted order may add
+(`Run::routed`) until the next one.
+
+**Correlated groups.** `[limits.groups.<name>]` (backtests `--group`)
+puts a budget on a set of instruments that move together: three large
+caps are one bet when the market falls, which a bot-wide budget can't
+tell from a spread book. Same valuation summed over the group, gross (a
+long and a short inside it add up: a hedge inside a group is still
+counted whole, too strict rather than too loose), checked after the
+bot-wide budget on every Submit on one of its instruments; an instrument
+may sit in several groups and each is checked (`risk::check_group_exposure`,
+`RiskRejection::OverGroupExposure { group }`). The metric code is one,
+`group_exposure`: names are config-bounded, but alert rules key on codes,
+and the name is in the refusal and its log line.
 
 **Account cap.** `[limits] account_max` is the same idea one level up:
 the most a venue account may hold, whoever placed the trades (other bots on

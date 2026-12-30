@@ -99,7 +99,13 @@ These rules are invariants in the code, not just conventions:
   engine refuses any order that would take what the bot holds (each
   position at its last close, perps by notional either side, plus its
   working orders) past that amount. Sales and reductions always pass.
-  Backtests apply the same rule (`--max-exposure`).
+  Backtests apply the same rule (`--max-exposure`). Orders sent on the
+  same bar count against each other.
+- **Budgets for coins that move together.** `[limits.groups.<name>]`
+  (`symbols`, `max_exposure`) caps what a set of instruments may hold
+  together (three large caps, BTC beside its miners), with the same
+  valuation and the same exits-always-pass rule; a symbol may sit in
+  several groups. Backtests: `--group name=SYM,SYM:amount`.
 - **A cap per venue account.** With `[limits] account_max` set on a run
   with orders, the broker reads the account before any order that could
   open or grow a position and refuses it if the account's holdings plus
@@ -266,6 +272,7 @@ are errors, so a typo fails loudly instead of falling back to a default.
 | `[limits]` | `share_url` | Needs `account_max`. A Redis every bot on the account reaches, on any machine, holding the reservations instead of the per-machine folder: `rediss://host:port/db` (TLS), plain `redis://` only to a loopback host; no password in the URL. Check and reserve happen under one Redis lock (a lease, fenced), the sum done in exact decimals by the bot; each bot keeps a heartbeat (15 s), so a crashed bot's unfilled reservations age out. Redis unreachable, slow or locked by another bot past 3 s → opening orders refused (fail closed). Keys hold a hash of the account, never the key |
 | `[limits]` | `share_password_env` | Env var holding the Redis password (default `TRADEBOT_SHARE_PASSWORD`; never in a file). Required unless `share_url` is loopback; `config check` names it, never shows it |
 | `[limits]` | `max_exposure` | The most this bot may hold, in the quote (string): Σ \|qty · last close\| over its books (perps by notional, long or short) plus its working orders; an order that would add past it is refused, exactly at it allowed, sales never refused. Backtests: `--max-exposure` |
+| `[limits.groups.<name>]` | `symbols`, `max_exposure` | A budget over instruments that move together: `symbols` (bare or full ids, whitelisted) may hold at most `max_exposure` (string, quote) together, counted as `max_exposure` counts (gross: a long and a short in the group add up); checked after the bot-wide budget, every group holding the instrument, refusal names the group (metric code `group_exposure`). Name `[a-z0-9_]{1,32}`. Backtests: `--group name=SYM,SYM:amount`, repeatable |
 | `[filings]` | `symbols`, `poll_minutes`, `listing_notice`, `exit_on_bankruptcy`, `window_days`, `data_dir` | Whitelisted US stocks whose SEC 8-Ks gate opening orders (item 1.03 bankruptcy; 3.01 listing notice only with `listing_notice = true`) for `window_days` (default 365); needs env `SEC_USER_AGENT` to download ([Filings and depegs](#filings-and-depegs)) |
 | `[depeg]` | `assets`, `threshold`, `bars`, `exit`, `poll_minutes`, `data_dir` | Quote stablecoins (`USDT`, `USDC`) whose broken USD peg (default 2 hourly closes more than `"0.02"` from $1) refuses opening orders on what they quote |
 | `[db]` | `url` | Where a run keeps its books; default `data/<network>.db` |

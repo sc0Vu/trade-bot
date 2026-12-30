@@ -7,7 +7,9 @@
 //! broker sizes it at the fill price, so it can't overspend when the price
 //! moves between decision and fill. The bot's exposure budget
 //! ([`check_exposure`], `[limits] max_exposure`) is checked here too, so a
-//! backtest refuses exactly what a live run does, as is the daily loss
+//! backtest refuses exactly what a live run does, as are the correlated
+//! groups' budgets ([`check_group_exposure`], `[limits.groups.<name>]`)
+//! and the daily loss
 //! limit's test ([`daily_loss_reached`], `[engine] daily_loss`). The
 //! freefall guard comes later and slots in here.
 
@@ -31,6 +33,12 @@ pub enum RiskRejection {
     /// The order would take the bot's exposure past its budget
     /// ([`check_exposure`]).
     OverExposure,
+    /// The order would take a correlated group's exposure past its budget
+    /// ([`check_group_exposure`], `[limits.groups.<group>]`).
+    OverGroupExposure {
+        /// The group's name, as configured.
+        group: String,
+    },
     /// The day's loss reached `[engine] daily_loss` ([`daily_loss_reached`]):
     /// nothing that opens or adds until the next UTC day.
     DailyLoss,
@@ -49,6 +57,11 @@ impl fmt::Display for RiskRejection {
             Self::OverExposure => f.write_str(
                 "order would take the bot's exposure past [limits] max_exposure: \
                  only orders that reduce a position",
+            ),
+            Self::OverGroupExposure { group } => write!(
+                f,
+                "order would take group {group:?}'s exposure past [limits.groups.{group}] \
+                 max_exposure: only orders that reduce a position"
             ),
             Self::DailyLoss => f.write_str(
                 "the day's loss reached [engine] daily_loss: only orders that reduce \
@@ -186,20 +199,70 @@ pub fn check_exposure(
     current: Notional,
     adding: Notional,
 ) -> Result<(), RiskRejection> {
-    if !adding.is_positive() {
+    if fits(limit, current, adding) {
         return Ok(());
     }
-    let after = current.get().saturating_add(adding.get());
-    if after > limit.get() {
-        tracing::debug!(
-            limit = %limit.get(),
-            current = %current.get(),
-            adding = %adding.get(),
-            "exposure budget refuses order"
-        );
-        return Err(RiskRejection::OverExposure);
+    tracing::debug!(
+        limit = %limit.get(),
+        current = %current.get(),
+        adding = %adding.get(),
+        "exposure budget refuses order"
+    );
+    Err(RiskRejection::OverExposure)
+}
+
+/// Whether `current` plus `adding` stays within `limit` (exactly at it
+/// fits); an order that adds nothing always fits.
+fn fits(limit: Notional, current: Notional, adding: Notional) -> bool {
+    !adding.is_positive() || current.get().saturating_add(adding.get()) <= limit.get()
+}
+
+/// A budget over instruments that move together (`[limits.groups.<name>]`):
+/// several large caps, or BTC beside its ETFs and miners, are one bet as
+/// far as a drawdown goes, and the bot-wide `max_exposure` can't tell a
+/// spread book from three copies of the same position.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExposureGroup {
+    /// The group's name (`[a-z0-9_]{1,32}`), shown in the refusal.
+    pub name: String,
+    /// Its instruments, full ids. An instrument may be in several groups;
+    /// every one of them is checked.
+    pub instruments: Vec<bot_core::InstrumentId>,
+    /// The most the group may hold, in the whitelist's quote.
+    pub max_exposure: Notional,
+}
+
+impl ExposureGroup {
+    /// Whether `id` is one of the group's instruments.
+    pub fn contains(&self, id: &bot_core::InstrumentId) -> bool {
+        self.instruments.contains(id)
     }
-    Ok(())
+}
+
+/// [`check_exposure`] for one correlated group: `current` = Σ over the
+/// group's instruments of what they hold plus what their working orders
+/// could add, gross (a long in one and a short in another add up: a pair
+/// trade inside the group isn't netted, too strict rather than too loose).
+/// Same edge (exactly at the cap allowed) and same exit rule (an order
+/// adding nothing always passes).
+pub fn check_group_exposure(
+    group: &ExposureGroup,
+    current: Notional,
+    adding: Notional,
+) -> Result<(), RiskRejection> {
+    if fits(group.max_exposure, current, adding) {
+        return Ok(());
+    }
+    tracing::debug!(
+        group = %group.name,
+        limit = %group.max_exposure.get(),
+        current = %current.get(),
+        adding = %adding.get(),
+        "group exposure budget refuses order"
+    );
+    Err(RiskRejection::OverGroupExposure {
+        group: group.name.clone(),
+    })
 }
 
 /// Whether the day's loss reached the limit (`[engine] daily_loss`):
@@ -470,6 +533,34 @@ mod tests {
         );
         assert_eq!(
             check_exposure(n(dec!(1000)), n(dec!(1200)), Notional::ZERO),
+            Ok(())
+        );
+    }
+
+    /// Group "majors" capped at 1 000 with 700 held across it: 300 more
+    /// is exactly the cap (allowed), 300.01 past it (refused, naming the
+    /// group); a sale (adds 0) passes over the cap.
+    #[test]
+    fn a_group_budget_allows_its_edge_and_names_itself() {
+        let n = |d| Notional::new(d);
+        let g = ExposureGroup {
+            name: "majors".into(),
+            instruments: vec!["binance:BTCUSDT".parse().unwrap()],
+            max_exposure: n(dec!(1000)),
+        };
+        assert!(g.contains(&"binance:BTCUSDT".parse().unwrap()));
+        assert!(!g.contains(&"binance:ETHUSDT".parse().unwrap()));
+        assert_eq!(check_group_exposure(&g, n(dec!(700)), n(dec!(300))), Ok(()));
+        let refused = check_group_exposure(&g, n(dec!(700)), n(dec!(300.01))).unwrap_err();
+        assert_eq!(
+            refused,
+            RiskRejection::OverGroupExposure {
+                group: "majors".into()
+            }
+        );
+        assert!(refused.to_string().contains("\"majors\""), "{refused}");
+        assert_eq!(
+            check_group_exposure(&g, n(dec!(1500)), Notional::ZERO),
             Ok(())
         );
     }

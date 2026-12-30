@@ -10,6 +10,8 @@ mod event_loop;
 pub mod metrics;
 pub mod risk;
 
+pub use risk::ExposureGroup;
+
 pub use error::EngineError;
 pub use event_loop::{
     DEFAULT_DELIST_EXIT, DEFAULT_FILING_WINDOW, DailyLoss, DayMark, DepegGate, DepegSpell,

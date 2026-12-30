@@ -1260,12 +1260,87 @@ pub struct LimitsSection {
     /// is loopback.
     #[serde(default)]
     pub share_password_env: Option<String>,
+    /// `[limits.groups.<name>]`: budgets over instruments that move
+    /// together (`{ symbols = [..], max_exposure = "3000" }`, symbols bare
+    /// or full ids, whitelisted), checked by the engine after
+    /// `max_exposure` (backtests: `--group`).
+    #[serde(default, rename = "groups")]
+    groups_raw: BTreeMap<String, GroupSection>,
+    /// `groups_raw` resolved against the whitelist at load, in name order.
+    #[serde(skip)]
+    groups: Vec<engine::ExposureGroup>,
+}
+
+/// `[limits.groups.<name>]` as written.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GroupSection {
+    symbols: Vec<String>,
+    max_exposure: Notional,
+}
+
+/// One correlated group's budget (`[limits.groups.<name>]`, `backtest
+/// --group`): `name` = `[a-z0-9_]{1,32}` (a log field and part of the
+/// refusal), `symbols` bare or full ids, each naming exactly one whitelist
+/// entry, none twice, at least one; `cap` positive.
+pub(crate) fn exposure_group(
+    name: &str,
+    symbols: &[String],
+    cap: Notional,
+    whitelist: &[InstrumentId],
+) -> anyhow::Result<engine::ExposureGroup> {
+    let ok = !name.is_empty()
+        && name.len() <= 32
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_');
+    if !ok {
+        bail!("group {name:?}: name must be 1 to 32 of a-z, 0-9 and _");
+    }
+    if symbols.is_empty() {
+        bail!("group {name}: list at least one symbol");
+    }
+    if !cap.is_positive() {
+        bail!("group {name}: max_exposure must be positive");
+    }
+    let mut instruments = Vec::new();
+    for s in symbols {
+        let id = crate::symbols::listed(s, whitelist).with_context(|| format!("group {name}"))?;
+        if instruments.contains(&id) {
+            bail!("group {name}: {id} is listed twice");
+        }
+        instruments.push(id);
+    }
+    Ok(engine::ExposureGroup {
+        name: name.to_owned(),
+        instruments,
+        max_exposure: cap,
+    })
 }
 
 /// Default env var of the `[limits] share_url` Redis password.
 pub const SHARE_PASSWORD_VAR: &str = "TRADEBOT_SHARE_PASSWORD";
 
 impl LimitsSection {
+    /// The correlated groups' budgets, resolved (name order).
+    pub fn groups(&self) -> &[engine::ExposureGroup] {
+        &self.groups
+    }
+
+    /// Resolves `[limits.groups]` against the whitelist
+    /// ([`exposure_group`]).
+    fn resolve(&mut self, whitelist: &[InstrumentId]) -> anyhow::Result<()> {
+        self.groups = self
+            .groups_raw
+            .iter()
+            .map(|(name, g)| {
+                exposure_group(name, &g.symbols, g.max_exposure, whitelist)
+                    .map_err(|e| anyhow::anyhow!("limits.{e:#}"))
+            })
+            .collect::<anyhow::Result<_>>()?;
+        Ok(())
+    }
+
     /// The variable the Redis password is read from, when `share_url` is
     /// set.
     pub fn share_password_var(&self) -> Option<String> {
@@ -1454,6 +1529,7 @@ impl Config {
         if let Some(perp) = cfg.perp.as_mut() {
             perp.resolve(&cfg.whitelist)?;
         }
+        cfg.limits.resolve(&cfg.whitelist)?;
         cfg.filings.checked(&cfg.whitelist)?;
         cfg.depeg.checked()?;
         cfg.depeg.resolve(&cfg.whitelist)?;
@@ -3031,6 +3107,64 @@ mod tests {
                 "max_exposure = \"0\"",
                 "max_exposure = \"-1\"",
                 "max_exposre = \"5000\"",
+            ] {
+                assert!(with(bad).is_err(), "{bad}");
+            }
+            Ok(())
+        });
+    }
+
+    /// `[limits.groups.<name>]`: bare symbols take their whitelist entry,
+    /// groups come out in name order, an instrument may sit in two; an
+    /// unknown symbol, a symbol twice, an empty list, a bad name, a bare
+    /// number or a zero amount refused.
+    #[test]
+    fn exposure_groups_resolve_against_the_whitelist() {
+        Jail::expect_with(|_| {
+            let with = |groups: &str| {
+                parse(&format!(
+                    r#"
+                    whitelist = ["BTCUSDT", "ETHUSDT", "SOLUSDT"]
+                    [exchange]
+                    [strategy]
+                    name = "buy_and_hold"
+                    params = {{ coin = "BTCUSDT", quote_amount = "100", fee = "0.001", slippage_bps = "5" }}
+                    [limits]
+                    {groups}
+                    "#
+                ))
+            };
+            let ok = with(
+                "groups.majors = { symbols = [\"BTCUSDT\", \"binance:ethusdt\"], max_exposure = \"3000\" }\n\
+                 groups.alts = { symbols = [\"ethusdt\", \"SOLUSDT\"], max_exposure = \"1000\" }",
+            )
+            .unwrap();
+            let id = |s: &str| -> InstrumentId { format!("binance:{s}").parse().unwrap() };
+            assert_eq!(
+                ok.limits.groups(),
+                [
+                    engine::ExposureGroup {
+                        name: "alts".into(),
+                        instruments: vec![id("ETHUSDT"), id("SOLUSDT")],
+                        max_exposure: Notional::new(Decimal::new(1000, 0)),
+                    },
+                    engine::ExposureGroup {
+                        name: "majors".into(),
+                        instruments: vec![id("BTCUSDT"), id("ETHUSDT")],
+                        max_exposure: Notional::new(Decimal::new(3000, 0)),
+                    },
+                ]
+            );
+            assert!(with("").unwrap().limits.groups().is_empty());
+            for bad in [
+                "groups.x = { symbols = [\"DOGEUSDT\"], max_exposure = \"10\" }",
+                "groups.x = { symbols = [\"BTCUSDT\", \"btcusdt\"], max_exposure = \"10\" }",
+                "groups.x = { symbols = [], max_exposure = \"10\" }",
+                "groups.Big = { symbols = [\"BTCUSDT\"], max_exposure = \"10\" }",
+                "groups.x = { symbols = [\"BTCUSDT\"], max_exposure = 10 }",
+                "groups.x = { symbols = [\"BTCUSDT\"], max_exposure = \"0\" }",
+                "groups.x = { symbols = [\"BTCUSDT\"] }",
+                "groups.x = { symbols = [\"BTCUSDT\"], max_exposure = \"10\", net = true }",
             ] {
                 assert!(with(bad).is_err(), "{bad}");
             }

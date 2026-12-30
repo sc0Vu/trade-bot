@@ -41,6 +41,15 @@ pub struct EngineConfig {
     /// (`risk::check_exposure`); reductions always pass. `None`: no
     /// budget. Same in a backtest.
     pub max_exposure: Option<Notional>,
+    /// Budgets over correlated instruments (`[limits.groups.<name>]`),
+    /// checked after [`Self::max_exposure`] on every Submit on one of a
+    /// group's instruments: Σ over the group of what [`Self::max_exposure`]
+    /// counts (holdings at the last close plus what working orders could
+    /// add), gross across instruments, plus the order's addition ≤ the
+    /// group's cap, else refused (`risk::check_group_exposure`). Every
+    /// group holding the instrument is checked. Empty: none. Same in a
+    /// backtest.
+    pub exposure_groups: Vec<risk::ExposureGroup>,
     /// The most the run may lose in one UTC day (see [`DailyLoss`]);
     /// `None`: no limit.
     pub daily_loss: Option<DailyLoss>,
@@ -229,6 +238,7 @@ impl Default for EngineConfig {
             filings: FilingGate::default(),
             depeg: DepegGate::default(),
             max_exposure: None,
+            exposure_groups: Vec::new(),
             daily_loss: None,
             daily_resume: None,
             stale_after_bars: None,
@@ -447,6 +457,7 @@ async fn run_inner<P: Provider + ?Sized>(
         filings: config.filings,
         depeg: config.depeg.clone(),
         max_exposure: config.max_exposure,
+        exposure_groups: config.exposure_groups.clone(),
         routed: Vec::new(),
         day: config.daily_loss.and(config.daily_resume),
         last_pnl: None,
@@ -744,6 +755,7 @@ struct Run<'a> {
     filings: FilingGate,
     depeg: DepegGate,
     max_exposure: Option<Notional>,
+    exposure_groups: Vec<risk::ExposureGroup>,
     /// What each order accepted in the current routing pass may add
     /// (`exchange::exposure::added` when accepted), by instrument: the
     /// context's working orders are as of the event's settle, so a second
@@ -813,7 +825,13 @@ fn slippage_bps(side: Side, reference: Price, price: Price) -> Option<Decimal> {
 /// already in the position is counted twice: errs toward refusing). An
 /// order that can't be valued fills the budget (refuse rather than guess).
 fn bot_exposure(ctx: &Context) -> Notional {
-    exposure::sum(ctx.instruments().flat_map(|i| {
+    exposure_of(ctx, |_| true)
+}
+
+/// [`bot_exposure`] over the whitelisted instruments `keep` selects (a
+/// correlated group's).
+fn exposure_of(ctx: &Context, keep: impl Fn(&InstrumentId) -> bool) -> Notional {
+    exposure::sum(ctx.instruments().filter(|i| keep(&i.id)).flat_map(|i| {
         let p = ctx.position(&i.id);
         let close = ctx.last_candle(&i.id).map(|c| c.close);
         let working = ctx
@@ -826,29 +844,52 @@ fn bot_exposure(ctx: &Context) -> Notional {
     }))
 }
 
-/// The per-bot budget on one order risk built (`risk::check_exposure`).
-/// `routed` = what orders accepted earlier in the same routing pass may
-/// add ([`Run::routed`]): not yet among the context's working orders, so
-/// counted here, or a strategy sending several buys on one event (a
-/// rebalance) would pass each against the budget alone.
+/// The per-bot budget (`risk::check_exposure`), then each correlated
+/// group holding the order's instrument (`risk::check_group_exposure`, in
+/// configured order: the first refusing group is named), on one order risk
+/// built. The order's addition is `exchange::exposure::added`: an order
+/// past the position it faces counts only what grows it on the other side
+/// (a flip), as every exposure check does. `routed` = what orders accepted
+/// earlier in the same routing pass may add ([`Run::routed`]): not yet
+/// among the context's working orders, so counted here, or a strategy
+/// sending several buys on one event (a rebalance) would pass each against
+/// the budget alone.
 fn within_budget(
     ctx: &Context,
     limit: Option<Notional>,
+    groups: &[risk::ExposureGroup],
     routed: &[(InstrumentId, Notional)],
     order: Order,
 ) -> Result<Order, risk::RiskRejection> {
-    let Some(limit) = limit else {
+    let mut groups = groups
+        .iter()
+        .filter(|g| g.contains(&order.instrument))
+        .peekable();
+    if limit.is_none() && groups.peek().is_none() {
         return Ok(order);
-    };
+    }
     let Some(i) = ctx.instrument(&order.instrument) else {
         return Err(risk::RiskRejection::NotInUniverse);
     };
     let close = ctx.last_candle(&i.id).map(|c| c.close);
     let adding = exchange::exposure::added(i, ctx.position(&i.id).qty(), &order, close)
         .map_err(|_| risk::RiskRejection::NoReferencePrice)?;
-    let current =
-        exposure::sum(std::iter::once(bot_exposure(ctx)).chain(routed.iter().map(|(_, n)| *n)));
-    risk::check_exposure(limit, current, adding)?;
+    if let Some(limit) = limit {
+        let current =
+            exposure::sum(std::iter::once(bot_exposure(ctx)).chain(routed.iter().map(|(_, n)| *n)));
+        risk::check_exposure(limit, current, adding)?;
+    }
+    for g in groups {
+        let current = exposure::sum(
+            std::iter::once(exposure_of(ctx, |id| g.contains(id))).chain(
+                routed
+                    .iter()
+                    .filter(|(id, _)| g.contains(id))
+                    .map(|(_, n)| *n),
+            ),
+        );
+        risk::check_group_exposure(g, current, adding)?;
+    }
     Ok(order)
 }
 
@@ -1656,7 +1697,13 @@ impl Run<'_> {
                         if reduce {
                             o.with_reduce_only().map_err(risk::RiskRejection::Invalid)
                         } else {
-                            within_budget(ctx, self.max_exposure, &self.routed, o)
+                            within_budget(
+                                ctx,
+                                self.max_exposure,
+                                &self.exposure_groups,
+                                &self.routed,
+                                o,
+                            )
                         }
                     }) {
                         Ok(order) => {
@@ -1692,6 +1739,10 @@ impl Run<'_> {
                         Err(r) => {
                             let code = match r {
                                 risk::RiskRejection::OverExposure => "exposure",
+                                // One code for every group: the name is in
+                                // the reason and the log line, and alert
+                                // rules key on codes, not on config.
+                                risk::RiskRejection::OverGroupExposure { .. } => "group_exposure",
                                 _ => "risk",
                             };
                             metrics::counter!(m::REJECTED, "source" => "risk", "code" => code)
@@ -3279,6 +3330,113 @@ mod tests {
             .unwrap();
         assert!(r.rejections.is_empty(), "{:?}", r.rejections);
         assert_eq!(r.placed.len(), 5);
+    }
+
+    /// Correlated groups: BTC 100, ETH 10, SOL 20 (flat 1h bars, hours
+    /// 0..5, BTC then ETH then SOL each hour; signals at BTC's bar, when
+    /// ETH and SOL are valued at the previous hour's close, the same).
+    /// "majors" {BTC, ETH, SOL} cap 600, then "alts" {ETH, SOL} cap 250
+    /// (SOL and ETH in both). No bot-wide budget.
+    /// - h1: buy 2 BTC (majors 0 + 200), buy 10 ETH (majors 200 routed
+    ///   + 100 = 300; alts 100): both placed, filled at h2's opens.
+    /// - h3: buy 20 SOL: majors 300 + 400 = 700 > 600, refused naming
+    ///   majors; buy 5 SOL: majors 400, alts 100 + 100 = 200: placed
+    ///   (filled at SOL's h4 open, 20).
+    /// - h4: buy 3 ETH: majors 430, alts 230: placed; buy 3 SOL: majors
+    ///   400 + 30 routed + 60 = 490 fits, alts 200 + 30 + 60 = 290 > 250,
+    ///   refused naming alts; sell 5 ETH adds nothing: placed. Both ETH
+    ///   orders fill at h5's open, 10.
+    #[tokio::test]
+    async fn correlated_groups_cap_their_members_and_never_a_sale() {
+        use crate::tests_support::{candle_of, ethusdt, solusdt};
+        let (btc, eth, sol) = (
+            btcusdt().id.clone(),
+            ethusdt().id.clone(),
+            solusdt().id.clone(),
+        );
+        let mut events = Vec::new();
+        for n in 0..6 {
+            events.push(MarketEvent::Candle(candle_of(&btc, n, ["100"; 4])));
+            events.push(MarketEvent::Candle(candle_of(&eth, n, ["10"; 4])));
+            events.push(MarketEvent::Candle(candle_of(&sol, n, ["20"; 4])));
+        }
+        let mut provider = TestProvider::new(events, dec!(0), dec!(0));
+        provider.extra = vec![ethusdt(), solusdt()];
+        let (buy, sell) = (bot_core::Side::Buy, bot_core::Side::Sell);
+        let mut script = Scripted(vec![
+            (1, market(&btc, buy, dec!(2))),
+            (1, market(&eth, buy, dec!(10))),
+            (3, market(&sol, buy, dec!(20))),
+            (3, market(&sol, buy, dec!(5))),
+            (4, market(&eth, buy, dec!(3))),
+            (4, market(&sol, buy, dec!(3))),
+            (4, market(&eth, sell, dec!(5))),
+        ]);
+        let group = |name: &str, ids: &[&InstrumentId], cap| risk::ExposureGroup {
+            name: name.into(),
+            instruments: ids.iter().map(|i| (*i).clone()).collect(),
+            max_exposure: Notional::new(cap),
+        };
+        let cfg = EngineConfig {
+            whitelist: vec![btc.clone(), eth.clone(), sol.clone()],
+            exposure_groups: vec![
+                group("majors", &[&btc, &eth, &sol], dec!(600)),
+                group("alts", &[&eth, &sol], dec!(250)),
+            ],
+            ..config()
+        };
+        let r = run(&provider, &mut script, Params::default(), &cfg)
+            .await
+            .unwrap();
+        let mut fills: Vec<(i64, String, bot_core::Side, Decimal, Decimal)> = r
+            .fills
+            .iter()
+            .map(|f| {
+                (
+                    f.ts.as_millis() / HOUR,
+                    f.instrument.symbol().to_string(),
+                    f.side,
+                    f.qty.get(),
+                    f.price.get(),
+                )
+            })
+            .collect();
+        fills.sort_by(|a, b| (a.0, &a.1, a.3).cmp(&(b.0, &b.1, b.3)));
+        assert_eq!(
+            fills,
+            vec![
+                (2, "BTCUSDT".into(), buy, dec!(2), dec!(100)),
+                (2, "ETHUSDT".into(), buy, dec!(10), dec!(10)),
+                (4, "SOLUSDT".into(), buy, dec!(5), dec!(20)),
+                (5, "ETHUSDT".into(), buy, dec!(3), dec!(10)),
+                (5, "ETHUSDT".into(), sell, dec!(5), dec!(10)),
+            ]
+        );
+        let refused: Vec<(Option<Timestamp>, String)> = r
+            .rejections
+            .iter()
+            .map(|j| (j.at, j.reason.clone()))
+            .collect();
+        let reason =
+            |g: &str| risk::RiskRejection::OverGroupExposure { group: g.into() }.to_string();
+        assert_eq!(
+            refused,
+            vec![
+                (Some(Timestamp::from_millis(4 * HOUR - 1)), reason("majors")),
+                (Some(Timestamp::from_millis(5 * HOUR - 1)), reason("alts")),
+            ]
+        );
+        // Without the groups every order goes.
+        let mut script = Scripted(script.0);
+        let open = EngineConfig {
+            exposure_groups: Vec::new(),
+            ..cfg
+        };
+        let r = run(&provider, &mut script, Params::default(), &open)
+            .await
+            .unwrap();
+        assert!(r.rejections.is_empty(), "{:?}", r.rejections);
+        assert_eq!(r.placed.len(), 7);
     }
 
     /// Sells 3 then 1 BTC of `btcusdt` at the first candle (any

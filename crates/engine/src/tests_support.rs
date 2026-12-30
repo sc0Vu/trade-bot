@@ -51,6 +51,25 @@ pub fn ethusdt() -> Instrument {
     .unwrap()
 }
 
+/// SOLUSDT spot, BTCUSDT's filters: a third instrument.
+pub fn solusdt() -> Instrument {
+    let b = btcusdt();
+    Instrument::new(InstrumentSpec {
+        id: "binance:SOLUSDT".parse().unwrap(),
+        class: AssetClass::Spot,
+        base: Asset::new("SOL").unwrap(),
+        quote: Asset::new("USDT").unwrap(),
+        tick_size: b.tick_size,
+        lot_size: b.lot_size,
+        min_qty: b.min_qty,
+        min_notional: b.min_notional,
+        max_open_orders: None,
+        max_open_stops: None,
+        price_band: None,
+    })
+    .unwrap()
+}
+
 /// USDCUSDT spot (tick 0.0001, lot 0.1, min notional 5): a stablecoin
 /// pair quoted in the run's quote, the depeg exit's way out of USDT.
 pub fn usdcusdt() -> Instrument {

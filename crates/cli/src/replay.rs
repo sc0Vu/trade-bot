@@ -405,6 +405,16 @@ fn backtest_args(
     b.history_len = cfg.engine.history_len;
     b.delist_exit_hours = cfg.engine.delist_exit_hours;
     b.max_exposure = cfg.limits.max_exposure.map(|n| n.get());
+    b.group = cfg
+        .limits
+        .groups()
+        .iter()
+        .map(|g| crate::GroupArg {
+            name: g.name.clone(),
+            symbols: g.instruments.iter().map(ToString::to_string).collect(),
+            max_exposure: g.max_exposure.get(),
+        })
+        .collect();
     // Judged by event time from the bars alone: replayed as live.
     b.stale_after_bars = cfg.engine.stale_after_bars;
     b.indicators = cfg.indicators.series.clone();

@@ -298,6 +298,18 @@ delist_exit_hours = 24
 # Backtests: --max-exposure. Checked by the engine, so a backtest refuses
 # exactly what a live or paper run does.
 # max_exposure = "5000"
+# Budgets over instruments that move together (several large caps, BTC and
+# its miners): one bet as far as a drawdown goes, which max_exposure can't
+# tell from a spread book. Same valuation as max_exposure, summed over the
+# group's symbols (bare or full ids, all whitelisted) gross: a long and a
+# short inside the group add up, never net. Checked after max_exposure on
+# every order that adds to a group's instrument; a symbol may sit in
+# several groups (all checked, in name order: the first refusing one is
+# named). Sales and reductions always pass. Name: a-z, 0-9, _ (1 to 32).
+# Backtests: --group majors=BTCUSDT,ETHUSDT:3000 (repeatable).
+# [limits.groups.majors]
+# symbols = ["BTCUSDT", "ETHUSDT"]
+# max_exposure = "3000"
 # The most the venue ACCOUNT may hold, whoever placed the trades (other
 # bots on the same key, the app, you): before an order that could open or
 # grow a position, the broker reads the account (again if its last read is

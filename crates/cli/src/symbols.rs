@@ -32,6 +32,27 @@ pub(crate) fn qualify(entries: &[String], venue: &VenueId) -> anyhow::Result<Vec
         .collect()
 }
 
+/// The whitelist entry `entry` names: a full id as written (matched
+/// case-insensitively), a bare symbol by its symbol. Not in the whitelist,
+/// or a bare symbol on two venues of it, is an error.
+pub(crate) fn listed(entry: &str, universe: &[InstrumentId]) -> anyhow::Result<InstrumentId> {
+    let matches: Vec<&InstrumentId> = universe
+        .iter()
+        .filter(|i| {
+            if entry.contains(':') {
+                i.to_string().eq_ignore_ascii_case(entry)
+            } else {
+                i.symbol().as_str().eq_ignore_ascii_case(entry)
+            }
+        })
+        .collect();
+    match matches.as_slice() {
+        [one] => Ok((*one).clone()),
+        [] => bail!("{entry}: not in the whitelist"),
+        _ => bail!("{entry}: on more than one venue here; write the full id"),
+    }
+}
+
 /// Rewrites the bare symbols in `params` that name an instrument of
 /// `universe` to their full ids (module docs). The `script` key (a path)
 /// is left alone.

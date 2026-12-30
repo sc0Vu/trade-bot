@@ -410,6 +410,7 @@ async fn run_spot(cfg: config::Config, route: Route, cancel_orphans: bool) -> an
         filings: cfg.filings.gate(),
         depeg: cfg.depeg.gate(),
         max_exposure: cfg.limits.max_exposure,
+        exposure_groups: cfg.limits.groups().to_vec(),
         daily_loss: cfg.engine.daily_loss(),
         daily_resume: day,
         stale_after_bars: cfg.engine.stale_after_bars,
@@ -515,6 +516,7 @@ async fn run_okx(
         filings: cfg.filings.gate(),
         depeg: cfg.depeg.gate(),
         max_exposure: cfg.limits.max_exposure,
+        exposure_groups: cfg.limits.groups().to_vec(),
         daily_loss: cfg.engine.daily_loss(),
         daily_resume: day,
         stale_after_bars: cfg.engine.stale_after_bars,
@@ -930,6 +932,7 @@ async fn run_local_paper<P: exchange::Provider + Sync>(
         filings: cfg.filings.gate(),
         depeg: cfg.depeg.gate(),
         max_exposure: cfg.limits.max_exposure,
+        exposure_groups: cfg.limits.groups().to_vec(),
         daily_loss: cfg.engine.daily_loss(),
         stale_after_bars: cfg.engine.stale_after_bars,
         ..Default::default()
@@ -1260,6 +1263,7 @@ async fn run_usdm_orders(
         filings: cfg.filings.gate(),
         depeg: cfg.depeg.gate(),
         max_exposure: cfg.limits.max_exposure,
+        exposure_groups: cfg.limits.groups().to_vec(),
         daily_loss: cfg.engine.daily_loss(),
         daily_resume: day,
         stale_after_bars: cfg.engine.stale_after_bars,
@@ -1367,6 +1371,7 @@ async fn run_etoro(cfg: config::Config, network: Network, cfd: bool) -> anyhow::
         filings: cfg.filings.gate(),
         depeg: cfg.depeg.gate(),
         max_exposure: cfg.limits.max_exposure,
+        exposure_groups: cfg.limits.groups().to_vec(),
         daily_loss: cfg.engine.daily_loss(),
         daily_resume: day,
         stale_after_bars: cfg.engine.stale_after_bars,
@@ -1727,6 +1732,12 @@ struct BacktestArgs {
     /// included); orders that would add past it are refused, sales never.
     #[arg(long, value_parser = parse_positive_decimal)]
     max_exposure: Option<Decimal>,
+    /// A correlated group's budget, as `[limits.groups.<name>]` live:
+    /// `name=SYM,SYM:amount` (bare symbols of the run, or full ids), the
+    /// most those instruments may hold together, in the quote. Repeat for
+    /// more groups; a symbol may be in several.
+    #[arg(long = "group", value_parser = parse_group)]
+    group: Vec<GroupArg>,
     /// Hedge: USDⓈ-M perpetuals traded beside the spot `--symbol`s
     /// (`--venue binance`), in their own wallet (`--perp-cash`), with
     /// `--leverage`, `--margin` and `--perp-fee`; funding and mark prices
@@ -2035,6 +2046,38 @@ fn parse_decimal(s: &str) -> anyhow::Result<Decimal> {
     Decimal::from_str_exact(s).with_context(|| format!("{s:?} is not an exact decimal"))
 }
 
+/// `backtest --group name=SYM,SYM:amount`, before its symbols are matched
+/// against the run's (`config::exposure_group`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct GroupArg {
+    name: String,
+    symbols: Vec<String>,
+    max_exposure: Decimal,
+}
+
+/// Parses `name=SYM,SYM:amount`; the amount follows the last `:` (a full
+/// id `venue:SYMBOL` holds one too).
+fn parse_group(s: &str) -> anyhow::Result<GroupArg> {
+    let (name, rest) = s
+        .split_once('=')
+        .with_context(|| format!("{s:?}: expected name=SYM,SYM:amount"))?;
+    let (list, amount) = rest
+        .rsplit_once(':')
+        .with_context(|| format!("{s:?}: expected name=SYM,SYM:amount"))?;
+    let symbols: Vec<String> = list
+        .split(',')
+        .map(str::trim)
+        .filter(|x| !x.is_empty())
+        .map(str::to_owned)
+        .collect();
+    anyhow::ensure!(!symbols.is_empty(), "{s:?}: list at least one symbol");
+    Ok(GroupArg {
+        name: name.trim().to_owned(),
+        symbols,
+        max_exposure: parse_positive_decimal(amount.trim())?,
+    })
+}
+
 /// A positive exact decimal (a limit: zero would refuse every order).
 fn parse_positive_decimal(s: &str) -> anyhow::Result<Decimal> {
     let d = parse_decimal(s)?;
@@ -2164,6 +2207,7 @@ fn benchmark_args(a: &BacktestArgs, sym: &Symbol) -> anyhow::Result<BacktestArgs
     b.daily_loss = None;
     b.daily_loss_flatten = false;
     b.max_exposure = None;
+    b.group = Vec::new();
     b.perp_symbol = Vec::new();
     b.perp_cash = None;
     // A hedge's margin terms belong to its futures leg: the benchmark
@@ -2597,6 +2641,12 @@ async fn prepare_backtest(a: &BacktestArgs, params: Params) -> anyhow::Result<Pr
     }
     notes.extend(suspect_notes(&provider));
     let depeg = a.guards.depeg_gate(&ids)?;
+    let exposure_groups = a
+        .group
+        .iter()
+        .map(|g| config::exposure_group(&g.name, &g.symbols, Notional::new(g.max_exposure), &ids))
+        .collect::<anyhow::Result<Vec<_>>>()
+        .context("--group")?;
     let config = EngineConfig {
         whitelist: ids,
         history_len: a.history_len,
@@ -2608,6 +2658,7 @@ async fn prepare_backtest(a: &BacktestArgs, params: Params) -> anyhow::Result<Pr
         filings: a.guards.filing_gate(),
         depeg,
         max_exposure: a.max_exposure.map(Notional::new),
+        exposure_groups,
         daily_loss: a.daily_loss.map(|limit| engine::DailyLoss {
             limit: Notional::new(limit),
             flatten: a.daily_loss_flatten,
@@ -4226,6 +4277,191 @@ mod tests {
         assert_eq!(a.max_exposure, Some(Decimal::new(5000, 0)));
         assert!(parse("0").is_err());
         assert!(parse("1e3").is_err());
+    }
+
+    /// `backtest --group`: name, symbols (bare or full ids: the amount
+    /// follows the last `:`), positive exact amount; repeatable.
+    #[test]
+    fn group_flags_parse_and_repeat() {
+        let parse = |vs: &[&str]| {
+            let mut v = vec![
+                "cli",
+                "backtest",
+                "--strategy",
+                "sma_trend",
+                "--symbol",
+                "BTCUSDT",
+                "--from",
+                "2024-01-01",
+                "--to",
+                "2024-02-01",
+                "--slippage-bps",
+                "5",
+            ];
+            for g in vs {
+                v.extend(["--group", g]);
+            }
+            Cli::try_parse_from(v)
+        };
+        let Command::Backtest(a) =
+            parse(&["majors=BTCUSDT, ETHUSDT:5000", "one=binance:SOLUSDT:250.5"])
+                .unwrap()
+                .command
+        else {
+            panic!("not backtest");
+        };
+        assert_eq!(
+            a.group,
+            vec![
+                GroupArg {
+                    name: "majors".into(),
+                    symbols: vec!["BTCUSDT".into(), "ETHUSDT".into()],
+                    max_exposure: Decimal::new(5000, 0),
+                },
+                GroupArg {
+                    name: "one".into(),
+                    symbols: vec!["binance:SOLUSDT".into()],
+                    max_exposure: Decimal::new(2505, 1),
+                },
+            ]
+        );
+        for bad in [
+            "majors",
+            "majors=BTCUSDT",
+            "majors=:100",
+            "majors=BTCUSDT:0",
+            "m=BTCUSDT:1e3",
+        ] {
+            assert!(parse(&[bad]).is_err(), "{bad}");
+        }
+    }
+
+    /// A group through the backtest command (the live engine's check, on
+    /// replayed bars): rebalance, weights 0.3 each of BTC, ETH, SOL
+    /// (capital 1000, fee and slippage 0, every bar 100), so each coin's
+    /// target is 300 = 3 units, bought in one event in coin order. Group
+    /// "all" capped at 700: BTC 0 + 300, ETH 300 routed + 300 = 600 fit;
+    /// SOL 600 + 300 = 900 > 700 refused. Rebalance's backoff spaces the
+    /// retries (BTC and ETH stay on target, SOL 0.3 off): bar 0 refused
+    /// (skip 1); bar 1's fills reset it, refused again (skip 1); bar 2
+    /// skipped; bar 3 refused: 3 refusals. Without the group: all three
+    /// fill, nothing refused. A group naming a symbol outside the run is
+    /// refused before any bar.
+    #[tokio::test]
+    async fn a_backtest_group_caps_what_its_coins_hold_together() {
+        use bot_core::{
+            Asset, AssetClass, Candle, CandleSpec, Instrument, InstrumentSpec, Price, Qty,
+        };
+        let root = std::env::temp_dir().join(format!("group-bt-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let data = DataDir::new(root.clone());
+        for base in ["BTC", "ETH", "SOL"] {
+            let id: InstrumentId = format!("binance:{base}USDT").parse().unwrap();
+            let one = |v: &str| v.parse::<Decimal>().unwrap();
+            data.write_instrument(
+                &Instrument::new(InstrumentSpec {
+                    id: id.clone(),
+                    class: AssetClass::Spot,
+                    base: Asset::new(base).unwrap(),
+                    quote: Asset::new("USDT").unwrap(),
+                    tick_size: Price::new(one("0.01")),
+                    lot_size: Qty::new(one("0.00001")),
+                    min_qty: Qty::new(one("0.00001")),
+                    min_notional: Notional::new(one("5")),
+                    max_open_orders: None,
+                    max_open_stops: None,
+                    price_band: None,
+                })
+                .unwrap(),
+            )
+            .unwrap();
+            let bars: Vec<Candle> = (0..4)
+                .map(|i| {
+                    const HOUR: i64 = 3_600_000;
+                    let px = Price::new(one("100"));
+                    Candle::new(CandleSpec {
+                        instrument: id.clone(),
+                        interval: Interval::H1,
+                        open_time: Timestamp::from_millis(i * HOUR),
+                        close_time: Timestamp::from_millis(i * HOUR + HOUR - 1),
+                        open: px,
+                        high: px,
+                        low: px,
+                        close: px,
+                        volume: Qty::new(one("100")),
+                        quote_volume: Notional::new(one("10000")),
+                    })
+                    .unwrap()
+                })
+                .collect();
+            data.write_klines(&id, Interval::H1, &bars).unwrap();
+        }
+        let params = Params::from_toml(
+            "weights = { BTCUSDT = \"0.3\", ETHUSDT = \"0.3\", SOLUSDT = \"0.3\" }\n\
+             capital = \"1000\"\nband = \"0.05\"\nfee = \"0\"\nslippage_bps = \"0\"\n",
+        )
+        .unwrap();
+        let args = |groups: &[&str]| -> BacktestArgs {
+            let mut v = vec![
+                "cli",
+                "backtest",
+                "--strategy",
+                "rebalance",
+                "--symbol",
+                "BTCUSDT,ETHUSDT,SOLUSDT",
+                "--interval",
+                "1h",
+                "--from",
+                "1970-01-01",
+                "--to",
+                "1970-01-02",
+                "--initial-cash",
+                "1000",
+                "--fee",
+                "0",
+                "--slippage-bps",
+                "0",
+                "--history-len",
+                "2",
+                "--data-dir",
+                root.to_str().unwrap(),
+            ];
+            for g in groups {
+                v.extend(["--group", g]);
+            }
+            let Command::Backtest(a) = Cli::parse_from(v).command else {
+                panic!("not backtest");
+            };
+            *a
+        };
+        let bought = |r: &backtest::Report| -> Vec<(String, Decimal)> {
+            r.trades
+                .iter()
+                .map(|t| (t.fill.instrument.symbol().to_string(), t.fill.qty.get()))
+                .collect()
+        };
+        let (r, _) = backtest_report(&args(&["all=BTCUSDT,ETHUSDT,SOLUSDT:700"]), params.clone())
+            .await
+            .unwrap();
+        assert_eq!(
+            bought(&r),
+            vec![
+                ("BTCUSDT".into(), Decimal::new(3, 0)),
+                ("ETHUSDT".into(), Decimal::new(3, 0)),
+            ]
+        );
+        assert_eq!(r.rejected_signals, 3);
+        let (r, _) = backtest_report(&args(&[]), params.clone()).await.unwrap();
+        assert_eq!(bought(&r).len(), 3);
+        assert_eq!(r.rejected_signals, 0);
+        let e = backtest_report(&args(&["x=DOGEUSDT:700"]), params)
+            .await
+            .unwrap_err();
+        assert!(
+            format!("{e:#}").contains("DOGEUSDT: not in the whitelist"),
+            "{e:#}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// Revolut X: its own ids and host; its candles need a key, so

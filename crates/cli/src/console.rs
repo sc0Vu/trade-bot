@@ -939,6 +939,7 @@ async fn run_backtest(
                 daily_loss_flatten: false,
                 stale_after_bars: None,
                 max_exposure: None,
+                group: Vec::new(),
                 perp_symbol: Vec::new(),
                 perp_cash: None,
                 perp_fee: Decimal::new(5, 4),
