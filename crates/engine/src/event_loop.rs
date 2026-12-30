@@ -447,6 +447,7 @@ async fn run_inner<P: Provider + ?Sized>(
         filings: config.filings,
         depeg: config.depeg.clone(),
         max_exposure: config.max_exposure,
+        routed: Vec::new(),
         day: config.daily_loss.and(config.daily_resume),
         last_pnl: None,
         flattened: None,
@@ -743,6 +744,11 @@ struct Run<'a> {
     filings: FilingGate,
     depeg: DepegGate,
     max_exposure: Option<Notional>,
+    /// What each order accepted in the current routing pass may add
+    /// (`exchange::exposure::added` when accepted), by instrument: the
+    /// context's working orders are as of the event's settle, so a second
+    /// buy in the same pass would not see the first one.
+    routed: Vec<(InstrumentId, Notional)>,
     /// The daily loss limit's day (limit on), from the saved one if any.
     day: Option<DayMark>,
     /// The run's P&L at the last candle measured (limit on): the next
@@ -821,9 +827,14 @@ fn bot_exposure(ctx: &Context) -> Notional {
 }
 
 /// The per-bot budget on one order risk built (`risk::check_exposure`).
+/// `routed` = what orders accepted earlier in the same routing pass may
+/// add ([`Run::routed`]): not yet among the context's working orders, so
+/// counted here, or a strategy sending several buys on one event (a
+/// rebalance) would pass each against the budget alone.
 fn within_budget(
     ctx: &Context,
     limit: Option<Notional>,
+    routed: &[(InstrumentId, Notional)],
     order: Order,
 ) -> Result<Order, risk::RiskRejection> {
     let Some(limit) = limit else {
@@ -835,8 +846,23 @@ fn within_budget(
     let close = ctx.last_candle(&i.id).map(|c| c.close);
     let adding = exchange::exposure::added(i, ctx.position(&i.id).qty(), &order, close)
         .map_err(|_| risk::RiskRejection::NoReferencePrice)?;
-    risk::check_exposure(limit, bot_exposure(ctx), adding)?;
+    let current =
+        exposure::sum(std::iter::once(bot_exposure(ctx)).chain(routed.iter().map(|(_, n)| *n)));
+    risk::check_exposure(limit, current, adding)?;
     Ok(order)
+}
+
+/// What `order`, just accepted, may add to the bot's exposure
+/// (`exchange::exposure::added` on the position and last close it was
+/// decided on; unvaluable = as much as can be, as [`bot_exposure`] counts
+/// a working order).
+fn routed_addition(ctx: &Context, order: &Order) -> Notional {
+    let Some(i) = ctx.instrument(&order.instrument) else {
+        return Notional::ZERO;
+    };
+    let close = ctx.last_candle(&i.id).map(|c| c.close);
+    exposure::added(i, ctx.position(&i.id).qty(), order, close)
+        .unwrap_or(Notional::new(Decimal::MAX))
 }
 
 /// Whether a filing reporting `item` on `id` became known within `window`
@@ -1481,6 +1507,7 @@ impl Run<'_> {
         strategy: &mut dyn Strategy,
         signals: Vec<Signal>,
     ) -> Result<(), EngineError> {
+        self.routed.clear();
         for signal in signals {
             let outcome = match &signal {
                 Signal::Cancel(id) => match self.broker.cancel(id.clone()).await {
@@ -1629,7 +1656,7 @@ impl Run<'_> {
                         if reduce {
                             o.with_reduce_only().map_err(risk::RiskRejection::Invalid)
                         } else {
-                            within_budget(ctx, self.max_exposure, o)
+                            within_budget(ctx, self.max_exposure, &self.routed, o)
                         }
                     }) {
                         Ok(order) => {
@@ -1639,6 +1666,10 @@ impl Run<'_> {
                             match self.broker.submit(order.clone()).await {
                                 Ok(_) => {
                                     self.accepted(&order, started, reference);
+                                    self.routed.push((
+                                        order.instrument.clone(),
+                                        routed_addition(ctx, &order),
+                                    ));
                                     metrics::counter!(
                                         m::ORDERS,
                                         "instrument" => instrument.to_string(),
@@ -1934,6 +1965,32 @@ mod tests {
         assert_eq!(
             r.rejections[0].at,
             Some(Timestamp::from_millis(2 * HOUR - 1))
+        );
+    }
+
+    /// Orders routed on the same event count against each other: budget
+    /// 300, flat, two 200 budget buys at c0 (close 100). The first: 0 +
+    /// 200 = 200, placed (fills at c1's open 101: 200/101 = 1.98019 BTC).
+    /// The second: 200 already routed + 200 = 400 > 300, refused, though
+    /// the context's working orders (as of c0's settle) hold neither.
+    #[tokio::test]
+    async fn orders_routed_on_one_event_share_the_budget() {
+        let provider = TestProvider::new(three_candles(), dec!(0), dec!(0));
+        let mut s = Script(vec![vec![budget_buy(dec!(200)), budget_buy(dec!(200))]], 0);
+        let cfg = EngineConfig {
+            max_exposure: Some(Notional::new(dec!(300))),
+            ..config()
+        };
+        let r = run(&provider, &mut s, Params::default(), &cfg)
+            .await
+            .unwrap();
+        assert_eq!(r.fills.len(), 1);
+        assert_eq!(r.fills[0].qty, Qty::new(dec!(1.98019)));
+        assert_eq!(r.rejections.len(), 1);
+        assert_eq!(r.rejections[0].at, Some(Timestamp::from_millis(HOUR - 1)));
+        assert_eq!(
+            r.rejections[0].reason,
+            risk::RiskRejection::OverExposure.to_string()
         );
     }
 
