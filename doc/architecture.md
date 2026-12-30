@@ -1811,7 +1811,21 @@ run from one environment), and no field exists that could hold one.
 `exchange.rate_budget` sets the share of the venue's request limits a
 run takes (`exchange::rate_limit::set_headroom`, process-wide, before any
 client is built), so runs sharing an IP (Binance) or a key (eToro) can
-split it. Instruments may be written bare
+split it. A static split wastes what an idle bot leaves; `exchange.rate_limit_share`
+shares the window instead (`rate_limit::set_share`): limiters labelled
+with their venue scope (`RateLimiter::shared_as`: Binance weight per
+`rate_scope` and host, orders per hashed key; eToro per hashed key and
+pool) also check and append, after their own log admits a request, one
+Redis sorted set per scope and limit (`share_redis::RedisWindows`, one
+Lua script on Redis's clock: trim, sum the `id:cost` members, admit or
+answer the wait). A Retry-After seen by one bot blocks the scope for all.
+The local log keeps counting (venue usage headers raise it), so it is
+the floor and the fallback: a failed or slow Redis is skipped for 30 s
+and requests go by the local log alone, warned once. Not fail-closed: a
+rate limit guards against a ban, not against spending money, and
+refusing every request while coordination is down would stop exits and
+reconciliation; the worst case is a 429, which the bots wait out.
+Instruments may be written bare
 (`"QQQ"`): whitelist entries take `exchange.venue`, and strategy params
 naming a whitelisted symbol are rewritten to its full id at load, so
 strategies, books and logs only ever see `venue:SYMBOL`; a symbol on two

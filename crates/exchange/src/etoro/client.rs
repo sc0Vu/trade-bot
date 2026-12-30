@@ -131,20 +131,30 @@ const BACKOFF: Duration = Duration::from_secs(60);
 /// ([`crate::rate_limit::headroom`]), and at most one request a
 /// second: eToro answered 429 to a startup that spent well under a
 /// minute's budget in a few seconds (2026-11-19), so bursts are spread out.
-fn limiter(per_minute: u64) -> Arc<RateLimiter> {
-    Arc::new(RateLimiter::new([
-        Limit::with_headroom(
-            Kind::Weight,
-            Duration::from_secs(60),
-            per_minute,
-            crate::rate_limit::headroom(),
-        ),
-        Limit {
-            kind: Kind::Weight,
-            window: Duration::from_secs(1),
-            budget: 1,
-        },
-    ]))
+///
+/// Shared with the other bots on the same key when `[exchange]
+/// rate_limit_share` is on: eToro counts per user key, so the scope is the
+/// keys' hash and the pool (`pool`), whatever machine the bots run on.
+fn limiter(per_minute: u64, keys: &EtoroKeys, pool: &str) -> Arc<RateLimiter> {
+    let scope = || {
+        crate::rate_limit::Scope::key(&[&keys.api_key, &keys.user_key], &format!("etoro-{pool}"))
+    };
+    Arc::new(
+        RateLimiter::new([
+            Limit::with_headroom(
+                Kind::Weight,
+                Duration::from_secs(60),
+                per_minute,
+                crate::rate_limit::headroom(),
+            ),
+            Limit {
+                kind: Kind::Weight,
+                window: Duration::from_secs(1),
+                budget: 1,
+            },
+        ])
+        .shared_as(scope(), scope()),
+    )
 }
 
 /// Tries per request when eToro answers 429: it is waited out (its
@@ -191,15 +201,15 @@ impl EtoroClient {
         Self {
             http,
             base: base.into().trim_end_matches('/').to_owned(),
-            keys,
             account,
-            market: limiter(120),
-            trading: limiter(20),
-            order_info: limiter(60),
-            portfolio: limiter(60),
-            eligibility: limiter(20),
-            costs: limiter(20),
-            default: limiter(60),
+            market: limiter(120, &keys, "market"),
+            trading: limiter(20, &keys, "trading"),
+            order_info: limiter(60, &keys, "order_info"),
+            portfolio: limiter(60, &keys, "portfolio"),
+            eligibility: limiter(20, &keys, "eligibility"),
+            costs: limiter(20, &keys, "costs"),
+            default: limiter(60, &keys, "default"),
+            keys,
         }
     }
 
@@ -553,7 +563,7 @@ mod tests {
 
     #[test]
     fn each_pool_allows_its_minute_budget_but_one_request_a_second() {
-        let windows: Vec<(u64, u64)> = limiter(60)
+        let windows: Vec<(u64, u64)> = limiter(60, &EtoroKeys::new("a", "u"), "default")
             .limits()
             .iter()
             .map(|l| (l.window.as_secs(), l.budget))

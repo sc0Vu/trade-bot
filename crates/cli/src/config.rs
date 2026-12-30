@@ -1041,6 +1041,19 @@ pub struct ExchangeSection {
     /// key: runs sharing one split it so together they stay under it.
     #[serde(default, deserialize_with = "opt_exact_decimal")]
     pub rate_budget: Option<Decimal>,
+    /// Share the venue's request limits with the other bots of the same
+    /// scope through the Redis at `[limits] share_url` (required): Binance
+    /// request weight per `rate_scope` (one public IP) and host, Binance
+    /// orders and eToro per key (hashed). Redis down mid-run → each bot by
+    /// its own limits (warned); unreachable at start → refused. Default
+    /// false.
+    #[serde(default)]
+    pub rate_limit_share: bool,
+    /// The name bots behind one public IP share (`"vps-1"`, a-z 0-9 . _ -,
+    /// up to 64): the IP itself isn't knowable reliably from inside (NAT,
+    /// several interfaces). Required with `rate_limit_share`.
+    #[serde(default)]
+    pub rate_scope: Option<String>,
     /// Venue-side dead-man's switch, in seconds (10–120; 0 = off): the
     /// venue cancels the run's working orders this long after the bot
     /// stops renewing a timer (process killed, network down, engine stuck).
@@ -1191,6 +1204,26 @@ impl ExchangeSection {
         {
             bail!("exchange.rate_budget {r} must be in (0, 1]");
         }
+        match (&self.rate_scope, self.rate_limit_share) {
+            (Some(s), true) => {
+                let ok = !s.is_empty()
+                    && s.len() <= 64
+                    && s.bytes().all(|b| {
+                        b.is_ascii_lowercase()
+                            || b.is_ascii_digit()
+                            || matches!(b, b'.' | b'_' | b'-')
+                    });
+                if !ok {
+                    bail!("exchange.rate_scope {s:?}: 1 to 64 of a-z, 0-9, ., _ and -");
+                }
+            }
+            (None, true) => bail!(
+                "exchange.rate_limit_share needs exchange.rate_scope: a name every bot behind \
+                 this public IP uses (e.g. \"vps-1\")"
+            ),
+            (Some(_), false) => bail!("exchange.rate_scope needs exchange.rate_limit_share = true"),
+            (None, false) => {}
+        }
         if let Some(n) = self.cancel_after_secs {
             if !matches!(self.venue, Venue::Okx | Venue::BinanceUsdm) {
                 bail!(
@@ -1252,7 +1285,8 @@ pub struct LimitsSection {
     /// machine, for their `account_max` reservations (instead of the
     /// per-machine folder): `rediss://host:port/db` (TLS), or `redis://`
     /// to a loopback host only; no password in the URL. Needs
-    /// `account_max`.
+    /// `account_max` or `[exchange] rate_limit_share` (which keeps the
+    /// shared request-rate windows in the same Redis).
     #[serde(default)]
     pub share_url: Option<String>,
     /// The environment variable holding the Redis password (never in a
@@ -1365,11 +1399,22 @@ impl LimitsSection {
         })
     }
 
-    /// Checks `share_url` and its password variable's name.
-    fn validate(&self) -> anyhow::Result<()> {
+    /// Checks `share_url` and its password variable's name; `rate_share` =
+    /// `[exchange] rate_limit_share` (a use of `share_url` besides
+    /// `account_max`).
+    fn validate(&self, rate_share: bool) -> anyhow::Result<()> {
+        if rate_share && self.share_url.is_none() {
+            bail!(
+                "exchange.rate_limit_share keeps the shared limits in the Redis at \
+                 limits.share_url: set it"
+            );
+        }
         if let Some(url) = &self.share_url {
-            if self.account_max.is_none() {
-                bail!("limits.share_url shares account_max reservations: set limits.account_max");
+            if self.account_max.is_none() && !rate_share {
+                bail!(
+                    "limits.share_url shares account_max reservations (and, with \
+                     exchange.rate_limit_share, rate limits): set either"
+                );
             }
             exchange::share_redis::check_url(url).map_err(|e| anyhow::anyhow!("limits.{e}"))?;
         } else if self.share_password_env.is_some() {
@@ -1575,7 +1620,7 @@ impl Config {
         if self.limits.account_max.is_some_and(|n| !n.is_positive()) {
             bail!("limits.account_max must be positive");
         }
-        self.limits.validate()?;
+        self.limits.validate(self.exchange.rate_limit_share)?;
         if let Some(level) = &self.log.level {
             tracing_subscriber::EnvFilter::try_new(level)
                 .with_context(|| format!("log.level {level:?} is not a valid filter"))?;
@@ -3167,6 +3212,41 @@ mod tests {
                 "groups.x = { symbols = [\"BTCUSDT\"], max_exposure = \"10\", net = true }",
             ] {
                 assert!(with(bad).is_err(), "{bad}");
+            }
+            Ok(())
+        });
+    }
+
+    /// `[exchange] rate_limit_share`: needs a `rate_scope` (a-z 0-9 . _ -,
+    /// ≤ 64) and `[limits] share_url`, which it can use without
+    /// account_max; a scope without the switch, or the switch without
+    /// either, refused.
+    #[test]
+    fn rate_limit_share_needs_a_scope_and_the_share_redis() {
+        Jail::expect_with(|_| {
+            let with = |exchange: &str, limits: &str| {
+                parse(&format!(
+                    "whitelist = [\"binance:BTCUSDT\"]\n[exchange]\n{exchange}\n[limits]\n{limits}\n\
+                     [strategy]\nname = \"buy_and_hold\"\nparams = {{ coin = \"binance:BTCUSDT\", \
+                     quote_amount = \"100\", fee = \"0.001\", slippage_bps = \"5\" }}"
+                ))
+            };
+            let url = "share_url = \"redis://127.0.0.1:6379/0\"";
+            let ok = with("rate_limit_share = true\nrate_scope = \"vps-1\"", url).unwrap();
+            assert!(ok.exchange.rate_limit_share);
+            assert_eq!(ok.exchange.rate_scope.as_deref(), Some("vps-1"));
+            assert!(ok.limits.account_max.is_none());
+            let off = with("", "").unwrap();
+            assert!(!off.exchange.rate_limit_share);
+            for (exchange, limits) in [
+                ("rate_limit_share = true", url),
+                ("rate_limit_share = true\nrate_scope = \"vps-1\"", ""),
+                ("rate_scope = \"vps-1\"", url),
+                ("rate_limit_share = true\nrate_scope = \"VPS 1\"", url),
+                ("rate_limit_share = true\nrate_scope = \"\"", url),
+                ("", url),
+            ] {
+                assert!(with(exchange, limits).is_err(), "{exchange} / {limits}");
             }
             Ok(())
         });

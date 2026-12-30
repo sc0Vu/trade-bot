@@ -188,6 +188,7 @@ async fn run_bot(a: RunArgs, cfg: config::Config) -> anyhow::Result<()> {
         exchange::rate_limit::set_headroom(share)
             .map_err(|e| anyhow::anyhow!("exchange.rate_budget: {e}"))?;
     }
+    share_rate_limits(&cfg).await?;
     // Held all run: no second bot on one symbol of this account.
     let _instrument_locks = instrument_locks(&cfg, route)?;
     match route {
@@ -303,6 +304,48 @@ fn instrument_locks(
     books_lock::acquire_instruments(&cfg.whitelist, &account, &network, Path::new("data"))
 }
 
+/// The `[limits] share_url` Redis password, from the variable
+/// `share_password_env` names: required off loopback.
+fn share_password(
+    cfg: &config::Config,
+) -> anyhow::Result<Option<exchange::share_redis::SharePassword>> {
+    let Some(var) = cfg.limits.share_password_var() else {
+        return Ok(None);
+    };
+    let password = std::env::var(&var)
+        .ok()
+        .filter(|p| !p.is_empty())
+        .map(exchange::share_redis::SharePassword::new);
+    if password.is_none() && !cfg.limits.share_is_loopback() {
+        anyhow::bail!(
+            "[limits] share_url: {var} is not set (the Redis password comes from the \
+             environment only; required off loopback)"
+        );
+    }
+    Ok(password)
+}
+
+/// `[exchange] rate_limit_share`: connects to the `share_url` Redis and
+/// installs it for every limiter built afterwards. Unreachable now → the
+/// start is refused (a person is there to fix the config; mid-run the
+/// limiters fall back to their own logs instead).
+async fn share_rate_limits(cfg: &config::Config) -> anyhow::Result<()> {
+    let (true, Some(url), Some(scope)) = (
+        cfg.exchange.rate_limit_share,
+        cfg.limits.share_url.as_deref(),
+        cfg.exchange.rate_scope.as_deref(),
+    ) else {
+        return Ok(());
+    };
+    let password = share_password(cfg)?;
+    let store = exchange::share_redis::RedisWindows::open(url, password.as_ref())
+        .await
+        .with_context(|| format!("exchange.rate_limit_share: the Redis at {url}"))?;
+    exchange::rate_limit::set_share(Arc::new(store), scope);
+    tracing::info!(%url, scope, "rate limits shared");
+    Ok(())
+}
+
 /// `[limits] account_max` for an order route, with the reservations
 /// every bot trading the same account (keys, network, venue:
 /// [`books_lock::account_share_key`]) shares, so their orders together
@@ -321,18 +364,9 @@ fn account_max(
     let Some(((account, network), venue)) = order_account(cfg, route).zip(venue) else {
         return Ok(Some(exchange::account_cap::AccountMax::alone(max)));
     };
-    let share = match (&cfg.limits.share_url, cfg.limits.share_password_var()) {
-        (Some(url), Some(var)) => {
-            let password = std::env::var(&var)
-                .ok()
-                .filter(|p| !p.is_empty())
-                .map(exchange::share_redis::SharePassword::new);
-            if password.is_none() && !cfg.limits.share_is_loopback() {
-                anyhow::bail!(
-                    "[limits] share_url: {var} is not set (the Redis password comes from the \
-                     environment only; required off loopback)"
-                );
-            }
+    let share = match &cfg.limits.share_url {
+        Some(url) => {
+            let password = share_password(cfg)?;
             Share::Redis {
                 url: url.clone(),
                 password,

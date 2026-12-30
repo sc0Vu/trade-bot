@@ -20,12 +20,34 @@
 //! raises the window's total to what the venue reported. A `Retry-After`
 //! from the venue blocks every request until it passes ([`block_for`]).
 //!
+//! **Shared between processes** (`[exchange] rate_limit_share`): bots on
+//! one IP (Binance weight) or one key (eToro, Binance orders) spend one
+//! venue budget, which `rate_budget` could only split statically. A
+//! limiter labelled with its venue scope ([`RateLimiter::shared_as`])
+//! then also asks a [`WindowStore`] (Redis: the same log, one sorted set
+//! per scope and limit, checked and appended atomically on the server's
+//! clock) before every request, after its own log admits it. Its own log
+//! keeps counting (what it sent, plus the venue's reported usage), so the
+//! venue's headers still win, and it is what the limiter falls back to.
+//!
+//! **Fallback: local, not closed.** A store that fails (unreachable, slow
+//! past its timeout) is skipped for [`SHARE_RETRY`] and the request goes
+//! by the local log alone at the local budget, warned once per streak.
+//! Rate limits guard against a ban, not against spending money: refusing
+//! every request while coordination is down would stop exits and
+//! reconciliation too, whereas the local limiter plus the venue's usage
+//! headers (Binance reports the IP's weight in every reply, eToro its
+//! remaining budget) already keep each bot near its limit; the worst case
+//! is a 429 and its `Retry-After`, which the bots honour.
+//!
 //! [`observe_used`]: RateLimiter::observe_used
 //! [`block_for`]: RateLimiter::block_for
 
+use crate::streak::FailureStreak;
+use async_trait::async_trait;
 use std::collections::VecDeque;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 use thiserror::Error;
 use tokio::time::Instant;
@@ -87,6 +109,165 @@ pub fn headroom() -> f64 {
     f64::from_bits(HEADROOM.load(Ordering::Relaxed))
 }
 
+/// How long a failed [`WindowStore`] is left alone before it is tried
+/// again: requests meanwhile go by the local log without waiting on it.
+pub const SHARE_RETRY: Duration = Duration::from_secs(30);
+
+/// How long one store call may take before the request goes by the local
+/// log (the Redis client has its own 2 s timeout; this bounds the rest).
+pub const SHARE_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// One limit's share of a request, as a [`WindowStore`] checks it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SharedWindow {
+    /// The store's key for this scope and limit (`<scope>:<kind>:<ms>`).
+    pub key: String,
+    pub window: Duration,
+    /// This process's budget (each checks its own against the one log).
+    pub budget: u64,
+    /// What the request costs against it (> 0).
+    pub cost: u64,
+}
+
+/// Window logs kept outside the process, for limits shared with other
+/// processes (module docs). Redis: [`crate::share_redis::RedisWindows`].
+#[async_trait]
+pub trait WindowStore: Send + Sync {
+    /// Atomically: if no key of `blocks` is held and the request fits
+    /// every window (expired entries dropped first), records it in each
+    /// and answers `None`; else how long until it could fit, recording
+    /// nothing.
+    async fn try_acquire(
+        &self,
+        windows: &[SharedWindow],
+        blocks: &[String],
+    ) -> std::io::Result<Option<Duration>>;
+
+    /// Holds every request checked against `block` for `d` (a venue's
+    /// `Retry-After` seen by one process holds them all). Best effort,
+    /// not awaited.
+    fn block(&self, block: &str, d: Duration);
+}
+
+/// Who a shared limit is counted for.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Scope {
+    /// Per public IP (Binance request weight): the configured
+    /// `rate_scope` (bots behind one IP name the same) and the venue host
+    /// (each Binance host counts apart).
+    Ip { host: String },
+    /// Per credential (eToro per user key, Binance orders per account):
+    /// an id made with [`Scope::key`], never the key.
+    Key { id: String },
+}
+
+impl Scope {
+    /// A per-credential scope: the first 32 hex digits of SHA-256 over
+    /// `parts` (key values, each followed by a 0 byte) and `label` (the
+    /// host or pool, so one key's limits stay apart).
+    pub fn key(parts: &[&str], label: &str) -> Self {
+        use sha2::{Digest, Sha256};
+        let mut h = Sha256::new();
+        for p in parts {
+            h.update(p.as_bytes());
+            h.update([0]);
+        }
+        let digest = hex::encode(h.finalize());
+        Self::Key {
+            id: format!("{}@{label}", &digest[..32]),
+        }
+    }
+
+    fn prefix(&self, ip_scope: &str) -> String {
+        match self {
+            Self::Ip { host } => format!("tradebot:{{rate}}:ip:{ip_scope}@{host}"),
+            Self::Key { id } => format!("tradebot:{{rate}}:key:{id}"),
+        }
+    }
+}
+
+/// The process's store and IP scope, set once before clients are built.
+#[derive(Clone)]
+struct ShareConfig {
+    store: Arc<dyn WindowStore>,
+    ip_scope: String,
+}
+
+static SHARE: RwLock<Option<ShareConfig>> = RwLock::new(None);
+
+/// Shares the limits of every limiter labelled afterwards
+/// ([`RateLimiter::shared_as`]) through `store`; `ip_scope` names this
+/// machine's public IP among the bots (`[exchange] rate_scope`). Call
+/// before building any client, as [`set_headroom`].
+pub fn set_share(store: Arc<dyn WindowStore>, ip_scope: &str) {
+    let mut s = SHARE.write().unwrap_or_else(|p| p.into_inner());
+    *s = Some(ShareConfig {
+        store,
+        ip_scope: ip_scope.to_owned(),
+    });
+}
+
+fn share() -> Option<ShareConfig> {
+    SHARE.read().unwrap_or_else(|p| p.into_inner()).clone()
+}
+
+/// A limiter's place in the shared store.
+struct Shared {
+    store: Arc<dyn WindowStore>,
+    /// Key prefix of its weight limits, and of its order limits.
+    weight: String,
+    orders: String,
+    /// Until when the store is skipped after a failure, and the streak.
+    down: Mutex<(Option<Instant>, FailureStreak)>,
+}
+
+impl Shared {
+    fn prefix(&self, kind: Kind) -> &str {
+        match kind {
+            Kind::Weight => &self.weight,
+            Kind::Orders => &self.orders,
+        }
+    }
+
+    fn blocks(&self) -> Vec<String> {
+        let mut b = vec![format!("{}:block", self.weight)];
+        if self.orders != self.weight {
+            b.push(format!("{}:block", self.orders));
+        }
+        b
+    }
+
+    fn usable(&self, now: Instant) -> bool {
+        let d = self.down.lock().unwrap_or_else(|p| p.into_inner());
+        d.0.is_none_or(|until| now >= until)
+    }
+
+    fn ok(&self) {
+        let mut d = self.down.lock().unwrap_or_else(|p| p.into_inner());
+        d.0 = None;
+        if let Some(n) = d.1.ok() {
+            tracing::info!(failures = n, "shared rate limits reachable again");
+        }
+    }
+
+    fn failed(&self, e: &dyn std::fmt::Display) {
+        let mut d = self.down.lock().unwrap_or_else(|p| p.into_inner());
+        d.0 = Some(Instant::now() + SHARE_RETRY);
+        if d.1.fail() {
+            tracing::warn!(error = %e, "shared rate limits unreachable: this bot's own limits only until they answer");
+        } else {
+            tracing::debug!(error = %e, "shared rate limits still unreachable");
+        }
+    }
+}
+
+fn kind_name(k: Kind) -> &'static str {
+    match k {
+        Kind::Weight => "weight",
+        Kind::Orders => "orders",
+    }
+}
+
 /// A request can never fit: its cost alone exceeds a limit's budget.
 #[derive(Debug, Error, PartialEq, Eq)]
 #[error("request costs {cost} {kind:?} but the budget is {budget} per {window:?}")]
@@ -142,6 +323,7 @@ struct State {
 /// Share one per venue host (one IP budget) across all its clients.
 pub struct RateLimiter {
     state: Mutex<State>,
+    shared: Option<Shared>,
 }
 
 impl RateLimiter {
@@ -158,7 +340,38 @@ impl RateLimiter {
                     .collect(),
                 blocked_until: None,
             }),
+            shared: None,
         }
+    }
+
+    /// Counts this limiter's weight limits under `weight` and its order
+    /// limits under `orders` in the store [`set_share`] installed, if any
+    /// (else unchanged): the venue's scopes (Binance: weight per IP and
+    /// host, orders per account; eToro: per key and pool).
+    pub fn shared_as(self, weight: Scope, orders: Scope) -> Self {
+        match share() {
+            Some(c) => {
+                let (w, o) = (weight.prefix(&c.ip_scope), orders.prefix(&c.ip_scope));
+                self.with_store(c.store, w, o)
+            }
+            None => self,
+        }
+    }
+
+    /// [`Self::shared_as`] with an explicit store and key prefixes.
+    pub fn with_store(
+        mut self,
+        store: Arc<dyn WindowStore>,
+        weight: String,
+        orders: String,
+    ) -> Self {
+        self.shared = Some(Shared {
+            store,
+            weight,
+            orders,
+            down: Mutex::new((None, FailureStreak::default())),
+        });
+        self
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, State> {
@@ -169,7 +382,9 @@ impl RateLimiter {
 
     /// Waits until a request costing `weight` and placing `orders` orders
     /// fits every limit, records it, and returns how long it waited: exactly
-    /// zero if it didn't have to.
+    /// zero if it didn't have to. Shared (module docs): once the local log
+    /// admits it, the store must too; a store failure leaves it to the
+    /// local log.
     pub async fn acquire(&self, weight: u64, orders: u64) -> Result<Duration, TooLarge> {
         let cost = |kind: Kind| match kind {
             Kind::Weight => weight,
@@ -178,7 +393,7 @@ impl RateLimiter {
         let started = Instant::now();
         let mut slept = false;
         loop {
-            let wake = {
+            let (wake, limits) = {
                 let mut s = self.lock();
                 let now = Instant::now();
                 let mut wake = s.blocked_until.filter(|b| *b > now).unwrap_or(now);
@@ -195,25 +410,92 @@ impl RateLimiter {
                     w.expire(now);
                     wake = wake.max(w.fits_at(now, c));
                 }
-                if wake <= now {
-                    for w in &mut s.windows {
-                        let c = cost(w.limit.kind);
-                        if c > 0 {
-                            w.log.push_back((now, c));
-                            w.total += c;
-                        }
-                    }
-                    return Ok(if slept {
-                        now.duration_since(started)
-                    } else {
-                        Duration::ZERO
-                    });
+                let shared = self.shared.as_ref().filter(|sh| sh.usable(now));
+                if wake <= now && shared.is_none() {
+                    Self::record(&mut s, now, cost);
+                    return Ok(Self::waited(slept, started, now));
                 }
-                wake
+                (wake, s.windows.iter().map(|w| w.limit).collect::<Vec<_>>())
             };
-            tokio::time::sleep_until(wake).await;
-            slept = true;
+            let now = Instant::now();
+            if wake > now {
+                tokio::time::sleep_until(wake).await;
+                slept = true;
+                continue;
+            }
+            let Some(sh) = self.shared.as_ref() else {
+                continue;
+            };
+            let windows: Vec<SharedWindow> = limits
+                .iter()
+                .filter(|l| cost(l.kind) > 0)
+                .map(|l| SharedWindow {
+                    key: format!(
+                        "{}:{}:{}",
+                        sh.prefix(l.kind),
+                        kind_name(l.kind),
+                        l.window.as_millis()
+                    ),
+                    window: l.window,
+                    budget: l.budget,
+                    cost: cost(l.kind),
+                })
+                .collect();
+            if windows.is_empty() {
+                return Ok(self.record_now(cost, slept, started));
+            }
+            let answer =
+                tokio::time::timeout(SHARE_TIMEOUT, sh.store.try_acquire(&windows, &sh.blocks()))
+                    .await;
+            match answer {
+                Ok(Ok(Some(wait))) => {
+                    sh.ok();
+                    tokio::time::sleep(wait).await;
+                    slept = true;
+                }
+                Ok(Ok(None)) => {
+                    sh.ok();
+                    return Ok(self.record_now(cost, slept, started));
+                }
+                Ok(Err(e)) => {
+                    sh.failed(&e);
+                    return Ok(self.record_now(cost, slept, started));
+                }
+                Err(_) => {
+                    sh.failed(&"timed out");
+                    return Ok(self.record_now(cost, slept, started));
+                }
+            }
         }
+    }
+
+    fn waited(slept: bool, started: Instant, now: Instant) -> Duration {
+        if slept {
+            now.duration_since(started)
+        } else {
+            Duration::ZERO
+        }
+    }
+
+    fn record(s: &mut State, now: Instant, cost: impl Fn(Kind) -> u64) {
+        for w in &mut s.windows {
+            let c = cost(w.limit.kind);
+            if c > 0 {
+                w.log.push_back((now, c));
+                w.total += c;
+            }
+        }
+    }
+
+    /// Records an admitted request in the local log now (after the store
+    /// admitted it, or failed: another task may have been admitted since
+    /// the local check, so the local total can pass its budget by a
+    /// request; the store is the one that counts then).
+    fn record_now(&self, cost: impl Fn(Kind) -> u64, slept: bool, started: Instant) -> Duration {
+        let mut s = self.lock();
+        let now = Instant::now();
+        Self::record(&mut s, now, cost);
+        Self::waited(slept, started, now)
     }
 
     /// The venue reports `used` of `kind` in its current `window`. If that
@@ -268,11 +550,17 @@ impl RateLimiter {
         self.lock().windows.iter().map(|w| w.limit).collect()
     }
 
-    /// Holds every request for `d` (the venue's `Retry-After`).
+    /// Holds every request for `d` (the venue's `Retry-After`); shared,
+    /// every process's requests in the weight scope too.
     pub fn block_for(&self, d: Duration) {
-        let mut s = self.lock();
-        let until = Instant::now() + d;
-        s.blocked_until = Some(s.blocked_until.map_or(until, |b| b.max(until)));
+        {
+            let mut s = self.lock();
+            let until = Instant::now() + d;
+            s.blocked_until = Some(s.blocked_until.map_or(until, |b| b.max(until)));
+        }
+        if let Some(sh) = &self.shared {
+            sh.store.block(&format!("{}:block", sh.weight), d);
+        }
     }
 
     /// What has been spent of `kind` in the last `window`, by this
@@ -458,6 +746,198 @@ mod tests {
             l.acquire(1, 0).await,
             Ok(Duration::ZERO),
             "block has passed"
+        );
+    }
+
+    /// The store's semantics in memory: one log per key on the tokio
+    /// clock, blocks as deadlines; `fail` makes every call an error;
+    /// `calls` counts them.
+    #[derive(Default)]
+    struct FakeStore {
+        logs: Mutex<std::collections::HashMap<String, VecDeque<(Instant, u64)>>>,
+        blocks: Mutex<std::collections::HashMap<String, Instant>>,
+        fail: std::sync::atomic::AtomicBool,
+        calls: std::sync::atomic::AtomicU32,
+    }
+
+    #[async_trait]
+    impl WindowStore for FakeStore {
+        async fn try_acquire(
+            &self,
+            windows: &[SharedWindow],
+            blocks: &[String],
+        ) -> std::io::Result<Option<Duration>> {
+            self.calls.fetch_add(1, Ordering::Relaxed);
+            if self.fail.load(Ordering::Relaxed) {
+                return Err(std::io::Error::other("down"));
+            }
+            let now = Instant::now();
+            let mut wait = Duration::ZERO;
+            for b in blocks {
+                if let Some(until) = self.blocks.lock().unwrap().get(b) {
+                    wait = wait.max(until.saturating_duration_since(now));
+                }
+            }
+            let mut logs = self.logs.lock().unwrap();
+            for w in windows {
+                let log = logs.entry(w.key.clone()).or_default();
+                log.retain(|(t, _)| now.duration_since(*t) < w.window);
+                let total: u64 = log.iter().map(|(_, c)| c).sum();
+                let over = (total + w.cost).saturating_sub(w.budget);
+                let mut freed = 0;
+                for (t, c) in log.iter() {
+                    if over == 0 {
+                        break;
+                    }
+                    freed += c;
+                    if freed >= over {
+                        wait = wait.max(*t + w.window - now);
+                        break;
+                    }
+                }
+            }
+            if wait > Duration::ZERO {
+                return Ok(Some(wait));
+            }
+            for w in windows {
+                logs.entry(w.key.clone())
+                    .or_default()
+                    .push_back((now, w.cost));
+            }
+            Ok(None)
+        }
+
+        fn block(&self, block: &str, d: Duration) {
+            self.blocks
+                .lock()
+                .unwrap()
+                .insert(block.to_owned(), Instant::now() + d);
+        }
+    }
+
+    fn shared(store: &Arc<FakeStore>, budget: u64) -> RateLimiter {
+        RateLimiter::new([weight(budget)]).with_store(
+            store.clone(),
+            "ip:vps-1@api.binance.com".into(),
+            "key:abc@api.binance.com".into(),
+        )
+    }
+
+    /// Two bots on one scope, budget 10 each: A spends 8 at t=0; B's 5
+    /// fits its own log but not the shared one (8 + 5 > 10), so B waits
+    /// for A's entry to leave, at t=60 s. B's own log counts its request.
+    #[tokio::test(start_paused = true)]
+    async fn bots_on_one_scope_share_the_window() {
+        let store = Arc::new(FakeStore::default());
+        let (a, b) = (shared(&store, 10), shared(&store, 10));
+        assert_eq!(a.acquire(8, 0).await, Ok(Duration::ZERO));
+        assert_eq!(b.acquire(5, 0).await, Ok(MIN));
+        assert_eq!(b.used(Kind::Weight, MIN), Some(5));
+        let keys: Vec<String> = store.logs.lock().unwrap().keys().cloned().collect();
+        assert_eq!(keys, ["ip:vps-1@api.binance.com:weight:60000"]);
+        // Alone, B would not have waited.
+        let alone = RateLimiter::new([weight(10)]);
+        assert_eq!(alone.acquire(8, 0).await, Ok(Duration::ZERO));
+    }
+
+    /// A store failure lets the request go by the local log at once and
+    /// leaves the store alone for SHARE_RETRY (no call meanwhile); then it
+    /// is asked again. The local log still holds the budget.
+    #[tokio::test(start_paused = true)]
+    async fn a_failed_store_falls_back_to_the_local_log() {
+        let store = Arc::new(FakeStore::default());
+        store.fail.store(true, Ordering::Relaxed);
+        let l = shared(&store, 10);
+        assert_eq!(l.acquire(4, 0).await, Ok(Duration::ZERO));
+        assert_eq!(store.calls.load(Ordering::Relaxed), 1);
+        assert_eq!(l.acquire(4, 0).await, Ok(Duration::ZERO));
+        assert_eq!(store.calls.load(Ordering::Relaxed), 1, "skipped while down");
+        // Local log: 8 of 10; 4 more waits for t=60 s (store still skipped).
+        assert_eq!(l.acquire(4, 0).await, Ok(MIN));
+        assert_eq!(store.calls.load(Ordering::Relaxed), 2, "retried after 30 s");
+        store.fail.store(false, Ordering::Relaxed);
+        tokio::time::advance(SHARE_RETRY).await;
+        assert_eq!(l.acquire(1, 0).await, Ok(Duration::ZERO));
+        assert_eq!(store.calls.load(Ordering::Relaxed), 3);
+    }
+
+    /// A store that never answers is a failure after SHARE_TIMEOUT, then
+    /// skipped.
+    #[tokio::test(start_paused = true)]
+    async fn a_hung_store_times_out_to_the_local_log() {
+        struct Hung;
+        #[async_trait]
+        impl WindowStore for Hung {
+            async fn try_acquire(
+                &self,
+                _: &[SharedWindow],
+                _: &[String],
+            ) -> std::io::Result<Option<Duration>> {
+                std::future::pending().await
+            }
+            fn block(&self, _: &str, _: Duration) {}
+        }
+        let l = RateLimiter::new([weight(10)]).with_store(Arc::new(Hung), "w".into(), "o".into());
+        let t0 = Instant::now();
+        // The store's time isn't a rate wait: reported as none.
+        assert_eq!(l.acquire(1, 0).await, Ok(Duration::ZERO));
+        assert_eq!(t0.elapsed(), SHARE_TIMEOUT);
+        assert_eq!(l.acquire(1, 0).await, Ok(Duration::ZERO));
+        assert_eq!(t0.elapsed(), SHARE_TIMEOUT, "skipped now");
+    }
+
+    /// One bot's Retry-After holds the other's requests on the scope.
+    #[tokio::test(start_paused = true)]
+    async fn a_retry_after_holds_the_whole_scope() {
+        let store = Arc::new(FakeStore::default());
+        let (a, b) = (shared(&store, 10), shared(&store, 10));
+        a.block_for(Duration::from_secs(30));
+        assert_eq!(b.acquire(1, 0).await, Ok(Duration::from_secs(30)));
+    }
+
+    /// Orders go under their own scope (Binance: per account), weight under
+    /// the IP's; a request costing no orders never touches the order key.
+    #[tokio::test(start_paused = true)]
+    async fn weight_and_orders_count_in_their_own_scopes() {
+        let store = Arc::new(FakeStore::default());
+        let orders = Limit {
+            kind: Kind::Orders,
+            window: Duration::from_secs(10),
+            budget: 5,
+        };
+        let l = RateLimiter::new([weight(10), orders]).with_store(
+            store.clone(),
+            "ip:vps-1@h".into(),
+            "key:k@h".into(),
+        );
+        l.acquire(1, 0).await.unwrap();
+        l.acquire(1, 1).await.unwrap();
+        let logs = store.logs.lock().unwrap();
+        assert_eq!(logs["ip:vps-1@h:weight:60000"].len(), 2);
+        assert_eq!(logs["key:k@h:orders:10000"].len(), 1);
+    }
+
+    /// A key scope holds a digest, never the key; IP scopes carry the
+    /// configured name and the host; all keys share one hash tag.
+    #[test]
+    fn scopes_never_hold_a_key() {
+        let Scope::Key { id } = Scope::key(&["SECRETKEY1", "SECRETKEY2"], "etoro-market") else {
+            panic!("not a key scope");
+        };
+        assert!(!id.contains("SECRET"), "{id}");
+        assert_eq!(id.len(), 32 + "@etoro-market".len());
+        assert_ne!(Scope::key(&["a", "b"], "x"), Scope::key(&["ab", ""], "x"));
+        assert_eq!(
+            Scope::Ip {
+                host: "api.binance.com".into()
+            }
+            .prefix("vps-1"),
+            "tradebot:{rate}:ip:vps-1@api.binance.com"
+        );
+        assert!(
+            Scope::key(&["k"], "h")
+                .prefix("x")
+                .starts_with("tradebot:{rate}:key:")
         );
     }
 

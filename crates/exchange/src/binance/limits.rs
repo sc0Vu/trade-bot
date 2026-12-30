@@ -71,6 +71,28 @@ pub fn orders(method: Method, path: &str) -> u64 {
     )
 }
 
+/// A limiter over [`default_limits`] for one Binance host, shared with
+/// the other bots of the scope when `[exchange] rate_limit_share` is on
+/// ([`crate::rate_limit::RateLimiter::shared_as`]): request weight per
+/// public IP and host (Binance counts weight per IP, each host apart),
+/// orders per account (`key`, hashed) and host.
+pub fn shared_limiter(rest_url: &str, key: &str) -> crate::rate_limit::RateLimiter {
+    use crate::rate_limit::{RateLimiter, Scope};
+    let host = host_of(rest_url);
+    RateLimiter::new(default_limits()).shared_as(
+        Scope::Ip {
+            host: host.to_owned(),
+        },
+        Scope::key(&[key], host),
+    )
+}
+
+/// `https://api.binance.com/x` → `api.binance.com`.
+fn host_of(url: &str) -> &str {
+    let rest = url.split_once("://").map_or(url, |(_, r)| r);
+    rest.split(['/', '?']).next().unwrap_or(rest)
+}
+
 /// Binance's published spot limits as of 2026-10-23, with the process's share ([`crate::rate_limit::headroom`]):
 /// request weight 6000 per minute, orders 100 per 10 s and 200,000 per day.
 pub fn default_limits() -> Vec<Limit> {
@@ -139,6 +161,17 @@ pub fn apply_published(limiter: &crate::rate_limit::RateLimiter, info: &Value) -
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The host a shared scope is keyed by: the REST URL's authority.
+    #[test]
+    fn shared_scopes_key_by_host() {
+        assert_eq!(host_of("https://api.binance.com"), "api.binance.com");
+        assert_eq!(
+            host_of("https://demo-fapi.binance.com/fapi/v1"),
+            "demo-fapi.binance.com"
+        );
+        assert_eq!(host_of("testnet.binance.vision"), "testnet.binance.vision");
+    }
 
     /// The weights measured on demo trading, 2026-10-23.
     #[test]

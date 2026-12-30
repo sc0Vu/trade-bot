@@ -43,6 +43,17 @@
 //! measured at open and at each heartbeat), not its own: a skew between
 //! machines would otherwise stretch or cut [`SETTLE_MARGIN`](crate::account_share::SETTLE_MARGIN).
 //!
+//! **Rate limits** ([`RedisWindows`], `[exchange] rate_limit_share`): the
+//! same Redis also holds the request-rate window logs bots on one IP or
+//! key share ([`crate::rate_limit`], Shared). One sorted set per scope and
+//! limit, `tradebot:{rate}:<scope>:<kind>:<window ms>`, member
+//! `<request id>:<cost>`, score = Redis's clock in ms; checked, trimmed and
+//! appended by one script ([`RATE_ACQUIRE`]), so no lease is needed: costs
+//! are small integers, exact in Lua's doubles. Keys expire a window after
+//! their last request. A Retry-After = `…:block` with that expiry.
+//! Failures there fall back to the local limiter (not closed: see
+//! `rate_limit`).
+//!
 //! **Failures.** Redis unreachable, a timeout, the lock busy past
 //! [`LOCK_WAIT`], a lost lease: the check fails and the cap refuses opening
 //! orders (`SHARE_FAILED`, warned once per streak). Fail closed.
@@ -103,6 +114,142 @@ const RELEASE: &str = r"
 if redis.call('GET', KEYS[1]) == ARGV[1] then return redis.call('DEL', KEYS[1]) end
 return 0
 ";
+
+/// The shared rate-limit check-and-append, on Redis's clock. KEYS: the
+/// window logs (n of them), then the block keys. ARGV: 1 n, then per log
+/// its window ms, budget and cost, then the request id. Drops entries a
+/// window old (score ≤ now − window, as the local log does), then: a
+/// block key alive or a log whose total + cost passes the budget →
+/// answers the ms to wait (the block's PTTL; the oldest entries that must
+/// leave: entry + window − now), writing nothing; else appends `id:cost`
+/// at now to every log, sets each to expire a window later, answers 0.
+pub const RATE_ACQUIRE: &str = r"
+local t = redis.call('TIME')
+local now = tonumber(t[1]) * 1000 + math.floor(tonumber(t[2]) / 1000)
+local n = tonumber(ARGV[1])
+local wait = 0
+for i = n + 1, #KEYS do
+  local ttl = redis.call('PTTL', KEYS[i])
+  if ttl > wait then wait = ttl end
+end
+for i = 1, n do
+  local win = tonumber(ARGV[2 + (i - 1) * 3])
+  local budget = tonumber(ARGV[3 + (i - 1) * 3])
+  local cost = tonumber(ARGV[4 + (i - 1) * 3])
+  redis.call('ZREMRANGEBYSCORE', KEYS[i], '-inf', now - win)
+  local entries = redis.call('ZRANGE', KEYS[i], 0, -1, 'WITHSCORES')
+  local total = 0
+  for j = 1, #entries, 2 do
+    total = total + tonumber(string.match(entries[j], ':(%d+)$'))
+  end
+  local over = total + cost - budget
+  if over > 0 then
+    local freed = 0
+    local w = win
+    for j = 1, #entries, 2 do
+      freed = freed + tonumber(string.match(entries[j], ':(%d+)$'))
+      if freed >= over then
+        w = tonumber(entries[j + 1]) + win - now
+        break
+      end
+    end
+    if w > wait then wait = w end
+  end
+end
+if wait > 0 then return wait end
+local id = ARGV[#ARGV]
+for i = 1, n do
+  local win = tonumber(ARGV[2 + (i - 1) * 3])
+  local cost = ARGV[4 + (i - 1) * 3]
+  redis.call('ZADD', KEYS[i], now, id .. ':' .. cost)
+  redis.call('PEXPIRE', KEYS[i], win)
+end
+return 0
+";
+
+/// Holds a scope: KEYS[1] the block key, ARGV[1] ms. Only lengthens a
+/// block already set (PTTL −2 = none, −1 = no expiry: never set here).
+const RATE_BLOCK: &str = r"
+if redis.call('PTTL', KEYS[1]) < tonumber(ARGV[1]) then
+  redis.call('SET', KEYS[1], '1', 'PX', ARGV[1])
+end
+return 1
+";
+
+/// The shared rate-limit logs in Redis (module docs, Rate limits).
+pub struct RedisWindows {
+    conn: ConnectionManager,
+}
+
+impl std::fmt::Debug for RedisWindows {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("RedisWindows")
+    }
+}
+
+impl RedisWindows {
+    /// Connects (the `share_url` rules: [`check_url`]) and checks the server
+    /// answers the script (a first call on a key nobody uses). Needs a
+    /// tokio runtime.
+    pub async fn open(url: &str, password: Option<&SharePassword>) -> io::Result<Self> {
+        let store = Self {
+            conn: connect(url, password).await?,
+        };
+        let probe = crate::rate_limit::SharedWindow {
+            key: format!("tradebot:{{rate}}:probe:{}", uuid::Uuid::new_v4().simple()),
+            window: Duration::from_millis(1000),
+            budget: 1,
+            cost: 1,
+        };
+        use crate::rate_limit::WindowStore;
+        store.try_acquire(&[probe], &[]).await?;
+        Ok(store)
+    }
+}
+
+#[async_trait]
+impl crate::rate_limit::WindowStore for RedisWindows {
+    async fn try_acquire(
+        &self,
+        windows: &[crate::rate_limit::SharedWindow],
+        blocks: &[String],
+    ) -> io::Result<Option<Duration>> {
+        let script = redis::Script::new(RATE_ACQUIRE);
+        let mut call = script.prepare_invoke();
+        for w in windows {
+            call.key(&w.key);
+        }
+        for b in blocks {
+            call.key(b);
+        }
+        call.arg(windows.len());
+        for w in windows {
+            call.arg(ms(w.window)).arg(w.budget).arg(w.cost);
+        }
+        call.arg(uuid::Uuid::new_v4().simple().to_string());
+        let mut conn = self.conn.clone();
+        let wait: i64 = call.invoke_async(&mut conn).await.map_err(other)?;
+        Ok((wait > 0).then(|| Duration::from_millis(wait.unsigned_abs())))
+    }
+
+    fn block(&self, block: &str, d: Duration) {
+        let Ok(rt) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let mut conn = self.conn.clone();
+        let (key, d) = (block.to_owned(), ms(d).max(1));
+        rt.spawn(async move {
+            let r: redis::RedisResult<i64> = redis::Script::new(RATE_BLOCK)
+                .key(key)
+                .arg(d)
+                .invoke_async(&mut conn)
+                .await;
+            if let Err(e) = r {
+                tracing::debug!(error = %e, "shared rate block not written");
+            }
+        });
+    }
+}
 
 /// Why a `share_url` is refused (checked at config load, and again at
 /// open): not `redis://` / `rediss://`; plain `redis://` to a host that
@@ -636,6 +783,202 @@ mod tests {
             assert!(!alive);
             assert_eq!(unlocked, lock.is_none());
         }
+    }
+
+    /// A sorted set after a run: key, (member, score) sorted.
+    type ZSet = (String, Vec<(String, i64)>);
+
+    /// The rate script against a fake `redis.call` over Lua tables (no
+    /// server): `time` = server ms, `zsets` = key → {member → score},
+    /// `ttls` = block key → ms. Returns the reply and every set after
+    /// (sorted members with scores).
+    fn run_rate(
+        time: i64,
+        zsets: &[(&str, &[(&str, i64)])],
+        ttls: &[(&str, i64)],
+        keys: &[&str],
+        args: &[&str],
+    ) -> (i64, Vec<ZSet>) {
+        let lua = mlua::Lua::new();
+        let z = lua.create_table().unwrap();
+        for (k, members) in zsets {
+            let t = lua.create_table().unwrap();
+            for (m, sc) in *members {
+                t.set(*m, *sc).unwrap();
+            }
+            z.set(*k, t).unwrap();
+        }
+        let tt = lua.create_table().unwrap();
+        for (k, v) in ttls {
+            tt.set(*k, *v).unwrap();
+        }
+        lua.globals().set("zsets", z).unwrap();
+        lua.globals().set("ttls", tt).unwrap();
+        lua.globals().set("now_ms", time).unwrap();
+        lua.load(
+            r#"
+            expires = {}
+            redis = { call = function(cmd, key, a, b, c)
+              if cmd == 'TIME' then
+                return { tostring(now_ms // 1000), tostring((now_ms % 1000) * 1000 + 999) }
+              end
+              if cmd == 'PTTL' then return ttls[key] or -2 end
+              local z = zsets[key]
+              if cmd == 'ZREMRANGEBYSCORE' then
+                assert(a == '-inf')
+                if z then for m, s in pairs(z) do if s <= b then z[m] = nil end end end
+                return 0
+              end
+              if cmd == 'ZRANGE' then
+                assert(a == 0 and b == -1 and c == 'WITHSCORES')
+                local out, ms = {}, {}
+                if z then for m, s in pairs(z) do ms[#ms + 1] = {m, s} end end
+                table.sort(ms, function(x, y) return x[2] < y[2] or (x[2] == y[2] and x[1] < y[1]) end)
+                for _, e in ipairs(ms) do out[#out + 1] = e[1]; out[#out + 1] = tostring(e[2]) end
+                return out
+              end
+              if cmd == 'ZADD' then
+                if not z then z = {}; zsets[key] = z end
+                z[b] = a
+                return 1
+              end
+              if cmd == 'PEXPIRE' then expires[key] = a; return 1 end
+              error('unexpected ' .. cmd)
+            end }
+            "#,
+        )
+        .exec()
+        .unwrap();
+        lua.globals().set("KEYS", keys.to_vec()).unwrap();
+        lua.globals().set("ARGV", args.to_vec()).unwrap();
+        let reply: i64 = lua.load(RATE_ACQUIRE).eval().unwrap();
+        let z: mlua::Table = lua.globals().get("zsets").unwrap();
+        let mut after: Vec<ZSet> = z
+            .pairs::<String, mlua::Table>()
+            .map(|p| {
+                let (k, t) = p.unwrap();
+                let mut ms: Vec<(String, i64)> = t.pairs().map(|e| e.unwrap()).collect();
+                ms.sort();
+                (k, ms)
+            })
+            .collect();
+        after.sort();
+        (reply, after)
+    }
+
+    /// Server time 100 000 ms, window 60 000, budget 10. The log holds
+    /// `a:3` at 40 000 (exactly a window old: dropped), `b:4` at 50 000,
+    /// `c:3` at 70 000: 7 counted. A cost of 3 fits (10): appended as
+    /// `id:3` at 100 000 → 0. A cost of 5 (12, 2 over) needs `b` (4 ≥ 2)
+    /// to leave: 50 000 + 60 000 − 100 000 = 10 000 ms; nothing written.
+    /// Two logs: the order log over (5 + 1 > 5, entry at 95 000 → wait
+    /// 95 000 + 10 000 − 100 000 = 5 000) holds the weight log too. A live
+    /// block (PTTL 1 500) answers its ttl when nothing waits longer.
+    #[test]
+    fn the_rate_script_admits_within_budget_and_says_how_long_otherwise() {
+        let log: &[(&str, i64)] = &[("a:3", 40_000), ("b:4", 50_000), ("c:3", 70_000)];
+        let (reply, after) = run_rate(
+            100_000,
+            &[("w", log)],
+            &[],
+            &["w"],
+            &["1", "60000", "10", "3", "id"],
+        );
+        assert_eq!(reply, 0);
+        assert_eq!(
+            after,
+            [(
+                "w".to_owned(),
+                vec![
+                    ("b:4".to_owned(), 50_000),
+                    ("c:3".to_owned(), 70_000),
+                    ("id:3".to_owned(), 100_000)
+                ]
+            )]
+        );
+        let (reply, after) = run_rate(
+            100_000,
+            &[("w", log)],
+            &[],
+            &["w"],
+            &["1", "60000", "10", "5", "id"],
+        );
+        assert_eq!(reply, 10_000);
+        assert_eq!(after[0].1.len(), 2, "a dropped, nothing added");
+        let orders: &[(&str, i64)] = &[("x:5", 95_000)];
+        let (reply, after) = run_rate(
+            100_000,
+            &[("w", log), ("o", orders)],
+            &[],
+            &["w", "o"],
+            &["2", "60000", "10", "1", "10000", "5", "1", "id"],
+        );
+        assert_eq!(reply, 5_000);
+        assert!(
+            after
+                .iter()
+                .all(|(_, m)| !m.iter().any(|(k, _)| k.starts_with("id")))
+        );
+        let (reply, _) = run_rate(
+            100_000,
+            &[],
+            &[("blk", 1_500)],
+            &["w", "blk"],
+            &["1", "60000", "10", "1", "id"],
+        );
+        assert_eq!(reply, 1_500);
+        let (reply, _) = run_rate(
+            100_000,
+            &[],
+            &[("blk", -2)],
+            &["w", "blk"],
+            &["1", "60000", "10", "1", "id"],
+        );
+        assert_eq!(reply, 0, "no block key");
+    }
+
+    /// Against a real Redis (`TRADEBOT_TEST_REDIS_URL`, a throwaway
+    /// server): two limiters on one scope share its window (budget 3 per
+    /// 2 s: the fourth request waits until the first leaves), a block set
+    /// by one holds the other, and the keys expire.
+    #[tokio::test]
+    #[ignore = "needs a redis-server: TRADEBOT_TEST_REDIS_URL"]
+    async fn live_rate_limits_are_shared() {
+        use crate::rate_limit::{Kind, Limit, RateLimiter};
+        let url = std::env::var("TRADEBOT_TEST_REDIS_URL").expect("TRADEBOT_TEST_REDIS_URL");
+        let store = Arc::new(RedisWindows::open(&url, None).await.unwrap());
+        let scope = format!(
+            "tradebot:{{rate}}:ip:test-{}@h",
+            uuid::Uuid::new_v4().simple()
+        );
+        let limiter = || {
+            RateLimiter::new([Limit {
+                kind: Kind::Weight,
+                window: Duration::from_secs(2),
+                budget: 3,
+            }])
+            .with_store(store.clone(), scope.clone(), scope.clone())
+        };
+        let (a, b) = (limiter(), limiter());
+        for _ in 0..3 {
+            assert_eq!(a.acquire(1, 0).await.unwrap(), Duration::ZERO);
+        }
+        let waited = b.acquire(1, 0).await.unwrap();
+        assert!(
+            waited > Duration::from_millis(1500) && waited <= Duration::from_millis(2100),
+            "{waited:?}"
+        );
+        a.block_for(Duration::from_millis(800));
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let held = b.acquire(1, 0).await.unwrap();
+        assert!(held >= Duration::from_millis(500), "{held:?}");
+        let mut conn = store.conn.clone();
+        let ttl: i64 = redis::cmd("PTTL")
+            .arg(format!("{scope}:weight:2000"))
+            .query_async(&mut conn)
+            .await
+            .unwrap();
+        assert!(ttl > 0 && ttl <= 2000, "{ttl}");
     }
 
     /// Against a real Redis: `TRADEBOT_TEST_REDIS_URL` (e.g.

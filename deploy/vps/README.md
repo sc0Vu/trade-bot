@@ -119,7 +119,8 @@ key pairs in the file under names of your own (`SUB1_BINANCE_KEY=…`),
 and in each bot's config name its pair (`[exchange] key_env =
 "SUB1_BINANCE_KEY"`, `secret_env = …`) and give it its own `name`.
 Binance counts request weight per IP, so split it: `rate_budget = "0.4"`
-in each.
+in each, or share it through a Redis (`[exchange] rate_limit_share = true`,
+`rate_scope = "<this machine>"`, `[limits] share_url`).
 
 Rules for this file: one `NAME=value` per line, no `export`, no spaces
 around `=`. Check it's private: `ls -l ~/.trade-bot.env` shows

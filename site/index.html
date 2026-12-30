@@ -380,7 +380,8 @@ footer .wrap { display: flex; justify-content: space-between; gap: 16px; flex-wr
         <p>Keys come only from environment variables (<code>BINANCE_API_KEY</code>, <code>ETORO_PRIVATE_KEY</code>, …).
           No config field can hold one: <code>api_key</code> in a file is an unknown-field error. A config may name
           other variables (<code>exchange.key_env</code>), so several accounts, such as Binance sub-accounts, run
-          side by side, each with its own share of the rate limit (<code>exchange.rate_budget</code>).</p></div>
+          side by side, each with its own share of the rate limit (<code>exchange.rate_budget</code>) or one limit shared through Redis
+          (<code>exchange.rate_limit_share</code>).</p></div>
       <div class="card"><h3><span class="ico">3</span>Three locks for real money</h3>
         <p>The default is paper. A real order needs <code>mode = "live"</code>, <code>exchange.network =
           "live"</code> and <code>--i-understand</code> typed on the command line.</p></div>

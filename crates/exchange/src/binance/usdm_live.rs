@@ -1790,13 +1790,16 @@ impl UsdmProvider {
         books: Arc<dyn Books>,
     ) -> Self {
         Self {
+            limiter: Arc::new(super::limits::shared_limiter(
+                rest_url(config.network),
+                &creds.key,
+            )),
             config,
             creds,
             universe,
             books,
             run_tag: super::run_tag(now_millis()),
             orphans: Orphans::Refuse,
-            limiter: Arc::new(RateLimiter::new(super::limits::default_limits())),
         }
     }
 

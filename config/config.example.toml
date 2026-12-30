@@ -126,6 +126,20 @@ user_stream = true
 # "0.8"). Binance counts per IP and eToro per key, across processes: two
 # runs on one IP at "0.4" each stay under Binance's limit together.
 # rate_budget = "0.4"
+# Or share the limits dynamically: every bot of a scope counts its
+# requests in one window log kept in the Redis at [limits] share_url
+# (required; account_max not needed for this). Binance: request weight per
+# rate_scope (name it the same on every bot behind one public IP: the IP
+# itself can't be read reliably from inside) and host, orders per API key;
+# eToro: per key (only a hash of the keys reaches Redis). Leave rate_budget
+# at its default then: it becomes the share all bots of the scope use
+# together. Redis unreachable at start: the run is refused; mid-run each
+# bot goes by its own limits (warned once) until it answers, and the
+# venue's usage headers still hold every bot back: rate limits guard
+# against a ban, so trading and exits go on. Binance orders routes and
+# eToro only; other venues and local paper runs keep their own limits.
+# rate_limit_share = true
+# rate_scope = "vps-1"
 # Venue-side dead-man's switch, in seconds (10-120; 0 = off): the venue
 # cancels this run's working orders when the bot stops renewing a timer for
 # that long (process killed, power cut, network down, engine stuck), instead

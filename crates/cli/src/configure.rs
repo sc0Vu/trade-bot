@@ -413,23 +413,56 @@ pub fn check_loaded(
             missing.join(", ")
         )));
     }
-    // The Redis for shared account_max reservations: its password's
-    // variable by name only (never the value).
+    // The Redis for shared account_max reservations and rate limits: its
+    // password's variable by name only (never the value).
     if let Some(var) = cfg.limits.share_password_var() {
         let url = cfg.limits.share_url.as_deref().unwrap_or_default();
+        let what = match (
+            cfg.limits.account_max.is_some(),
+            cfg.exchange.rate_limit_share,
+        ) {
+            (true, true) => "account_max reservations and rate limits",
+            (false, true) => "rate limits",
+            _ => "account_max reservations",
+        };
         if set(&var) {
             found.push(Finding::Ok(format!(
-                "account_max reservations shared via {url} (password: {var} set)"
+                "{what} shared via {url} (password: {var} set)"
             )));
         } else if cfg.limits.share_is_loopback() {
             found.push(Finding::Note(format!(
-                "account_max reservations shared via {url} (loopback; {var} not set: no password)"
+                "{what} shared via {url} (loopback; {var} not set: no password)"
             )));
         } else {
             found.push(Finding::Fail(format!(
                 "[limits] share_url: {var} not set (the Redis password comes from the environment only)"
             )));
         }
+    }
+    // Which limits the Redis shares, and under which scope (nothing is
+    // connected here: an unreachable Redis is found at `run`).
+    if let (true, Some(scope)) = (
+        cfg.exchange.rate_limit_share,
+        cfg.exchange.rate_scope.as_deref(),
+    ) {
+        let shared = match cfg.exchange.venue {
+            config::Venue::Binance | config::Venue::BinanceUs | config::Venue::BinanceUsdm => {
+                Some(format!(
+                    "rate limits shared on orders routes: request weight per IP scope \
+                     {scope:?} and host, orders per key (local paper runs keep their own)"
+                ))
+            }
+            config::Venue::Etoro => Some("rate limits shared per eToro key (hashed)".to_owned()),
+            _ => None,
+        };
+        found.push(match shared {
+            Some(s) => Finding::Ok(s),
+            None => Finding::Note(format!(
+                "exchange.rate_limit_share: {:?} limits are not shared (Binance and eToro \
+                 only); each run keeps its own",
+                cfg.exchange.venue
+            )),
+        });
     }
     // `run` asks for the token when it serves the API or keeps books.
     let with_books = route
@@ -685,6 +718,24 @@ mod tests {
             &nothing,
         );
         assert!(fails(&local).is_empty(), "{local:?}");
+    }
+
+    /// `[exchange] rate_limit_share`: the report names what the Redis
+    /// shares (rate limits only here: no account_max) and the IP scope.
+    #[test]
+    fn shared_rate_limits_are_reported() {
+        let text = SPOT.replace(
+            "[exchange]",
+            "[exchange]\nrate_limit_share = true\nrate_scope = \"vps-1\"",
+        ) + "\n[limits]\nshare_url = \"redis://127.0.0.1:6379/0\"";
+        let found = check_loaded(&parsed(&text), false, &binance_keys, &nothing);
+        assert!(fails(&found).is_empty(), "{found:?}");
+        let shown = format!("{found:?}");
+        assert!(
+            shown.contains("rate limits shared via redis://127.0.0.1:6379/0 (loopback"),
+            "{shown}"
+        );
+        assert!(shown.contains("IP scope \\\"vps-1\\\""), "{shown}");
     }
 
     /// `--live` checks the config's two locks; a live config passes with

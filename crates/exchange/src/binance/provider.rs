@@ -176,11 +176,11 @@ impl BinanceSpotProvider {
         books: Arc<dyn Books>,
     ) -> Self {
         Self {
+            limiter: Arc::new(limits::shared_limiter(config.rest_url(), &creds.key)),
             config,
             creds,
             universe,
             books,
-            limiter: Arc::new(RateLimiter::new(limits::default_limits())),
             run_tag: run_tag(SystemClock.now_millis()),
             orphans: Orphans::Refuse,
         }
