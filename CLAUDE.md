@@ -534,7 +534,12 @@ listed (cli run routes: clippy `needless_update`).
 working/cancelling order could add, counted whole; order at last close else own price, quote-budget
 buy = budget, perps by |notional|, flip = growth of |qty|; unvaluable → budget full) + order's
 addition ≤ limit (exactly at = allowed); adds nothing (sale, cover, reduce-only) → passes; refused
-not clipped (`RiskRejection::OverExposure`, metric code `exposure`). Same in backtest.
+not clipped (`RiskRejection::OverExposure`, metric code `exposure`). Same in backtest. Orders accepted earlier
+on the same event count too (`Run::routed`: ctx working orders are as of settle). `[limits.groups.<name>] { symbols,
+max_exposure }` (`EngineConfig::exposure_groups`; names [a-z0-9_]{1,32}; symbols via `symbols::listed`; backtest
+`--group name=SYM,SYM:amount` repeatable, replay copies, benchmark clears): after `check_exposure`, each group holding
+the instrument (name order, first refusing named): Σ group (same valuation, gross) + routed + order's addition ≤
+cap, else `RiskRejection::OverGroupExposure { group }` (code `group_exposure`, no group label). Same in backtest.
 `[engine] daily_loss` (`EngineConfig::daily_loss: Option<DailyLoss { limit: Notional, flatten }>`, backtest
 `--daily-loss` [`--daily-loss-flatten`]): quote amount (P&L difference → no capital). P&L as the kill switch
 (`Run::pnl`) at each Candle BEFORE `on_event`; baseline = P&L at the last candle before the UTC day began (first
@@ -855,6 +860,12 @@ by signed `GET /api/v3/account` + `canTrade`, bad key = error before first candl
    Venue's higher usage header wins; 429/418 → hold all requests for
    `Retry-After` (default 60s), error still stops run. Request too big for
    budget → `RateLimited` (fatal).
+   Shared (`[exchange] rate_limit_share` + `rate_scope` [a-z0-9._-]{1,64}; needs `[limits] share_url`):
+   Binance spot/US/USDⓈ-M order routes (weight per scope + host, orders per sha256(key)), eToro per pool
+   (sha256(keys)); local paper + other venues not. Local log admits first (venue headers still raise it), then
+   `share_redis::RedisWindows` (Lua `RATE_ACQUIRE` on Redis TIME: trim, sum costs, wait or ZADD); `block_for` holds
+   the whole scope. Store error / 3 s timeout → local only for 30 s, warn once (bans, not money: exits go on);
+   unreachable at start → run refused. Live test `live_rate_limits_are_shared` passed 2026-12-30 (Redis 8.12.2).
    Every REST request bounded by `exchange.http_timeout_secs` (default 10,
    ≥ 1; `DEFAULT_HTTP_TIMEOUT` for clients built without config): stalled
    Binance → `Http` error → run stops, reconcile finds what a timed-out
