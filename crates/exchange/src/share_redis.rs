@@ -223,6 +223,33 @@ fn other(e: impl std::fmt::Display) -> io::Error {
     io::Error::other(format!("redis: {e}"))
 }
 
+/// Connects to `url` (checked by [`check_url`]) with `password` (from the
+/// env var), with [`CONNECT_TIMEOUT`] / [`RESPONSE_TIMEOUT`] and one retry
+/// per command: the connection every use of the share Redis opens.
+pub(crate) async fn connect(
+    url: &str,
+    password: Option<&SharePassword>,
+) -> io::Result<ConnectionManager> {
+    check_url(url).map_err(io::Error::other)?;
+    let mut info = redis::IntoConnectionInfo::into_connection_info(url).map_err(other)?;
+    if let Some(p) = password {
+        let settings = info.redis_settings().clone().set_password(&p.0);
+        info = info.set_redis_settings(settings);
+    }
+    let client = redis::Client::open(info).map_err(other)?;
+    let config = redis::aio::ConnectionManagerConfig::new()
+        .set_connection_timeout(Some(CONNECT_TIMEOUT))
+        .set_response_timeout(Some(RESPONSE_TIMEOUT))
+        .set_number_of_retries(1);
+    tokio::time::timeout(
+        CONNECT_TIMEOUT * 2,
+        client.get_connection_manager_with_config(config),
+    )
+    .await
+    .map_err(|_| other("connect timed out"))?
+    .map_err(other)
+}
+
 impl RedisStore {
     /// Connects to `url` (checked by [`check_url`]) with `password` (from
     /// the env var), joins account `account` (the caller's hash) as a new
@@ -234,24 +261,7 @@ impl RedisStore {
         account: &str,
         quote: &str,
     ) -> io::Result<Self> {
-        check_url(url).map_err(io::Error::other)?;
-        let mut info = redis::IntoConnectionInfo::into_connection_info(url).map_err(other)?;
-        if let Some(p) = password {
-            let settings = info.redis_settings().clone().set_password(&p.0);
-            info = info.set_redis_settings(settings);
-        }
-        let client = redis::Client::open(info).map_err(other)?;
-        let config = redis::aio::ConnectionManagerConfig::new()
-            .set_connection_timeout(Some(CONNECT_TIMEOUT))
-            .set_response_timeout(Some(RESPONSE_TIMEOUT))
-            .set_number_of_retries(1);
-        let mut conn = tokio::time::timeout(
-            CONNECT_TIMEOUT * 2,
-            client.get_connection_manager_with_config(config),
-        )
-        .await
-        .map_err(|_| other("connect timed out"))?
-        .map_err(other)?;
+        let mut conn = connect(url, password).await?;
         let offset = Arc::new(AtomicI64::new(
             clock_offset(&mut conn).await.map_err(other)?,
         ));
